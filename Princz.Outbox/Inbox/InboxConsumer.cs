@@ -27,7 +27,7 @@ namespace Princz.Outbox.Inbox
             {
                 // Advisory Redis lock — reduces concurrent processing on multiple instances.
                 // The lock is best-effort: if Redis is unavailable or the lock times out we proceed
-                // without it and rely on the durable DB dedup (TryAddAsync) for correctness.
+                // without it and rely on the durable processing transaction for correctness.
                 IRedLock? messageLock = null;
                 try
                 {
@@ -71,21 +71,22 @@ namespace Princz.Outbox.Inbox
                         // Redis unavailable — fall through to durable DB dedup below.
                     }
 
-                    // Durable dedup: INSERT into inbox_messages — conflict means duplicate.
-                    // Commits in its own transaction BEFORE the handler runs.
-                    bool isNew = await inboxRepository.TryAddAsync(messageIdString, consumerTypeName, ct).ConfigureAwait(false);
-                    if (!isNew)
+                    // The marker remains uncommitted until the handler succeeds. PostgreSQL
+                    // serializes conflicting inserts; an unfinished delivery is never acked.
+                    await using (var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, ct).ConfigureAwait(false))
                     {
-                        OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
-                        OutboxLogger.LogInboxDuplicateMessage(logger, messageIdString);
-                        return;
-                    }
+                        if (session is null)
+                        {
+                            OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
+                            OutboxLogger.LogInboxDuplicateMessage(logger, messageIdString);
+                            return;
+                        }
 
-                    {
                         var handlerSw = Stopwatch.GetTimestamp();
                         try
                         {
-                            await ConsumeMessage(context.Message).ConfigureAwait(false);
+                            await ConsumeMessage(context.Message, session, ct).ConfigureAwait(false);
+                            await session.CommitAsync(ct).ConfigureAwait(false);
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
                         }
                         catch (Exception ex)
@@ -94,27 +95,14 @@ namespace Princz.Outbox.Inbox
                             logger.LogError(demistifiedException, "Unexpected error while consuming message");
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
 
-                            // The durable dedup record was committed BEFORE the handler ran. The handler
-                            // failed, so remove that record — otherwise MassTransit's redelivery would hit
-                            // TryAddAsync == false and silently drop the message (at-most-once). Removing it
-                            // lets redelivery reprocess (at-least-once). Best-effort with CancellationToken.None
-                            // so it still runs during shutdown; a cleanup failure must not mask the handler error.
-                            try
-                            {
-                                await inboxRepository.RemoveAsync(messageIdString, consumerTypeName, CancellationToken.None).ConfigureAwait(false);
-                            }
-                            catch (Exception removeEx)
-                            {
-                                OutboxLogger.LogInboxDedupRemovalFailed(logger, messageIdString, removeEx);
-                            }
-
+                            // Session disposal rolls back the marker and enlisted business writes.
+                            // A crash has the same database outcome when the connection closes.
                             throw;
                         }
                     }
 
                     // Best-effort Redis cache update; failure is non-fatal since the DB dedup
-                    // record was already committed. The next delivery (if any) will be caught
-                    // by TryAddAsync returning false.
+                    // record was already committed. Only completed work enters the cache.
                     try
                     {
                         var markSw = Stopwatch.GetTimestamp();
@@ -133,7 +121,16 @@ namespace Princz.Outbox.Inbox
             }
         }
 
-        protected abstract Task ConsumeMessage(T message);
+        /// <summary>Compatibility handler. Override this or the session-aware overload.</summary>
+        protected virtual Task ConsumeMessage(T message)
+            => throw new NotImplementedException("Override a ConsumeMessage overload to handle inbox deliveries.");
+
+        /// <summary>
+        /// Handles a delivery while its dedup marker is uncommitted. Use the session's context
+        /// or transaction for atomic database business writes. The consumer commits on success.
+        /// </summary>
+        protected virtual Task ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)
+            => ConsumeMessage(message);
 
         private string GetConsumerTypeName()
         {

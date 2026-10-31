@@ -1,0 +1,14 @@
+[
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Outbox.Comparisons\\release\\Outbox.Comparisons.dll",
+    "Hash": "DE372E29DE32C1443348E311F336CF8D175AA7B6B67DD44D5B9BEAB1EDF41A8A"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Princz.Outbox\\release\\Princz.Outbox.dll",
+    "Hash": "874BCEB45B022E7A235E020EC10D697A1F78AF89633BCB4BB222DD030B7ECF20"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Princz.Outbox.CommandPool\\release\\Princz.Outbox.CommandPool.dll",
+    "Hash": "7B67AA92292C1065A5D27752BECE2BF91533FEDA9E6E05C076B5EE30ACEAA13D"
+  }
+]

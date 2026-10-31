@@ -1,4 +1,5 @@
 /*.swp
+/artifacts/
 /*.*~
 /project.lock.json
 **/.DS_Store

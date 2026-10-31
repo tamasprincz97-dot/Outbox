@@ -1,4 +1,3 @@
-﻿using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -6,6 +5,7 @@ using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
 {
@@ -19,26 +19,32 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly TimeProvider _timeProvider;
 
         // State tracking
-        private bool _committed;
+        private readonly OutboxWriterLifetime _lifetime = new();
+        private readonly IOutboxNotifier? _notifier;
+        private bool _hasMessages;
 
         public EFCoreOutboxUnitOfWork(
             T dbContext,
             IDbContextTransaction dbTransaction,
             IOutboxSerializer serializer,
             IOutboxMessageIdGenerator idGenerator,
-            TimeProvider timeProvider)
+            TimeProvider timeProvider,
+            IOutboxNotifier? notifier = null)
         {
             _context = dbContext;
             _dbTransaction = dbTransaction;
             _outboxSerializer = serializer;
             _outboxMessageIdGenerator = idGenerator;
             _timeProvider = timeProvider;
+            _notifier = notifier;
         }
 
         public void AddOutboxMessage<TK>(TK message) where TK : IOutboxEvent
         {
+            _lifetime.EnsureActive();
             var outboxMessage = CreateOutboxMessageObject(message);
             _context.OutboxMessages.Add(outboxMessage);
+            _hasMessages = true;
         }
 
         public OutboxMessageEntity CreateOutboxMessageObject<TK>(TK message) where TK : IOutboxEvent
@@ -54,32 +60,31 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
 
         public async Task CommitAsync(CancellationToken ct = default)
         {
-            if (_committed)
-                ThrowHelper.ThrowInvalidOperationException("Transaction already committed.");
-
-            // 1. Flush changes to DB
-            await _context.SaveChangesAsync(ct);
-
-            // 2. Commit the physical transaction
-            await _dbTransaction.CommitAsync(ct);
-
-            // 3. Mark as success so Dispose knows not to Rollback
-            _committed = true;
+            await _lifetime.Operation.WaitAsync(ct);
+            try
+            {
+                _lifetime.BeginCommit();
+                try
+                {
+                    await _context.SaveChangesAsync(ct);
+                    await _dbTransaction.CommitAsync(ct);
+                    _lifetime.Committed(_notifier, _hasMessages);
+                }
+                catch { _lifetime.CommitFailed(); throw; }
+            }
+            finally { _lifetime.Operation.Release(); }
         }
 
         public async ValueTask DisposeAsync()
         {
-            // If we are disposing but CommitAsync was never called (or failed),
-            // we effectively roll back by disposing the transaction without committing.
-            if (_dbTransaction is not null)
+            await _lifetime.Operation.WaitAsync();
+            try
             {
-                await _dbTransaction.DisposeAsync();
+                if (!_lifetime.BeginDispose()) return;
+                try { await _dbTransaction.DisposeAsync(); }
+                finally { await _context.DisposeAsync(); }
             }
-
-            if (_context is not null)
-            {
-                await _context.DisposeAsync();
-            }
+            finally { _lifetime.Operation.Release(); }
         }
     }
 }

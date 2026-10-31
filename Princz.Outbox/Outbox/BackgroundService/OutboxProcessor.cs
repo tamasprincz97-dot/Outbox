@@ -12,14 +12,28 @@ using System.Diagnostics;
 
 namespace Princz.Outbox.Outbox.BackgroundService
 {
-    internal sealed class OutboxProcessor(
-        IOutboxRepository repository,
-        IPublishEndpoint publishEndpoint,
-        IOutboxSerializer serializer,
-        IOptions<OutboxOptions> outboxOptions,
-        ILogger<OutboxProcessor> logger)
+    internal sealed class OutboxProcessor
     {
-        private readonly OutboxOptions _options = outboxOptions.Value;
+        private readonly IOutboxRepository repository = null!;
+        private readonly IPublishEndpoint publishEndpoint = null!;
+        private readonly IOutboxSerializer serializer = null!;
+        private readonly ILogger<OutboxProcessor> logger = null!;
+        private readonly OutboxOptions _options = null!;
+        private readonly OutboxDispatcher? _dispatcher;
+
+        public OutboxProcessor(IOutboxRepository repository, IPublishEndpoint publishEndpoint,
+            IOutboxSerializer serializer, IOptions<OutboxOptions> outboxOptions, ILogger<OutboxProcessor> logger)
+        {
+            this.repository = repository;
+            this.publishEndpoint = publishEndpoint;
+            this.serializer = serializer;
+            this.logger = logger;
+            _options = outboxOptions.Value;
+        }
+
+        public OutboxProcessor(OutboxDispatcher dispatcher) => _dispatcher = dispatcher;
+
+        internal int LastAcquiredCount { get; private set; }
 
         /// <summary>
         /// Executes one lease-based dispatch cycle.
@@ -30,9 +44,18 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// </summary>
         public async Task<int> Execute(string instanceId, CancellationToken cancellationToken)
         {
+            if (_dispatcher is not null)
+            {
+                var result = await _dispatcher.DispatchAsync(instanceId, cancellationToken).ConfigureAwait(false);
+                LastAcquiredCount = result.Acquired;
+                return result.Published;
+            }
+            // Each acquisition is distinct even when the process identity is reused.
+            instanceId = $"{instanceId}/{Guid.NewGuid():N}";
             // Phase A — atomically lease a batch; commits immediately
             var leasedIds = await repository.AcquireLeaseAsync(
                 _options.OutboxProcessorBatchSize, instanceId, _options.LeaseDuration, cancellationToken);
+            LastAcquiredCount = leasedIds.Count;
 
             if (leasedIds.Count == 0)
                 return 0;

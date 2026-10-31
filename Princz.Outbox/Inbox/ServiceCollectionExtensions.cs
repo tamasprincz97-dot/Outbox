@@ -1,5 +1,6 @@
 ﻿using Princz.Outbox.Inbox.Repository;
 using Princz.Outbox.Inbox.Repository.EFCore;
+using Princz.Outbox.Inbox.Repository.Npgsql;
 using Princz.Outbox.Outbox.Database;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -7,11 +8,52 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using RedLockNet;
 using RedLockNet.SERedis;
 using StackExchange.Redis;
+using Npgsql;
 
 namespace Princz.Outbox.Inbox
 {
     public static class ServiceCollectionExtensions
     {
+        /// <summary>Registers durable inbox processing with a scoped OutboxDbContext and no Redis dependency.</summary>
+        public static void AddInboxServices(this IServiceCollection services)
+        {
+            services.TryAddSingleton<IInboxService, DatabaseOnlyInboxService>();
+            services.TryAddScoped<IInboxRepository>(sp =>
+                new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false));
+        }
+
+        /// <summary>
+        /// Registers durable inbox processing through a dedicated factory-created context.
+        /// Redis is optional; this overload uses PostgreSQL alone for deduplication.
+        /// </summary>
+        public static void AddInboxServices<TDbContext>(this IServiceCollection services)
+            where TDbContext : DbContext, IOutboxDbContext
+        {
+            services.TryAddSingleton<IInboxService, DatabaseOnlyInboxService>();
+            services.TryAddScoped<IInboxRepository>(sp =>
+            {
+                var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
+                return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext());
+            });
+        }
+
+        /// <summary>
+        /// Registers direct Npgsql inbox processing. Connections are held only for an operation
+        /// or active processing session. The caller retains ownership of the data source.
+        /// An optional Redis connection enables completed-delivery caching and advisory locks.
+        /// </summary>
+        public static void AddNpgsqlInboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
+            IConnectionMultiplexer? connectionMultiplexer = null)
+        {
+            if (connectionMultiplexer is not null)
+                AddRedisServices(services, connectionMultiplexer);
+            services.TryAddSingleton<IInboxService, DatabaseOnlyInboxService>();
+            services.TryAddSingleton(dataSource);
+            // An explicitly supplied source is this repository's storage boundary. Another
+            // subsystem may already have registered a different source for its own work.
+            services.TryAddScoped<IInboxRepository>(_ => new NpgsqlInboxRepository(dataSource));
+        }
+
         /// <summary>
         /// Registers inbox services using a non-generic <see cref="OutboxDbContext"/>.
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
@@ -26,14 +68,8 @@ namespace Princz.Outbox.Inbox
         /// </summary>
         public static void AddInboxServices(this IServiceCollection services, IConnectionMultiplexer connectionMultiplexer)
         {
-            // TryAdd: if IConnectionMultiplexer is already registered, the passed instance is ignored.
-            services.TryAddSingleton<IConnectionMultiplexer>(connectionMultiplexer);
-            services.TryAddSingleton<IDistributedLockFactory>((IServiceProvider _) => RedLockFactoryHelper.CreateRedLockFactory(connectionMultiplexer));
-            services.TryAddSingleton<IInboxRedisClient, InboxRedisClient>();
-            services.TryAddSingleton<IInboxService, InboxService>();
-
-            // Durable dedup repository — scoped so it shares the caller's DbContext lifetime.
-            services.TryAddScoped<IInboxRepository, EFCoreInboxRepository<OutboxDbContext>>();
+            AddRedisServices(services, connectionMultiplexer);
+            services.AddInboxServices();
         }
 
         /// <summary>
@@ -46,20 +82,18 @@ namespace Princz.Outbox.Inbox
             IConnectionMultiplexer connectionMultiplexer)
             where TDbContext : DbContext, IOutboxDbContext
         {
-            // TryAdd: if IConnectionMultiplexer is already registered, the passed instance is ignored.
-            services.TryAddSingleton<IConnectionMultiplexer>(connectionMultiplexer);
-            services.TryAddSingleton<IDistributedLockFactory>(
-                _ => RedLockFactoryHelper.CreateRedLockFactory(connectionMultiplexer));
+            AddRedisServices(services, connectionMultiplexer);
+            services.AddInboxServices<TDbContext>();
+        }
+
+        private static void AddRedisServices(IServiceCollection services, IConnectionMultiplexer connectionMultiplexer)
+        {
+            // When a multiplexer already exists, both the cache and advisory lock use it.
+            services.TryAddSingleton(connectionMultiplexer);
+            services.TryAddSingleton<IDistributedLockFactory>(sp =>
+                RedLockFactoryHelper.CreateRedLockFactory(sp.GetRequiredService<IConnectionMultiplexer>()));
             services.TryAddSingleton<IInboxRedisClient, InboxRedisClient>();
             services.TryAddSingleton<IInboxService, InboxService>();
-
-            // Factory-based: creates a dedicated DbContext per scope so the DbContext
-            // does not need to be registered separately in the consuming app's DI container.
-            services.TryAddScoped<IInboxRepository>(sp =>
-            {
-                var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
-                return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext());
-            });
         }
     }
 }

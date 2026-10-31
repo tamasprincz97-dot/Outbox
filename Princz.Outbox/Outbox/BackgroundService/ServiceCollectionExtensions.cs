@@ -9,6 +9,11 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
+using Npgsql;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork;
+using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
+using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 
 namespace Princz.Outbox.Outbox.BackgroundService
 {
@@ -20,6 +25,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// </summary>
         public static void AddOutboxProcessorBackgroundService(this IServiceCollection services)
         {
+            services.TryAddSingleton<OutboxNotifier>();
+            services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.AddHostedService<OutboxBackgroundService>();
             services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
         }
@@ -33,6 +40,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// </summary>
         public static void AddOutboxServices<T>(this IServiceCollection services) where T : DbContext, IOutboxDbContext
         {
+            services.TryAddSingleton<OutboxNotifier>();
+            services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddSingleton<IOutboxDbService<T>, OutboxDbService<T>>();
 
             // Create a fresh DbContext per scope via IDbContextFactory<T> so the
@@ -45,7 +54,44 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 return new EFCoreOutboxRepository<T>(dbContext);
             });
 
-            services.TryAddScoped<OutboxProcessor>();
+            services.TryAddScoped<IOutboxStore>(sp =>
+            {
+                var context = sp.GetRequiredService<IDbContextFactory<T>>().CreateDbContext();
+                try
+                {
+                    if (context.Database.GetDbConnection() is not NpgsqlConnection connection)
+                        throw new NotSupportedException("The outbox store requires a PostgreSQL DbContext.");
+                    return new NpgsqlOutboxStore(connection, context);
+                }
+                catch { context.Dispose(); throw; }
+            });
+            services.AddOutboxDispatcher();
+        }
+
+        /// <summary>Registers a transaction-bound Npgsql writer and the pooled atomic claim/read dispatcher.</summary>
+        /// <remarks>The caller owns the data source. Configure the serializer and MassTransit separately.</remarks>
+        public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
+            bool useArrayInsert = false, bool useBinaryCopy = false)
+        {
+            ArgumentNullException.ThrowIfNull(dataSource);
+            services.TryAddSingleton(TimeProvider.System);
+            services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
+            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dataSource));
+            services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
+                sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
+                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy));
+            services.AddOutboxDispatcher();
+        }
+
+        /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
+        public static void AddOutboxDispatcher(this IServiceCollection services)
+        {
+            services.TryAddSingleton<OutboxNotifier>();
+            services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
+            services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
+            services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
+            services.TryAddScoped<OutboxDispatcher>();
+            services.Replace(ServiceDescriptor.Scoped<OutboxProcessor>(sp => new OutboxProcessor(sp.GetRequiredService<OutboxDispatcher>())));
         }
 
         /// <summary>

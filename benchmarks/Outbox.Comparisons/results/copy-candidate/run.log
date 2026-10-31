@@ -1,0 +1,66 @@
+C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Inbox\InboxRedisClient.cs(19,88): warning CS1573: Parameter 'ct' has no matching param tag in the XML comment for 'InboxRedisClient.SetAddAsync(string, string, CancellationToken)' (but other parameters do) [C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Princz.Outbox.csproj]
+C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Inbox\InboxRedisClient.cs(34,93): warning CS1573: Parameter 'ct' has no matching param tag in the XML comment for 'InboxRedisClient.SetContainsAsync(string, string, CancellationToken)' (but other parameters do) [C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Princz.Outbox.csproj]
+C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Inbox\InboxRedisClient.cs(49,91): warning CS1573: Parameter 'ct' has no matching param tag in the XML comment for 'InboxRedisClient.SetRemoveAsync(string, string, CancellationToken)' (but other parameters do) [C:\Users\tamas\source\repos\Outbox\Princz.Outbox\Princz.Outbox.csproj]
+Initializing Princz
+Initializing PrinczArray
+Initializing PrinczCopy
+Princz           payload= 512 batch=  1 sample=0       553 msg/s   1.810 ms/op        4,596 B/op
+PrinczArray      payload= 512 batch=  1 sample=0       501 msg/s   1.995 ms/op        3,568 B/op
+PrinczCopy       payload= 512 batch=  1 sample=0       499 msg/s   2.003 ms/op        3,857 B/op
+PrinczArray      payload= 512 batch=  1 sample=1       557 msg/s   1.796 ms/op        3,192 B/op
+PrinczCopy       payload= 512 batch=  1 sample=1       466 msg/s   2.144 ms/op        3,810 B/op
+Princz           payload= 512 batch=  1 sample=1       597 msg/s   1.676 ms/op        4,587 B/op
+PrinczCopy       payload= 512 batch=  1 sample=2       450 msg/s   2.223 ms/op        3,744 B/op
+Princz           payload= 512 batch=  1 sample=2       550 msg/s   1.817 ms/op        4,572 B/op
+PrinczArray      payload= 512 batch=  1 sample=2       572 msg/s   1.747 ms/op        3,127 B/op
+Princz           payload= 512 batch=  1 sample=3       525 msg/s   1.904 ms/op        4,591 B/op
+PrinczArray      payload= 512 batch=  1 sample=3       400 msg/s   2.502 ms/op        3,146 B/op
+PrinczCopy       payload= 512 batch=  1 sample=3       339 msg/s   2.951 ms/op        3,961 B/op
+PrinczArray      payload= 512 batch=  1 sample=4       362 msg/s   2.759 ms/op        3,146 B/op
+PrinczCopy       payload= 512 batch=  1 sample=4       337 msg/s   2.964 ms/op        3,786 B/op
+Princz           payload= 512 batch=  1 sample=4       415 msg/s   2.412 ms/op        4,601 B/op
+Princz           payload= 512 batch=100 sample=0    16,982 msg/s   5.889 ms/op      138,044 B/op
+PrinczArray      payload= 512 batch=100 sample=0    24,463 msg/s   4.088 ms/op       16,871 B/op
+PrinczCopy       payload= 512 batch=100 sample=0    24,585 msg/s   4.067 ms/op       19,122 B/op
+PrinczArray      payload= 512 batch=100 sample=1    24,756 msg/s   4.039 ms/op       16,308 B/op
+PrinczCopy       payload= 512 batch=100 sample=1    24,250 msg/s   4.124 ms/op       17,300 B/op
+Princz           payload= 512 batch=100 sample=1    24,675 msg/s   4.053 ms/op      137,609 B/op
+PrinczCopy       payload= 512 batch=100 sample=2    25,187 msg/s   3.970 ms/op       17,021 B/op
+Princz           payload= 512 batch=100 sample=2    24,876 msg/s   4.020 ms/op      137,513 B/op
+PrinczArray      payload= 512 batch=100 sample=2    19,157 msg/s   5.220 ms/op       16,093 B/op
+Princz           payload= 512 batch=100 sample=3    21,313 msg/s   4.692 ms/op      137,409 B/op
+PrinczArray      payload= 512 batch=100 sample=3    25,508 msg/s   3.920 ms/op       16,038 B/op
+PrinczCopy       payload= 512 batch=100 sample=3    23,591 msg/s   4.239 ms/op       16,905 B/op
+PrinczArray      payload= 512 batch=100 sample=4    24,439 msg/s   4.092 ms/op       16,029 B/op
+PrinczCopy       payload= 512 batch=100 sample=4    26,111 msg/s   3.830 ms/op       16,882 B/op
+Princz           payload= 512 batch=100 sample=4    24,670 msg/s   4.054 ms/op      137,355 B/op
+Princz           payload=8192 batch=  1 sample=0       598 msg/s   1.672 ms/op        3,958 B/op
+PrinczArray      payload=8192 batch=  1 sample=0       557 msg/s   1.796 ms/op        2,560 B/op
+PrinczCopy       payload=8192 batch=  1 sample=0       506 msg/s   1.978 ms/op        3,441 B/op
+PrinczArray      payload=8192 batch=  1 sample=1       562 msg/s   1.779 ms/op        2,574 B/op
+PrinczCopy       payload=8192 batch=  1 sample=1       488 msg/s   2.047 ms/op        3,422 B/op
+Princz           payload=8192 batch=  1 sample=1       623 msg/s   1.606 ms/op        3,958 B/op
+PrinczCopy       payload=8192 batch=  1 sample=2       518 msg/s   1.932 ms/op        3,459 B/op
+Princz           payload=8192 batch=  1 sample=2       614 msg/s   1.628 ms/op        3,963 B/op
+PrinczArray      payload=8192 batch=  1 sample=2       545 msg/s   1.836 ms/op        2,574 B/op
+Princz           payload=8192 batch=  1 sample=3       620 msg/s   1.613 ms/op        3,972 B/op
+PrinczArray      payload=8192 batch=  1 sample=3       593 msg/s   1.685 ms/op        2,593 B/op
+PrinczCopy       payload=8192 batch=  1 sample=3       527 msg/s   1.898 ms/op        3,431 B/op
+PrinczArray      payload=8192 batch=  1 sample=4       542 msg/s   1.846 ms/op        2,593 B/op
+PrinczCopy       payload=8192 batch=  1 sample=4       527 msg/s   1.898 ms/op        3,427 B/op
+Princz           payload=8192 batch=  1 sample=4       555 msg/s   1.803 ms/op        3,954 B/op
+Princz           payload=8192 batch=100 sample=0    11,221 msg/s   8.912 ms/op      137,304 B/op
+PrinczArray      payload=8192 batch=100 sample=0     7,471 msg/s  13.386 ms/op       15,974 B/op
+PrinczCopy       payload=8192 batch=100 sample=0     9,125 msg/s  10.959 ms/op       17,098 B/op
+PrinczArray      payload=8192 batch=100 sample=1     8,061 msg/s  12.406 ms/op       15,988 B/op
+PrinczCopy       payload=8192 batch=100 sample=1     9,043 msg/s  11.058 ms/op       16,910 B/op
+Princz           payload=8192 batch=100 sample=1    10,397 msg/s   9.618 ms/op      137,314 B/op
+PrinczCopy       payload=8192 batch=100 sample=2     8,229 msg/s  12.153 ms/op       43,111 B/op
+Princz           payload=8192 batch=100 sample=2    10,854 msg/s   9.213 ms/op      137,318 B/op
+PrinczArray      payload=8192 batch=100 sample=2     7,543 msg/s  13.257 ms/op       15,983 B/op
+Princz           payload=8192 batch=100 sample=3    10,180 msg/s   9.823 ms/op      137,309 B/op
+PrinczArray      payload=8192 batch=100 sample=3     6,660 msg/s  15.014 ms/op       15,965 B/op
+PrinczCopy       payload=8192 batch=100 sample=3     7,927 msg/s  12.616 ms/op       16,905 B/op
+PrinczArray      payload=8192 batch=100 sample=4     6,654 msg/s  15.028 ms/op       15,974 B/op
+PrinczCopy       payload=8192 batch=100 sample=4     8,486 msg/s  11.784 ms/op       16,910 B/op
+Princz           payload=8192 batch=100 sample=4    10,237 msg/s   9.768 ms/op      137,320 B/op

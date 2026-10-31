@@ -1,0 +1,18 @@
+[
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\BackgroundService\\RabbitMqOutboxPublisher.cs",
+    "Hash": "7C40FA505D540921CFD8038B6AA8C61E087EF7AFE82AAF0CD3829CF5F97CAF6F"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\BackgroundService\\MassTransitOutboxPublisher.cs",
+    "Hash": "8A133539BE4A4E43241AA9CDE4F4C1F1207F254AEBE9F3EF4464AFFB0073822E"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\PublisherComparison.cs",
+    "Hash": "CB6A1A3D8A72A00431ACC107703B679D8402BFFF987C4783D5771D922C4987E8"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\Outbox.Comparisons.csproj",
+    "Hash": "A121F24C51E3B4DCCDFF23FB2A907DA41FB2F5D24C2FB60AE6554F2EF3BE1419"
+  }
+]

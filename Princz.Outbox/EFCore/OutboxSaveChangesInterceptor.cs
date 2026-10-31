@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -9,15 +10,16 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 namespace Princz.Outbox.EFCore
 {
     /// <summary>
-    /// EF Core SaveChanges interceptor that auto-inserts pending outbox messages
-    /// into the outbox table within the same SaveChanges transaction.
-    /// Register via: optionsBuilder.AddInterceptors(sp.GetRequiredService&lt;OutboxSaveChangesInterceptor&gt;())
+    /// Adds pending messages to the same SaveChanges transaction as the application's entities.
+    /// Register via optionsBuilder.AddInterceptors(...). Prefer the context-bound overloads
+    /// when an async flow uses more than one DbContext.
     /// </summary>
     public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor
     {
-        // Thread/async-local buffer: each async call chain gets its own pending list
-        private static readonly AsyncLocal<List<OutboxPendingMessage>?> _pending = new();
-        private static readonly AsyncLocal<Dictionary<DbContext, List<OutboxMessageEntity>>?> _addedMessages = new();
+        // Nodes are immutable so additions in a child ExecutionContext cannot mutate its parent.
+        // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
+        private static readonly AsyncLocal<AmbientNode?> Pending = new();
+        private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
 
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
@@ -30,137 +32,264 @@ namespace Princz.Outbox.EFCore
             _idGenerator = idGenerator;
         }
 
-        /// <summary>Buffer an outbox message to be inserted on the next SaveChanges.</summary>
-        public static void AddPendingMessage<T>(T message) where T : IOutboxEvent
+        /// <summary>
+        /// Buffers a message for the next outbox-enabled context saved in this async flow.
+        /// Inherited messages are consumed once; additions in a child flow stay in that child.
+        /// Use the context-bound overload to select a particular context.
+        /// </summary>
+        public static void AddPendingMessage<T>(T message) where T : IOutboxEvent =>
+            AddPendingMessage(typeof(T), message);
+
+        /// <summary>Buffers a message by runtime type for the next save in this async flow.</summary>
+        public static void AddPendingMessage(Type messageType, object message)
         {
-            _pending.Value ??= new List<OutboxPendingMessage>();
-            _pending.Value.Add(new OutboxPendingMessage(typeof(T), message));
+            ValidateMessage(messageType, message);
+            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message)), TrimConsumedHead());
         }
 
         /// <summary>
-        /// Buffer an outbox message by runtime type to be inserted on the next SaveChanges.
-        /// Used by producers that route generically off a set of outbox-enabled types.
+        /// Buffers a message exclusively for <paramref name="dbContext"/>. Failed or canceled saves
+        /// retain it for a retry on that same context; disposing the context abandons its pending work.
         /// </summary>
-        /// <param name="messageType">The runtime type to persist the message under.</param>
-        /// <param name="message">The message instance; must implement <see cref="IOutboxEvent"/>.</param>
-        /// <exception cref="ArgumentNullException"><paramref name="messageType"/> or <paramref name="message"/> is null.</exception>
-        /// <exception cref="ArgumentException"><paramref name="message"/> does not implement <see cref="IOutboxEvent"/>.</exception>
-        public static void AddPendingMessage(Type messageType, object message)
+        public static void AddPendingMessage<T>(DbContext dbContext, T message) where T : IOutboxEvent =>
+            AddPendingMessage(dbContext, typeof(T), message);
+
+        /// <summary>Buffers a message by runtime type exclusively for the specified context.</summary>
+        public static void AddPendingMessage(DbContext dbContext, Type messageType, object message)
+        {
+            ArgumentNullException.ThrowIfNull(dbContext);
+            if (dbContext is not IOutboxDbContext)
+                throw new ArgumentException($"The context must implement {nameof(IOutboxDbContext)}.", nameof(dbContext));
+            ValidateMessage(messageType, message);
+            var state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
+            lock (state)
+            {
+                state.ResetForLease(dbContext.ContextId);
+                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message)));
+            }
+        }
+
+        private static void ValidateMessage(Type messageType, object message)
         {
             ArgumentNullException.ThrowIfNull(messageType);
             ArgumentNullException.ThrowIfNull(message);
-
             if (message is not IOutboxEvent)
                 throw new ArgumentException($"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.", nameof(message));
-
-            _pending.Value ??= new List<OutboxPendingMessage>();
-            _pending.Value.Add(new OutboxPendingMessage(messageType, message));
+            if (!messageType.IsInstanceOfType(message))
+                throw new ArgumentException("The message must be assignable to its declared message type.", nameof(message));
         }
 
-        public override InterceptionResult<int> SavingChanges(
-            DbContextEventData eventData, InterceptionResult<int> result)
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
         {
-            AddPendingMessages(eventData);
+            if (!result.HasResult)
+                AddPendingMessages(eventData.Context);
             return result;
         }
 
         public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            AddPendingMessages(eventData);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!result.HasResult)
+                AddPendingMessages(eventData.Context);
             return ValueTask.FromResult(result);
         }
 
         public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
         {
-            ClearPendingMessagesIfFlushed(eventData.Context);
+            FinishSave(eventData.Context, succeeded: true);
             return result;
         }
 
         public override ValueTask<int> SavedChangesAsync(
             SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
         {
-            ClearPendingMessagesIfFlushed(eventData.Context);
+            FinishSave(eventData.Context, succeeded: true);
             return ValueTask.FromResult(result);
         }
 
-        public override void SaveChangesFailed(DbContextErrorEventData eventData)
-        {
-            DetachAddedMessages(eventData.Context);
-        }
+        public override void SaveChangesFailed(DbContextErrorEventData eventData) =>
+            FinishSave(eventData.Context, succeeded: false);
 
-        public override Task SaveChangesFailedAsync(
-            DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+        public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
         {
-            DetachAddedMessages(eventData.Context);
+            FinishSave(eventData.Context, succeeded: false);
             return Task.CompletedTask;
         }
 
-        private void AddPendingMessages(DbContextEventData eventData)
+        public override void SaveChangesCanceled(DbContextEventData eventData) =>
+            FinishSave(eventData.Context, succeeded: false);
+
+        public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
         {
-            var pending = _pending.Value;
-            // Match on the interface, not the concrete OutboxDbContext, so the interceptor also works
-            // for a "bring-your-own-DbContext" that implements IOutboxDbContext (via AddOutboxEntities)
-            // without deriving from OutboxDbContext. The context is always also a DbContext.
-            if (pending is not { Count: > 0 } || eventData.Context is not IOutboxDbContext outboxCtx)
+            FinishSave(eventData.Context, succeeded: false);
+            return Task.CompletedTask;
+        }
+
+        private void AddPendingMessages(DbContext? dbContext)
+        {
+            if (dbContext is not IOutboxDbContext outboxContext)
                 return;
 
-            var dbContext = (DbContext)outboxCtx;
-            var now = _timeProvider.GetUtcNow();
-            var addedMessages = GetAddedMessages(dbContext);
-            foreach (var item in pending)
+            var ambientHead = TrimConsumedHead();
+            if (!Contexts.TryGetValue(dbContext, out var state))
             {
-                var content = _serializer.Serialize(item.Message, item.MessageType);
-                var id = _idGenerator.GenerateNewMessageId(now);
-                var entity = new OutboxMessageEntity
+                if (ambientHead is null)
+                    return;
+                state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
+            }
+            SaveAttempt attempt;
+            lock (state)
+            {
+                state.ResetForLease(dbContext.ContextId);
+                if (state.Attempt is not null)
+                    throw new InvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
+                if (state.Pending.Count == 0 && ambientHead is null)
+                    return;
+                attempt = new SaveAttempt();
+                foreach (var pending in state.Pending)
+                    attempt.Claim(pending);
+
+                if (ambientHead is not null)
                 {
-                    Id = id,
-                    OccurredOnUtc = now.UtcDateTime,
-                    TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
-                    Content = content,
-                };
-
-                outboxCtx.OutboxMessages.Add(entity);
-                addedMessages.Add(entity);
+                    var ambient = new List<PendingMessage>();
+                    for (var node = ambientHead; node is not null; node = node.Previous)
+                        ambient.Add(node.Message);
+                    for (var i = ambient.Count - 1; i >= 0; i--)
+                        attempt.Claim(ambient[i]);
+                }
+                if (attempt.Messages.Count == 0)
+                    return;
+                state.Attempt = attempt;
             }
-        }
 
-        private static List<OutboxMessageEntity> GetAddedMessages(DbContext dbContext)
-        {
-            var messagesByContext = _addedMessages.Value ??= [];
-            if (!messagesByContext.TryGetValue(dbContext, out var messages))
+            try
             {
-                messages = [];
-                messagesByContext.Add(dbContext, messages);
+                var now = _timeProvider.GetUtcNow();
+                foreach (var (_, item) in attempt.Messages)
+                {
+                    var entity = new OutboxMessageEntity
+                    {
+                        Id = _idGenerator.GenerateNewMessageId(now),
+                        OccurredOnUtc = now.UtcDateTime,
+                        TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
+                        Content = _serializer.Serialize(item.Message, item.MessageType),
+                    };
+                    // Register before tracking so a tracking error also releases every created entity.
+                    attempt.AddedMessages.Add(entity);
+                    outboxContext.OutboxMessages.Add(entity);
+                }
             }
-
-            return messages;
-        }
-
-        private static void ClearPendingMessagesIfFlushed(DbContext? dbContext)
-        {
-            if (dbContext is null)
-                return;
-
-            if (_addedMessages.Value?.Remove(dbContext) == true)
-                _pending.Value = null;
-        }
-
-        private static void DetachAddedMessages(DbContext? dbContext)
-        {
-            if (dbContext is null)
-                return;
-
-            var messagesByContext = _addedMessages.Value;
-            if (messagesByContext is null || !messagesByContext.Remove(dbContext, out var messages) || messages is null)
-                return;
-
-            foreach (var message in messages)
+            catch
             {
-                var entry = dbContext.Entry(message);
-                if (entry.State != EntityState.Detached)
-                    entry.State = EntityState.Detached;
+                FinishSave(dbContext, succeeded: false);
+                throw;
             }
+        }
+
+        private static void FinishSave(DbContext? dbContext, bool succeeded)
+        {
+            if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
+                return;
+
+            lock (state)
+            {
+                var attempt = state.Attempt;
+                if (attempt is null)
+                    return;
+                state.Attempt = null;
+                foreach (var (pending, _) in attempt.Messages)
+                {
+                    if (succeeded)
+                        pending.Complete(attempt);
+                    else
+                        pending.Release(attempt);
+                }
+                if (succeeded)
+                {
+                    state.Pending.RemoveAll(static item => item.IsConsumed);
+                }
+                else
+                {
+                    foreach (var message in attempt.AddedMessages)
+                        dbContext.Entry(message).State = EntityState.Detached;
+                }
+            }
+            Pending.Value = TrimConsumedHead();
+        }
+
+        private static AmbientNode? TrimConsumedHead()
+        {
+            var node = Pending.Value;
+            while (node is not null && node.Message.IsConsumed)
+                node = node.Previous;
+            return node;
+        }
+
+        private sealed record AmbientNode(PendingMessage Message, AmbientNode? Previous);
+
+        private sealed class ContextPendingMessages(DbContextId contextId)
+        {
+            private DbContextId _contextId = contextId;
+            public List<PendingMessage> Pending { get; } = [];
+            public SaveAttempt? Attempt { get; set; }
+
+            public void ResetForLease(DbContextId currentContextId)
+            {
+                if (_contextId == currentContextId)
+                    return;
+
+                // A pooled DbContext instance is reused; its lease identifies the logical owner.
+                // Abandon explicit work from a disposed lease and release any ambient snapshot.
+                if (Attempt is { } attempt)
+                    foreach (var (pending, _) in attempt.Messages)
+                        pending.Release(attempt);
+                Pending.Clear();
+                Attempt = null;
+                _contextId = currentContextId;
+            }
+        }
+
+        private sealed class SaveAttempt
+        {
+            public List<(PendingMessage Pending, OutboxPendingMessage Message)> Messages { get; } = [];
+            public List<OutboxMessageEntity> AddedMessages { get; } = [];
+
+            public void Claim(PendingMessage pending)
+            {
+                if (pending.TryClaim(this, out var message))
+                    Messages.Add((pending, message!));
+            }
+        }
+
+        private sealed class PendingMessage(OutboxPendingMessage message)
+        {
+            private static readonly object Consumed = new();
+            private object? _owner;
+            private OutboxPendingMessage? _message = message;
+
+            public bool IsConsumed => ReferenceEquals(Volatile.Read(ref _owner), Consumed);
+
+            public bool TryClaim(SaveAttempt owner, out OutboxPendingMessage? pending)
+            {
+                if (Interlocked.CompareExchange(ref _owner, owner, null) is not null)
+                {
+                    pending = null;
+                    return false;
+                }
+                pending = _message;
+                return true;
+            }
+
+            public void Complete(SaveAttempt owner)
+            {
+                if (!ReferenceEquals(Volatile.Read(ref _owner), owner))
+                    return;
+                _message = null; // A restored parent node must not retain the consumed payload.
+                Interlocked.Exchange(ref _owner, Consumed);
+            }
+
+            public void Release(SaveAttempt owner) => Interlocked.CompareExchange(ref _owner, null, owner);
         }
     }
 

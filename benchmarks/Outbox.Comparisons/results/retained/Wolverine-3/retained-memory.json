@@ -1,0 +1,28 @@
+{
+  "Library": "Wolverine",
+  "CompletedAtUtc": "2026-10-31T04:53:55.2469033+00:00",
+  "ProcessId": 46636,
+  "Runtime": ".NET 10.0.10",
+  "OS": "Microsoft Windows 10.0.26200",
+  "ServerGC": false,
+  "IterationsPerScenario": 40,
+  "BeforeInitialization": {
+    "ManagedHeapBytes": 562104,
+    "PrivateMemoryBytes": 14876672,
+    "WorkingSetBytes": 44261376,
+    "LastGCHeapSizeBytes": 598920,
+    "FragmentedBytes": 36816
+  },
+  "AfterWarmup": {
+    "ManagedHeapBytes": 1223472,
+    "PrivateMemoryBytes": 46333952,
+    "WorkingSetBytes": 102678528,
+    "LastGCHeapSizeBytes": 1224296,
+    "FragmentedBytes": 824
+  },
+  "ManagedHeapIncreaseBytes": 661368,
+  "PrivateMemoryIncreaseBytes": 31457280,
+  "WorkingSetIncreaseBytes": 58417152,
+  "Boundary": "One selected library in a fresh process, warm producer transactions for512B/8192B \u00D7 batches1/100; live adapter and global/runtime caches retained",
+  "Limitations": "Forced full collection is a diagnostic snapshot only, outside throughput/latency runs. Includes runtime/JIT/provider/serializer/global pool caches; native and server resource attribution is unavailable. Process private memory and working set are host observations, not exact library sizes."
+}

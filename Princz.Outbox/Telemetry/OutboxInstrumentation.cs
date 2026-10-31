@@ -23,6 +23,10 @@ namespace Princz.Outbox.Telemetry
 
         internal static readonly Meter Meter = new(MeterName, "1.0.0");
 
+        public static readonly Counter<long> MessagesClaimed = Meter.CreateCounter<long>("outbox.messages_claimed", "messages");
+        public static readonly Counter<long> ClaimsLost = Meter.CreateCounter<long>("outbox.claims_lost", "messages");
+        public static readonly Histogram<double> OutboxPublishDuration = Meter.CreateHistogram<double>("outbox.publish_duration", "ms");
+
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.
         /// Instrument name: <c>outbox.messages_published</c>.

@@ -1,5 +1,7 @@
 # Princz.Outbox
 
+Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
+
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.
 
 ## Projects
@@ -15,3 +17,104 @@ Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-
 dotnet build Princz.Outbox.sln
 dotnet test Princz.Outbox.sln
 ```
+
+## Durable processing
+
+Register an `IDbContextFactory<TContext>` for a PostgreSQL context implementing
+`IOutboxDbContext`, then call `AddOutboxServices<TContext>()`, configure the serializer
+and publisher, and call `AddOutboxProcessorBackgroundService()`. Alternatively,
+`AddNpgsqlOutboxServices(dataSource)` registers the direct Npgsql writer and store.
+The caller owns a supplied data source. Apply the EF migrations before processing;
+`Princz.Outbox/outbox.sql` contains the idempotent deployment script. Bring-your-own
+contexts need the corresponding model migration in their own migration assembly.
+
+Both normal registrations use `OutboxDispatcher`: atomic claim-and-read, unique claim
+tokens, lease renewal, `PublishBatchTimeout`, bounded publish concurrency, and batched
+completion/retry with actual affected counts. Connections and readers are released
+before broker I/O. A process crash leaves a recoverable lease. A crash after broker
+confirmation but before the completion write can redeliver the message; consumers
+must handle that case. Delivery is at least once.
+
+`IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
+or publisher before the normal registration helpers. Application-defined stores can
+create an owned batch with `OutboxMessageBatch.CopyFrom(...)`. Payload memory remains
+valid until batch disposal, after every publisher finishes. Await pooled `ValueTask`
+results exactly once. `GetDeadLettersAsync` and `ReplayAsync` support terminal failures;
+replay preserves identity/content while resetting retry state.
+
+Npgsql producer units of work signal the worker after successful commit. Periodic
+polling recovers missed notifications and externally written rows. The EF interceptor
+does not signal from `SavedChanges`: an outer transaction may still be uncommitted.
+Prefer `AddPendingMessage(dbContext, message)` for explicit context ownership. The
+compatible ambient overload consumes its successful snapshot once. A caller retrying
+a rolled-back outer transaction must reconstruct its unit of work and events.
+
+## Inbox transactions
+
+Use `AddInboxServices<TContext>()` for EF or `AddNpgsqlInboxServices(dataSource)` for
+PostgreSQL without Redis. Existing Redis overloads add a best-effort completed-message
+cache and advisory lock. The durable marker stays uncommitted during processing.
+Failure, disposal or connection loss rolls it back so redelivery can retry.
+
+Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
+for atomic business writes. EF handlers use `session.DbContext`; direct Npgsql handlers
+enlist commands in `session.Transaction` on its connection. The consumer saves and
+commits the marker and enlisted business writes together. Handlers must not commit or
+dispose that transaction/context themselves. The older handler override remains
+supported; unrelated connections and external effects require their own idempotency.
+Custom inbox repositories must implement `BeginProcessingAsync`; the default fails
+explicitly instead of committing a marker before processing.
+
+## Direct RabbitMQ publishing
+
+Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
+`RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
+result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
+returning the created instance lets the container own its asynchronous disposal;
+dispose the publisher before the connection.
+
+The adapter uses exclusive channels (default four), persistent messages, mandatory
+routing, and broker confirmation tracking. Mandatory returns and nacks fail the
+publish. It sends stored bytes without deserializing and serializing again. The
+application owns topology declarations/bindings and supplies a valid routing key.
+Broker-closed channels are recreated on the next attempt, so a repaired exchange or
+binding can recover through the same publisher instance.
+
+Stored content must match `ContentType`. This adapter uses raw bytes rather than
+MassTransit's envelope: configure compatible consumers, including raw JSON options
+when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
+existing normal MassTransit consumers.
+
+## Performance choices and evidence
+
+The compatibility Npgsql producer remains the default. `useArrayInsert: true` selects
+typed-list UNNEST; `useBinaryCopy: true` selects binary COPY. They are mutually
+exclusive and keep business/outbox writes on the same transaction. Reduced allocation
+can come with a throughput cost, so select using workload measurements. V2 reuses
+typed parameter holders without moving connector-specific prepared state to another
+connection; returned holders clear payload references.
+Prepared V2 is available through explicit `NpgsqlOutboxUnitOfWorkV2` construction;
+the provider's current flags select compatibility, UNNEST or COPY.
+
+The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
+uses the real source-pinned NuGet dependency. Build and test the local package with:
+
+```powershell
+./scripts/Build-CommandPoolPackage.ps1
+dotnet test integrations/Princz.Outbox.CommandPool/tests/Princz.Outbox.CommandPool.Tests.csproj `
+  -c Release "-p:CommandPoolFeed=$PWD/artifacts/local-packages"
+```
+
+The package output is ignored by Git. The default solution does not require the
+private dependency. CommandPool bounds retained prepared connections and releases
+readers before publishing. Its current API cannot attach to a caller-owned business
+transaction, so producer and inbox writes retain their existing transaction boundary.
+
+Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed
+owners can fit fixed worker slots; variable-length async batches need explicit memory
+ownership. Stack memory cannot back an outstanding async publish. No unmanaged
+allocator is introduced into the production payload path. See the
+[buffer experiments](benchmarks/Outbox.Buffers/README.md),
+[library comparison](docs/reviews/2026-10-31-library-comparison.md), and
+[implementation record](docs/reviews/2026-10-31-implementation.md) for measurements,
+validation, and the distinction between allocation and retained memory.

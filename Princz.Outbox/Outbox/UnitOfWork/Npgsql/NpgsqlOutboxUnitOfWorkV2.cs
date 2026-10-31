@@ -1,4 +1,3 @@
-﻿using CommunityToolkit.Diagnostics;
 using DotNext.Buffers;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -9,6 +8,7 @@ using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
 using System.Buffers;
+using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
@@ -18,23 +18,27 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         IOutboxSerializer serializer,
         IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
-        TimeProvider timeProvider) : IOutboxUnitOfWork
+        TimeProvider timeProvider,
+        IOutboxNotifier? notifier = null,
+        ObjectPool<NpgsqlBatchCommand>? commandPool = null,
+        bool useBinaryCopy = false) : IOutboxUnitOfWork
     {
         private OutboxContentMetadata[] _outboxMessages = ArrayPool<OutboxContentMetadata>.Shared.Rent(_messageBufferSize);
 
-        private static readonly DefaultObjectPoolProvider _objectPoolProvider = new();
+        // Retain typed parameter sets for ordinary producer batches, with a fixed upper bound.
+        // Payload values are cleared before return; these objects never own connections.
+        private static readonly DefaultObjectPoolProvider _objectPoolProvider = new() { MaximumRetained = 256 };
         private static readonly ObjectPool<NpgsqlBatchCommand> _commandPool = _objectPoolProvider.Create(new NpgsqlBatchCommandPoolingPolicy());
 
-        private bool _committed;
+        private readonly OutboxWriterLifetime _lifetime = new();
+        private readonly ObjectPool<NpgsqlBatchCommand> _commands = commandPool ?? _commandPool;
         private int _outboxMessagesCount;
 
         private const int _messageBufferSize = 16;
-        private const string _insertSql = "INSERT INTO outbox.outbox_messages " +
-                "(id, occurred_on_utc, type_id, content) " +
-                "VALUES($1, $2, $3, $4);";
 
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
+            _lifetime.EnsureActive();
             EnsureMetadataCapacity();
 
             var timestamp = timeProvider.GetUtcNow();
@@ -71,63 +75,119 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 
         public async Task CommitAsync(CancellationToken ct = default)
         {
-            if (_committed)
-                ThrowHelper.ThrowInvalidOperationException("Transaction already committed.");
-
-            // Execute all buffered commands in one go
-            if (_outboxMessagesCount > 0)
+            await _lifetime.Operation.WaitAsync(ct);
+            try
             {
-                ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
-
-                await using var batch = connection.CreateBatch();
-
-                foreach (ref readonly var outboxMessage in _outboxMessages.AsSpan(0, _outboxMessagesCount))
+                _lifetime.BeginCommit();
+                try
                 {
-                    var cmd = _commandPool.Get();
-
-                    // SLICING (Zero Allocation)
-                    // Slice the memory struct. This does NOT copy the array.
-                    // It just creates a new view: (Pointer + Offset, Size)
-                    var slice = totalBuffer.Slice(outboxMessage.Offset, outboxMessage.Size);
-
-                    cmd.SetValues(in outboxMessage, in slice);
-                    batch.BatchCommands.Add(cmd);
+                    if (_outboxMessagesCount > 0 && useBinaryCopy)
+                    {
+                        await WriteCopyAsync(ct);
+                    }
+                    else if (_outboxMessagesCount > 0)
+                    {
+                        ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
+                        var batch = connection.CreateBatch();
+                        var rentedCommands = new List<(NpgsqlBatchCommand Holder, NpgsqlBatchCommand Execution)>(_outboxMessagesCount);
+                        try
+                        {
+                            foreach (ref readonly var message in _outboxMessages.AsSpan(0, _outboxMessagesCount))
+                            {
+                                var holder = _commands.Get();
+                                var command = batch.CreateBatchCommand();
+                                command.CommandText = holder.CommandText;
+                                rentedCommands.Add((holder, command));
+                                // Prepared-statement state belongs to the connector, so only the
+                                // typed parameters cross execution boundaries, never a prepared command.
+                                while (holder.Parameters.Count > 0)
+                                {
+                                    var parameter = holder.Parameters[0];
+                                    holder.Parameters.RemoveAt(0);
+                                    command.Parameters.Add(parameter);
+                                }
+                                var slice = totalBuffer.Slice(message.Offset, message.Size);
+                                command.SetValues(in message, in slice);
+                                batch.BatchCommands.Add(command);
+                            }
+                            await batch.PrepareAsync(ct);
+                            await batch.ExecuteNonQueryAsync(ct);
+                        }
+                        finally
+                        {
+                            // End batch ownership before commands can be rented by another writer.
+                            try
+                            {
+                                batch.BatchCommands.Clear();
+                                await batch.DisposeAsync();
+                            }
+                            finally
+                            {
+                                foreach (var (holder, command) in rentedCommands)
+                                {
+                                    ((NpgsqlParameter<ReadOnlyMemory<byte>>)command.Parameters[3]).TypedValue = default;
+                                    while (command.Parameters.Count > 0)
+                                    {
+                                        var parameter = command.Parameters[0];
+                                        command.Parameters.RemoveAt(0);
+                                        holder.Parameters.Add(parameter);
+                                    }
+                                    _commands.Return(holder);
+                                }
+                            }
+                        }
+                    }
+                    await transaction.CommitAsync(ct);
+                    _lifetime.Committed(notifier, _outboxMessagesCount > 0);
                 }
-
-                await batch.PrepareAsync(ct);
-                await batch.ExecuteNonQueryAsync(ct);
+                catch
+                {
+                    _lifetime.CommitFailed();
+                    throw;
+                }
             }
+            finally { _lifetime.Operation.Release(); }
+        }
 
-            await transaction.CommitAsync(ct);
-            _committed = true;
+        private async Task WriteCopyAsync(CancellationToken ct)
+        {
+            await using var importer = await connection.BeginBinaryImportAsync(
+                "COPY outbox.outbox_messages (id, occurred_on_utc, type_id, content) FROM STDIN (FORMAT BINARY)", ct);
+            ReadOnlyMemory<byte> content = bufferWriter.WrittenMemory;
+            for (var index = 0; index < _outboxMessagesCount; index++)
+            {
+                var message = _outboxMessages[index];
+                await importer.StartRowAsync(ct);
+                await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
+                await importer.WriteAsync(message.TimeStamp, NpgsqlDbType.TimestampTz, ct);
+                await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
+                await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
+            }
+            await importer.CompleteAsync(ct);
         }
 
         public async ValueTask DisposeAsync()
         {
-            // 1. Release the Payload Array
-            // This returns the rented array to ArrayPool<byte>.Shared
-            // If you try to use the writer after this, it will crash.
-            if (bufferWriter is IDisposable d)
+            await _lifetime.Operation.WaitAsync();
+            try
             {
-                d.Dispose();
+                if (!_lifetime.BeginDispose()) return;
+                try { await transaction.DisposeAsync(); }
+                finally
+                {
+                    try { await connection.DisposeAsync(); }
+                    finally
+                    {
+                        try { (bufferWriter as IDisposable)?.Dispose(); }
+                        finally
+                        {
+                            ArrayPool<OutboxContentMetadata>.Shared.Return(_outboxMessages);
+                            _outboxMessages = [];
+                        }
+                    }
+                }
             }
-
-            // 2. Release the Metadata Array
-            // Returns the array to ArrayPool<OutboxContentMetadata>.Shared
-            ArrayPool<OutboxContentMetadata>.Shared.Return(_outboxMessages, clearArray: false);
-
-            // 3. Dispose the Transaction (if you own it)
-            if (transaction is not null)
-            {
-                await transaction.DisposeAsync();
-            }
-
-            // Since the Provider opened it (OpenConnectionAsync) and gave it to us,
-            // we are the owners of this scope. We must close it.
-            if (connection is not null)
-            {
-                await connection.DisposeAsync();
-            }
+            finally { _lifetime.Operation.Release(); }
         }
     }
 }

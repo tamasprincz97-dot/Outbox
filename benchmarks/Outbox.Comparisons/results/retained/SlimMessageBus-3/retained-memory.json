@@ -1,0 +1,28 @@
+{
+  "Library": "SlimMessageBus",
+  "CompletedAtUtc": "2026-10-31T04:53:50.2545671+00:00",
+  "ProcessId": 45780,
+  "Runtime": ".NET 10.0.10",
+  "OS": "Microsoft Windows 10.0.26200",
+  "ServerGC": false,
+  "IterationsPerScenario": 40,
+  "BeforeInitialization": {
+    "ManagedHeapBytes": 562120,
+    "PrivateMemoryBytes": 14909440,
+    "WorkingSetBytes": 44277760,
+    "LastGCHeapSizeBytes": 598984,
+    "FragmentedBytes": 36864
+  },
+  "AfterWarmup": {
+    "ManagedHeapBytes": 775152,
+    "PrivateMemoryBytes": 42635264,
+    "WorkingSetBytes": 80633856,
+    "LastGCHeapSizeBytes": 775680,
+    "FragmentedBytes": 528
+  },
+  "ManagedHeapIncreaseBytes": 213032,
+  "PrivateMemoryIncreaseBytes": 27725824,
+  "WorkingSetIncreaseBytes": 36356096,
+  "Boundary": "One selected library in a fresh process, warm producer transactions for512B/8192B \u00D7 batches1/100; live adapter and global/runtime caches retained",
+  "Limitations": "Forced full collection is a diagnostic snapshot only, outside throughput/latency runs. Includes runtime/JIT/provider/serializer/global pool caches; native and server resource attribution is unavailable. Process private memory and working set are host observations, not exact library sizes."
+}

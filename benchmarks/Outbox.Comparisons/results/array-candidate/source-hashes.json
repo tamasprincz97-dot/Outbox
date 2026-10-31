@@ -1,0 +1,14 @@
+[
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlArrayOutboxUnitOfWork.cs",
+    "Hash": "D26D9CE91E73870DAFD5955A94190798893B6337B149B2FFA4D9017FD5D0682C"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlOutboxUnitOfWorkProvider.cs",
+    "Hash": "3D9705F914684CCC601D4D904B49F7C3093746816F89F38093DF0B426B5BCE54"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Princz.Outbox\\release\\Princz.Outbox.dll",
+    "Hash": "44AFB97E21286B9B292ECE201FFFCFDEABBEF26EDF9BBC5BA5404D7FF0BCECF0"
+  }
+]

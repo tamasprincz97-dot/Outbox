@@ -69,7 +69,7 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         /// <summary>Throws on the first handler invocation, then succeeds — to exercise the
-        /// "handler failed → dedup record removed → redelivery reprocesses" (at-least-once) path.</summary>
+        /// "handler failed → processing transaction rolled back → redelivery reprocesses" path.</summary>
         private sealed class FailOnceInboxConsumer(
             IInboxService inboxService,
             IInboxRepository inboxRepository,
@@ -294,7 +294,7 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public async Task HandlerFailure_RemovesDedupRecord_AllowsReprocessing()
+        public async Task HandlerFailure_RollsBackDedupRecord_AllowsReprocessing()
         {
             // Arrange — consumer fails the first handler attempt, succeeds on retry
             await using var sp = BuildInboxServiceProvider(cfg =>
@@ -313,9 +313,8 @@ namespace Princz.Outbox.Test.TestCases
                 OutboxMessageId = outboxMessageId
             };
 
-            // Act — the first handler attempt throws. The dedup row (committed before the handler)
-            // must be removed on failure, otherwise the immediate retry's TryAddAsync would return
-            // false and silently drop the message (the bug). With the fix, the retry reprocesses.
+            // The first handler attempt throws. Its uncommitted marker must roll back so
+            // the immediate retry can claim and process the delivery again.
             await harness.Bus.Publish(evt);
 
             var deadline = DateTimeOffset.UtcNow.AddSeconds(15);

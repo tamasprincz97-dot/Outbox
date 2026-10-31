@@ -16,6 +16,9 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
         public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
+        /// <summary>Maximum duration of publishing one batch. The dispatcher renews its lease during this interval.</summary>
+        public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
+
         /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>
         public TimeSpan[] RetryIntervals { get; set; } = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
 
@@ -42,6 +45,12 @@ namespace Princz.Outbox.Outbox.Options
 
             if (options.LeaseDuration <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.LeaseDuration)} must be positive.");
+
+            if (options.PublishBatchTimeout <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");
+
+            if (options.RetryIntervals is not { Length: > 0 } || options.RetryIntervals.Any(static interval => interval < TimeSpan.Zero))
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryIntervals)} must contain nonnegative retry delays.");
 
             return ValidateOptionsResult.Success;
         }

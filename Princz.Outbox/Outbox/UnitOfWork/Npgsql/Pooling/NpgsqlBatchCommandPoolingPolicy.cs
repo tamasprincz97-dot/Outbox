@@ -28,12 +28,16 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql.Pooling
 
         public bool Return(NpgsqlBatchCommand command)
         {
-            // 3. Reset logic (Optional)
-            // For max performance, we don't strictly need to clear values since we overwrite them.
-            // But checking if parameters match ensures the object wasn't corrupted.
-            if (command.Parameters.Count != 4)
+            if (command.Parameters.Count != 4
+                || command.Parameters[0] is not NpgsqlParameter<Guid> id
+                || command.Parameters[1] is not NpgsqlParameter<DateTimeOffset> timestamp
+                || command.Parameters[2] is not NpgsqlParameter<int> type
+                || command.Parameters[3] is not NpgsqlParameter<ReadOnlyMemory<byte>> content)
                 return false;
-
+            id.TypedValue = default;
+            timestamp.TypedValue = default;
+            type.TypedValue = default;
+            content.TypedValue = default;
             return true;
         }
     }
