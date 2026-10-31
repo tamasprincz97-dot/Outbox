@@ -1,0 +1,62 @@
+/*.swp
+/*.*~
+/project.lock.json
+**/.DS_Store
+**/IQRServiceLog*
+**/*.pyc
+**/nupkg/
+**/*.cache
+/**/*.assets.cache
+# Visual Studio Code
+/.vscode
+
+# Rider
+**/.idea
+
+# User-specific files
+**/*.suo
+**/*.user
+**/*.userosscache
+**/*.sln.docstates
+
+# Build results
+**/[Dd]ebug/
+**/[Dd]ebugPublic/
+**/[Rr]elease/
+**/[Rr]eleases/
+**/x64/
+**/x86/
+**/build/
+**/bld/
+**/[Bb]in/
+**/[Oo]bj/
+**/[Oo]ut/
+**/msbuild.log
+**/msbuild.err
+**/msbuild.wrn
+# Visual Studio 2015
+.vs/*
+**/.vs/*
+**/Docker/postgres/Data/*
+**/Docker/Redis/*
+**/Docker/rabbitmq/*
+
+**/.postgres
+/API.BackOffice/obj/**
+/API/IQRServiceLog*.txt
+**/iqr_code_docs/
+Tests/IQR.Tests/TestsReport/**
+/API/Logs/**
+/BackOffice/Logs/**
+/API.SOAP.Server/Logs/**
+**/.DS_Store
+/Docker/postgres/Data/**
+**/Pain002Temp/
+**/*-db-update.exe
+**/_site/**
+**/_generated/**
+/Tests/IQR.Tests/localCoverage.xml
+/Tests/IQR.Tests/ad-hoc-coverage.xml
+**/ad-hoc-coverage/**
+docker-compose.local.yml
+/Domain/MemoryPackLogs

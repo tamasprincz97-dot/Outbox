@@ -1,0 +1,285 @@
+using System.Linq;
+using Princz.Outbox.EFCore;
+using Princz.Outbox.Inbox;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
+using Princz.Outbox.Outbox.Repository;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestContainers;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases
+{
+    /// <summary>
+    /// Regression coverage for "bring your own DbContext": a context that does NOT derive from
+    /// <see cref="OutboxDbContext"/> but implements <see cref="IOutboxDbContext"/> and maps the
+    /// outbox/inbox tables via <c>modelBuilder.AddOutboxEntities()</c> must work end-to-end with
+    /// <c>AddOutboxServices&lt;T&gt;</c> and the generic EF Core repositories.
+    /// </summary>
+    public class BringYourOwnDbContextTests : TestDbTestBase
+    {
+        public BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixture) : base(testDbInDockerFixture)
+        {
+        }
+
+        /// <summary>
+        /// A DbContext that derives directly from <see cref="DbContext"/> (mimicking a consumer whose
+        /// base type is something other than <see cref="OutboxDbContext"/>) and opts into the outbox
+        /// schema purely through <see cref="IOutboxDbContext"/> + <see cref="ModelBuilderExtensions.AddOutboxEntities"/>.
+        /// </summary>
+        public sealed class BringYourOwnDbContext : DbContext, IOutboxDbContext
+        {
+            public BringYourOwnDbContext(DbContextOptions<BringYourOwnDbContext> options) : base(options) { }
+
+            public DbSet<OutboxMessageEntity> OutboxMessages { get; set; } = null!;
+            public DbSet<OutboxMessageEntityType> OutboxMessageTypes { get; set; } = null!;
+            public DbSet<InboxMessageEntity> InboxMessages { get; set; } = null!;
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder)
+            {
+                base.OnModelCreating(modelBuilder);
+                modelBuilder.AddOutboxEntities();
+            }
+
+            protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
+            {
+                // Required for schema parity with OutboxDbContext: suppresses the automatic index on
+                // outbox_messages.type_id. Without this a BYO context would generate an extra FK index.
+                configurationBuilder.AddOutboxConventions();
+            }
+        }
+
+        [Fact]
+        public async Task NonOutboxDbContext_WithAddOutboxEntities_RoundTripsOutboxMessage()
+        {
+            // Arrange — wire AddOutboxServices against a context that does NOT derive from OutboxDbContext.
+            // Reuse the fixture's container; its schema/tables were created on FirstMicroserviceDbContext.
+            // This BYO context maps the same outbox tables/columns via AddOutboxEntities and the same
+            // index set via AddOutboxConventions, so it reads and writes those tables compatibly.
+            var byoFactory = new TestDbContextFactory<BringYourOwnDbContext>(TestDbContextFactory.ConnectionString);
+
+            var services = new ServiceCollection();
+            services.AddSingleton<IDbContextFactory<BringYourOwnDbContext>>(byoFactory);
+            services.AddOutboxServices<BringYourOwnDbContext>();
+            services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+            services.AddSingleton(TimeProvider.System);
+            services.Configure<OutboxOptions>(o =>
+            {
+                o.OutboxProcessorBatchSize = 100;
+                o.OutboxProcessorFrequencySeconds = 5;
+                o.OutboxProcessorMaxParalleism = 1;
+            });
+            await using var sp = services.BuildServiceProvider();
+
+            var dbService = sp.GetRequiredService<IOutboxDbService<BringYourOwnDbContext>>();
+
+            // Isolate from other tests sharing this container.
+            using (var truncate = dbService.CreateDbContext())
+            {
+                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            }
+
+            var entity = TestDataFactory.CreateRandomTestEntity();
+            var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
+
+            // Act — write via the DbService through the bring-your-own context.
+            OutboxMessageEntity written;
+            using (var writeContext = dbService.CreateDbContext())
+            {
+                written = dbService.AddOutboxMessage(writeContext, evt);
+                await writeContext.SaveChangesAsync();
+            }
+
+            // Act — lease + read back via the (now generic) EF Core repository.
+            using var scope = sp.CreateScope();
+            var repository = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
+            const string instanceId = "byo-instance";
+            var leasedIds = await repository.AcquireLeaseAsync(10, instanceId, TimeSpan.FromMinutes(1));
+            var leased = await repository.GetLeasedMessagesAsync(leasedIds, instanceId);
+
+            // Assert — the message round-tripped through a context that never touched OutboxDbContext.
+            Assert.Contains(written.Id, leasedIds);
+            var dto = Assert.Single(leased, m => m.Id == written.Id);
+            Assert.Equal(written.TypeId, dto.TypeId);
+            Assert.Equal(written.Content, dto.Content);
+        }
+
+        [Fact]
+        public void NonOutboxDbContext_Model_MapsThreeOutboxEntitiesToOutboxSchema()
+        {
+            // A pure model assertion that does not require a container: AddOutboxEntities must map all
+            // three entities into the "outbox" schema regardless of the base type.
+            var options = new DbContextOptionsBuilder<BringYourOwnDbContext>()
+                .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x")
+                .Options;
+            using var context = new BringYourOwnDbContext(options);
+
+            var model = context.Model;
+            foreach (var clrType in new[] { typeof(OutboxMessageEntity), typeof(OutboxMessageEntityType), typeof(InboxMessageEntity) })
+            {
+                var entityType = model.FindEntityType(clrType);
+                Assert.NotNull(entityType);
+                Assert.Equal("outbox", entityType!.GetSchema());
+            }
+        }
+
+        /// <summary>
+        /// A consumer's own entity (NOT part of the outbox schema) that carries a foreign key. Used to
+        /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> only suppresses the FK
+        /// index on the outbox entity and leaves every other entity's automatic FK index intact.
+        /// </summary>
+        public sealed class ConsumerParent
+        {
+            public int Id { get; set; }
+        }
+
+        public sealed class ConsumerChild
+        {
+            public int Id { get; set; }
+            public int ParentId { get; set; }
+            public ConsumerParent? Parent { get; set; }
+        }
+
+        /// <summary>
+        /// A bring-your-own DbContext that maps the outbox entities AND a pair of the consumer's own
+        /// entities with a foreign key between them. Calls <see cref="OutboxModelConventions.AddOutboxConventions"/>.
+        /// </summary>
+        public sealed class ByoContextWithOwnForeignKey : DbContext, IOutboxDbContext
+        {
+            public ByoContextWithOwnForeignKey(DbContextOptions<ByoContextWithOwnForeignKey> options) : base(options) { }
+
+            public DbSet<OutboxMessageEntity> OutboxMessages { get; set; } = null!;
+            public DbSet<OutboxMessageEntityType> OutboxMessageTypes { get; set; } = null!;
+            public DbSet<InboxMessageEntity> InboxMessages { get; set; } = null!;
+            public DbSet<ConsumerParent> Parents { get; set; } = null!;
+            public DbSet<ConsumerChild> Children { get; set; } = null!;
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder)
+            {
+                base.OnModelCreating(modelBuilder);
+                modelBuilder.AddOutboxEntities();
+
+                modelBuilder.Entity<ConsumerParent>();
+                modelBuilder.Entity<ConsumerChild>()
+                    .HasOne(c => c.Parent)
+                    .WithMany()
+                    .HasForeignKey(c => c.ParentId);
+            }
+
+            protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
+            {
+                configurationBuilder.AddOutboxConventions();
+            }
+        }
+
+        [Fact]
+        public void AddOutboxConventions_DoesNotSuppressForeignKeyIndexesOnConsumerOwnEntities()
+        {
+            // Regression guard for the model-wide FK-index-suppression flaw: AddOutboxConventions must
+            // remove the FK index ONLY for OutboxMessageEntity. A consumer's own entity with a foreign
+            // key (ConsumerChild.ParentId) must still receive its automatic FK index, while the outbox
+            // entity must still have NO type_id FK index.
+            using var context = new ByoContextWithOwnForeignKey(
+                new DbContextOptionsBuilder<ByoContextWithOwnForeignKey>()
+                    .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
+
+            var childEntity = context.Model.FindEntityType(typeof(ConsumerChild))!;
+            var childIndexes = childEntity.GetIndexes()
+                .Select(i => string.Join(",", i.Properties.Select(p => p.GetColumnName())))
+                .ToList();
+
+            // The consumer's own FK column keeps its automatic index — proving the suppression is scoped.
+            Assert.Contains(childEntity.GetForeignKeys().Single().Properties.Single().GetColumnName(), childIndexes);
+
+            // And the outbox entity is still NOT FK-indexed on type_id.
+            var outboxIndexes = DescribeOutboxMessageIndexes(context);
+            Assert.DoesNotContain("type_id", string.Join(";", outboxIndexes));
+        }
+
+        [Fact]
+        public void NonOutboxDbContext_Model_ProducesSameOutboxMessageIndexesAsOutboxDbContext()
+        {
+            // Schema-parity guard: a BYO context (AddOutboxEntities + AddOutboxConventions) must produce
+            // the exact same index set on outbox_messages as the library's own OutboxDbContext. In
+            // particular it must NOT carry an extra automatic index on the type_id foreign key, which
+            // would otherwise diverge a consumer's generated migration from the library schema.
+            const string connectionString = "Host=localhost;Database=model_only;Username=x;Password=x";
+
+            using var byoContext = new BringYourOwnDbContext(
+                new DbContextOptionsBuilder<BringYourOwnDbContext>().UseNpgsql(connectionString).Options);
+            using var outboxContext = new OutboxDbContext(
+                new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options);
+
+            var byoIndexes = DescribeOutboxMessageIndexes(byoContext);
+            var outboxIndexes = DescribeOutboxMessageIndexes(outboxContext);
+
+            Assert.Equal(outboxIndexes, byoIndexes);
+
+            // Be explicit that neither model indexes the FK column on its own.
+            Assert.DoesNotContain("type_id", string.Join(";", byoIndexes));
+        }
+
+        private static List<string> DescribeOutboxMessageIndexes(DbContext context)
+        {
+            var entityType = context.Model.FindEntityType(typeof(OutboxMessageEntity))!;
+            return entityType.GetIndexes()
+                .Select(index =>
+                    string.Join(",", index.Properties.Select(p => p.GetColumnName()))
+                    + "|unique=" + index.IsUnique
+                    + "|filter=" + index.GetFilter())
+                .OrderBy(static description => description, StringComparer.Ordinal)
+                .ToList();
+        }
+
+        [Fact]
+        public async Task NonOutboxDbContext_WithInterceptor_TransactionalSave_WritesOutboxRow()
+        {
+            // Exercises the OutboxSaveChangesInterceptor through a context that does NOT derive from
+            // OutboxDbContext. Before the interface-based guard fix the interceptor matched only the
+            // concrete OutboxDbContext, so a BYO context silently wrote ZERO outbox rows on SaveChanges.
+            var interceptor = new OutboxSaveChangesInterceptor(
+                TestDataFactory.JsonOutboxSerializer,
+                TimeProvider.System,
+                new CysharpUlidMessageIdGenerator());
+
+            BringYourOwnDbContext CreateContextWithInterceptor()
+            {
+                var options = new DbContextOptionsBuilder<BringYourOwnDbContext>()
+                    .UseNpgsql($"{TestDbContextFactory.ConnectionString};Application Name=UnitTest.ByoInterceptor")
+                    .AddInterceptors(interceptor)
+                    .Options;
+                return new BringYourOwnDbContext(options);
+            }
+
+            // Isolate from other tests sharing this container.
+            using (var truncate = CreateContextWithInterceptor())
+            {
+                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            }
+
+            var entity = TestDataFactory.CreateRandomTestEntity();
+            var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
+
+            // Act — buffer a pending outbox message and trigger a real transactional SaveChanges on the
+            // BYO context. The interceptor must materialise it into an outbox_messages row.
+            using (var writeContext = CreateContextWithInterceptor())
+            {
+                OutboxSaveChangesInterceptor.AddPendingMessage(evt);
+                await writeContext.SaveChangesAsync();
+            }
+
+            // Assert — the interceptor wrote exactly one row through the bring-your-own context.
+            using (var assertContext = CreateContextWithInterceptor())
+            {
+                var count = await assertContext.OutboxMessages.CountAsync();
+                Assert.Equal(1, count);
+            }
+        }
+    }
+}

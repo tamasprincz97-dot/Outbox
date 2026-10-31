@@ -1,0 +1,32 @@
+﻿using Princz.Outbox.Outbox.Interface;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
+using MassTransit;
+using Microsoft.EntityFrameworkCore;
+
+namespace Princz.Outbox.Outbox.Database
+{
+    public class OutboxDbService<T>(IDbContextFactory<T> dbContextFactory, IOutboxSerializer outboxSerializer, TimeProvider timeProvider) : IOutboxDbService<T> where T : DbContext
+    {
+        public T CreateDbContext() => dbContextFactory.CreateDbContext();
+
+
+        public OutboxMessageEntity CreateOutboxMessageObject<TK>(DbContext dbContext, TK message) where TK : IOutboxEvent
+        {
+            return new OutboxMessageEntity()
+            {
+                Id = NewId.NextSequentialGuid(),
+                OccurredOnUtc = timeProvider.GetUtcNow().UtcDateTime,
+                TypeId = MessageTypeHelper.GetIdFromType<TK>(),
+                Content = outboxSerializer.Serialize(message)
+            };
+        }
+
+        public OutboxMessageEntity AddOutboxMessage<TK>(DbContext dbContext, TK message) where TK : IOutboxEvent
+        {
+            var outboxMessage = CreateOutboxMessageObject(dbContext, message);
+            dbContext.Set<OutboxMessageEntity>().Add(outboxMessage);
+            return outboxMessage;
+        }
+    }
+}

@@ -1,0 +1,6 @@
+@Princz.Outbox.SampleApplication_HostAddress = http://localhost:5039
+
+GET {{Princz.Outbox.SampleApplication_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

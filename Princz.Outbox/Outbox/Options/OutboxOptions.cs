@@ -1,0 +1,49 @@
+using Microsoft.Extensions.Options;
+
+namespace Princz.Outbox.Outbox.Options
+{
+    public sealed class OutboxOptions
+    {
+        /// <summary>How often the outbox processor polls for new messages, in seconds. Default: 5.</summary>
+        public int OutboxProcessorFrequencySeconds { get; set; } = 5;
+
+        /// <summary>Maximum number of messages processed concurrently per processor instance. Default: 4.</summary>
+        public int OutboxProcessorMaxParalleism { get; set; } = 4;
+
+        /// <summary>Number of messages leased per processor cycle. Default: 100.</summary>
+        public int OutboxProcessorBatchSize { get; set; } = 100;
+
+        /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
+        public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>
+        public TimeSpan[] RetryIntervals { get; set; } = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
+
+        /// <summary>Max retries derived from RetryIntervals.Length. After this, failed_permanently_on_utc is set.</summary>
+        public int MaxRetries => RetryIntervals.Length;
+
+        public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
+        public TimeSpan FailedRetentionDuration { get; set; } = TimeSpan.FromDays(30);
+        public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(7);
+    }
+
+    internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
+    {
+        public ValidateOptionsResult Validate(string? name, OutboxOptions options)
+        {
+            if (options.OutboxProcessorBatchSize <= 0)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be greater than 0.");
+
+            if (options.OutboxProcessorFrequencySeconds <= 0)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");
+
+            if (options.OutboxProcessorMaxParalleism <= 0)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorMaxParalleism)} must be greater than 0.");
+
+            if (options.LeaseDuration <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.LeaseDuration)} must be positive.");
+
+            return ValidateOptionsResult.Success;
+        }
+    }
+}

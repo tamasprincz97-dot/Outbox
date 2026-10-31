@@ -1,0 +1,48 @@
+﻿using Microsoft.Extensions.Logging;
+
+namespace Princz.Outbox.Logging
+{
+    internal static partial class OutboxLogger
+    {
+        public const string InboxUniqueCheckLogMessage = "Performed InboxConsumer message id unique check";
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
+        internal static partial void LogInboxDuplicateMessage(ILogger logger, string messageId);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService starting...")]
+        internal static partial void LogStarting(ILogger logger);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Starting iteration {IterationCount}")]
+        internal static partial void LogStartingIteration(ILogger logger, int iterationCount);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Iteration {IterationCount} completed. Processed {ProcessedMessages} messages. Total processed: {TotalProcessedMessages}")]
+        internal static partial void LogIterationCompleted(ILogger logger, int iterationCount, int processedMessages, int totalProcessedMessages);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService operation cancelled.")]
+        internal static partial void LogOperationCancelled(ILogger logger);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "An error occurred in OutboxBackgroundService")]
+        internal static partial void LogError(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService finished. Total iterations: {IterationCount}, Total processed messages: {TotalProcessedMessages}")]
+        internal static partial void LogFinished(ILogger logger, int iterationCount, int totalProcessedMessages);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Outbox processing completed. Total time: {TotalTime}ms, Query time: {QueryTime}ms, Publish time: {PublishTime}ms, Update time: {UpdateTime}ms, Messages processed: {MessageCount}")]
+        internal static partial void LogProcessingPerformance(ILogger logger, long totalTime, long queryTime, long publishTime, long updateTime, int messageCount);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Outbox processor tick failed (consecutive errors: {Count})")]
+        internal static partial void LogProcessorTickFailed(ILogger logger, Exception exception, int count);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Message {MessageId} dead-lettered after {RetryCount} retries")]
+        internal static partial void LogMessageDeadLettered(ILogger logger, Guid messageId, int retryCount);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Inbox Redis lock unavailable for message {MessageId} — proceeding without lock; DB dedup ensures correctness")]
+        internal static partial void LogInboxRedisLockUnavailable(ILogger logger, string messageId, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to mark message {MessageId} as processed in Redis — message was processed via DB dedup, next redelivery will be deduplicated by DB")]
+        internal static partial void LogMarkAsProcessedFailed(ILogger logger, string messageId, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to remove inbox dedup record for message {MessageId} after a handler failure — redelivery may be suppressed and the message lost")]
+        internal static partial void LogInboxDedupRemovalFailed(ILogger logger, string messageId, Exception exception);
+    }
+}

@@ -1,0 +1,50 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 18
+VisualStudioVersion = 18.0.11111.16
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Princz.Outbox", "Princz.Outbox\Princz.Outbox.csproj", "{D53960C7-77DE-4C3A-8357-1A927B7B9B4D}"
+EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "Princz.Outbox.Test", "Princz.Outbox.Test\Princz.Outbox.Test.csproj", "{A44F877E-7DD7-41E5-A988-90E684F6AA38}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Solution Items", "Solution Items", "{8EC462FD-D22E-90A8-E5CE-7E832BA40C5D}"
+	ProjectSection(SolutionItems) = preProject
+		.editorconfig = .editorconfig
+		Directory.Packages.props = Directory.Packages.props
+		nuget.config = nuget.config
+	EndProjectSection
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Princz.Outbox.SampleApplication", "Princz.Outbox.SampleApplication\Princz.Outbox.SampleApplication.csproj", "{4DE6468E-0A8D-4C2C-AB88-8D95E92040B4}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Princz.Outbox.Benchmark", "Princz.Outbox.Benchmark\Princz.Outbox.Benchmark.csproj", "{80C044AB-821C-4F2F-BFE9-99051B048A5E}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{D53960C7-77DE-4C3A-8357-1A927B7B9B4D}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D53960C7-77DE-4C3A-8357-1A927B7B9B4D}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D53960C7-77DE-4C3A-8357-1A927B7B9B4D}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D53960C7-77DE-4C3A-8357-1A927B7B9B4D}.Release|Any CPU.Build.0 = Release|Any CPU
+		{A44F877E-7DD7-41E5-A988-90E684F6AA38}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{A44F877E-7DD7-41E5-A988-90E684F6AA38}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{A44F877E-7DD7-41E5-A988-90E684F6AA38}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{A44F877E-7DD7-41E5-A988-90E684F6AA38}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4DE6468E-0A8D-4C2C-AB88-8D95E92040B4}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4DE6468E-0A8D-4C2C-AB88-8D95E92040B4}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4DE6468E-0A8D-4C2C-AB88-8D95E92040B4}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4DE6468E-0A8D-4C2C-AB88-8D95E92040B4}.Release|Any CPU.Build.0 = Release|Any CPU
+		{80C044AB-821C-4F2F-BFE9-99051B048A5E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{80C044AB-821C-4F2F-BFE9-99051B048A5E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{80C044AB-821C-4F2F-BFE9-99051B048A5E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{80C044AB-821C-4F2F-BFE9-99051B048A5E}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {A1DB5AB1-5A63-4E5D-9436-44AEF8B1F89A}
+	EndGlobalSection
+EndGlobal
