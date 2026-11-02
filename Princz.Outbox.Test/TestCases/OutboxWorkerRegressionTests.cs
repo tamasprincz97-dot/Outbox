@@ -135,6 +135,53 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         finally { await worker.StopAsync(CancellationToken.None); await harness.Stop(); }
     }
 
+    private sealed class OutagePublisher(int failures) : IOutboxPublisher
+    {
+        private int _calls;
+        private long _firstCall;
+        internal int Calls => Volatile.Read(ref _calls);
+        internal TimeSpan FirstToLastCall { get; private set; }
+        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            var call = Interlocked.Increment(ref _calls);
+            if (call == 1) _firstCall = System.Diagnostics.Stopwatch.GetTimestamp();
+            FirstToLastCall = System.Diagnostics.Stopwatch.GetElapsedTime(_firstCall);
+            return call <= failures
+                ? ValueTask.FromException(new OutboxPublisherUnavailableException("broker down"))
+                : ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task BrokerOutage_PausesWithoutSpinningAndDeliversWithFullRetryBudgetOnRecovery()
+    {
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await AddMessagesAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var publisher = new OutagePublisher(failures: 2);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IOutboxPublisher>(publisher);
+        services.AddNpgsqlOutboxServices(source);
+        services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+        services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
+        await using var provider = services.BuildServiceProvider();
+        using var worker = new OutboxBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IOptions<OutboxOptions>>(), provider.GetRequiredService<ILogger<OutboxBackgroundService>>());
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await WaitForProcessedAsync(1, worker);
+            Assert.Equal(3, publisher.Calls);
+            // Pauses of one and two seconds separate the three attempts; spinning would not.
+            Assert.True(publisher.FirstToLastCall >= TimeSpan.FromSeconds(2.9), publisher.FirstToLastCall.ToString());
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
     [Fact]
     public async Task RepeatedEarlySignals_KeepProcessingLaterCommittedMessages()
     {

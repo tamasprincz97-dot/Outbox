@@ -48,6 +48,16 @@ namespace Princz.Outbox.Telemetry
                 description: "Outbox messages scheduled for retry after a publish failure.");
 
         /// <summary>
+        /// Number of dispatch attempts that found the broker unavailable and spent no retries.
+        /// Instrument name: <c>outbox.publisher_outages</c>.
+        /// </summary>
+        public static readonly Counter<long> PublisherOutages =
+            Meter.CreateCounter<long>(
+                "outbox.publisher_outages",
+                unit: "attempts",
+                description: "Dispatch attempts that found the broker unavailable and spent no retries.");
+
+        /// <summary>
         /// Number of outbox messages that have permanently failed (max retries exhausted).
         /// Instrument name: <c>outbox.messages_failed_permanently</c>.
         /// </summary>

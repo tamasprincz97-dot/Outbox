@@ -35,6 +35,14 @@ before broker I/O. A process crash leaves a recoverable lease. A crash after bro
 confirmation but before the completion write can redeliver the message; consumers
 must handle that case. Delivery is at least once.
 
+A broker outage does not spend retries. When no message in a batch succeeds and the
+failures are `PublishBatchTimeout` expiries or `OutboxPublisherUnavailableException`,
+the rows return to the queue and the worker retries with a growing pause of up to 30
+seconds, then resumes on its own. Other exceptions always count against their message,
+so custom publishers should throw that exception when the broker is unreachable.
+If a batch had a success, those failures count against their messages too. Retries are
+therefore reserved for messages that fail while the broker is working.
+
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
 create an owned batch with `OutboxMessageBatch.CopyFrom(...)`. Payload memory remains

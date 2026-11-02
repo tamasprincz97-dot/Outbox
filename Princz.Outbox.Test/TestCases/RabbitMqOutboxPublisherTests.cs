@@ -1,5 +1,17 @@
+using System.Text.Json;
+using MassTransit;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Testcontainers.RabbitMq;
@@ -103,5 +115,63 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await publisher.DisposeAsync();
         Assert.True(connection.IsOpen);
         Assert.Null(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
+    }
+}
+
+public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+{
+    [Fact]
+    public async Task StoppedBroker_BothPublishersReportAnOutageAndSpendNoRetries()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await broker.StartAsync();
+        var uri = new Uri(broker.GetConnectionString());
+        var bus = Bus.Factory.CreateUsingRabbitMq(cfg => cfg.Host(uri));
+        await bus.StartAsync();
+        await using var connection = await new ConnectionFactory { Uri = uri }.CreateConnectionAsync();
+        await using var direct = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = "unused" });
+        try
+        {
+            await broker.StopAsync();
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            using var store = new NpgsqlOutboxStore(source);
+            var serializer = new SystemTextJsonOutboxSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+            foreach (IOutboxPublisher publisher in new IOutboxPublisher[] { direct, new MassTransitOutboxPublisher(bus, serializer) })
+            {
+                await SeedAsync();
+                var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
+                {
+                    PublishBatchTimeout = TimeSpan.FromSeconds(2), RetryIntervals = [TimeSpan.Zero]
+                }), NullLogger<OutboxDispatcher>.Instance);
+                var result = await dispatcher.DispatchAsync("worker");
+                Assert.True(result.PublisherUnavailable, publisher.GetType().Name);
+                Assert.Equal(0, result.Retried);
+                await using var db = TestDbContextFactory.CreateDbContext();
+                var row = await db.OutboxMessages.SingleAsync();
+                Assert.Equal(0, row.RetryCount);
+                Assert.Null(row.FailedPermanentlyOnUtc);
+            }
+        }
+        finally
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await bus.StopAsync(stop.Token); } catch (OperationCanceledException) { }
+            await broker.DisposeAsync();
+        }
+    }
+
+    private async Task SeedAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        db.OutboxMessages.Add(new OutboxMessageEntity
+        {
+            Id = Guid.NewGuid(), TypeId = 1, OccurredOnUtc = DateTime.UtcNow,
+            Content = JsonSerializer.SerializeToUtf8Bytes(new ProductAddedEvent
+            {
+                Id = 1, Name = "outage", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid()
+            }, TestDataFactory.OutboxJsonSerializerOptions)
+        });
+        await db.SaveChangesAsync();
     }
 }

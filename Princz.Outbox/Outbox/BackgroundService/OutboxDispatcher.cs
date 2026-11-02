@@ -9,7 +9,7 @@ using Princz.Outbox.Telemetry;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
-public readonly record struct OutboxDispatchResult(int Acquired, int Published, int Acknowledged, int Retried, int LostClaims, int Released = 0);
+public readonly record struct OutboxDispatchResult(int Acquired, int Published, int Acknowledged, int Retried, int LostClaims, int Released = 0, bool PublisherUnavailable = false);
 
 /// <summary>Dispatches pooled batches without holding a database transaction or connection across broker I/O.</summary>
 public sealed class OutboxDispatcher(
@@ -20,7 +20,7 @@ public sealed class OutboxDispatcher(
 {
     private readonly OutboxOptions _options = options.Value;
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
-    private enum PublishState : byte { Unfinished, Published, Failed }
+    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable }
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once. Each acquisition receives a unique fencing token.</summary>
@@ -74,15 +74,27 @@ public sealed class OutboxDispatcher(
             var successful = 0;
             var failed = 0;
             var unfinishedCount = 0;
+            // A success proves the broker is reachable, so timeouts and unavailability in the same
+            // batch belong to their messages. Without one, this is an outage and spends no retries.
+            // ponytail: as many individually hanging messages as publish lanes also look like an
+            // outage and stall dispatch until one is removed; add an outage time limit if that occurs.
+            var brokerReachable = false;
+            for (var i = 0; i < batch.Count && !brokerReachable; i++)
+                brokerReachable = outcomes[i].State == PublishState.Published;
+            var publisherUnavailable = false;
             for (var i = 0; i < batch.Count; i++)
             {
-                switch (outcomes[i].State)
+                var state = outcomes[i].State;
+                if (state == PublishState.Published) successes[successful++] = batch[i].Id;
+                else if (state == PublishState.Failed || (state == PublishState.Unavailable && brokerReachable))
+                    failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
+                else
                 {
-                    case PublishState.Published: successes[successful++] = batch[i].Id; break;
-                    case PublishState.Failed: failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!); break;
-                    default: unfinished[unfinishedCount++] = batch[i].Id; break;
+                    publisherUnavailable |= state == PublishState.Unavailable;
+                    unfinished[unfinishedCount++] = batch[i].Id;
                 }
             }
+            if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
             // Outcomes must survive a host stop: an unrecorded publish is sent again and
@@ -125,7 +137,7 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.ClaimsLost.Add(lost);
             OutboxInstrumentation.MessagesRetried.Add(retried);
             ct.ThrowIfCancellationRequested();
-            return new OutboxDispatchResult(batch.Count, successful, acknowledged, retried, lost, released);
+            return new OutboxDispatchResult(batch.Count, successful, acknowledged, retried, lost, released, publisherUnavailable);
         }
         finally
         {
@@ -147,6 +159,10 @@ public sealed class OutboxDispatcher(
             results[index] = new PublishResult(PublishState.Published, null);
         }
         catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is OutboxPublisherUnavailableException || (ex is OperationCanceledException && publishToken.IsCancellationRequested))
+        {
+            results[index] = new PublishResult(PublishState.Unavailable, ex.ToString());
+        }
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to publish outbox message {MessageId}", batch[index].Id);

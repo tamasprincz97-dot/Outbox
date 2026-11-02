@@ -35,6 +35,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
 
         internal int LastAcquiredCount { get; private set; }
 
+        internal bool LastPublisherUnavailable { get; private set; }
+
         /// <summary>
         /// Executes one lease-based dispatch cycle.
         /// Phase A: AcquireLeaseAsync commits immediately — no row locks held after this returns.
@@ -48,6 +50,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
             {
                 var result = await _dispatcher.DispatchAsync(instanceId, cancellationToken).ConfigureAwait(false);
                 LastAcquiredCount = result.Acquired;
+                LastPublisherUnavailable = result.PublisherUnavailable;
                 return result.Published;
             }
             // Each acquisition is distinct even when the process identity is reused.

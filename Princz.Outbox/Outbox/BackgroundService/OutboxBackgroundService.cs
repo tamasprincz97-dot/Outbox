@@ -17,6 +17,7 @@ internal sealed class OutboxBackgroundService(
     private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
     private int _totalIterations;
     private int _totalProcessedMessages;
+    private int _consecutiveOutages;
 
     public void SignalNewMessages() => _notifier.SignalNewMessages();
 
@@ -38,6 +39,8 @@ internal sealed class OutboxBackgroundService(
                     do
                     {
                         acquired = await ProcessBatchAsync(stoppingToken).ConfigureAwait(false);
+                        if (_consecutiveOutages > 0)
+                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_consecutiveOutages - 1, 5), 30)), stoppingToken).ConfigureAwait(false);
                     } while (acquired > 0 && !stoppingToken.IsCancellationRequested);
                     consecutiveErrors = 0;
                 }
@@ -78,6 +81,13 @@ internal sealed class OutboxBackgroundService(
         var published = await processor.Execute(_instanceId, cancellationToken).ConfigureAwait(false);
         _totalProcessedMessages += published;
         OutboxLogger.LogIterationCompleted(logger, _totalIterations, published, _totalProcessedMessages);
+        if (processor.LastPublisherUnavailable)
+            OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
+        else if (_consecutiveOutages > 0)
+        {
+            OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
+            _consecutiveOutages = 0;
+        }
         return processor.LastAcquiredCount;
     }
 }

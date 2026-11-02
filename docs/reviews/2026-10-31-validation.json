@@ -46,7 +46,7 @@
       "skipped": 0
     },
     "mainTests": {
-      "passed": 145,
+      "passed": 151,
       "failed": 0,
       "skipped": 0
     },
@@ -58,7 +58,7 @@
     "releaseBuild": {
       "sdk": "11.0.100-rc.3.26522.148",
       "analyzersEnabled": true,
-      "warnings": 757,
+      "warnings": 776,
       "errors": 0
     },
     "comparisonBenchmarksRerun": false

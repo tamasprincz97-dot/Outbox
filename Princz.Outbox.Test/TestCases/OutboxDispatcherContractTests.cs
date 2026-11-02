@@ -149,16 +149,81 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     }
 
     [Fact]
-    public async Task PublishDeadline_SchedulesRetryInsteadOfLeavingHungWork()
+    public async Task PublishDeadline_WithNoSuccessInTheBatch_IsAnOutageThatSpendsNoRetries()
     {
         await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
         var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100)).DispatchAsync("worker");
         Assert.Equal(0, result.Published);
-        Assert.Equal(1, result.Retried);
+        Assert.Equal(0, result.Retried);
+        Assert.Equal(1, result.Released);
+        Assert.True(result.PublisherUnavailable);
         await using var db = TestDbContextFactory.CreateDbContext();
-        Assert.Null((await db.OutboxMessages.SingleAsync()).LockedBy);
+        var row = await db.OutboxMessages.SingleAsync();
+        Assert.Null(row.LockedBy);
+        Assert.Equal(0, row.RetryCount);
+    }
+
+    [Fact]
+    public async Task PublishDeadline_AfterASuccess_SpendsARetryForTheHungMessage()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var result = await Dispatcher(store, new BlockingAfterFirstPublisher(), timeout: TimeSpan.FromMilliseconds(300), parallelism: 1).DispatchAsync("worker");
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(1, result.Retried);
+        Assert.Equal(1, result.Released);
+        Assert.False(result.PublisherUnavailable);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.Equal([0, 1, 0], rows.Select(m => m.RetryCount));
+    }
+
+    [Fact]
+    public async Task UnavailableException_WithNoSuccess_SpendsNoRetryButBadMessagesStillDo()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
+            ? new InvalidOperationException("poison")
+            : new OutboxPublisherUnavailableException("broker down"));
+        var result = await Dispatcher(store, publisher).DispatchAsync("worker");
+        Assert.Equal(1, result.Retried);
+        Assert.Equal(2, result.Released);
+        Assert.True(result.PublisherUnavailable);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.Equal([1, 0, 0], rows.Select(m => m.RetryCount));
+    }
+
+    [Fact]
+    public async Task UnavailableException_AfterASuccess_SpendsARetry()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0 ? null : new OutboxPublisherUnavailableException("flapping"));
+        var result = await Dispatcher(store, publisher).DispatchAsync("worker");
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(1, result.Retried);
+        Assert.False(result.PublisherUnavailable);
+    }
+
+    [Fact]
+    public async Task RepeatedOutageCycles_NeverDeadLetter()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var dispatcher = Dispatcher(store, new DelegatePublisher(static _ => new OutboxPublisherUnavailableException("broker down")));
+        for (var i = 0; i < 10; i++)
+            Assert.True((await dispatcher.DispatchAsync("worker")).PublisherUnavailable);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        await using var db = TestDbContextFactory.CreateDbContext();
+        Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
     }
 
     [Fact]
@@ -184,13 +249,17 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
         var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100), parallelism: 1).DispatchAsync("worker");
-        Assert.Equal(1, result.Retried);
-        Assert.Equal(2, result.Released);
+        Assert.Equal(0, result.Retried);
+        Assert.Equal(3, result.Released);
         await using var db = TestDbContextFactory.CreateDbContext();
         var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
-        Assert.Equal([1, 0, 0], rows.Select(m => m.RetryCount));
-        Assert.All(rows, m => Assert.Null(m.LockedBy));
-        Assert.All(rows.Skip(1), m => { Assert.Null(m.NextRetryAt); Assert.Null(m.LeasedUntil); });
+        Assert.All(rows, m =>
+        {
+            Assert.Equal(0, m.RetryCount);
+            Assert.Null(m.LockedBy);
+            Assert.Null(m.NextRetryAt);
+            Assert.Null(m.LeasedUntil);
+        });
     }
 
     [Fact]
@@ -287,6 +356,12 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.ReleaseAsync(ids, token, ct);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
+    }
+
+    private sealed class DelegatePublisher(Func<OutboxLeasedMessage, Exception?> outcome) : IOutboxPublisher
+    {
+        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) =>
+            outcome(message) is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
     }
 
     private sealed class BlockingAfterFirstPublisher : IOutboxPublisher

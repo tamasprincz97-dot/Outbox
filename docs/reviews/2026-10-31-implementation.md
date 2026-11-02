@@ -182,7 +182,29 @@ and **10 optional adapter tests** passed with zero failures or skips. The dispat
 passed in 8 further consecutive runs. The analyzer-enabled build has zero errors and 757 warnings,
 up from 715 at `b776e4d` on the same SDK; this is not a clean-warning claim.
 
-Known and not changed: `MaxRetries` counts failures, so with the default intervals the fifth failure
-dead-letters about 13 minutes after the first attempt and the 30-minute interval is never used. From
-the code, a broker outage longer than that dead-letters every message attempted during it, and
-`ReplayAsync` restores them one at a time. This was read from the source, not reproduced.
+### Broker outages
+
+Before this change a broker outage could dead-letter messages: with default intervals the fifth
+failure lands about 13 minutes after the first attempt. Against a real stopped RabbitMQ, MassTransit
+8.5.7 throws nothing and hangs until its token cancels, while the direct publisher fails at once with
+`AlreadyClosedException` on a closed connection.
+
+A batch is now an outage when nothing in it succeeded and its failures are publish-deadline expiries
+or `OutboxPublisherUnavailableException`. Those rows are released with no retry spent, and the worker
+pauses 1, 2, 4, 8, 16 then 30 seconds between attempts. Other exceptions still spend a retry even during
+an outage, and a success in the batch makes timeouts count against their messages.
+
+One-off check against real RabbitMQ on a fixed port, with 5 messages per publisher: three dispatches
+while stopped each reported an outage and released all 5. After restart, direct delivered in 0.5 s and
+MassTransit in 0.8 s, with zero retries spent and nothing dead-lettered. This check is not in the suite;
+`StoppedBroker_BothPublishersReportAnOutageAndSpendNoRetries` covers the stopped phase. The worker pause
+and resume is tested with a scripted publisher.
+
+Limits: if as many messages as publish lanes each hang individually while the broker is healthy, that
+also looks like an outage and stalls dispatch; there is no outage time limit. `RetryIntervals` semantics
+are unchanged: the fifth failure dead-letters and the 30-minute interval stays unused. Custom publishers
+must throw `OutboxPublisherUnavailableException` or time out to be recognized. Each attempt during an
+outage claims and releases a full batch, at most about one attempt every 30 s plus the publish deadline.
+
+Validation with outage handling (same SDK, Release): **151 main tests** and **10 optional adapter tests**
+passed with zero failures or skips. The analyzer-enabled build has zero errors and 776 warnings.

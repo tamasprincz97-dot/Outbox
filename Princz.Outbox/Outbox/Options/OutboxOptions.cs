@@ -16,7 +16,10 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
         public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
-        /// <summary>Maximum duration of publishing one batch. The dispatcher renews its lease during this interval.</summary>
+        /// <summary>
+        /// Maximum duration of publishing one batch. The dispatcher renews its lease during this interval.
+        /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
+        /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
         /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>

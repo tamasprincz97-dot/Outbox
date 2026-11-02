@@ -110,6 +110,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             // Memory stays owned by the dispatch batch until this await completes.
             await channel.BasicPublishAsync(_exchange, _routingKey, mandatory: true, properties, message.Content, ct).ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
+        {
+            // A channel-level rejection leaves the connection open and stays a message failure.
+            throw new OutboxPublisherUnavailableException("The RabbitMQ connection is closed.", ex);
+        }
         finally
         {
             lock (_gate)

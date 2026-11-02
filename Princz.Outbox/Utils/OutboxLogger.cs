@@ -33,6 +33,12 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Error, Message = "Outbox processor tick failed (consecutive errors: {Count})")]
         internal static partial void LogProcessorTickFailed(ILogger logger, Exception exception, int count);
 
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Broker unavailable; outbox dispatch is paused and spends no retries (consecutive attempts: {Count})")]
+        internal static partial void LogPublisherUnavailable(ILogger logger, int count);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]
+        internal static partial void LogPublisherRecovered(ILogger logger, int count);
+
         [LoggerMessage(Level = LogLevel.Warning, Message = "Message {MessageId} dead-lettered after {RetryCount} retries")]
         internal static partial void LogMessageDeadLettered(ILogger logger, Guid messageId, int retryCount);
 
