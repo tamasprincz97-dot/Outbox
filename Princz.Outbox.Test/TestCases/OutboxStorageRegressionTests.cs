@@ -65,6 +65,25 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
         finally { await database.DisposeAsync(); }
     }
 
+    [Fact]
+    public async Task MigratedDatabase_MatchesTheModelAndIndexesRetentionColumns()
+    {
+        var database = new TestDbInDocker();
+        await database.InitializeAsync();
+        try
+        {
+            var options = new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(database.ConnectionString).Options;
+            await using var db = new OutboxDbContext(options);
+            await db.Database.MigrateAsync();
+            Assert.False(db.Database.HasPendingModelChanges());
+            var indexes = await db.Database.SqlQueryRaw<string>("SELECT indexname AS \"Value\" FROM pg_indexes WHERE schemaname = 'outbox'").ToListAsync();
+            Assert.Contains("IX_outbox_messages_processed", indexes);
+            Assert.Contains("IX_outbox_messages_dead_letters", indexes);
+            Assert.Contains("IX_inbox_messages_processed", indexes);
+        }
+        finally { await database.DisposeAsync(); }
+    }
+
     [Theory]
     [InlineData(8192)]
     [InlineData(131072)]

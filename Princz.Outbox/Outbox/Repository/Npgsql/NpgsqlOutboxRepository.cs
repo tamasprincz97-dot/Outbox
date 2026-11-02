@@ -1,3 +1,4 @@
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.OutboxMessage;
 using Npgsql;
 using NpgsqlTypes;
@@ -166,7 +167,7 @@ namespace Princz.Outbox.Outbox.Repository.Npgsql
             var nextRetryAt = isPermanentlyFailed ? (DateTimeOffset?)null
                 : DateTimeOffset.UtcNow.Add(retryIntervals[currentRetryCount]);
             var failedPermanentlyOnUtc = isPermanentlyFailed ? (DateTime?)DateTime.UtcNow : null;
-            var truncatedError = error.Length > 4000 ? error[..4000] : error;
+            var truncatedError = OutboxErrorText.ForStorage(error);
 
             var cmd = RentOrCreateScheduleRetryCommand();
             try

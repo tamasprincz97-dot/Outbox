@@ -38,5 +38,29 @@
     },
     "dockerStartup": "Inference manager run/dockerInference listener failed; desktop start timed out",
     "priorPassingResultsApplyToUnchangedProductionAndTestSource": true
+  },
+  "followUp20261102": {
+    "baselineAtB776e4d": {
+      "passed": 136,
+      "failed": 0,
+      "skipped": 0
+    },
+    "mainTests": {
+      "passed": 145,
+      "failed": 0,
+      "skipped": 0
+    },
+    "optionalCommandPoolTests": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "releaseBuild": {
+      "sdk": "11.0.100-rc.3.26522.148",
+      "analyzersEnabled": true,
+      "warnings": 757,
+      "errors": 0
+    },
+    "comparisonBenchmarksRerun": false
   }
 }

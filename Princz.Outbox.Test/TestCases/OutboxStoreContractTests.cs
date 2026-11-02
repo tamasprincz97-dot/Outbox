@@ -136,6 +136,36 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     }
 
     [Fact]
+    public async Task Release_RequeuesOnlyOwnedMessagesWithoutSpendingARetry()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        using var first = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
+        Assert.Equal(0, await store.ReleaseAsync(ids, "other"));
+        Assert.Equal(1, await store.ReleaseAsync(ids, "owner"));
+        using var next = await store.ClaimAsync(1, "next", TimeSpan.FromMinutes(1));
+        Assert.Equal(0, Assert.Single(next).RetryCount);
+    }
+
+    public static TheoryData<string> UnstorableErrors => new()
+    {
+        new string('x', 3999) + "\U0001F600 split by truncation",
+        "broker said \0 nul",
+    };
+
+    [Theory]
+    [MemberData(nameof(UnstorableErrors))]
+    public async Task Retry_ErrorPostgresCannotStoreAsIs_StillRecordsTheFailure(string error)
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
+        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(ids[0], 0, error) }, "owner", [TimeSpan.FromMinutes(1)]));
+    }
+
+    [Fact]
     public async Task RepeatedDisposalAndCanceledClaim_LeaveOtherBatchesAndConnectionsUsable()
     {
         var ids = await SeedAsync(3, 8192);

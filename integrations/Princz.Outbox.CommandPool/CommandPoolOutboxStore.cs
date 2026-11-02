@@ -151,6 +151,12 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
         return _renew.ExecuteNonQueryAsync((claimToken, leaseDuration), static (slot, state) => slot.Bind(state.claimToken, state.leaseDuration), ct);
     }
 
+    public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        return _administration.ReleaseAsync(messageIds, claimToken, ct);
+    }
+
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -258,7 +264,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
                 ArgumentNullException.ThrowIfNull(failure.Error);
                 _ids.Add(failure.Id);
                 _counts.Add(failure.RetryCount);
-                _errors.Add(failure.Error.Length <= 4000 ? failure.Error : failure.Error[..4000]);
+                _errors.Add(OutboxErrorText.ForStorage(failure.Error));
                 _delays.Add(intervals[Math.Min(failure.RetryCount, intervals.Length - 1)]);
             }
             _idsParameter.TypedValue = _ids; _countsParameter.TypedValue = _counts;

@@ -38,6 +38,9 @@ namespace Princz.Outbox.Migrations
 
                     b.HasKey("MessageId", "ConsumerType");
 
+                    b.HasIndex("ProcessedOnUtc")
+                        .HasDatabaseName("IX_inbox_messages_processed");
+
                     b.ToTable("inbox_messages", "outbox");
                 });
 
@@ -97,6 +100,14 @@ namespace Princz.Outbox.Migrations
                         .HasColumnOrder(3);
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ProcessedOnUtc")
+                        .HasDatabaseName("IX_outbox_messages_processed")
+                        .HasFilter("processed_on_utc IS NOT NULL");
+
+                    b.HasIndex("FailedPermanentlyOnUtc", "Id")
+                        .HasDatabaseName("IX_outbox_messages_dead_letters")
+                        .HasFilter("failed_permanently_on_utc IS NOT NULL");
 
                     b.HasIndex("OccurredOnUtc", "Id")
                         .HasDatabaseName("IX_outbox_messages_pending")

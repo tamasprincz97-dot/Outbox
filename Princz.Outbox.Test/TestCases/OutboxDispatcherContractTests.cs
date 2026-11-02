@@ -46,10 +46,10 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         await db.SaveChangesAsync();
     }
 
-    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, TimeSpan? lease = null, TimeSpan? timeout = null) =>
+    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, TimeSpan? lease = null, TimeSpan? timeout = null, int parallelism = 2) =>
         new(store, publisher, Options.Create(new OutboxOptions
         {
-            OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = 2,
+            OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = parallelism,
             LeaseDuration = lease ?? TimeSpan.FromMinutes(1),
             PublishBatchTimeout = timeout ?? TimeSpan.FromSeconds(5),
             RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]
@@ -175,6 +175,130 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatch);
         await using var db = TestDbContextFactory.CreateDbContext();
         Assert.Equal(0, (await db.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
+    [Fact]
+    public async Task PublishDeadline_DoesNotSpendRetryBudgetOfMessagesNeverAttempted()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100), parallelism: 1).DispatchAsync("worker");
+        Assert.Equal(1, result.Retried);
+        Assert.Equal(2, result.Released);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.Equal([1, 0, 0], rows.Select(m => m.RetryCount));
+        Assert.All(rows, m => Assert.Null(m.LockedBy));
+        Assert.All(rows.Skip(1), m => { Assert.Null(m.NextRetryAt); Assert.Null(m.LeasedUntil); });
+    }
+
+    [Fact]
+    public async Task HostCancellation_AcknowledgesPublishedWorkAndReleasesTheRest()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new BlockingAfterFirstPublisher();
+        using var cancellation = new CancellationTokenSource();
+        var dispatch = Dispatcher(store, publisher, parallelism: 1).DispatchAsync("worker", cancellation.Token).AsTask();
+        await publisher.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatch);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.NotNull(rows[0].ProcessedOnUtc);
+        Assert.All(rows.Skip(1), m =>
+        {
+            Assert.Null(m.ProcessedOnUtc);
+            Assert.Equal(0, m.RetryCount);
+            Assert.Null(m.LockedBy);
+            Assert.Null(m.LeasedUntil);
+        });
+    }
+
+    [Fact]
+    public async Task TransientRenewalFailure_DoesNotAbortPublishing()
+    {
+        await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var inner = new NpgsqlOutboxStore(source);
+        var publisher = new BlockingPublisher();
+        var store = new ScriptedRenewalStore(inner, publisher.Entered.Task, static (call, _) => call == 1 ? throw new TimeoutException("blip") : null);
+        var dispatch = Dispatcher(store, publisher, TimeSpan.FromMilliseconds(600), TimeSpan.FromSeconds(10)).DispatchAsync("worker").AsTask();
+        await store.RenewedSuccessfully.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        publisher.Release.TrySetResult();
+        var result = await dispatch;
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(0, result.Retried);
+    }
+
+    [Fact]
+    public async Task RepeatedRenewalFailure_AbandonsPublishingWithoutSpendingRetries()
+    {
+        await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var inner = new NpgsqlOutboxStore(source);
+        var publisher = new BlockingPublisher();
+        var store = new ScriptedRenewalStore(inner, publisher.Entered.Task, static (_, _) => throw new TimeoutException("down"));
+        var result = await Dispatcher(store, publisher, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(10))
+            .DispatchAsync("worker").AsTask().WaitAsync(TimeSpan.FromSeconds(9));
+        Assert.Equal(0, result.Retried);
+        Assert.Equal(1, result.Released);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(0, (await db.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
+    [Fact]
+    public async Task LostOwnership_AcknowledgesFinishedPublishesWithoutSpendingRetries()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var inner = new NpgsqlOutboxStore(source);
+        var publisher = new BlockingAfterFirstPublisher();
+        var store = new ScriptedRenewalStore(inner, publisher.Blocked.Task, static (_, owned) => owned - 1);
+        var result = await Dispatcher(store, publisher, TimeSpan.FromMilliseconds(300), TimeSpan.FromSeconds(10), parallelism: 1)
+            .DispatchAsync("worker").AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, result.Published);
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(0, result.Retried);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.NotNull(rows[0].ProcessedOnUtc);
+        Assert.Equal(0, rows[1].RetryCount);
+    }
+
+    /// <summary>Scripts only renewals made during publication, not the dispatcher's aged-claim check.</summary>
+    private sealed class ScriptedRenewalStore(IOutboxStore inner, Task publishing, Func<int, int, int?> script) : IOutboxStore
+    {
+        private int _calls;
+        internal TaskCompletionSource RenewedSuccessfully { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<int> RenewAsync(string token, TimeSpan duration, CancellationToken ct = default)
+        {
+            var owned = await inner.RenewAsync(token, duration, ct);
+            if (!publishing.IsCompleted) return owned;
+            var scripted = script(Interlocked.Increment(ref _calls), owned);
+            RenewedSuccessfully.TrySetResult();
+            return scripted ?? owned;
+        }
+        public ValueTask<OutboxMessageBatch> ClaimAsync(int size, string token, TimeSpan duration, CancellationToken ct = default) => inner.ClaimAsync(size, token, duration, ct);
+        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.CompleteAsync(ids, token, ct);
+        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string token, TimeSpan[] delays, CancellationToken ct = default) => inner.RetryAsync(failures, token, delays, ct);
+        public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.ReleaseAsync(ids, token, ct);
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
+    }
+
+    private sealed class BlockingAfterFirstPublisher : IOutboxPublisher
+    {
+        private int _calls;
+        public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _calls) == 1) return;
+            Blocked.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        }
     }
 
     private sealed class SelectivelyFailingPublisher : IOutboxPublisher

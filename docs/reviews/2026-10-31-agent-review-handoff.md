@@ -121,6 +121,9 @@ checkout. Package binaries and build output are ignored, not included in the bra
 No global NuGet source is changed. CommandPool's current API cannot attach its fixed
 prepared connections to an existing caller-owned business transaction.
 
+> Superseded on 2026-11-02: fresh container runs passed. See the follow-up in the
+> [implementation record](2026-10-31-implementation.md).
+
 ### Pre-push verification later on 2026-10-31
 
 The fresh Release build succeeded with zero errors and 714 warnings. A fresh test

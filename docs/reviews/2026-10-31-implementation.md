@@ -135,3 +135,54 @@ succeeded (zero errors, 714 warnings). Fresh container-test attempts were blocke
 Docker startup failure; the earlier 136 + 10 passing results above remain the last
 completed passing runs. See the handoff's pre-push verification section for the exact
 environment failure and reproduction commands.
+
+## Follow-up on 2026-11-02
+
+The Docker gap above is closed: on an environment with a working engine, unchanged branch
+head `b776e4d` passed all **136** main tests. An independent read of the dispatch path then
+found the defects below. Each new test was observed failing first.
+
+| Defect | Trigger and impact | Resulting behavior |
+| --- | --- | --- |
+| Deadline charged messages never attempted | By calculation, publishes slower than about 1.2 s each exhaust the default 30 s deadline for a batch of 100 at parallelism 4. Unattempted rows spent retries and could dead-letter without being sent. | Only attempts in flight at the deadline spend a retry. The rest are released through the new optional `IOutboxStore.ReleaseAsync`. |
+| Host stop discarded finished work | Each stop lost acknowledgements for published rows, which were sent again, and left unpublished rows leased for up to the full lease. | Outcomes are written with a 5 s grace after stop and unfinished rows are released. The dispatch still ends canceled. |
+| One failed renewal aborted the batch | A single database blip canceled publishing and discarded acknowledgements. | One miss is tolerated; a second consecutive miss abandons without spending retries. |
+| Lost ownership discarded acknowledgements | A renewal count below the batch size threw before recording outcomes. | Publishing stops, fenced outcome writes still run, and the loss appears in `LostClaims`. |
+| Unstorable error text | A NUL, or a surrogate pair split at 4000 characters, made the retry write throw. The retry count never advanced, so the message was republished indefinitely and never dead-lettered. | `OutboxErrorText.ForStorage` sanitizes text on the store and both legacy repository paths. |
+
+Migration `RetentionIndexes` adds `IX_outbox_messages_processed`, `IX_outbox_messages_dead_letters`
+and `IX_inbox_messages_processed`. Observed once each on PostgreSQL 15.1 in Docker (4 cores),
+1M outbox rows with 512 B payloads and 1M inbox rows, 5,000 expired rows at the physical end:
+
+| Statement | Without index | With index |
+| --- | --- | --- |
+| First outbox retention delete of a cycle | 747 ms | 19 ms |
+| Later outbox delete in the same cycle | 46 ms | 10 ms |
+| Dead-letter delete, no matching rows | 458 ms | 0.7 ms |
+| First inbox retention delete of a cycle | 236 ms | 5 ms |
+
+Later deletes are cheap without an index because PostgreSQL synchronized scans resume near
+the previous position, so the saving is roughly one full-table scan per table per cleanup
+cycle, not a quadratic drain. Three bulk-write repetitions showed medians of 703 vs 599 ms for
+20,000 inbox inserts (with vs without), and 635 vs 539 ms and 698 vs 778 ms for outbox inserts
+and completions. Spread between repetitions was as large as those differences, so write overhead
+is unresolved rather than shown to be zero. Each index took about 0.5 s per million rows
+to build with a plain `CREATE INDEX`, which blocks writes. Plan this for large tables;
+bring-your-own contexts need an equivalent application migration.
+
+Checked and not changed: `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)`
+claimed exactly the limit in default and forced nested-loop plans on this version, so the claim
+query stays as it was.
+
+Not re-measured: the comparison benchmarks. Their source hashes predate these dispatcher and
+store changes. The adapter's one-line `ReleaseAsync` delegation has no adapter-level test.
+
+Validation after these changes (SDK 11.0.100-rc.3 building `net10.0`, Release): **145 main tests**
+and **10 optional adapter tests** passed with zero failures or skips. The dispatcher contract tests
+passed in 8 further consecutive runs. The analyzer-enabled build has zero errors and 757 warnings,
+up from 715 at `b776e4d` on the same SDK; this is not a clean-warning claim.
+
+Known and not changed: `MaxRetries` counts failures, so with the default intervals the fifth failure
+dead-letters about 13 minutes after the first attempt and the 30-minute interval is never used. From
+the code, a broker outage longer than that dead-letters every message attempted during it, and
+`ReplayAsync` restores them one at a time. This was read from the source, not reproduced.

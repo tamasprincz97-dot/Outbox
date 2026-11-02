@@ -176,3 +176,35 @@ BEGIN
 END $EF$;
 COMMIT;
 
+START TRANSACTION;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261102135200_RetentionIndexes') THEN
+    CREATE INDEX "IX_outbox_messages_dead_letters" ON outbox.outbox_messages (failed_permanently_on_utc, id) WHERE failed_permanently_on_utc IS NOT NULL;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261102135200_RetentionIndexes') THEN
+    CREATE INDEX "IX_outbox_messages_processed" ON outbox.outbox_messages (processed_on_utc) WHERE processed_on_utc IS NOT NULL;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261102135200_RetentionIndexes') THEN
+    CREATE INDEX "IX_inbox_messages_processed" ON outbox.inbox_messages (processed_on_utc);
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261102135200_RetentionIndexes') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261102135200_RetentionIndexes', '10.0.8');
+    END IF;
+END $EF$;
+COMMIT;
+

@@ -7,6 +7,8 @@ public interface IOutboxStore
     ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default);
     ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string claimToken, TimeSpan[] retryIntervals, CancellationToken ct = default);
     ValueTask<int> RenewAsync(string claimToken, TimeSpan leaseDuration, CancellationToken ct = default);
+    /// <summary>Returns unpublished messages to the queue at once without spending a retry. A store without this leaves them to lease expiry.</summary>
+    ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default) => ValueTask.FromResult(0);
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
 }

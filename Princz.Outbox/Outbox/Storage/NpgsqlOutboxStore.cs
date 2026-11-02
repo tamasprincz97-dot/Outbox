@@ -157,7 +157,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 ArgumentNullException.ThrowIfNull(failure.Error);
                 ids.Add(failure.Id);
                 counts.Add(failure.RetryCount);
-                errors.Add(failure.Error.Length <= 4000 ? failure.Error : failure.Error[..4000]);
+                errors.Add(OutboxErrorText.ForStorage(failure.Error));
                 delays.Add(retryIntervals[Math.Min(failure.RetryCount, retryIntervals.Length - 1)]);
             }
             ((NpgsqlParameter<string>)command.Parameters[4]).TypedValue = claimToken;
@@ -183,6 +183,22 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
         finally { _renew.Return(command); }
+    }
+
+    public async ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        if (messageIds.IsEmpty) return 0;
+        ArgumentException.ThrowIfNullOrWhiteSpace(claimToken);
+        await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+        await using var command = connection.Connection.CreateCommand();
+        command.CommandText = """
+            UPDATE outbox.outbox_messages SET locked_by = NULL, leased_until = NULL
+            WHERE id = ANY($1) AND locked_by = $2 AND processed_on_utc IS NULL
+            """;
+        command.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = messageIds.ToArray() });
+        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = claimToken });
+        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     public async ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default)
