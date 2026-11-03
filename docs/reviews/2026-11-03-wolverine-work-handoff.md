@@ -26,7 +26,7 @@ Rules from the owner:
 
 ## State of the work
 
-This commit is a **work-in-progress snapshot**, taken at the owner's request while a review workflow was still running on the original machine.
+This branch is **work in progress**. The owner moved the work to their client machine, so the workflow that was building and reviewing it on the VPS was stopped partway, before its review stage began. Nothing from it remains outside this branch.
 
 | Item | State |
 |---|---|
@@ -34,35 +34,27 @@ This commit is a **work-in-progress snapshot**, taken at the owner's request whi
 | `dispatchDataSource` on `AddNpgsqlOutboxServices` | Done, not independently reviewed |
 | README section "Faster dispatch commits" | Done, links to the missing document |
 | Library tests (`OutboxDispatchDataSourceTests.cs`, a 64-in-flight test in `OutboxDispatcherContractTests.cs`) | Written. The full suite last reported 167 passed, 0 failed |
-| Native Wolverine rows (`WolverineNativeAdapter.cs`) | **Unfinished**, see below |
+| Native Wolverine rows (`WolverineNativeAdapter.cs`) | Written, smoke-tested by the agent that wrote them, not reviewed |
 | Async-commit rows | Written, final check not reported |
 | Crash test (`CrashComparison.cs`, `--crash`) | Written, result not reported |
 | `compare_results.py` reference rows, plus a test | Done, 22 checker tests pass |
-| `benchmarks/Outbox.Comparisons/README.md` lane table and limits | **Not updated** |
+| `benchmarks/Outbox.Comparisons/README.md` lane table, row guide, crash test | Updated. The builder was stopped before reporting, so check it against the code |
 | `run-ci.sh` | Not changed. Rows are added inside existing lanes, so check the runtime against the 120 minute job limit |
-| Adversarial review | **Not done in this snapshot** |
+| Adversarial review | **Not done** |
 | Repeat measurements | **Not run** |
 | Options document | **Not written** |
 
-The snapshot compiles: `Outbox.Comparisons` and `Princz.Outbox.Test` both built with 0 errors. The test count above came from a run before the snapshot, and later edits may not be covered, so rerun the suite.
+The harness compiled with 0 errors and the checker tests passed at the last commit. `Princz.Outbox.Test` last built, and its suite last passed, before the final harness edits, which did not touch the library or its tests. Rerun both.
 
-### Known leftovers to remove
+### Checks the stopped builder never reported
 
-- `WolverineNativeAdapter.cs` reads a debug variable `TMP_LOG`.
-- `BrokerComparison.cs` reads a debug variable `TMP_POLL` for `RecoveryPolling`, with a default of 10 ms.
-
-### The open problem: `Wolverine-native-recovery`
-
-This row measures Wolverine's durability agent reading stored rows, which is the closest match to a polling dispatcher. Smoke runs gave:
-
-- **Polling at 50 ms and 100 ms:** failed with a duplicate or identity mismatch, the harness's own assertion.
-- **Polling at 250 ms:** ran, at 4 msg/s for batch 1 and 88–113 msg/s for batch 100. That figure is mostly poll delay, so it doesn't measure sending speed.
-
-The likely cause is overlapping recovery passes, but that isn't confirmed. Decide whether to find a safe setting, or drop the row and state why in the lane's limitations. `Wolverine-native-pass`, which runs one on-demand durability pass, may be the better read-based comparison.
+- **`Wolverine-native-recovery`:** a smoke run at 50 ms and 100 ms polling failed the harness's duplicate check, and 250 ms ran. The benchmark README explains why: `RecoverOutgoingMessagesCommand` loads rows with no lock and these commands can overlap. Polling is now fixed at 500 ms to match the README, replacing a debug variable. A short run passed at that setting. The interval is in the clock, so this row's throughput mostly shows poll delay.
+- **Crash test:** written and documented, with no results seen by the author of this handoff.
+- **Async-commit rows:** written, final smoke results not seen.
 
 ## What the Wolverine rows mean
 
-These come from the harness agent reading the WolverineFx 6.59.1 source and packages. **No reviewer has confirmed them, so check them before publishing.**
+These come from the harness agent reading the WolverineFx source at tag `V6.59.1`. **No reviewer has confirmed them, so check them before publishing.** `benchmarks/Outbox.Comparisons/README.md` under "How the comparison stands" has the details and says which row answers which question. Treat `Wolverine-native-pass` as the fair row for a polling dispatcher.
 
 | Row | Lane | Path |
 |---|---|---|
@@ -71,8 +63,8 @@ These come from the harness agent reading the WolverineFx 6.59.1 source and pack
 | `Wolverine-native-asynccommit` | endtoend | The same, with the store on an async-commit source and saves on the durable one |
 | `Wolverine-native-confirmed` | endtoend | The flush under `ServerlessWithOutbox`, labelled as confirmed publishes then one batched delete |
 | `Wolverine-native-pass` | endtoend | Rows with no owner, read, sent and deleted by one on-demand durability pass |
-| `Wolverine-native-recovery` | endtoend | Rows with no owner, polled by the durability agent. See the open problem |
-| Publish, publish-then-enlist and store-batch rows | producer | `Publish`, `PublishThenEnlist` and `StoreBatch` modes. Check the row names in the harness |
+| `Wolverine-native-recovery` | endtoend | Rows with no owner, polled by the durability agent every 500 ms. The interval is in the clock |
+| `Wolverine-native-publish`, `-publish-batched`, `-store-batch` | producer | One insert per publish, one multi-row insert on enlist, and UNNEST on its own connection |
 
 Points the document must get right:
 
@@ -122,21 +114,16 @@ Options discussed and **not** being built now: a single-dispatcher read mode usi
 
 ## Remaining steps
 
-1. Remove the debug variables, and settle the recovery row.
-2. Update the lane table and limits in `benchmarks/Outbox.Comparisons/README.md`, and document `--crash`. Keep every `limitations` string true.
-3. Run an independent review of the diff against `f294511`. Look at clock boundaries, leaks between rows on the shared queue, unbounded waits, crash-test accounting, and library safety at 64 in flight: outage detection, channel close and republish, and the "hanging messages look like an outage" comment in `OutboxDispatcher.cs`. Confirm no write that must be durable goes through `dispatchDataSource`. Also confirm the parameter isn't silently ignored when an `IOutboxStore` is already registered, because registration uses `TryAdd`.
-4. Run the full test suite, and `python3 benchmarks/Outbox.Comparisons/test_compare_results.py`.
-5. Run the full lanes repeatedly, at least 5 times, with nothing else running. Use the crash test for the durability tradeoff: acknowledged saves must never be lost, and the number of forgotten completions is what async commit costs.
-6. Write `docs/reviews/2026-11-03-wolverine-performance-options.md`: method, environment, per-option results with spread and win counts, crash results, tradeoffs, which row answers which question, and a recommendation. Don't claim "beats Wolverine" for any close row.
-7. Commit and push to this branch. Pushing doesn't start the benchmark workflow, which runs on pull requests, on `main`, weekly and by manual dispatch. GitHub runner results are the real check, so ask the owner about opening a pull request.
+1. Check the benchmark README and every `limitations` string against the code. Smoke-test every new row and `--crash`.
+2. Run an independent review of the diff against `f294511`. Look at clock boundaries, leaks between rows on the shared queue, unbounded waits, crash-test accounting, and library safety at 64 in flight: outage detection, channel close and republish, and the "hanging messages look like an outage" comment in `OutboxDispatcher.cs`. Confirm no write that must be durable goes through `dispatchDataSource`. Also confirm the parameter isn't silently ignored when an `IOutboxStore` is already registered, because registration uses `TryAdd`.
+3. Run the full test suite, and `python3 benchmarks/Outbox.Comparisons/test_compare_results.py`.
+4. Run the full lanes repeatedly, at least 5 times, with nothing else running. Use the crash test for the durability tradeoff: acknowledged saves must never be lost, and the number of forgotten completions is what async commit costs.
+5. Write `docs/reviews/2026-11-03-wolverine-performance-options.md`: method, environment, per-option results with spread and win counts, crash results, tradeoffs, which row answers which question, and a recommendation. Don't claim "beats Wolverine" for any close row.
+6. Commit and push to this branch. Pushing doesn't start the benchmark workflow, which runs on pull requests, on `main`, weekly and by manual dispatch. GitHub runner results are the real check, so ask the owner about opening a pull request.
 
 ## Running it
 
-The .NET SDK may not be on `PATH`. On the original machine it's in `/root/.dotnet`. `gh` isn't installed, and pushes work over SSH.
-
-```bash
-export PATH=$PATH:/root/.dotnet
-```
+The VPS paths don't apply on the client machine. The harness needs the .NET 10 SDK, Docker, Python 3, and these two containers. `run-ci.sh` is bash, and the README's older commands are PowerShell.
 
 ```bash
 docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
@@ -158,11 +145,11 @@ python3 benchmarks/Outbox.Comparisons/compare_results.py artifacts/comparison-re
 dotnet test Princz.Outbox.Test
 ```
 
-Filter rows with `OUTBOX_COMPARISON_LIBRARIES`, for example `Wolverine-native,PrinczDispatcher-p64`. The crash mode kills and restarts the named PostgreSQL container, so only point it at the disposable one. Check its arguments in `CrashComparison.cs`.
+Filter rows with `OUTBOX_COMPARISON_LIBRARIES`, for example `Wolverine-native,PrinczDispatcher-p64`. The crash mode kills and restarts the named PostgreSQL container, so only point it at the disposable one. Its command is in the benchmark README.
 
 ## Measurement environment
 
-The original machine is a KVM VPS with 4 virtual CPUs (AMD EPYC) and 7.8 GB of RAM. The client, PostgreSQL and RabbitMQ share those CPUs, and the host is noisy: close rows can't be settled there. Compare throughput only within one run. In CI, allocations are the only gate, because throughput moved too much on identical code to judge. A previous attempt at a throughput rule raised false alarms, and a stricter one missed a planted 3x slowdown.
+Earlier numbers came from a KVM VPS with 4 virtual CPUs (AMD EPYC) and 7.8 GB of RAM. The client, PostgreSQL and RabbitMQ share those CPUs, and the host is noisy, so close rows couldn't be settled there. Results from a different machine can't be mixed with those numbers, so rerun every row on one machine and record its specification. Compare throughput only within one run. In CI, allocations are the only gate, because throughput moved too much on identical code to judge. A previous attempt at a throughput rule raised false alarms, and a stricter one missed a planted 3x slowdown.
 
 ## Files to read first
 

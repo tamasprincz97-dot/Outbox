@@ -54,7 +54,7 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
     protected override string PayloadSelect => $"select body from {Table} limit 1";
     public override async Task Initialize()
     {
-        _host = Host.CreateDefaultBuilder().ConfigureLogging(l => { if (Environment.GetEnvironmentVariable("TMP_LOG") == null) l.ClearProviders(); }).UseWolverine(o =>
+        _host = Host.CreateDefaultBuilder().ConfigureLogging(l => l.ClearProviders()).UseWolverine(o =>
         {
             o.PersistMessagesWithPostgresql(storeDb ?? Db, "wolverine");
             o.Durability.Mode = mode is WolverineNativeMode.Confirmed or WolverineNativeMode.Pass ? DurabilityMode.ServerlessWithOutbox : DurabilityMode.Solo;
