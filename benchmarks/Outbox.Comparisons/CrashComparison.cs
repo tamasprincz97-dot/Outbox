@@ -29,9 +29,9 @@ internal static class CrashComparison
         var results = new List<RoundResult>();
         for (var round = 0; round < rounds; round++)
             // With no saver nothing flushes the WAL but its own writer, the backlog drain async commit is meant for.
-            foreach (var (label, dispatch, withSaver) in new[] { ("on", durable, true), ("off", asynchronous, true), ("off", asynchronous, false) })
+            foreach (var (label, dispatch, withSaver, single) in new[] { ("on", durable, true, false), ("off", asynchronous, true, false), ("off", asynchronous, false, false), ("on", durable, true, true), ("off", asynchronous, false, true) })
             {
-                var result = await Round(container, connection, durable, dispatch, label, withSaver, round);
+                var result = await Round(container, connection, durable, dispatch, label, withSaver, single, round);
                 results.Add(result); Console.WriteLine(result);
                 await Save(output, container, rounds, results);
                 Program.Assert(result.AcknowledgedSavesMissing == 0, $"round {round} synchronous_commit={label}: {result.AcknowledgedSavesMissing} acknowledged saves are missing");
@@ -40,7 +40,7 @@ internal static class CrashComparison
             }
     }
 
-    private static async Task<RoundResult> Round(string container, string connection, NpgsqlDataSource durable, NpgsqlDataSource dispatch, string label, bool withSaver, int round)
+    private static async Task<RoundResult> Round(string container, string connection, NpgsqlDataSource durable, NpgsqlDataSource dispatch, string label, bool withSaver, bool single, int round)
     {
         await Execute(durable, "truncate table outbox.outbox_messages cascade");
         Program.Assert(await Text(durable, "show synchronous_commit") == "on", "saving must use a durable source");
@@ -57,7 +57,8 @@ internal static class CrashComparison
             await uow.CommitAsync(); saved.CommitPending();
         }
 
-        var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore(new NpgsqlOutboxStore(dispatch));
+        await using var singleStore = single ? new NpgsqlSingleDispatcherOutboxStore(dispatch) : null;
+        var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore((IOutboxStore?)singleStore ?? new NpgsqlOutboxStore(dispatch));
         var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance);
         var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stop = new CancellationTokenSource();
@@ -106,7 +107,7 @@ internal static class CrashComparison
         Program.Assert(await Text(durable, "select pg_postmaster_start_time()::text") != startedAt, "PostgreSQL did not restart");
 
         var savedIds = saved.Committed(); var handedIds = handed.Distinct().ToArray(); var completedIds = acknowledged.Completed();
-        return new RoundResult(round, label, withSaver, SeedRows, savedIds.Length - SeedRows, handedIds.Length, completedIds.Length, killAcknowledged, completionsPerSecond, restartSeconds,
+        return new RoundResult(round, label, withSaver, single, SeedRows, savedIds.Length - SeedRows, handedIds.Length, completedIds.Length, killAcknowledged, completionsPerSecond, restartSeconds,
             AcknowledgedSavesMissing: await Missing(durable, savedIds),
             AcknowledgedCompletionsForgotten: await Forgotten(durable, completedIds),
             RowsLost: await Missing(durable, handedIds),
@@ -165,9 +166,9 @@ internal static class CrashComparison
 
     private static async Task Save(string output, string container, int rounds, List<RoundResult> results)
     {
-        var summary = results.GroupBy(x => (x.SynchronousCommit, x.WithSaver)).Select(g => new
+        var summary = results.GroupBy(x => (x.SynchronousCommit, x.WithSaver, x.SingleDispatcher)).Select(g => new
         {
-            g.Key.SynchronousCommit, g.Key.WithSaver, Rounds = g.Count(),
+            g.Key.SynchronousCommit, g.Key.WithSaver, g.Key.SingleDispatcher, Rounds = g.Count(),
             AcknowledgedSavesMissing = g.Sum(x => x.AcknowledgedSavesMissing),
             RowsLost = g.Sum(x => x.RowsLost),
             AcknowledgedCompletionsForgottenTotal = g.Sum(x => x.AcknowledgedCompletionsForgotten),
@@ -182,7 +183,7 @@ internal static class CrashComparison
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private sealed record RoundResult(int Round, string SynchronousCommit, bool WithSaver, int Seeded, int AcknowledgedDuringRun, int HandedToPublisher, int AcknowledgedCompletions, int AcknowledgedAtKill, double CompletionsPerSecond, double RestartSeconds, long AcknowledgedSavesMissing, long AcknowledgedCompletionsForgotten, long RowsLost, long PendingAfterRestart);
+    private sealed record RoundResult(int Round, string SynchronousCommit, bool WithSaver, bool SingleDispatcher, int Seeded, int AcknowledgedDuringRun, int HandedToPublisher, int AcknowledgedCompletions, int AcknowledgedAtKill, double CompletionsPerSecond, double RestartSeconds, long AcknowledgedSavesMissing, long AcknowledgedCompletionsForgotten, long RowsLost, long PendingAfterRestart);
 
     /// <summary>Remembers each generated row id, and treats it as saved only after <see cref="CommitPending"/>. One unit of work at a time.</summary>
     private sealed class RecordingIds : IOutboxMessageIdGenerator
@@ -203,7 +204,7 @@ internal static class CrashComparison
     }
 
     /// <summary>The real store, remembering which completions the database confirmed until the dispatcher returns from that batch.</summary>
-    private sealed class RecordingStore(NpgsqlOutboxStore inner) : IOutboxStore
+    private sealed class RecordingStore(IOutboxStore inner) : IOutboxStore
     {
         private readonly List<Guid> _batch = [];
         private readonly ConcurrentQueue<Guid> _completed = new();

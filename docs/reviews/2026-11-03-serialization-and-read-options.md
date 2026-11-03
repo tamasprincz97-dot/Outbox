@@ -1,14 +1,14 @@
 # Serialization, compression and read options
 
-Measured 2026-11-03, on the machine and with the method in [the Wolverine performance options](2026-11-03-wolverine-performance-options.md): 5 runs, 3 samples per cell, medians, and wins out of 5. A lead needs all 5 wins and a ratio of at least 1.10 or at most 0.91. These are local results with no GitHub runner check, and nothing here has had an independent review.
+Measured 2026-11-03, on the machine and with the method in [the Wolverine performance options](2026-11-03-wolverine-performance-options.md): 5 runs, 3 samples per cell, medians, and wins out of 5. A lead needs all 5 wins and a ratio of at least 1.10 or at most 0.91. These are local results with no GitHub runner check.
 
-**No library code changed.** Everything below is measured through the benchmark harness, and which of these to build is an open decision.
+**One idea became library code:** single-dispatcher mode, `NpgsqlSingleDispatcherOutboxStore`, which is opt-in. It had one code review, whose fixes haven't been reviewed since. Everything else is measured through the benchmark harness, and whether to build it is an open decision.
 
 ## Summary
 
 | Idea | Result | Verdict |
 |---|---|---|
-| Single-dispatcher read, plain `SELECT` under an advisory lock | Dispatch 1.12x to 1.73x. Reads pass Wolverine in 3 of 4 cells | **Largest gain. Worth designing properly, if one active dispatcher is acceptable** |
+| Single-dispatcher mode, plain `SELECT` under an advisory lock | Dispatch 1.38x to 2.03x in 3 of 4 cells, level at 8 KB batch 100. Reads lead Wolverine in 3 of 4 cells | **Largest gain. Built as an option, for when one active dispatcher is acceptable** |
 | MessagePack with LZ4 | 8 KB batch 100: save 1.56x, dispatch 1.44x. Other cells level | **Worth offering as an optional serializer, for large messages in batches** |
 | Application compression with zlib or Brotli | 8 KB batch 100 gains, 512 B batch 100 save loses, allocates about 13x more | Only behind a size threshold, and only if the allocation can be reduced |
 | MemoryPack alone | No real speed gain. Decodes 5x to 7.5x faster | Already supported. Use it when decoding matters |
@@ -77,36 +77,70 @@ The JSON row's 512 B event is 580 bytes, and its 8 KB event is 8,244 bytes.
 - **MessagePack would be a new dependency,** so an optional package fits better than adding it to the core library. `IOutboxSerializer` is public, so an application can do this today in about 6 lines, as `SerializationComparison.cs` does.
 - **MessagePack's non-generic API copies the input,** because `IOutboxSerializer` passes a span. That's included in the numbers.
 
-## Dispatch and read prototypes
+## Dispatch and read options
 
-These rows use measurement-only stores in `ExperimentalStores.cs`. They aren't library features.
+### Single-dispatcher mode
 
-### Single-dispatcher read
+`AddNpgsqlOutboxServices(dataSource, singleDispatcher: true)` selects `NpgsqlSingleDispatcherOutboxStore`. The instance holding a session advisory lock reads with a plain `SELECT` and runs its writes on the same connection, so a read commits nothing and a holder that loses its session can't complete rows. Other instances read nothing until the lock frees. The [README](../../README.md#single-active-dispatcher) covers how to run it.
 
-`PlainSelectStore` holds a session advisory lock and reads with a plain `SELECT`, so a claim commits nothing. It copies each payload twice, which inflates its allocation, so the allocation figures aren't a fair estimate. Completion still commits.
-
-Median ratio, range and wins out of 5:
+Measured on the final code, whose 181 tests passed. Median ratio, range and wins out of 5:
 
 | Comparison | 512 B, batch 1 | 512 B, batch 100 | 8 KB, batch 1 | 8 KB, batch 100 |
 |---|---:|---:|---:|---:|
-| Dispatch against `PrinczDispatcher-p64` | 1.40 (1.38–1.40), 5 | 1.73 (1.23–2.04), 5 | 1.31 (1.28–1.39), 5 | 1.12 (0.97–1.14), 4 |
-| Read against `Princz` | 3.02 (2.91–3.17), 5 | 3.55 (3.39–3.80), 5 | 2.46 (2.36–2.50), 5 | 1.04 (0.92–1.49), 3 |
-| Read against `Wolverine` | 1.34 (1.29–1.42), 5 | 1.31 (1.25–1.36), 5 | 1.23 (1.22–1.53), 5 | 0.87 (0.77–1.07), 2 |
-| Dispatch against `Wolverine-native-pass` | 2.30 (2.26–2.31), 5 | 9.51 (6.65–9.82), 5 | 2.16 (2.10–2.18), 5 | 3.21 (2.97–3.61), 5 |
-| Dispatch against `Wolverine-native-confirmed` | 0.76 (0.76–0.78), 0 | 8.58 (5.88–8.72), 5 | 0.72 (0.70–0.74), 0 | 2.72 (2.54–3.02), 5 |
+| Dispatch against `PrinczDispatcher-p64` | 1.38 (1.35–1.51), 5 | 2.03 (1.74–2.18), 5 | 1.41 (1.20–1.53), 5 | 1.08 (0.81–1.16), 4 |
+| Read against `Princz` | 2.95 (2.54–3.43), 5 | 3.61 (3.40–3.96), 5 | 2.39 (2.14–2.55), 5 | 1.44 (1.18–1.70), 5 |
+| Read against `Wolverine` | 1.34 (1.06–1.47), 5 | 1.33 (1.21–1.56), 5 | 1.18 (1.03–1.31), 5 | 1.12 (0.94–1.30), 4 |
+| Complete against `Princz` | 1.10 (0.96–1.19), 4 | 1.15 (1.07–1.25), 5 | 1.10 (0.97–1.11), 4 | 1.20 (1.03–1.31), 5 |
+| Complete against `Wolverine` | 1.04 (0.79–1.06), 4 | 0.87 (0.79–0.93), 0 | 1.07 (0.94–1.15), 4 | 1.87 (1.79–1.95), 5 |
+| Dispatch against `Wolverine-native-pass` | 2.20 (1.77–2.41), 5 | 9.17 (7.60–10.41), 5 | 2.19 (1.89–2.68), 5 | 3.63 (2.83–4.29), 5 |
+| Dispatch against `Wolverine-native-confirmed` | 0.76 (0.65–0.87), 0 | 8.25 (7.44–9.25), 5 | 0.73 (0.67–0.78), 0 | 2.67 (2.26–3.35), 5 |
 
-It closes most of the read gap with Wolverine, whose read is also a plain `SELECT`. It doesn't catch the hot path at batch 1, which reads nothing.
+**What this shows:**
 
-**This is the most the idea could gain, not what a finished version would.** The prototype has no lease, retry, release or dead-letter handling. A real one needs:
+- **It closes the read gap with Wolverine,** whose read is also a plain `SELECT`, in 3 of 4 cells. At 8 KB batch 100 it has no lead, because one run of 5 lost.
+- **Faster reads don't always reach dispatch.** At 8 KB batch 100, reads are 1.44x faster but dispatch stays level, so something else limits that cell. What limits it wasn't measured.
+- **It doesn't catch the hot path at batch 1,** which reads nothing.
+- **Allocation:** reads allocate 0.35x to 0.88x of `Princz`, and dispatch allocates about the same as `PrinczDispatcher-p64` (0.96x to 1.00x).
+- **GitHub runners may disagree at 8 KB batch 100,** where they already didn't reliably confirm the claiming dispatcher's lead. These rows haven't run there.
 
-- Failover: the advisory lock frees when the session ends, and a standby must take over and re-send what was in flight.
-- Duplicates: rows sent but not completed when a dispatcher dies are sent again, as they are today.
-- A connection held for the lock, which won't work behind a transaction-mode pooler.
-- Only one active dispatcher per database, which gives up horizontal dispatch.
+### Crash test
+
+Each round kills PostgreSQL under load and restarts it, with 5 rounds per configuration and about 10,500 acknowledged completions per round. No configuration lost a row or an acknowledged save.
+
+| Dispatcher | `synchronous_commit` | Saver running | Forgotten completions per round |
+|---|---|---|---:|
+| Claiming | `on` | Yes | 0, 0, 0, 0, 0 |
+| Single | `on` | Yes | 0, 0, 0, 0, 0 |
+| Claiming | `off` | Yes | 0, 0, 0, 0, 0 |
+| Claiming | `off` | No | 600, 400, 500, 300, 300 |
+| Single | `off` | No | 200, 200, 300, 200, 200 |
+
+A forgotten completion means that message is published again, which at-least-once consumers must handle. With a saver running, its durable commits flush the async ones, which is why the no-saver rounds exist.
+
+Don't read the last two rows as single-dispatcher mode being safer. A run before the review fixes forgot 100 to 1,300 per crash in the same configuration, so the spread is wider than the difference.
+
+### Limits
+
+- **The crash test doesn't cover takeover or fencing.** Killing the server ends every session at once, so no standby takes over from a live holder. Those behaviours are proven only by library tests that use `pg_terminate_backend`.
+- **Failover time wasn't measured.** The README's figures of about 45 seconds and many minutes come from the keepalive settings and operating system behaviour, not from a test.
+- **A holder that can't reach the broker keeps the lock,** so standbys that could reach it stay idle. This is documented rather than fixed, and needs a health check that restarts the instance.
+- **Only one active dispatcher per database,** which gives up horizontal dispatch.
+- **All instances must set it.** A claiming dispatcher takes no lock, so a rolling deployment that mixes them can send a row twice.
+- **It needs a session,** so dispatch can't go through a transaction-mode pooler.
+
+### What the review changed
+
+The review found no message loss or wrong completion. It led to these fixes:
+
+- Failed completions and retries are kept and saved before the next read, so a database that accepts reads but rejects writes can't cause endless republishing.
+- Acquiring the lock is one command, so a failing `SET` can't leave the lock held, and a failed acquire makes a best-effort unlock.
+- Disposal is checked again after waiting for the gate.
+- Writes respect a live lease, so a claiming dispatcher's claim isn't overwritten.
+- Tests no longer accept any exception, and wait for the terminated backend to exit.
 
 ### Delete on complete
 
-`DeleteOnCompleteStore` keeps the claim and deletes rows on completion.
+This row uses a measurement-only store in `ExperimentalStores.cs`, not a library feature. `DeleteOnCompleteStore` keeps the claim and deletes rows on completion.
 
 | Comparison | 512 B, batch 1 | 512 B, batch 100 | 8 KB, batch 1 | 8 KB, batch 100 |
 |---|---:|---:|---:|---:|
@@ -121,7 +155,7 @@ It helps only at 512 B batch 100, and completes 8 KB batches more slowly, possib
 
 ## Recommendation
 
-1. **Single-dispatcher read mode is the next thing to design,** if one active dispatcher per database is acceptable for how this library is used. Prove failover first, before chasing speed.
+1. **Keep single-dispatcher mode as an opt-in, not the default,** because it gives up horizontal dispatch. Before recommending it for production, review the fixes, run it on GitHub runners, and test takeover on a real host failure.
 2. **Offer MessagePack with LZ4 as an optional package,** documented for large messages in batches, with a marker for mixed tables.
 3. **Don't build delete on complete or `lz4` column guidance.** Skip application zlib and Brotli until a case for them appears.
 4. **Decide on hot-path send separately,** since it's the largest change and helps only single-message sends.
@@ -130,4 +164,4 @@ All of this is measured from the branch on top of the unmerged parallelism and a
 
 ## Reproducing
 
-Raw samples aren't committed. The serialization lane is `--serialization`, documented in the harness README. The prototype rows are `Princz-delete`, `Princz-plainselect`, `PrinczDispatcher-p64-delete` and `PrinczDispatcher-p64-plainselect`, in the `--storage` and `--broker` lanes.
+Raw samples aren't committed. The serialization lane is `--serialization`, documented in the harness README. The rows are `Princz-single`, `Princz-delete`, `PrinczDispatcher-p64-single` and `PrinczDispatcher-p64-delete`, in the `--storage` and `--broker` lanes. The crash test's single-dispatcher rounds run with the other crash configurations.

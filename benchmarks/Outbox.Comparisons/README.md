@@ -24,8 +24,8 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
-- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-plainselect`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-plainselect`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-single`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-single`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
@@ -102,7 +102,7 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 
 `is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
 
-`*-delete` and `*-plainselect` rows use the measurement-only stores in `ExperimentalStores.cs`, not library features. `*-plainselect` has no lease, retry or release, so it shows the most a single-dispatcher read mode could gain.
+`*-delete` rows use the measurement-only store in `ExperimentalStores.cs`, not a library feature. `*-single` rows are the library's `NpgsqlSingleDispatcherOutboxStore`, where one holder of an advisory lock reads with a plain `SELECT`, so no second dispatcher runs alongside it.
 
 ## Serialization and compression
 
@@ -118,7 +118,7 @@ This is not in `run-ci.sh`. It saves and dispatches one structured event in each
 dotnet Outbox.Comparisons.dll --crash --postgres-container outbox-comparisons-pg --rounds 5 --output artifacts/crash
 ```
 
-This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs three times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for:
+This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs five times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for, then the single-dispatcher store at `on` with a saver and at `off` with no saver:
 
 1. Seed 40,000 rows durably.
 2. Run, where the row has one, a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each id acknowledged by a finished `DispatchAsync`.

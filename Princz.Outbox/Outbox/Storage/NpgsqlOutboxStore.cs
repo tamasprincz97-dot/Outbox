@@ -95,25 +95,31 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             ((NpgsqlParameter<int>)command.Parameters[2]).TypedValue = batchSize;
             await command.PrepareAsync(ct).ConfigureAwait(false);
             await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
-            while (await reader.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var id = reader.GetGuid(0);
-                var typeId = reader.GetInt32(1);
-                var size = reader.GetInt32(2);
-                var buffer = ArrayPool<byte>.Shared.Rent(size);
-                try
-                {
-                    await using (var stream = reader.GetStream(3))
-                        await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
-                    var retryCount = reader.GetInt32(4);
-                    batch.Add(id, typeId, buffer, size, retryCount);
-                }
-                catch { ArrayPool<byte>.Shared.Return(buffer); throw; }
-            }
+            await ReadBatchAsync(reader, batch, ct).ConfigureAwait(false);
             return batch;
         }
         catch { batch.Dispose(); throw; }
         finally { _claim.Return(command); }
+    }
+
+    /// <summary>Reads id, type id, content length, content and retry count, in that order.</summary>
+    internal static async ValueTask ReadBatchAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
+    {
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            var id = reader.GetGuid(0);
+            var typeId = reader.GetInt32(1);
+            var size = reader.GetInt32(2);
+            var buffer = ArrayPool<byte>.Shared.Rent(size);
+            try
+            {
+                await using (var stream = reader.GetStream(3))
+                    await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
+                var retryCount = reader.GetInt32(4);
+                batch.Add(id, typeId, buffer, size, retryCount);
+            }
+            catch { ArrayPool<byte>.Shared.Return(buffer); throw; }
+        }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -147,25 +153,31 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         var command = _retry.Rent(connection.Connection);
         try
         {
-            var ids = ((NpgsqlParameter<List<Guid>>)command.Parameters[0]).TypedValue!;
-            var counts = ((NpgsqlParameter<List<int>>)command.Parameters[1]).TypedValue!;
-            var errors = ((NpgsqlParameter<List<string>>)command.Parameters[2]).TypedValue!;
-            var delays = ((NpgsqlParameter<List<TimeSpan>>)command.Parameters[3]).TypedValue!;
-            foreach (var failure in failures.Span)
-            {
-                ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
-                ArgumentNullException.ThrowIfNull(failure.Error);
-                ids.Add(failure.Id);
-                counts.Add(failure.RetryCount);
-                errors.Add(OutboxErrorText.ForStorage(failure.Error));
-                delays.Add(retryIntervals[Math.Min(failure.RetryCount, retryIntervals.Length - 1)]);
-            }
+            AddRetries(command, failures, retryIntervals);
             ((NpgsqlParameter<string>)command.Parameters[4]).TypedValue = claimToken;
             ((NpgsqlParameter<int>)command.Parameters[5]).TypedValue = retryIntervals.Length;
             await command.PrepareAsync(ct).ConfigureAwait(false);
             return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
         finally { _retry.Return(command); }
+    }
+
+    /// <summary>Fills a retry command's first four parameters: ids, counts, errors and delays.</summary>
+    internal static void AddRetries(NpgsqlCommand command, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals)
+    {
+        var ids = ((NpgsqlParameter<List<Guid>>)command.Parameters[0]).TypedValue!;
+        var counts = ((NpgsqlParameter<List<int>>)command.Parameters[1]).TypedValue!;
+        var errors = ((NpgsqlParameter<List<string>>)command.Parameters[2]).TypedValue!;
+        var delays = ((NpgsqlParameter<List<TimeSpan>>)command.Parameters[3]).TypedValue!;
+        foreach (var failure in failures.Span)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
+            ArgumentNullException.ThrowIfNull(failure.Error);
+            ids.Add(failure.Id);
+            counts.Add(failure.RetryCount);
+            errors.Add(OutboxErrorText.ForStorage(failure.Error));
+            delays.Add(retryIntervals[Math.Min(failure.RetryCount, retryIntervals.Length - 1)]);
+        }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -250,19 +262,19 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         if (duration <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(duration));
     }
 
-    private static NpgsqlCommand Command(string sql, params NpgsqlParameter[] parameters)
+    internal static NpgsqlCommand Command(string sql, params NpgsqlParameter[] parameters)
     {
         var command = new NpgsqlCommand(sql);
         command.Parameters.AddRange(parameters);
         return command;
     }
     private static NpgsqlParameter<string> Text() => new() { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = string.Empty };
-    private static NpgsqlParameter<int> Integer() => new() { NpgsqlDbType = NpgsqlDbType.Integer };
+    internal static NpgsqlParameter<int> Integer() => new() { NpgsqlDbType = NpgsqlDbType.Integer };
     private static NpgsqlParameter<TimeSpan> Interval() => new() { NpgsqlDbType = NpgsqlDbType.Interval };
-    private static NpgsqlParameter<List<Guid>> GuidList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = new List<Guid>(128) };
-    private static NpgsqlParameter<List<int>> IntList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = new List<int>(128) };
-    private static NpgsqlParameter<List<string>> StringList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = new List<string>(128) };
-    private static NpgsqlParameter<List<TimeSpan>> IntervalList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = new List<TimeSpan>(128) };
+    internal static NpgsqlParameter<List<Guid>> GuidList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = new List<Guid>(128) };
+    internal static NpgsqlParameter<List<int>> IntList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = new List<int>(128) };
+    internal static NpgsqlParameter<List<string>> StringList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = new List<string>(128) };
+    internal static NpgsqlParameter<List<TimeSpan>> IntervalList() => new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = new List<TimeSpan>(128) };
 
     public void Dispose()
     {
