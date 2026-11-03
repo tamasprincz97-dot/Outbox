@@ -15,8 +15,8 @@ They also asked for the options to be tested and written up in a detailed docume
 ## Repository and branches
 
 - Repository: `tamasprincz97-dot/Outbox` (private), default branch `main`, still at the initial commit `b910f6a`.
-- `codex/feature-outbox-reliability-performance`: the owner's open pull request, at `f294511`. **Leave this branch alone.** The owner agreed to do this work on a separate branch so the pull request stays as it is.
-- `codex/feature-wolverine-fair-benchmarks`: this work, branched from `f294511`. Continue here.
+- `feature-outbox-reliability-performance`: the owner's open pull request, at `f294511`. **Leave this branch alone.** The owner agreed to do this work on a separate branch so the pull request stays as it is.
+- `feature-wolverine-fair-benchmarks`: this work, branched from `f294511`. Continue here.
 
 Rules from the owner:
 

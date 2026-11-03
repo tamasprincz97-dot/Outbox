@@ -126,7 +126,7 @@ mimalloc measurements are separate supplied evidence. No production native alloc
 or universal zero-allocation claim is introduced.
 
 The implementation and evidence are prepared for the feature branch
-`codex/feature-outbox-reliability-performance`; see the [agent review handoff](2026-10-31-agent-review-handoff.md)
+`feature-outbox-reliability-performance`; see the [agent review handoff](2026-10-31-agent-review-handoff.md)
 for the base commit, review scope and reproduction steps. No package publication,
 merge or deployment is included.
 
