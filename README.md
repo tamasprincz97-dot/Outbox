@@ -132,7 +132,9 @@ runs its reads and writes on it, so a holder that loses its session can't comple
 - **All or none:** every instance must set this. A claiming dispatcher takes no lock, so running
   both, as a rolling deployment does, can send a row twice. A live lease is respected, so rows
   aren't lost and its claim stays intact.
-- **Connections:** dispatch can't go through a transaction-mode pooler, because the lock needs the
+- **Connections:** the holder keeps one connection from the dispatch data source even when the
+  outbox is empty, so a pool smaller than 2 is rejected. Size a shared pool for the holder plus your
+  business transactions. Dispatch can't go through a transaction-mode pooler, because the lock needs the
   session. Through a session pooler, keepalives only cover the link from server to pooler, so a
   dead application host may hold the lock until the pooler notices.
 

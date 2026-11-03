@@ -49,7 +49,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     private const string AcquireSql = $"SET tcp_keepalives_idle = 30; SET tcp_keepalives_interval = 5; SET tcp_keepalives_count = 3; SELECT pg_try_advisory_lock({LockKey})";
 
     private readonly ILogger _logger = logger ?? NullLogger<NpgsqlSingleDispatcherOutboxStore>.Instance;
-    private readonly NpgsqlOutboxStore _administration = new(dataSource);
+    private readonly NpgsqlOutboxStore _administration = new(RequireHeadroom(dataSource));
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly NpgsqlCommand _read = NpgsqlOutboxStore.Command(ReadSql, NpgsqlOutboxStore.Integer());
     private readonly NpgsqlCommand _complete = NpgsqlOutboxStore.Command(CompleteSql, NpgsqlOutboxStore.GuidList());
@@ -59,6 +59,15 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     private (OutboxRetry[] Failures, TimeSpan[] Intervals)? _unsavedRetries;
     private int _claimed;
     private int _disposed;
+
+    /// <summary>The holder keeps one connection indefinitely, so a pool of one leaves none for dead-letter reads, replay or a writer sharing the source.</summary>
+    internal static NpgsqlDataSource RequireHeadroom(NpgsqlDataSource dataSource)
+    {
+        var settings = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString);
+        if (settings.Pooling && settings.MaxPoolSize < 2)
+            throw new ArgumentException($"Single-dispatcher mode needs a Maximum Pool Size of at least 2, because the lock holder keeps one connection. This data source has {settings.MaxPoolSize}.", nameof(dataSource));
+        return dataSource;
+    }
 
     public async ValueTask<OutboxMessageBatch> ClaimAsync(int batchSize, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default)
     {

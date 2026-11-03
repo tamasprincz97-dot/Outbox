@@ -340,6 +340,40 @@ public sealed class NpgsqlSingleDispatcherOutboxStoreTests(TestDbInDockerFixture
         Assert.Contains(nameof(IOutboxStore), error.Message);
     }
 
+    [Fact]
+    public async Task OneConnectionPool_IsRejected_BecauseTheHolderWouldKeepIt()
+    {
+        await using var oneSlot = NpgsqlDataSource.Create($"{TestDbContextFactory.ConnectionString};Maximum Pool Size=1");
+        await using var main = Source("single-main");
+
+        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddNpgsqlOutboxServices(oneSlot, singleDispatcher: true));
+        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddNpgsqlOutboxServices(main, dispatchDataSource: oneSlot, singleDispatcher: true));
+        Assert.Throws<ArgumentException>(() => new NpgsqlSingleDispatcherOutboxStore(oneSlot));
+    }
+
+    [Fact]
+    public async Task TwoConnectionPool_LeavesRoomForWritesAndAdministrationWhileHoldingTheLock()
+    {
+        await using var twoSlots = NpgsqlDataSource.Create($"{TestDbContextFactory.ConnectionString};Maximum Pool Size=2;Timeout=2");
+        await using var store = new NpgsqlSingleDispatcherOutboxStore(twoSlots);
+
+        using (var batch = await store.ClaimAsync(10, "holder", Lease))
+            Assert.Equal(0, batch.Count);
+
+        await using (var writer = await twoSlots.OpenConnectionAsync())
+            Assert.Equal(System.Data.ConnectionState.Open, writer.State);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task UnpooledSource_IsAccepted_BecauseItHasNoConnectionLimit()
+    {
+        await using var unpooled = NpgsqlDataSource.Create($"{TestDbContextFactory.ConnectionString};Pooling=false;Maximum Pool Size=1");
+        await using var store = new NpgsqlSingleDispatcherOutboxStore(unpooled);
+
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+    }
+
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = [];
