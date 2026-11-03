@@ -4,7 +4,7 @@ This executable measures released implementations, rather than hand-written SQL 
 
 The producer lane executes serialization, a database transaction, each library's real storage operation, commit, and disposal. It uses batches of 1 and 100 messages with exactly 512 and 8192 bytes of compact application JSON. MassTransit additionally builds its real transport envelope, outbox state and scoped publishing pipeline. Wolverine uses its public caller-transaction storage API. These are useful producer boundaries with different native envelopes, not identical database schemas or identical functionality.
 
-The broker lane adds actual PostgreSQL retrieval/claim, RabbitMQ publishing with publisher confirmations, native durable completion and delivery to a real consumer. MassTransit runs its native EF bus outbox delivery service. The other libraries use explicit single-dispatcher adapters around their real storage APIs and a shared MassTransit RabbitMQ publisher. This is a comparison of these particular adapters and durability boundaries; it does not rank the native SlimMessageBus, Wolverine or EricksonLopez background dispatchers. Wolverine uses its official `ServerlessWithOutbox` ownership mode for this lane, and `LoadOutgoingAsync` is not an atomic multiprocess claim.
+The broker lane, whose saved `results` directories predate this, now starts its clock after saving and adds actual PostgreSQL retrieval/claim, RabbitMQ publishing with publisher confirmations, native durable completion and delivery to a real consumer. MassTransit runs its native EF bus outbox delivery service. The other libraries use explicit single-dispatcher adapters around their real storage APIs and a shared MassTransit RabbitMQ publisher. This is a comparison of these particular adapters and durability boundaries; it does not rank the native SlimMessageBus, Wolverine or EricksonLopez background dispatchers. Wolverine uses its official `ServerlessWithOutbox` ownership mode for this lane, and `LoadOutgoingAsync` is not an atomic multiprocess claim.
 
 ## Run
 
@@ -55,6 +55,40 @@ This separate diagnostic takes full-collection managed-heap snapshots before ini
 - MassTransit 8.5.7 matches this repository. Wolverine 6.59.1 is pinned for repeatability. Newer stable versions observed on 2026-10-31 were MassTransit 9.2.5 and Wolverine 6.60.0; those versions are not measured here.
 
 See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md) for source provenance, adopted contracts, results and the publication-readiness judgment.
+
+## CI
+
+`.github/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main`, and weekly. `run-ci.sh` measures these lanes, each compared across libraries:
+
+| Lane | Operation | Libraries |
+| --- | --- | --- |
+| `producer` | Saving messages in a transaction | Princz variants, Erickson, Slim, Wolverine, MassTransit |
+| `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica |
+| `complete` | Marking read rows done | Same as `read` |
+| `process` | Per-message work between reading and publishing, no I/O | Princz, Erickson, Slim replica, Wolverine, MassTransit |
+| `publishers` | Confirmed publishing of stored bytes | Princz's direct and MassTransit publishers |
+| `endtoend` | Stored rows to read, publish, complete and consumer arrival | Princz's real dispatcher at parallelism 4 and 64, plus the adapters described above |
+| `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
+
+These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
+
+On a pull request the base commit is measured first on the same runner, and `compare_results.py` compares the two runs:
+
+- **Invalid run:** a lane that did not finish fails the job.
+- **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when the commit is measured again. Each cell uses its lowest sample.
+- **Throughput:** this is reported beside the base commit's value and never fails the job or warns. Four local runs of identical code moved it too far for any useful rule, so measure repeat runs on GitHub's runners before adding one.
+
+Pushes to `main` and the weekly run report without comparing. The job summary and the `comparison-results-*` artifact hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
+
+To run the same steps locally against the containers above:
+
+```bash
+bash benchmarks/Outbox.Comparisons/run-ci.sh artifacts/comparison-results
+```
+
+```bash
+python3 benchmarks/Outbox.Comparisons/compare_results.py artifacts/comparison-results artifacts/comparison-results/report.md
+```
 
 ## Frozen final run and publisher replacement
 

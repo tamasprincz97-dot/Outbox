@@ -48,7 +48,7 @@ try {
         }
     }
     if (!$SkipBroker) {
-        $brokerNames = @('Princz','PrinczCopy','EricksonLopez','SlimMessageBus','Wolverine','MassTransit')
+        $brokerNames = @('PrinczDispatcher-p4','PrinczDispatcher-p64','Princz','EricksonLopez','SlimMessageBus','Wolverine','MassTransit')
         if ($CommandPoolFeed) { $brokerNames += 'PrinczCommandPool' }
         $env:OUTBOX_COMPARISON_LIBRARIES = $brokerNames -join ','
         Invoke-Comparison (Join-Path $outputRoot 'broker-final') @('--broker','--samples','5','--iterations','20')

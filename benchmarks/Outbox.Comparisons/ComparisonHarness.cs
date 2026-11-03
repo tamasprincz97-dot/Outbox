@@ -3,7 +3,9 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using MassTransit;
+using MassTransit.EntityFrameworkCoreIntegration;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -12,6 +14,7 @@ using Microsoft.Extensions.Options;
 using Npgsql;
 using System.Buffers;
 using DotNext.Buffers;
+using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
@@ -44,6 +47,9 @@ internal static class Program
         var output = Path.GetFullPath(Arg("--output", "benchmarks/Outbox.Comparisons/results"));
         if (args.Contains("--publishers", StringComparer.Ordinal)) { await PublisherComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--broker", StringComparer.Ordinal)) { await BrokerComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--storage", StringComparer.Ordinal)) { await StorageComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--process", StringComparer.Ordinal)) { await ProcessComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--inbox", StringComparer.Ordinal)) { await InboxComparison.Run(samples, iterations, output); return; }
         Directory.CreateDirectory(output);
         await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
         Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
@@ -98,7 +104,7 @@ internal static class Program
         Assert(result.Length == names.Length, "Unknown or duplicated library filter"); return result;
     }
     private static async Task<string> Scalar(NpgsqlDataSource db, string sql) { await using var cmd = db.CreateCommand(sql); return (string)(await cmd.ExecuteScalarAsync())!; }
-    private static double Median(IEnumerable<double> values) { var a = values.Order().ToArray(); return a.Length % 2 == 1 ? a[a.Length / 2] : (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2; }
+    internal static double Median(IEnumerable<double> values) { var a = values.Order().ToArray(); return a.Length % 2 == 1 ? a[a.Length / 2] : (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2; }
     internal static ComparisonMessage[] CreateMessages(int count, int bytes)
     {
         var empty = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, ""), Json).Length; var random = new Random(17893 + bytes);
@@ -120,6 +126,9 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public abstract Task Initialize();
     public abstract Task Write(ComparisonMessage[] messages, bool commit);
     public virtual Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct) => throw new NotSupportedException(Name);
+    /// <summary>The library's own read of pending rows. The result is only for <see cref="CompleteBatch"/>.</summary>
+    public virtual Task<object> ReadBatch(int batchSize, CancellationToken ct) => throw new NotSupportedException(Name);
+    public virtual Task CompleteBatch(object batch, CancellationToken ct) => throw new NotSupportedException(Name);
     public virtual async Task VerifyDispatched(int expectedCount)
     {
         await using var cmd = Db.CreateCommand(PendingCountSql);
@@ -141,7 +150,7 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null) : Adapter(db)
+internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null) : Adapter(db)
 {
     private NpgsqlOutboxUnitOfWorkProvider _provider = null!;
     private IOutboxStore _store = null!;
@@ -167,8 +176,26 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool a
             foreach (var m in messages) uow.AddOutboxMessage(m); if (commit) await uow.CommitAsync();
         }
     }
+    public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
+    {
+        var token = Guid.NewGuid().ToString("N"); using var messages = await _store.ClaimAsync(batchSize, token, TimeSpan.FromMinutes(5), ct);
+        Program.Assert(messages.Count == batchSize, $"{Name}: acquired count"); var ids = new Guid[messages.Count];
+        for (var i = 0; i < ids.Length; i++) ids[i] = messages[i].Id;
+        return (token, ids);
+    }
+    public override async Task CompleteBatch(object batch, CancellationToken ct)
+    {
+        var (token, ids) = ((string, Guid[]))batch;
+        Program.Assert(await _store.CompleteAsync(ids, token, ct) == ids.Length, $"{Name}: completed count");
+    }
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
+        if (dispatcher is not null)
+        {
+            var result = await dispatcher(_store, batchSize).DispatchAsync("comparison", ct);
+            Program.Assert(result.Acquired == batchSize && result.Published == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
+            return;
+        }
         var token = Guid.NewGuid().ToString("N"); using var messages = await _store.ClaimAsync(batchSize, token, TimeSpan.FromMinutes(5), ct);
         Program.Assert(messages.Count == batchSize, $"{Name}: acquired count"); var ids = new Guid[messages.Count];
         for (var i = 0; i < messages.Count; i++) { ids[i] = messages[i].Id; await publisher.Publish(JsonSerializer.Deserialize<ComparisonMessage>(messages[i].Content.Span, Program.Json)!, ct); }
@@ -195,6 +222,11 @@ internal sealed class EricksonAdapter(NpgsqlDataSource db) : Adapter(db)
         for (var i = 0; i < rows.Length; i++) rows[i] = new(Guid.NewGuid(), "comparison.message", JsonSerializer.SerializeToUtf8Bytes(messages[i], Program.Json), null, null, "{}"u8.ToArray(), DateTimeOffset.UtcNow, null, null, EricksonLopez.Outbox.OutboxMessageStatus.Pending, 0, null);
         var context = new EricksonLopez.Outbox.Persistence.DbTransactionContext(tx); if (rows.Length == 1) await _repository.InsertAsync(rows[0], context); else await _repository.InsertBatchAsync(rows, context); if (commit) await tx.CommitAsync();
     }
+    public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
+    {
+        var messages = await _repository.FetchPendingAsync(batchSize, ct); Program.Assert(messages.Count == batchSize, $"{Name}: acquired count"); return messages;
+    }
+    public override async Task CompleteBatch(object batch, CancellationToken ct) => await _repository.MarkAsDispatchedAsync((IReadOnlyList<EricksonMessage>)batch, ct);
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         var messages = await _repository.FetchPendingAsync(batchSize, ct); Program.Assert(messages.Count == batchSize, $"{Name}: acquired count");
@@ -223,6 +255,18 @@ internal sealed class SlimAdapter(NpgsqlDataSource db) : Adapter(db)
         try { foreach (var m in messages) await repo.Create("comparison", new Dictionary<string, object>(), "comparison", "comparison.message", JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), CancellationToken.None); if (commit) await svc.CommitTransaction(); else await svc.RollbackTransaction(); }
         catch { await svc.RollbackTransaction(); throw; }
     }
+    public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
+    {
+        var conn = await Db.OpenConnectionAsync(ct); var svc = new PostgreSqlTransactionService(conn, _settings);
+        var repo = new PostgreSqlOutboxMessageRepository(NullLogger.Instance, _settings, TimeProvider.System, _template, conn, svc);
+        var messages = await repo.LockAndSelect("comparison", batchSize, false, TimeSpan.FromMinutes(5), ct); Program.Assert(messages.Count == batchSize, $"{Name}: acquired count");
+        return (conn, repo, messages);
+    }
+    public override async Task CompleteBatch(object batch, CancellationToken ct)
+    {
+        var (conn, repo, messages) = ((NpgsqlConnection, PostgreSqlOutboxMessageRepository, IReadOnlyCollection<PostgreSqlOutboxMessage>))batch;
+        await using (conn) await repo.UpdateToSent(messages, ct);
+    }
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         await using var conn = await Db.OpenConnectionAsync(ct); var svc = new PostgreSqlTransactionService(conn, _settings);
@@ -238,6 +282,7 @@ internal sealed class WolverineAdapter(NpgsqlDataSource db, bool broker = false)
 {
     private IHost _host = null!; private IMessageDatabase _store = null!;
     public override string Name => "Wolverine";
+    internal IMessageDatabase Store => _store;
     protected override string Table => "wolverine.wolverine_outgoing_envelopes";
     protected override string PayloadSelect => $"select body from {Table} limit 1";
     public override async Task Initialize()
@@ -251,6 +296,11 @@ internal sealed class WolverineAdapter(NpgsqlDataSource db, bool broker = false)
         for (var i = 0; i < rows.Length; i++) rows[i] = new Envelope { Id = Guid.NewGuid(), Data = JsonSerializer.SerializeToUtf8Bytes(messages[i], Program.Json), MessageType = "comparison.message", ContentType = "application/json", Destination = new Uri("rabbitmq://localhost/comparison"), SentAt = DateTimeOffset.UtcNow, OwnerId = 1 };
         await _store.StoreOutgoingAsync(tx, rows); if (commit) await tx.CommitAsync();
     }
+    public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
+    {
+        var messages = await _store.Outbox.LoadOutgoingAsync(new Uri("rabbitmq://localhost/comparison")); Program.Assert(messages.Count == batchSize, $"{Name}: loaded count {messages.Count}"); return messages;
+    }
+    public override async Task CompleteBatch(object batch, CancellationToken ct) => await _store.Outbox.DeleteOutgoingAsync(((IReadOnlyList<Envelope>)batch).ToArray());
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         var messages = await _store.Outbox.LoadOutgoingAsync(new Uri("rabbitmq://localhost/comparison")); Program.Assert(messages.Count == batchSize, $"{Name}: loaded count {messages.Count}, expected {batchSize}; store {_store.GetType().Name}");
@@ -264,6 +314,8 @@ internal sealed class MassTransitAdapter(NpgsqlDataSource db, bool broker = fals
 {
     private ServiceProvider _services = null!;
     public override string Name => "MassTransit";
+    // Delivery finishes once the state row is gone. At its default limit of 100 that takes further transactions after the messages go.
+    protected override string PendingCountSql => "select (select count(*) from masstransit.\"OutboxMessage\") + (select count(*) from masstransit.\"OutboxState\")";
     protected override string Table => "masstransit.\"OutboxMessage\"";
     protected override string PayloadSelect => $"select \"Body\" from {Table} limit 1";
     public override async Task Initialize()
@@ -283,6 +335,28 @@ internal sealed class MassTransitAdapter(NpgsqlDataSource db, bool broker = fals
     {
         await using var scope = _services.CreateAsyncScope(); var ctx = scope.ServiceProvider.GetRequiredService<MassTransitContext>(); await using var tx = await ctx.Database.BeginTransactionAsync(); var endpoint = scope.ServiceProvider.GetRequiredService<IPublishEndpoint>();
         foreach (var m in messages) await endpoint.Publish(m); await ctx.SaveChangesAsync(); if (commit) await tx.CommitAsync();
+    }
+    // MassTransit has no public single poll, so this replays its delivery service's statements through its public entities.
+    internal sealed record ReplicaRead(AsyncServiceScope Scope, MassTransitContext Context, IDbContextTransaction Transaction, OutboxState State, List<OutboxMessage> Messages);
+    public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
+    {
+        var scope = _services.CreateAsyncScope(); var ctx = scope.ServiceProvider.GetRequiredService<MassTransitContext>();
+        var tx = await ctx.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, ct);
+        var state = (await ctx.Set<OutboxState>().FromSqlRaw(new PostgresLockStatementProvider().GetOutboxStatement(ctx)).AsTracking().ToListAsync(ct)).Single();
+        state.LockId = Guid.NewGuid(); ctx.Update(state); await ctx.SaveChangesAsync(ct);
+        var last = state.LastSequenceNumber ?? 0;
+        var messages = await ctx.Set<OutboxMessage>().Where(x => x.OutboxId == state.OutboxId && x.SequenceNumber > last).OrderBy(x => x.SequenceNumber).Take(batchSize).AsNoTracking().ToListAsync(ct);
+        Program.Assert(messages.Count == batchSize, $"{Name}: acquired count");
+        return new ReplicaRead(scope, ctx, tx, state, messages);
+    }
+    public override async Task CompleteBatch(object batch, CancellationToken ct)
+    {
+        var read = (ReplicaRead)batch;
+        await using (read.Scope)
+        {
+            foreach (var message in read.Messages) read.Context.Remove((object)message);
+            read.Context.Remove(read.State); await read.Context.SaveChangesAsync(ct); await read.Transaction.CommitAsync(ct);
+        }
     }
     public override async Task Reset() { await using var cmd = Db.CreateCommand("truncate table masstransit.\"OutboxState\",masstransit.\"OutboxMessage\" cascade"); await cmd.ExecuteNonQueryAsync(); }
     public override Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct) => Task.CompletedTask;

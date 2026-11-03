@@ -2,13 +2,21 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Threading.Channels;
 using MassTransit;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 
 namespace Outbox.Comparisons;
 
-/// <summary>Single-dispatcher adapter workflow using each real PostgreSQL implementation and a common confirmed RabbitMQ publisher.</summary>
+/// <summary>Reading stored rows, publishing them with confirms, completing them and consumer arrival. Saving happens before the clock starts.</summary>
 internal static class BrokerComparison
 {
+    private const string RawQueue = "outbox-comparison-raw";
     internal static void ConfigureHost(IRabbitMqBusFactoryConfigurator cfg)
     {
         var address = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_RABBITMQ") ?? "rabbitmq://localhost:55672/";
@@ -24,13 +32,27 @@ internal static class BrokerComparison
             ConfigureHost(cfg);
             cfg.ReceiveEndpoint("outbox-comparison-receiver", e =>
             {
-                e.PrefetchCount = 100; e.ConcurrentMessageLimit = 1;
+                e.PrefetchCount = 100; e.ConcurrentMessageLimit = 1; e.AutoDelete = true;
                 e.PurgeOnStartup = true;
                 e.Handler<ComparisonMessage>(async context => await received.Writer.WriteAsync(context.Message, context.CancellationToken));
             });
         });
         await bus.StartAsync();
-        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, copy: true), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true)];
+        await using var rawConnection = await new ConnectionFactory { Uri = new Uri(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@localhost:55672/") }.CreateConnectionAsync();
+        await using var rawReader = await rawConnection.CreateChannelAsync();
+        await rawReader.QueueDeclareAsync(RawQueue, durable: true, exclusive: false, autoDelete: false);
+        await rawReader.QueuePurgeAsync(RawQueue);
+        var rawConsumer = new AsyncEventingBasicConsumer(rawReader);
+        rawConsumer.ReceivedAsync += async (_, delivery) => await received.Writer.WriteAsync(JsonSerializer.Deserialize<ComparisonMessage>(delivery.Body.Span, Program.Json)!);
+        await rawReader.BasicConsumeAsync(RawQueue, autoAck: true, rawConsumer);
+        await using var rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(rawConnection, new RabbitMqOutboxPublisherOptions { RoutingKey = RawQueue, ChannelCount = 4 });
+        OutboxDispatcher Dispatcher(IOutboxStore store, int batchSize, int parallelism) => new(store, rawPublisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize, OutboxProcessorMaxParalleism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
+        Adapter[] adapters =
+        [
+            new PrinczAdapter(db, name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),
+            new PrinczAdapter(db, name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true)
+        ];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new PrinczAdapter(db,customStore:new Princz.Outbox.Outbox.Storage.CommandPoolOutboxStore(db),name:"PrinczCommandPool")];
 #endif
@@ -47,7 +69,7 @@ internal static class BrokerComparison
                         foreach (var batchSize in new[] { 1, 100 })
                         {
                             await a.Reset();
-                            for (var warm = 0; warm < 3; warm++) await Operation(a, Program.CreateMessages(batchSize, payloadBytes), received.Reader, bus);
+                            for (var warm = 0; warm < 3; warm++) { var seed = Program.CreateMessages(batchSize, payloadBytes); await a.Write(seed, true); await Operation(a, seed, received.Reader, bus); }
                             await a.Reset();
                             for (var sample = 0; sample < samples; sample++)
                             {
@@ -56,6 +78,7 @@ internal static class BrokerComparison
                                 {
                                     // Input generation and identity checks stay outside the measured transaction/delivery work.
                                     var messages = Program.CreateMessages(batchSize, payloadBytes);
+                                    await a.Write(messages, true);
                                     var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
                                     var delivered = await Operation(a, messages, received.Reader, bus);
                                     times[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -66,7 +89,7 @@ internal static class BrokerComparison
                                     await a.VerifyDispatched(batchSize);
                                 }
                                 Array.Sort(times); var elapsed = times.Sum() / 1000;
-                                var row = new { Library = a.Name, Boundary = "producer-native-storage-common-confirmed-rabbitmq-native-ack-and-consumer", PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = iterations, ElapsedSeconds = elapsed, MessagesPerSecond = iterations * batchSize / elapsed, MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations, SortedLatencyMilliseconds = times };
+                                var row = new { Library = a.Name, Boundary = "stored-rows-read-confirmed-rabbitmq-native-ack-and-consumer", PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = iterations, ElapsedSeconds = elapsed, MessagesPerSecond = iterations * batchSize / elapsed, MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations, SortedLatencyMilliseconds = times };
                                 raw.Add(row); Console.WriteLine($"{a.Name,-16} payload={payloadBytes,4} batch={batchSize,3} sample={sample} {row.MessagesPerSecond,9:N0} msg/s {row.MeanMilliseconds,7:N3} ms/op {row.AllocatedBytesPerOperation,12:N0} B/op");
                                 await File.WriteAllTextAsync(Path.Combine(output, "samples.json"), JsonSerializer.Serialize(raw, new JsonSerializerOptions { WriteIndented = true }));
                                 await a.Reset();
@@ -76,14 +99,14 @@ internal static class BrokerComparison
                 finally { await a.DisposeAsync(); }
             }
             Program.Assert(!received.Reader.TryRead(out _), "Unexpected duplicate delivery after benchmark");
-            await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, publisher = "MassTransit8.5.7 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges", rabbitmq = "rabbitmq:4-alpine", mode = "Single dispatcher: real storage adapters; MassTransit uses native EF bus-outbox delivery service, others common MassTransit RabbitMQ publisher; not native Slim/Wolverine/Erickson dispatcher comparison", correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = "MassTransit native durable-ack completion is observed by PostgreSQL polling inside Operation; other adapters await their native ack directly. Consumer delivery wait is included. GC allocation includes both producer and consumer in one process; retained/native/server memory unmeasured." }, new JsonSerializerOptions { WriteIndented = true }));
+            await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, publisher = "MassTransit8.5.7 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges", rabbitmq = "rabbitmq:4-alpine", mode = "PrinczDispatcher-* run the real OutboxDispatcher and RabbitMqOutboxPublisher; MassTransit uses its native EF bus-outbox delivery service; others are single-dispatcher storage adapters over a common MassTransit RabbitMQ publisher, so this is not a native Slim/Wolverine/Erickson dispatcher comparison", correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = "Libraries run in a fixed order with Princz first after three warm-up operations per cell. Saving is outside the clock, but MassTransit's delivery service wakes at commit, so its clock starts slightly after delivery begins. PrinczDispatcher publishes raw JSON to a simple receiver; other rows use MassTransit envelopes and its consumer pipeline. MassTransit native durable-ack completion is observed by PostgreSQL polling inside Operation; other adapters await their native ack directly. Consumer delivery wait is included. GC allocation includes both producer and consumer in one process; retained/native/server memory unmeasured." }, new JsonSerializerOptions { WriteIndented = true }));
         }
         finally { await bus.StopAsync(); }
     }
     private static async Task<ComparisonMessage[]> Operation(Adapter adapter, ComparisonMessage[] messages, ChannelReader<ComparisonMessage> receiver, IPublishEndpoint publisher)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await adapter.Write(messages, true); await adapter.Dispatch(publisher, messages.Length, timeout.Token);
+        await adapter.Dispatch(publisher, messages.Length, timeout.Token);
         var delivered = new ComparisonMessage[messages.Length]; for (var i = 0; i < delivered.Length; i++) delivered[i] = await receiver.ReadAsync(timeout.Token);
         if (adapter is MassTransitAdapter)
         {

@@ -1,0 +1,416 @@
+using System.Diagnostics;
+using System.Text.Json;
+using EricksonLopez.Outbox;
+using EricksonLopez.Outbox.Hosting;
+using EricksonLopez.Outbox.Idempotency;
+using EricksonLopez.Outbox.Persistence;
+using EricksonLopez.Outbox.Serialization;
+using EricksonLopez.Outbox.Storage.PostgreSql;
+using MassTransit;
+using MassTransit.Context;
+using MassTransit.EntityFrameworkCoreIntegration;
+using MassTransit.Middleware;
+using MassTransit.Serialization;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using Princz.Outbox.Inbox;
+using Princz.Outbox.Inbox.Repository;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Storage;
+using SlimMessageBus.Host;
+using Wolverine;
+using Wolverine.Persistence.Durability;
+using Wolverine.Runtime.Serialization;
+using EricksonMessage = EricksonLopez.Outbox.OutboxMessage;
+using MassTransitOutboxMessage = MassTransit.EntityFrameworkCoreIntegration.OutboxMessage;
+
+namespace Outbox.Comparisons;
+
+/// <summary>Collects the samples of one lane in the shape compare_results.py reads. environment.json marks the lane finished.</summary>
+internal sealed class LaneRecorder(string directory, string boundary)
+{
+    private readonly List<object> _rows = [];
+
+    internal void Add(string library, int payloadBytes, int batchSize, int sample, double[] times, double allocated)
+    {
+        Array.Sort(times);
+        var row = new { Library = library, Boundary = boundary, PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = times.Length, MessagesPerSecond = times.Length * batchSize / (times.Sum() / 1000), MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(times.Length * .95) - 1], AllocatedBytesPerOperation = allocated / times.Length };
+        _rows.Add(row);
+        Console.WriteLine($"{Path.GetFileName(directory),-16} {library,-30} payload={payloadBytes,4} batch={batchSize,3} sample={sample} {row.MessagesPerSecond,10:N0} msg/s {row.MeanMilliseconds,9:N3} ms/op {row.AllocatedBytesPerOperation,12:N0} B/op");
+    }
+
+    internal async Task Finish(object environment)
+    {
+        Directory.CreateDirectory(directory);
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        await File.WriteAllTextAsync(Path.Combine(directory, "samples.json"), JsonSerializer.Serialize(_rows, options));
+        await File.WriteAllTextAsync(Path.Combine(directory, "environment.json"), JsonSerializer.Serialize(environment, options));
+    }
+}
+
+/// <summary>Reading pending rows and completing them, each timed on its own. Saving the rows happens outside the clock.</summary>
+internal static class StorageComparison
+{
+    internal static async Task Run(int samples, int iterations, string root)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
+        Adapter[] adapters = [new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db)];
+        foreach (var adapter in adapters)
+        {
+            await adapter.Initialize();
+            var library = adapter is MassTransitAdapter ? "MassTransit-replica" : adapter.Name;
+            try
+            {
+                foreach (var payloadBytes in new[] { 512, 8192 })
+                    foreach (var batchSize in new[] { 1, 100 })
+                    {
+                        await adapter.Reset();
+                        for (var warm = 0; warm < 20; warm++) await Cycle(adapter, payloadBytes, batchSize);
+                        for (var sample = 0; sample < samples; sample++)
+                        {
+                            await adapter.Reset();
+                            var readTimes = new double[iterations]; var completeTimes = new double[iterations]; long readAllocated = 0, completeAllocated = 0;
+                            for (var i = 0; i < iterations; i++)
+                            {
+                                var (rt, ra, ct, ca) = await Cycle(adapter, payloadBytes, batchSize);
+                                readTimes[i] = rt; readAllocated += ra; completeTimes[i] = ct; completeAllocated += ca;
+                                await adapter.VerifyDispatched(batchSize);
+                            }
+                            read.Add(library, payloadBytes, batchSize, sample, readTimes, readAllocated);
+                            complete.Add(library, payloadBytes, batchSize, sample, completeTimes, completeAllocated);
+                        }
+                    }
+            }
+            finally { await adapter.DisposeAsync(); }
+        }
+        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz, Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost.";
+        await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+        await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+    }
+
+    private static async Task<(double, long, double, long)> Cycle(Adapter adapter, int payloadBytes, int batchSize)
+    {
+        await adapter.Write(Program.CreateMessages(batchSize, payloadBytes), true);
+        var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
+        var batch = await adapter.ReadBatch(batchSize, CancellationToken.None);
+        var readTime = Stopwatch.GetElapsedTime(start).TotalMilliseconds; var readAllocated = GC.GetTotalAllocatedBytes(true) - before;
+        before = GC.GetTotalAllocatedBytes(true); start = Stopwatch.GetTimestamp();
+        await adapter.CompleteBatch(batch, CancellationToken.None);
+        return (readTime, readAllocated, Stopwatch.GetElapsedTime(start).TotalMilliseconds, GC.GetTotalAllocatedBytes(true) - before);
+    }
+}
+
+/// <summary>Each library's own work per message between reading and publishing, with no database or broker in the clock.</summary>
+internal static class ProcessComparison
+{
+    private const int BatchSize = 100;
+
+    internal static async Task Run(int samples, int iterations, string output)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        var recorder = new LaneRecorder(output, "stored-message-to-publish-call");
+        var serialization = await CaptureMassTransitSerialization();
+        var massTransit = new MassTransitAdapter(db);
+        await massTransit.Initialize();
+        foreach (var payloadBytes in new[] { 512, 8192 })
+        {
+            var messages = Program.CreateMessages(BatchSize, payloadBytes);
+            var bodies = messages.Select(m => JsonSerializer.SerializeToUtf8Bytes(m, Program.Json)).ToArray();
+            await massTransit.Reset(); await massTransit.Write(messages, true);
+            var replica = (MassTransitAdapter.ReplicaRead)await massTransit.ReadBatch(BatchSize, CancellationToken.None);
+            await massTransit.CompleteBatch(replica, CancellationToken.None);
+            (string Library, Func<Task> Process)[] cases =
+            [
+                ("Princz", Princz(bodies)),
+                ("EricksonLopez-manual-dispatcher", Erickson(bodies)),
+                ("SlimMessageBus-replica", Slim(bodies)),
+                ("Wolverine-envelope", Wolverine(bodies)),
+                ("MassTransit-send-pipe", MassTransitPipe(replica.Messages, serialization)),
+            ];
+            foreach (var (library, process) in cases)
+            {
+                for (var warm = 0; warm < 2000; warm++) await process();
+                for (var sample = 0; sample < samples; sample++)
+                {
+                    // Tens of microseconds per batch, so more repetitions than the lanes with I/O.
+                    var times = new double[iterations * 25];
+                    var before = GC.GetTotalAllocatedBytes(true);
+                    for (var i = 0; i < times.Length; i++) { var start = Stopwatch.GetTimestamp(); await process(); times[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds; }
+                    recorder.Add(library, payloadBytes, BatchSize, sample, times, GC.GetTotalAllocatedBytes(true) - before);
+                }
+            }
+        }
+        await massTransit.DisposeAsync();
+        await recorder.Finish(new
+        {
+            completedAtUtc = DateTimeOffset.UtcNow, samples, iterations,
+            limitations = "The work differs by design. Princz: the real OutboxDispatcher with a memory store and a no-op publisher, which includes batch copying, parallel fan-out and outcome bookkeeping; a direct publish does not deserialize. Erickson: the public ManualOutboxDispatcher with a memory repository and a no-op publisher, not its internal hosted dispatcher. Slim: a replica of its internal send loop through public types (type resolve, payload deserialize, envelope), without grouping or batching. Wolverine: EnvelopeSerializer.Deserialize and IsExpired, which its LoadOutgoingAsync also pays in the read lane, and no payload deserialize. MassTransit: header and body deserialize plus OutboxMessageSendPipe, without the endpoint send pipeline."
+        });
+    }
+
+    private static Func<Task> Princz(byte[][] bodies)
+    {
+        var leased = bodies.Select(b => new OutboxLeasedMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
+        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize, OutboxProcessorMaxParalleism = 4 }), NullLogger<OutboxDispatcher>.Instance);
+        return async () => Program.Assert((await dispatcher.DispatchAsync("comparison")).Published == BatchSize, "Princz: published count");
+    }
+
+    private static Func<Task> Erickson(byte[][] bodies)
+    {
+        var rows = bodies.Select(b => new EricksonMessage(Guid.NewGuid(), "comparison.message", b, null, null, "{}"u8.ToArray(), DateTimeOffset.UtcNow, null, null, OutboxMessageStatus.Pending, 0, null)).ToArray();
+        var repository = new MemoryOutboxRepository(rows);
+        var dispatcher = new ManualOutboxDispatcher(new EmptyServiceProvider(), new NoopBrokerPublisher(), new InMemoryMessageTypeResolver([("comparison.message", typeof(ComparisonMessage))]));
+        return async () => Program.Assert(await dispatcher.DispatchPendingAsync(repository, BatchSize) == BatchSize, "Erickson: dispatched count");
+    }
+
+    private static Func<Task> Slim(byte[][] bodies)
+    {
+        var resolver = new AssemblyQualifiedNameMessageTypeResolver();
+        var typeName = typeof(ComparisonMessage).AssemblyQualifiedName!;
+        return () =>
+        {
+            foreach (var body in bodies)
+            {
+                var type = resolver.ToType(typeName)!;
+                var headers = new Dictionary<string, object>();
+                GC.KeepAlive(new BulkMessageEnvelope(JsonSerializer.Deserialize(body, type, Program.Json)!, type, headers));
+            }
+            return Task.CompletedTask;
+        };
+    }
+
+    private static Func<Task> Wolverine(byte[][] bodies)
+    {
+        var stored = bodies.Select(b => EnvelopeSerializer.Serialize(new Envelope { Id = Guid.NewGuid(), Data = b, MessageType = "comparison.message", ContentType = "application/json", Destination = new Uri("rabbitmq://localhost/comparison"), SentAt = DateTimeOffset.UtcNow })).ToArray();
+        return () =>
+        {
+            foreach (var bytes in stored) Program.Assert(!EnvelopeSerializer.Deserialize(bytes).IsExpired(), "Wolverine: expired");
+            return Task.CompletedTask;
+        };
+    }
+
+    private static Func<Task> MassTransitPipe(List<MassTransitOutboxMessage> rows, ISerialization serialization) => async () =>
+    {
+        foreach (var row in rows)
+        {
+            row.Deserialize(SystemTextJsonMessageSerializer.Instance);
+            var context = new MessageSendContext<SerializedMessageBody>(new SerializedMessageBody(), CancellationToken.None) { Serialization = serialization };
+            await new OutboxMessageSendPipe(row, row.DestinationAddress).Send(context);
+            GC.KeepAlive(context.Body.GetBytes());
+        }
+    };
+
+    private static async Task<ISerialization> CaptureMassTransitSerialization()
+    {
+        var bus = Bus.Factory.CreateUsingInMemory(_ => { });
+        await bus.StartAsync();
+        try
+        {
+            ISerialization? serialization = null;
+            var endpoint = await bus.GetSendEndpoint(new Uri("queue:capture"));
+            await endpoint.Send(new ComparisonMessage(Guid.NewGuid(), ""), Pipe.Execute<MassTransit.SendContext>(c => serialization = c.Serialization));
+            return serialization!;
+        }
+        finally { await bus.StopAsync(); }
+    }
+
+    private sealed class NoopPublisher : IOutboxPublisher
+    {
+        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) => default;
+    }
+
+    private sealed class MemoryStore(OutboxLeasedMessage[] messages) : IOutboxStore
+    {
+        public ValueTask<OutboxMessageBatch> ClaimAsync(int batchSize, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => ValueTask.FromResult(OutboxMessageBatch.CopyFrom(messages));
+        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default) => ValueTask.FromResult(messageIds.Length);
+        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string claimToken, TimeSpan[] retryIntervals, CancellationToken ct = default) => ValueTask.FromResult(failures.Length);
+        public ValueTask<int> RenewAsync(string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => ValueTask.FromResult(messages.Length);
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+    }
+
+    private sealed class EmptyServiceProvider : IServiceProvider
+    {
+        public object? GetService(Type serviceType) => null;
+    }
+
+    private sealed class NoopBrokerPublisher : IBrokerPublisher
+    {
+        public string BrokerSystemName => "noop";
+        public ValueTask<DispatchResult> PublishRawAsync(EricksonMessage message, OutboxMessageMetadata metadata, DispatchContext context) => new(DispatchResult.Ok());
+    }
+
+    private sealed class MemoryOutboxRepository(EricksonMessage[] rows) : IOutboxRepository
+    {
+        public ValueTask<IReadOnlyList<EricksonMessage>> FetchPendingAsync(int batchSize, CancellationToken ct = default) => new(rows);
+        public ValueTask MarkAsDispatchedAsync(IReadOnlyList<EricksonMessage> messages, CancellationToken ct = default) => default;
+        public ValueTask InsertAsync(EricksonMessage message, IOutboxTransactionContext transaction, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask InsertBatchAsync(ReadOnlyMemory<EricksonMessage> messages, IOutboxTransactionContext transaction, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask MarkAsFailedAsync(IReadOnlyList<EricksonMessage> messages, string error, bool retryable, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReclaimStaleMessagesAsync(TimeSpan olderThan, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<long> GetPendingCountAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, DateTimeOffset? createdAt, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> PurgeDispatchedMessagesAsync(DateTimeOffset olderThan, int batchSize, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+}
+
+/// <summary>A first delivery and a duplicate, each timed on its own. SlimMessageBus has no inbox, so it has no row here.</summary>
+internal static class InboxComparison
+{
+    private const string Consumer = "comparison-consumer";
+
+    internal static async Task Run(int samples, int iterations, string root)
+    {
+        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        LaneRecorder first = new(Path.Combine(root, "inbox-first"), "first-delivery-marker-committed"), duplicate = new(Path.Combine(root, "inbox-duplicate"), "duplicate-rejected");
+        var princz = new PrinczAdapter(db); var erickson = new EricksonAdapter(db); var wolverine = new WolverineAdapter(db, true); var massTransit = new MassTransitAdapter(db);
+        foreach (var adapter in new Adapter[] { princz, erickson, wolverine, massTransit }) await adapter.Initialize();
+        // The shipped DDL creates a table the repository does not use, with an id type it does not bind. This is the shape upstream tests create.
+        await Execute(db, "create table if not exists erickson.messages_idempotency (message_id varchar(255) not null, consumer_id varchar(255) not null, processed_at timestamptz not null, primary key (message_id, consumer_id))");
+
+        var observer = new ReceiveSignal();
+        var services = new ServiceCollection(); services.AddLogging(); services.AddDbContext<MassTransitContext>(o => o.UseNpgsql(db));
+        services.AddNpgsqlInboxServices(db);
+        services.AddMassTransit(x =>
+        {
+            x.AddEntityFrameworkOutbox<MassTransitContext>(o => { o.UsePostgres(); o.DisableInboxCleanupService(); });
+            x.AddConsumer<PrinczInboxConsumer>(); x.AddConsumer<MassTransitInboxConsumer>();
+            x.UsingInMemory((context, cfg) =>
+            {
+                cfg.ReceiveEndpoint("inbox-princz", e => e.ConfigureConsumer<PrinczInboxConsumer>(context));
+                cfg.ReceiveEndpoint("inbox-masstransit", e => { e.UseEntityFrameworkOutbox<MassTransitContext>(context); e.ConfigureConsumer<MassTransitInboxConsumer>(context); });
+            });
+        });
+        await using var provider = services.BuildServiceProvider();
+        var bus = provider.GetRequiredService<IBus>(); bus.ConnectReceiveObserver(observer);
+        var hosted = provider.GetServices<IHostedService>().ToArray();
+        foreach (var service in hosted) await service.StartAsync(CancellationToken.None);
+        await using var scope = provider.CreateAsyncScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
+        var idempotency = new InboxIdempotencyChecker(new PostgreSqlIdempotencyRepository(db, new StaticOptionsMonitor<OutboxRuntimeOptions>(new OutboxRuntimeOptions { SchemaName = "erickson", TableName = "messages" })));
+        var text = new string('a', 400);
+        var body = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, text), Program.Json);
+        var princzEndpoint = await bus.GetSendEndpoint(new Uri("queue:inbox-princz")); var massTransitEndpoint = await bus.GetSendEndpoint(new Uri("queue:inbox-masstransit"));
+
+        (string Library, string Table, Func<Guid, Task> First, Func<Guid, Task> Duplicate)[] cases =
+        [
+            ("Princz-repository", "outbox.inbox_messages", async id =>
+            {
+                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                Program.Assert(session is not null, "Princz: first delivery rejected"); await session!.CommitAsync();
+            }, async id =>
+            {
+                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                Program.Assert(session is null, "Princz: duplicate accepted");
+            }),
+            ("EricksonLopez-checker", "erickson.messages_idempotency", id => Check(db, idempotency, id, expected: true), id => Check(db, idempotency, id, expected: false)),
+            ("Wolverine-store", "wolverine.wolverine_incoming_envelopes", async id =>
+            {
+                var envelope = Incoming(id, body); await wolverine.Store.Inbox.StoreIncomingAsync(envelope); await wolverine.Store.Inbox.MarkIncomingEnvelopeAsHandledAsync(envelope);
+            }, async id =>
+            {
+                try { await wolverine.Store.Inbox.StoreIncomingAsync(Incoming(id, body)); }
+                catch (DuplicateIncomingEnvelopeException) { return; }
+                throw new InvalidOperationException("Wolverine: duplicate accepted");
+            }),
+            ("Princz-consumer-inmemory", "outbox.inbox_messages", id => Deliver(princzEndpoint, observer, id, text, PrinczInboxConsumer.Calls, 1), id => Deliver(princzEndpoint, observer, id, text, PrinczInboxConsumer.Calls, 0)),
+            ("MassTransit-consumer-inmemory", "masstransit.\"InboxState\"", id => Deliver(massTransitEndpoint, observer, id, text, MassTransitInboxConsumer.Calls, 1), id => Deliver(massTransitEndpoint, observer, id, text, MassTransitInboxConsumer.Calls, 0)),
+        ];
+        try
+        {
+            foreach (var (library, table, deliverFirst, deliverDuplicate) in cases)
+            {
+                await Execute(db, $"truncate table {table} cascade");
+                for (var warm = 0; warm < 30; warm++) { var id = Guid.NewGuid(); await deliverFirst(id); await deliverDuplicate(id); }
+                for (var sample = 0; sample < samples; sample++)
+                {
+                    await Execute(db, $"truncate table {table} cascade");
+                    var firstTimes = new double[iterations]; var duplicateTimes = new double[iterations]; long firstAllocated = 0, duplicateAllocated = 0;
+                    for (var i = 0; i < iterations; i++)
+                    {
+                        var id = Guid.NewGuid();
+                        var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
+                        await deliverFirst(id);
+                        firstTimes[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds; firstAllocated += GC.GetTotalAllocatedBytes(true) - before;
+                        before = GC.GetTotalAllocatedBytes(true); start = Stopwatch.GetTimestamp();
+                        await deliverDuplicate(id);
+                        duplicateTimes[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds; duplicateAllocated += GC.GetTotalAllocatedBytes(true) - before;
+                    }
+                    first.Add(library, body.Length, 1, sample, firstTimes, firstAllocated);
+                    duplicate.Add(library, body.Length, 1, sample, duplicateTimes, duplicateAllocated);
+                }
+            }
+        }
+        finally
+        {
+            foreach (var service in hosted.Reverse()) await service.StopAsync(CancellationToken.None);
+            foreach (var adapter in new Adapter[] { massTransit, wolverine, erickson, princz }) await adapter.DisposeAsync();
+        }
+        const string Limitations = "Libraries run in a fixed order with Princz first after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox.";
+        await first.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+        await duplicate.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+    }
+
+    private static Envelope Incoming(Guid id, byte[] body) => new() { Id = id, Data = body, MessageType = "comparison.message", ContentType = "application/json", Destination = new Uri("rabbitmq://localhost/comparison"), Status = EnvelopeStatus.Incoming, OwnerId = 1 };
+
+    private static async Task Check(NpgsqlDataSource db, InboxIdempotencyChecker checker, Guid id, bool expected)
+    {
+        await using var connection = await db.OpenConnectionAsync(); await using var transaction = await connection.BeginTransactionAsync();
+        Program.Assert(await checker.ShouldProcessAsync(id.ToString(), Consumer, new EricksonLopez.Outbox.Persistence.DbTransactionContext(transaction), CancellationToken.None) == expected, "Erickson: wrong inbox answer");
+        await transaction.CommitAsync();
+    }
+
+    private static async Task Deliver(ISendEndpoint endpoint, ReceiveSignal observer, Guid id, string text, StrongBox calls, int expectedCalls)
+    {
+        var before = Volatile.Read(ref calls.Value);
+        await endpoint.Send(new ComparisonMessage(id, text), c => c.MessageId = id);
+        await observer.Wait();
+        Program.Assert(Volatile.Read(ref calls.Value) - before == expectedCalls, $"Consumer called {calls.Value - before} times, expected {expectedCalls}");
+    }
+
+    private static async Task Execute(NpgsqlDataSource db, string sql) { await using var command = db.CreateCommand(sql); await command.ExecuteNonQueryAsync(); }
+
+    private sealed class StaticOptionsMonitor<T>(T value) : IOptionsMonitor<T>
+    {
+        public T CurrentValue => value;
+        public T Get(string? name) => value;
+        public IDisposable? OnChange(Action<T, string?> listener) => null;
+    }
+
+    internal sealed class StrongBox { public int Value; }
+
+    private sealed class ReceiveSignal : IReceiveObserver
+    {
+        private readonly SemaphoreSlim _received = new(0);
+        private Exception? _fault;
+        internal async Task Wait()
+        {
+            if (!await _received.WaitAsync(TimeSpan.FromSeconds(30))) throw new TimeoutException("Delivery did not finish");
+            if (Interlocked.Exchange(ref _fault, null) is { } fault) throw new InvalidOperationException("Delivery failed", fault);
+        }
+        public Task PreReceive(ReceiveContext context) => Task.CompletedTask;
+        public Task PostReceive(ReceiveContext context) { _received.Release(); return Task.CompletedTask; }
+        public Task PostConsume<T>(ConsumeContext<T> context, TimeSpan duration, string consumerType) where T : class => Task.CompletedTask;
+        public Task ConsumeFault<T>(ConsumeContext<T> context, TimeSpan duration, string consumerType, Exception exception) where T : class { _fault = exception; return Task.CompletedTask; }
+        public Task ReceiveFault(ReceiveContext context, Exception exception) { _fault = exception; _received.Release(); return Task.CompletedTask; }
+    }
+
+    private sealed class PrinczInboxConsumer(IInboxService inbox, IInboxRepository repository, ILogger<InboxConsumer<ComparisonMessage>> logger) : InboxConsumer<ComparisonMessage>(inbox, repository, logger)
+    {
+        internal static readonly StrongBox Calls = new();
+        protected override Task ConsumeMessage(ComparisonMessage message, IInboxProcessingSession session, CancellationToken ct) { Interlocked.Increment(ref Calls.Value); return Task.CompletedTask; }
+    }
+
+    private sealed class MassTransitInboxConsumer : IConsumer<ComparisonMessage>
+    {
+        internal static readonly StrongBox Calls = new();
+        public Task Consume(ConsumeContext<ComparisonMessage> context) { Interlocked.Increment(ref Calls.Value); return Task.CompletedTask; }
+    }
+}
