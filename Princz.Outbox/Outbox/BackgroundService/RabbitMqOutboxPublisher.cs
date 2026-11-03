@@ -103,7 +103,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
-            throw new OutboxPublisherUnavailableException("The RabbitMQ connection is closed.", ex);
+            // No message can be sent, whatever succeeded earlier, so this must not charge one.
+            throw new OutboxPublisherUnavailableException("The RabbitMQ connection is closed.", ex) { IndependentOfMessage = true };
         }
         catch (OperationInterruptedException ex)
         {

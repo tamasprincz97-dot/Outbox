@@ -103,7 +103,7 @@ internal static class SerializationComparison
                 foreach (var row in rows) footprints.Add(await Measure(db, row, payloadBytes));
                 foreach (var batchSize in new[] { 1, 100 })
                 {
-                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize }), NullLogger<OutboxDispatcher>.Instance);
+                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize, OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
                     for (var sample = 0; sample < samples; sample++)
                         foreach (var row in rows.OrderBy(_ => Random.Shared.Next()))
                         {

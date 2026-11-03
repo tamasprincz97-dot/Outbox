@@ -1,14 +1,16 @@
 # Wolverine performance options
 
-Measured 2026-11-03 at commit `2252916`. Every number here comes from one machine and one session, so ratios within this document can be compared. Don't compare them with the earlier VPS results or read the absolute rates as what production would see.
+Measured 2026-11-03 at commit `2252916`. Every number comes from one machine and one session, so ratios can be compared within this document, except in [GitHub runner results](#github-runner-results), which are separate runs on another machine. Don't compare them with the earlier VPS results or read the absolute rates as what production would see.
 
 ## Summary
 
-**Princz.Outbox does not beat Wolverine in every scenario, and neither option changes that.** It leads clearly when dispatching batches, and on saving and completing some large batches. It trails when reading rows, on saving 512 B batches, and when sending a single message on Wolverine's hot path, which skips the read.
+**Princz.Outbox does not beat Wolverine in every scenario, and neither option changes that.** Locally it leads clearly when dispatching batches, and on saving and completing some large batches. It trails when reading rows, on saving 512 B batches, and when sending a single message on Wolverine's hot path, which skips the read.
+
+**GitHub's runners confirm less than this table shows.** The batch 100 dispatch lead held at 512 B in both runner runs. At 8 KB it shrank to level or reversed in one of them, so don't claim it for large messages. The table below is local, and [GitHub runner results](#github-runner-results) has the rest.
 
 | Scenario | Result against Wolverine's matching row |
 |---|---|
-| End to end, batch 100 | **Princz leads** every Wolverine row: 2.36x to 17.44x at parallelism 64 |
+| End to end, batch 100 | **Princz leads** every Wolverine row locally: 2.36x to 17.44x at parallelism 64. On runners that holds at 512 B only |
 | End to end, batch 1, polling pass with confirms | **Princz leads**, 1.63x to 1.70x |
 | End to end, batch 1, hot path with confirms | **Wolverine leads**, 0.55x to 0.57x. With async commit, Princz is level at 0.96x to 1.02x |
 | End to end, batch 1, default unconfirmed hot path | **Wolverine leads**, 0.41x to 0.43x. This row does no read and waits for no confirm |
@@ -21,7 +23,7 @@ Measured 2026-11-03 at commit `2252916`. Every number here comes from one machin
 
 **Recommendations:**
 
-1. **Keep parallelism 64 as the default,** but first decide whether to accept the retry cost in [Open risks](#open-risks).
+1. **Offer parallelism 64 as an opt-in, with a default of 4,** because of the retry cost in [Open risks](#open-risks). Its gain is confirmed on runners at 512 B batch 100, and unconfirmed at 8 KB.
 2. **Keep `dispatchDataSource` as an opt-in and leave it off by default.** It speeds dispatch by 1.18x to 1.83x, and a crash can forget completed dispatch work, which publishes those messages again. No acknowledged save was lost in 15 crash rounds.
 3. **Don't publish a "beats Wolverine" claim.** Publish the per-row results and say which question each row answers.
 
@@ -58,7 +60,7 @@ Measured 2026-11-03 at commit `2252916`. Every number here comes from one machin
 **Limits of this setup:**
 
 - Everything shares one host, so there's no real network between client, database and broker.
-- These are local results, not GitHub runner results. The earlier VPS was far slower and noisier, and CI's throughput comparison on identical code has moved too far to judge.
+- These are local results, not GitHub runner results, which have their own section. The earlier VPS was far slower and noisier, and CI's throughput comparison on identical code has moved too far to judge.
 - Rows run in a fixed order within the end-to-end lane.
 - Raw samples are in the git-ignored `artifacts/wolverine-options` on the measuring machine, and aren't committed.
 
@@ -147,7 +149,7 @@ Review fixed two problems with this option:
 - `ReplayAsync` ran on the async source. A crash could forget a replay and silently dead-letter the message again, so replay now forces `synchronous_commit=on`.
 - The parameter was silently ignored when an `IOutboxStore` was already registered. That now throws.
 
-## Option 2: default publish parallelism 64
+## Option 2: publish parallelism 64
 
 `PrinczDispatcher-p64` against `PrinczDispatcher-p4`, end to end:
 
@@ -166,7 +168,7 @@ Parallelism only helps when a batch has more messages than the old limit, so bat
 | 8 KB | 5,867 (5,243–5,983) | 8,064 (6,922–10,402) | 1.37 |
 | 50 KB | 3,512 (2,915–3,628) | 3,176 (3,052–3,693) | 0.90, ranges overlap |
 
-**Verdict:** keep it, subject to the retry risk below. The gain at batch 100 is large and consistent, and costs little allocation.
+**Verdict:** offer it as an opt-in, because of the retry risk below, and the default is back to 4. Locally the gain at batch 100 is large and consistent, and costs little allocation. On runners it held at 512 B (1.83x and 1.95x), while 8 KB gave 1.33x and 0.86x, so the 8 KB gain is unconfirmed.
 
 ## Princz against Wolverine, row by row
 
@@ -265,18 +267,55 @@ None of these were measured, so what they'd gain is unknown:
 | Delete on complete | Removes the update and the retained row | Loses processed history, and the 8 KB batch 100 result suggests it might not help |
 | Compression or storage changes for single 8 KB saves | Save size | Not needed for this result: 8 KB batch 1 saves are now level |
 
+## GitHub runner results
+
+Two attempts of [CI run 41700171681](https://github.com/tamasprincz97-dot/Outbox/actions/runs/41700171681) on `ubuntu-24.04`, at commit `bc91894`, which has the same library and harness code as `2252916`. Each is one run of 3 samples per cell, compared by median rate, so win counts don't apply and these are weaker evidence than the local tables. Samples spread widely: `PrinczDispatcher-p64` at 8 KB batch 100 spans 2,004 to 3,550 msg/s in one attempt.
+
+Each cell gives first attempt, then second. Above 1 favours Princz:
+
+| `PrinczDispatcher-p64` against | 512 B, batch 1 | 512 B, batch 100 | 8 KB, batch 1 | 8 KB, batch 100 |
+|---|---:|---:|---:|---:|
+| `Wolverine-native-pass` | 2.17, 4.78 | 2.90, 2.94 | 2.12, 3.04 | 2.07, 1.01 |
+| `Wolverine-native-confirmed` | 0.39, 0.59 | 2.27, 2.15 | 0.58, 0.75 | 1.12, 0.84 |
+| `Wolverine-native` | 0.35, 0.53 | 5.46, 6.46 | 0.65, 0.47 | 2.10, 1.79 |
+| `PrinczDispatcher-p4` | 0.67, 1.10 | 1.83, 1.95 | 1.04, 1.04 | 1.33, 0.86 |
+
+| Store and save rows | 512 B, batch 1 | 512 B, batch 100 | 8 KB, batch 1 | 8 KB, batch 100 |
+|---|---:|---:|---:|---:|
+| `PrinczDispatcher-p64-asynccommit` against `PrinczDispatcher-p64` | 1.77, 1.12 | 1.02, 1.09 | 1.26, 1.02 | 1.22, 1.25 |
+| Read, `Princz` against `Wolverine` | 0.64, 0.60 | 0.80, 0.29 | 0.82, 0.34 | 0.70, 0.54 |
+| Complete, `Princz` against `Wolverine` | 0.83, 0.89 | 0.65, 0.32 | 1.21, 0.51 | 1.94, 1.31 |
+| Save, `Princz` against `Wolverine` | 1.19, 1.11 | 1.78, 0.90 | 1.22, 1.26 | 1.22, 1.68 |
+| Save, `Princz` against `Wolverine-native-publish` | 1.14, 0.96 | 4.28, 5.67 | 1.10, 1.52 | 3.04, 4.03 |
+
+**Agrees with the local results in both attempts:**
+
+- Dispatch at 512 B batch 100 leads every Wolverine row.
+- Batch 1 leads the polling pass and trails both hot-path rows.
+- Reads trail in every cell.
+- Saving through Wolverine's enlisted publish trails Princz at batch 100 by 3x or more.
+
+**Doesn't hold up or differs from local:**
+
+- **Dispatch at 8 KB batch 100.** Local leads were 2.36x to 6.57x. Runners gave as little as 1.01x against the pass, and 0.84x against the confirmed row.
+- **Parallelism 64 at 8 KB batch 100:** local 1.43x, runners 1.33x and 0.86x. At 512 B batch 1, one attempt shows 0.67x with a sample range of 154 to 341 msg/s, which looks like noise but isn't proven.
+- **Async commit at 512 B batch 100:** local 1.46x, runners 1.02x and 1.09x. Elsewhere it mostly helps, but less consistently than locally.
+- **Saving at 512 B batch 100:** local 0.85x, runners 1.78x and 0.90x, so this cell isn't settled.
+- **Inbox duplicates:** local Wolverine led at 0.78x, while runners gave `Princz-repository` 1.34x and 2.27x, so don't claim either side.
+
+Why 8 KB differs wasn't investigated. It could be runner noise, or a smaller machine limiting what parallel publishes can gain. Settling it would take repeat runs on runners.
+
 ## Open risks
 
-**Retry charges at 64 in flight, a decision for the owner.** After one publish in a batch succeeds, a broker-wide stall isn't treated as an outage. All in-flight messages that then time out spend a retry:
+**Retry charges at 64 in flight, why the default is 4.** After one publish in a batch succeeds, a broker-wide stall isn't treated as an outage. All in-flight messages that then time out spend a retry:
 
-- That's up to 63 messages per stall at parallelism 64, against 3 at parallelism 4.
-- Repeated stalls can walk rows towards dead-lettering.
-- `OutboxDispatcher.cs` does this deliberately to handle flapping, and an existing test pins it.
-- This was found by reading the code and wasn't measured. I left the behaviour as it is.
+- That's up to 64 messages per stall at parallelism 64, against 4 at parallelism 4. The successful publish frees a slot that is filled again before the others time out.
+- A review reproduced this with the real dispatcher and an in-memory publisher and store, not a live stalled broker. With rows on their last retry, one stall dead-lettered 64 at parallelism 64 and 4 at parallelism 4. Rows with no retries spent need 5 stalls to get there.
+- `OutboxDispatcher.cs` does this deliberately to handle flapping, and an existing test pins it, so the accounting is unchanged. Changing it needs its own design.
 
-**CI's allocation check may trip when a pull request opens.** The `process` lane runs Princz at its default parallelism, so the base commit runs at 4 and this branch at 64, and the two aren't the same configuration. That would be an expected difference, and not a regression.
+**CI's allocation check can fail on noise.** The first attempt on this pull request failed on `read/Princz/512B/batch100` (24,609 to 27,598 B/op) even after its recheck, and the re-run passed with that cell at +253 B/op. `ClaimAsync` didn't change, and 4 alternating local runs of each commit gave the same allocation, so this isn't a regression. The `process` lane, which then ran Princz at parallelism 4 on the base commit and 64 here, didn't trip.
 
-**No GitHub runner results yet.** Pushing a branch doesn't start the benchmark workflow. A pull request or a manual dispatch would, and also shows whether the job fits its 120-minute limit. A run took about 10 minutes here, but that doesn't say how long it takes on a runner.
+**Few runner results.** There are only two attempts, too few to settle the 8 KB rows above. The job fits its 120-minute limit comfortably, at 8 minutes 58 seconds on the passing attempt.
 
 **Not verified:**
 

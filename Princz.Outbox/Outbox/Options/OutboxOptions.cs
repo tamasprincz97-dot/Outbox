@@ -8,11 +8,12 @@ namespace Princz.Outbox.Outbox.Options
         public int OutboxProcessorFrequencySeconds { get; set; } = 5;
 
         /// <summary>
-        /// Maximum number of messages published concurrently per processor instance. Default: 64.
+        /// Maximum number of messages published concurrently per processor instance. Default: 4.
         /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
-        /// Lower it when the broker or its consumers cannot take that many in flight. A closed channel republishes what was in flight on it.
+        /// Raising it speeds batches, but a broker stall after a success charges a retry to everything in flight.
+        /// A closed channel republishes what was in flight on it.
         /// </summary>
-        public int OutboxProcessorMaxParalleism { get; set; } = 64;
+        public int OutboxProcessorMaxParalleism { get; set; } = 4;
 
         /// <summary>Number of messages leased per processor cycle. Default: 100.</summary>
         public int OutboxProcessorBatchSize { get; set; } = 100;

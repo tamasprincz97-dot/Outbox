@@ -364,6 +364,44 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     }
 
     [Fact]
+    public async Task ConnectionClosedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            await using (var admin = await connection.CreateChannelAsync())
+                await admin.QueueDeclareAsync("outbox-connection-closed", durable: true, exclusive: false, autoDelete: false);
+            await using var real = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = "outbox-connection-closed", ChannelCount = 1 });
+            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            using var store = new NpgsqlOutboxStore(source);
+
+            var result = await Dispatcher(store, new CloseConnectionAfterFirstPublish(real, connection), parallelism: 1).DispatchAsync("worker");
+
+            Assert.Equal(1, result.Acknowledged);
+            Assert.Equal(0, result.Retried);
+            Assert.Equal(19, result.Released);
+            Assert.True(result.PublisherUnavailable);
+            await using var db = TestDbContextFactory.CreateDbContext();
+            Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+        }
+        finally { await broker.DisposeAsync(); }
+    }
+
+    private sealed class CloseConnectionAfterFirstPublish(IOutboxPublisher inner, IConnection connection) : IOutboxPublisher
+    {
+        private int _calls;
+        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            await inner.PublishAsync(message, ct);
+            if (Interlocked.Increment(ref _calls) == 1) await connection.CloseAsync(ct);
+        }
+    }
+
+    [Fact]
     public async Task MissingExchange_PausesWithoutSpendingRetriesAndResumesOnceDeclared()
     {
         var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();

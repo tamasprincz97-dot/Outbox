@@ -28,6 +28,14 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
             }
         }
 
+        // A retrying strategy rejects a save inside a transaction opened outside it. After a commit whose
+        // outcome is unknown, the retried insert finds the marker and reports a completed duplicate.
+        public Task ExecuteProcessingAsync(Func<CancellationToken, Task> attempt, CancellationToken ct = default)
+        {
+            var strategy = dbContext.Database.CreateExecutionStrategy();
+            return strategy.RetriesOnFailure ? strategy.ExecuteAsync(attempt, ct) : attempt(ct);
+        }
+
         public Task<bool> TryAddAsync(string messageId, string consumerType, CancellationToken ct = default)
             => InsertAsync(messageId, consumerType, ct);
 
