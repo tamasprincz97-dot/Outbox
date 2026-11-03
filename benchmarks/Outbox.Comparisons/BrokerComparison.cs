@@ -16,7 +16,9 @@ namespace Outbox.Comparisons;
 /// <summary>Reading stored rows, publishing them with confirms, completing them and consumer arrival. Saving happens before the clock starts.</summary>
 internal static class BrokerComparison
 {
-    private const string RawQueue = "outbox-comparison-raw";
+    internal const string RawQueue = "outbox-comparison-raw";
+    internal static string AmqpUri => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@localhost:55672/";
+    internal static readonly TimeSpan RecoveryPolling = TimeSpan.FromMilliseconds(int.Parse(Environment.GetEnvironmentVariable("TMP_POLL") ?? "10"));
     internal static void ConfigureHost(IRabbitMqBusFactoryConfigurator cfg)
     {
         var address = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_RABBITMQ") ?? "rabbitmq://localhost:55672/";
@@ -25,7 +27,8 @@ internal static class BrokerComparison
     internal static async Task Run(int samples, int iterations, string output)
     {
         Directory.CreateDirectory(output);
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var asyncDb = Program.CreateAsyncCommitSource();
         var received = Channel.CreateUnbounded<ComparisonMessage>(new UnboundedChannelOptions { SingleReader = true });
         var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
         {
@@ -38,7 +41,7 @@ internal static class BrokerComparison
             });
         });
         await bus.StartAsync();
-        await using var rawConnection = await new ConnectionFactory { Uri = new Uri(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@localhost:55672/") }.CreateConnectionAsync();
+        await using var rawConnection = await new ConnectionFactory { Uri = new Uri(AmqpUri) }.CreateConnectionAsync();
         await using var rawReader = await rawConnection.CreateChannelAsync();
         await rawReader.QueueDeclareAsync(RawQueue, durable: true, exclusive: false, autoDelete: false);
         await rawReader.QueuePurgeAsync(RawQueue);
@@ -51,7 +54,13 @@ internal static class BrokerComparison
         [
             new PrinczAdapter(db, name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),
             new PrinczAdapter(db, name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
-            new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true)
+            new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native"),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native-asynccommit", asyncDb),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Confirmed, "Wolverine-native-confirmed"),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Pass, "Wolverine-native-pass"),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Recovery, "Wolverine-native-recovery"),
         ];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new PrinczAdapter(db,customStore:new Princz.Outbox.Outbox.Storage.CommandPoolOutboxStore(db),name:"PrinczCommandPool")];
@@ -89,7 +98,7 @@ internal static class BrokerComparison
                                     await a.VerifyDispatched(batchSize);
                                 }
                                 Array.Sort(times); var elapsed = times.Sum() / 1000;
-                                var row = new { Library = a.Name, Boundary = "stored-rows-read-confirmed-rabbitmq-native-ack-and-consumer", PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = iterations, ElapsedSeconds = elapsed, MessagesPerSecond = iterations * batchSize / elapsed, MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations, SortedLatencyMilliseconds = times };
+                                var row = new { Library = a.Name, Boundary = a.BrokerBoundary, PayloadBytes = payloadBytes, BatchSize = batchSize, SampleNumber = sample, Iterations = iterations, ElapsedSeconds = elapsed, MessagesPerSecond = iterations * batchSize / elapsed, MeanMilliseconds = times.Average(), P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations, SortedLatencyMilliseconds = times };
                                 raw.Add(row); Console.WriteLine($"{a.Name,-16} payload={payloadBytes,4} batch={batchSize,3} sample={sample} {row.MessagesPerSecond,9:N0} msg/s {row.MeanMilliseconds,7:N3} ms/op {row.AllocatedBytesPerOperation,12:N0} B/op");
                                 await File.WriteAllTextAsync(Path.Combine(output, "samples.json"), JsonSerializer.Serialize(raw, new JsonSerializerOptions { WriteIndented = true }));
                                 await a.Reset();
@@ -108,7 +117,7 @@ internal static class BrokerComparison
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await adapter.Dispatch(publisher, messages.Length, timeout.Token);
         var delivered = new ComparisonMessage[messages.Length]; for (var i = 0; i < delivered.Length; i++) delivered[i] = await receiver.ReadAsync(timeout.Token);
-        if (adapter is MassTransitAdapter)
+        if (adapter is MassTransitAdapter or WolverineNativeAdapter)
         {
             // Native delivery commits after the broker publish completes. Include durable completion, not merely consumer arrival.
             while (true) { try { await adapter.VerifyDispatched(messages.Length); break; } catch (InvalidOperationException) { await Task.Delay(1, timeout.Token); } }

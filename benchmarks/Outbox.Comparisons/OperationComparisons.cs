@@ -58,9 +58,10 @@ internal static class StorageComparison
 {
     internal static async Task Run(int samples, int iterations, string root)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var asyncDb = Program.CreateAsyncCommitSource();
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = [new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db)];
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -113,7 +114,7 @@ internal static class ProcessComparison
 
     internal static async Task Run(int samples, int iterations, string output)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         var recorder = new LaneRecorder(output, "stored-message-to-publish-call");
         var serialization = await CaptureMassTransitSerialization();
         var massTransit = new MassTransitAdapter(db);
@@ -157,7 +158,7 @@ internal static class ProcessComparison
     private static Func<Task> Princz(byte[][] bodies)
     {
         var leased = bodies.Select(b => new OutboxLeasedMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize, OutboxProcessorMaxParalleism = 4 }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync("comparison")).Published == BatchSize, "Princz: published count");
     }
 
@@ -268,7 +269,7 @@ internal static class InboxComparison
 
     internal static async Task Run(int samples, int iterations, string root)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         LaneRecorder first = new(Path.Combine(root, "inbox-first"), "first-delivery-marker-committed"), duplicate = new(Path.Combine(root, "inbox-duplicate"), "duplicate-rejected");
         var princz = new PrinczAdapter(db); var erickson = new EricksonAdapter(db); var wolverine = new WolverineAdapter(db, true); var massTransit = new MassTransitAdapter(db);
         foreach (var adapter in new Adapter[] { princz, erickson, wolverine, massTransit }) await adapter.Initialize();

@@ -298,6 +298,43 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.True(result.PublisherUnavailable);
     }
 
+    [Fact]
+    public async Task DefaultOptions_PublishSixtyFourAtOnceOnASingleConnection()
+    {
+        var options = new OutboxOptions();
+        Assert.Equal(64, options.OutboxProcessorMaxParalleism);
+        await SeedAsync(100);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new GatheringPublisher(64);
+        var dispatch = new OutboxDispatcher(store, publisher, Options.Create(options), NullLogger<OutboxDispatcher>.Instance).DispatchAsync("worker").AsTask();
+        try
+        {
+            await publisher.Gathered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            // Publishes beyond the limit would need a moment to arrive.
+            await Task.Delay(200);
+            Assert.Equal(64, publisher.InFlight);
+        }
+        finally { publisher.Release.TrySetResult(); }
+        var result = await dispatch.WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(100, result.Published);
+        Assert.Equal(100, result.Acknowledged);
+    }
+
+    private sealed class GatheringPublisher(int target) : IOutboxPublisher
+    {
+        private int _inFlight;
+        internal int InFlight => Volatile.Read(ref _inFlight);
+        internal TaskCompletionSource Gathered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _inFlight) >= target) Gathered.TrySetResult();
+            try { await Release.Task.WaitAsync(ct); }
+            finally { Interlocked.Decrement(ref _inFlight); }
+        }
+    }
+
     /// <summary>Behaves like a shared channel: every first attempt is interrupted, and alone only the poison row fails.</summary>
     private sealed class SharedChannelFaultPublisher(byte poison) : IOutboxPublisher
     {

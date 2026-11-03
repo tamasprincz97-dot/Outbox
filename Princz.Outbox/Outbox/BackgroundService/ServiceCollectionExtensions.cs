@@ -69,14 +69,22 @@ namespace Princz.Outbox.Outbox.BackgroundService
         }
 
         /// <summary>Registers a transaction-bound Npgsql writer and the pooled atomic claim/read dispatcher.</summary>
-        /// <remarks>The caller owns the data source. Configure the serializer and MassTransit separately.</remarks>
+        /// <remarks>The caller owns the data sources. Configure the serializer and MassTransit separately.</remarks>
+        /// <param name="services">The service collection.</param>
+        /// <param name="dataSource">Saves messages, and dispatches them too unless <paramref name="dispatchDataSource"/> is given.</param>
+        /// <param name="useArrayInsert">Selects the reusable typed UNNEST writer.</param>
+        /// <param name="useBinaryCopy">Selects the binary COPY writer.</param>
+        /// <param name="dispatchDataSource">
+        /// Claims, completes, retries and releases messages, never saves them. Set <c>synchronous_commit=off</c> on it to stop these writes
+        /// waiting for the disk. A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected.
+        /// </param>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
-            bool useArrayInsert = false, bool useBinaryCopy = false)
+            bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
-            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dataSource));
+            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy));

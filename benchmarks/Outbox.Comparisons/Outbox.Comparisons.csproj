@@ -13,6 +13,7 @@
     <PackageReference Include="EricksonLopez.Outbox.Storage.PostgreSql" Version="3.0.0" />
     <PackageReference Include="SlimMessageBus.Host.Outbox.PostgreSql" Version="3.5.0" />
     <PackageReference Include="WolverineFx.Postgresql" Version="6.59.1" />
+    <PackageReference Include="WolverineFx.RabbitMQ" Version="6.59.1" />
     <PackageReference Include="MassTransit.EntityFrameworkCore" Version="8.5.7" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.2" />
     <PackageReference Include="NpgsqlCommandPool" Version="0.1.0-outbox.9979822" Condition="'$(CommandPoolFeed)' != ''" />

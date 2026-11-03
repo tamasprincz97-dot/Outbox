@@ -74,6 +74,27 @@ supported; unrelated connections and external effects require their own idempote
 Custom inbox repositories must implement `BeginProcessingAsync`; the default fails
 explicitly instead of committing a marker before processing.
 
+## Faster dispatch commits
+
+Each claim and completion is a commit that waits for the disk. For a higher dispatch rate,
+give the dispatcher its own data source that does not wait:
+
+```csharp
+var dispatch = new NpgsqlDataSourceBuilder(connectionString);
+dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
+await using var dispatchDataSource = dispatch.Build();
+
+services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSource);
+```
+
+Saving keeps using `dataSource`, so saved messages stay as durable as your business
+transaction. Leave `synchronous_commit` on there. A PostgreSQL crash or failover can forget the
+last moments of claims and completions, so messages already published can be published again,
+which at-least-once consumers must handle anyway. `Options` is a startup parameter that a
+connection pooler may reject or drop. Behind one, use a separate database role for dispatch
+and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
+[the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md).
+
 ## Direct RabbitMQ publishing
 
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
@@ -84,8 +105,8 @@ dispose the publisher before the connection.
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
-tracking. `OutboxProcessorMaxParalleism`, not `ChannelCount`, sets how many publishes
-are in flight, so raise it to gain throughput. Mandatory returns and nacks fail only
+tracking. `OutboxProcessorMaxParalleism` (default 64), not `ChannelCount`, sets how many
+publishes are in flight, so lower it if the broker cannot take that many. Mandatory returns and nacks fail only
 their own publish. A closed channel fails everything in flight on it: those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A missing or forbidden exchange counts as
