@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -213,6 +214,22 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     }
 
     [Fact]
+    public async Task OutageIndependentOfMessage_AfterASuccess_SpendsNoRetryAndReportsTheOutage()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
+            ? null
+            : new OutboxPublisherUnavailableException("exchange missing") { IndependentOfMessage = true });
+        var result = await Dispatcher(store, publisher).DispatchAsync("worker");
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(0, result.Retried);
+        Assert.Equal(1, result.Released);
+        Assert.True(result.PublisherUnavailable);
+    }
+
+    [Fact]
     public async Task RepeatedOutageCycles_NeverDeadLetter()
     {
         await SeedAsync(2);
@@ -224,6 +241,81 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.Empty(await store.GetDeadLettersAsync(10));
         await using var db = TestDbContextFactory.CreateDbContext();
         Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+    }
+
+    [Fact]
+    public async Task InterruptedMessages_AreRepublishedAloneAndOnlyTheOneThatFailsAloneSpendsARetry()
+    {
+        await SeedAsync(4);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var publisher = new SharedChannelFaultPublisher(poison: 1);
+        var result = await Dispatcher(store, publisher, parallelism: 4).DispatchAsync("worker");
+        Assert.Equal(3, result.Acknowledged);
+        Assert.Equal(1, result.Retried);
+        Assert.False(result.PublisherUnavailable);
+        Assert.Equal(1, publisher.MaxInFlightDuringSerialPass);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.Equal([0, 1, 0, 0], rows.Select(m => m.RetryCount));
+        Assert.Equal([true, false, true, true], rows.Select(m => m.ProcessedOnUtc is not null));
+    }
+
+    [Fact]
+    public async Task RepeatedInterruptions_DeadLetterOnlyThePoisonRow()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var dispatcher = new OutboxDispatcher(store, new SharedChannelFaultPublisher(poison: 1), Options.Create(new OutboxOptions
+        {
+            OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = 3, RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]
+        }), NullLogger<OutboxDispatcher>.Instance);
+        for (var i = 0; i < 5; i++) await dispatcher.DispatchAsync("worker");
+        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        Assert.Equal(rows[1].Id, dead.Id);
+        Assert.Equal([true, false, true], rows.Select(m => m.ProcessedOnUtc is not null));
+        Assert.Equal(0, rows[0].RetryCount);
+        Assert.Equal(0, rows[2].RetryCount);
+    }
+
+    [Fact]
+    public async Task OutageDuringSerialPass_ReleasesRemainingRowsWithoutSpendingRetries()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var calls = 0;
+        var publisher = new DelegatePublisher(_ => Interlocked.Increment(ref calls) <= 3
+            ? new OutboxPublishInterruptedException("channel closed")
+            : new OutboxPublisherUnavailableException("broker down"));
+        var result = await Dispatcher(store, publisher, parallelism: 3).DispatchAsync("worker");
+        Assert.Equal(4, calls);
+        Assert.Equal(0, result.Retried);
+        Assert.Equal(3, result.Released);
+        Assert.True(result.PublisherUnavailable);
+    }
+
+    /// <summary>Behaves like a shared channel: every first attempt is interrupted, and alone only the poison row fails.</summary>
+    private sealed class SharedChannelFaultPublisher(byte poison) : IOutboxPublisher
+    {
+        private readonly ConcurrentDictionary<Guid, int> _attempts = new();
+        private int _inFlight;
+        public int MaxInFlightDuringSerialPass;
+        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            var inFlight = Interlocked.Increment(ref _inFlight);
+            try
+            {
+                var alone = _attempts.AddOrUpdate(message.Id, 1, static (_, attempts) => attempts + 1) % 2 == 0;
+                await Task.Yield();
+                if (alone) MaxInFlightDuringSerialPass = Math.Max(MaxInFlightDuringSerialPass, inFlight);
+                if (!alone || message.Content.Span[0] == poison) throw new OutboxPublishInterruptedException("channel closed");
+            }
+            finally { Interlocked.Decrement(ref _inFlight); }
+        }
     }
 
     [Fact]

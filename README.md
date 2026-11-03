@@ -39,9 +39,10 @@ A broker outage does not spend retries. When no message in a batch succeeds and 
 failures are `PublishBatchTimeout` expiries or `OutboxPublisherUnavailableException`,
 the rows return to the queue and the worker retries with a growing pause of up to 30
 seconds, then resumes on its own. Other exceptions always count against their message,
-so custom publishers should throw that exception when the broker is unreachable.
-If a batch had a success, those failures count against their messages too. Retries are
-therefore reserved for messages that fail while the broker is working.
+so custom publishers should throw that exception when the broker is unreachable, and
+`OutboxPublishInterruptedException` when a failure may belong to another message.
+If a batch had a success, those failures count against their messages too, unless the
+exception sets `IndependentOfMessage`. Retries are therefore reserved for messages that fail while the broker is working.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -81,9 +82,15 @@ result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI fa
 returning the created instance lets the container own its asynchronous disposal;
 dispose the publisher before the connection.
 
-The adapter uses exclusive channels (default four), persistent messages, mandatory
-routing, and broker confirmation tracking. Mandatory returns and nacks fail the
-publish. It sends stored bytes without deserializing and serializing again. The
+The adapter shares a fixed set of channels (default four) between concurrent
+publishes, with persistent messages, mandatory routing, and broker confirmation
+tracking. `OutboxProcessorMaxParalleism`, not `ChannelCount`, sets how many publishes
+are in flight, so raise it to gain throughput. Mandatory returns and nacks fail only
+their own publish. A closed channel fails everything in flight on it: those messages
+are republished one at a time, which can produce duplicates, and only a message that
+closes a channel while alone spends a retry. A missing or forbidden exchange counts as
+an outage and pauses dispatch until it is fixed, even if earlier messages in the batch
+were confirmed, so alert on `PublisherOutages`. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.

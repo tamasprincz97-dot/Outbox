@@ -208,3 +208,42 @@ outage claims and releases a full batch, at most about one attempt every 30 s pl
 
 Validation with outage handling (same SDK, Release): **151 main tests** and **10 optional adapter tests**
 passed with zero failures or skips. The analyzer-enabled build has zero errors and 776 warnings.
+
+## 2026-11-03: shared channels and retry isolation
+
+`RabbitMqOutboxPublisher` now shares `ChannelCount` channels between concurrent publishes on
+RabbitMQ.Client 7.2.2, which fixes a cancellation bug in 7.2.0 that shared channels would hit
+(rabbitmq-dotnet-client#1900). `OutboxProcessorMaxParalleism` alone sets how many publishes are in flight.
+The default stays at 4 until it can be measured on production-like hardware.
+
+A channel close fails everything in flight on it, so the publisher throws
+`OutboxPublishInterruptedException` and the dispatcher republishes those rows one at a time after the
+parallel pass. Only a failure while alone spends a retry, so a poison row still reaches the dead letters
+without charging its neighbours. Republishing can produce duplicates, which at-least-once delivery allows.
+Reply 404 or 403 is an outage, because the exchange is fixed per publisher: rows are released and dispatch
+pauses, even after earlier confirms in the batch. A misconfigured exchange therefore stalls dispatch instead
+of dead-lettering, so alert on `PublisherOutages`.
+
+Closed channels are aborted rather than disposed. Disposing a closed autorecovering channel leaves it in the
+connection's recovery list until that connection recovers or is disposed.
+
+Limits: the official .NET guide still advises against sharing a channel between publishes, although the
+client's own `ConcurrentPublishSingleChannel` test covers it. MassTransit publishes are not isolated this way.
+A connection close in a batch with a success still charges the unconfirmed rows one retry, as documented above.
+
+Real dispatcher drain on RabbitMQ.Client 7.2.2, one 4-core Docker host shared by client, broker and database,
+5,000 rows of 512 B, 3 rounds, msg/s median (range). "Lanes" is the old one-publish-per-channel design, rebuilt
+in the harness. Run before the failure-path review fixes, which do not touch the publish path:
+
+| Publisher | Batch | Parallelism | Classic | Quorum |
+|---|---|---|---|---|
+| Lanes, 4 channels | 100 | 4 | 260 (134-273) | 103 (99-108) |
+| Shared, 4 channels | 100 | 4 | 207 (146-315) | 89 (83-94) |
+| Lanes, 64 channels | 100 | 64 | 784 (755-1,293) | 511 (464-669) |
+| Shared, 4 channels | 100 | 64 | 1,113 (1,038-1,153) | 362 (327-772) |
+| Shared, 4 channels | 1000 | 64 | 1,980 (1,675-3,221) | 739 (635-918) |
+
+Shared channels match 64 lanes within noise while using 4 channels instead of 64. The large quorum advantage
+seen in the earlier publish-only test (1,736 against 380 msg/s) did not appear in this drain. At the default
+parallelism of 4 nothing changes.
+

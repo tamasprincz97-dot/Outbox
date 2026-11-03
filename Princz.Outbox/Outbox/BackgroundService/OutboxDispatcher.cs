@@ -20,7 +20,7 @@ public sealed class OutboxDispatcher(
 {
     private readonly OutboxOptions _options = options.Value;
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
-    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable }
+    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once. Each acquisition receives a unique fencing token.</summary>
@@ -61,7 +61,17 @@ public sealed class OutboxDispatcher(
             {
                 await Parallel.ForAsync(0, batch.Count,
                     new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
-                    (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token)).ConfigureAwait(false);
+                    (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token, alone: false)).ConfigureAwait(false);
+
+                // An interrupted message shared a channel with whatever closed it. Republished alone,
+                // a repeat is its own fault, so a poison row cannot spend the retries of its neighbours.
+                // Anything not reached stays Interrupted and is released without spending a retry.
+                for (var i = 0; i < batch.Count; i++)
+                {
+                    if (outcomes[i].State != PublishState.Interrupted) continue;
+                    await PublishAtAsync(i, batch, outcomes, publishLifetime.Token, abandon.Token, alone: true).ConfigureAwait(false);
+                    if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
+                }
             }
             finally
             {
@@ -76,7 +86,7 @@ public sealed class OutboxDispatcher(
             var unfinishedCount = 0;
             // A success proves the broker is reachable, so timeouts and unavailability in the same
             // batch belong to their messages. Without one, this is an outage and spends no retries.
-            // ponytail: as many individually hanging messages as publish lanes also look like an
+            // ponytail: as many individually hanging messages as the publish parallelism also look like an
             // outage and stall dispatch until one is removed; add an outage time limit if that occurs.
             var brokerReachable = false;
             for (var i = 0; i < batch.Count && !brokerReachable; i++)
@@ -90,7 +100,7 @@ public sealed class OutboxDispatcher(
                     failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
                 else
                 {
-                    publisherUnavailable |= state == PublishState.Unavailable;
+                    publisherUnavailable |= state is PublishState.Unavailable or PublishState.Outage;
                     unfinished[unfinishedCount++] = batch[i].Id;
                 }
             }
@@ -150,7 +160,7 @@ public sealed class OutboxDispatcher(
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishAtAsync(int index, OutboxMessageBatch batch, PublishResult[] results,
-        CancellationToken publishToken, CancellationToken abandonToken)
+        CancellationToken publishToken, CancellationToken abandonToken, bool alone)
     {
         if (publishToken.IsCancellationRequested) return;
         try
@@ -159,6 +169,14 @@ public sealed class OutboxDispatcher(
             results[index] = new PublishResult(PublishState.Published, null);
         }
         catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
+        catch (OutboxPublishInterruptedException ex) when (!alone)
+        {
+            results[index] = new PublishResult(PublishState.Interrupted, ex.ToString());
+        }
+        catch (OutboxPublisherUnavailableException ex) when (ex.IndependentOfMessage)
+        {
+            results[index] = new PublishResult(PublishState.Outage, ex.ToString());
+        }
         catch (Exception ex) when (ex is OutboxPublisherUnavailableException || (ex is OperationCanceledException && publishToken.IsCancellationRequested))
         {
             results[index] = new PublishResult(PublishState.Unavailable, ex.ToString());

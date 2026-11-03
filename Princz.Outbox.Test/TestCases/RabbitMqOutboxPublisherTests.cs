@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
@@ -29,6 +30,9 @@ public sealed class RabbitMqPublisherFixture : IAsyncLifetime
 
 public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
 {
+    // Above the broker's default 16 MiB max_message_size, which closes the channel.
+    private const int OversizedBytes = 17 * 1024 * 1024;
+
     [Fact]
     public async Task ConfirmedConcurrentPublishes_PreserveBodyAndPersistentIdentity()
     {
@@ -82,8 +86,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         var message = new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0);
-        var failure = await Record.ExceptionAsync(async () => await publisher.PublishAsync(message));
-        Assert.NotNull(failure);
+        var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () => await publisher.PublishAsync(message));
         Assert.Contains("404", failure.ToString());
 
         await reader.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
@@ -101,6 +104,95 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     }
 
     [Fact]
+    public async Task MoreConcurrentPublishesThanChannels_AreAllConfirmedInFlightTogether()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var counting = CountingConnection.Wrap(connection);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(counting,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+        var ids = Enumerable.Range(0, 256).Select(_ => Guid.NewGuid()).ToArray();
+        await Task.WhenAll(ids.Select(id => publisher.PublishAsync(new OutboxLeasedMessage(id, 1, id.ToByteArray(), 0)).AsTask()));
+        Assert.True(CountingConnection.MaxConcurrentPublishes(counting) > 1, "publishes on one channel did not overlap");
+        var received = new List<Guid>();
+        while (await reader.BasicGetAsync(queue.QueueName, autoAck: true) is { } message)
+        {
+            Assert.Equal(Guid.Parse(message.BasicProperties.MessageId!), new Guid(message.Body.Span));
+            received.Add(new Guid(message.Body.Span));
+        }
+        Assert.Equal(ids.Order(), received.Order());
+    }
+
+    [Fact]
+    public async Task ReplacedChannels_DoNotAccumulateOnARecoveringConnection()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        var recorded = (System.Collections.ICollection)connection.GetType().GetField("_channels", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(connection)!;
+        var exchange = $"outbox-leak-{Guid.NewGuid():N}";
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
+        for (var i = 0; i < 10; i++)
+            await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
+                await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+        Assert.Equal(1, recorded.Count);
+    }
+
+    [Fact]
+    public async Task OversizedMessage_InterruptsItsChannelAndOneReplacementServesEveryCaller()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var counting = CountingConnection.Wrap(connection);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(counting,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+        Assert.Equal(1, CountingConnection.Created(counting));
+
+        await Assert.ThrowsAsync<OutboxPublishInterruptedException>(async () =>
+            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0)));
+
+        await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
+            publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()));
+        Assert.Equal(2, CountingConnection.Created(counting));
+        Assert.Equal(64u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
+    }
+
+    [Fact]
+    public async Task ClosedChannelSiblings_AreInterruptedNotRejected()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+        var publishes = Enumerable.Range(0, 200).Select(i => publisher.PublishAsync(new OutboxLeasedMessage(
+            Guid.NewGuid(), 1, i == 100 ? new byte[OversizedBytes] : new byte[] { 1 }, 0)).AsTask()).ToArray();
+        var failures = await Task.WhenAll(publishes.Select(async publish => await Record.ExceptionAsync(() => publish)));
+        Assert.Contains(failures, failure => failure is not null);
+        Assert.All(failures, failure => Assert.True(failure is null or OutboxPublishInterruptedException, failure?.ToString()));
+    }
+
+    [Fact]
+    public async Task DisposeDuringConcurrentPublishes_WaitsForThemAndThenRejectsNewOnes()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
+        var publishes = Enumerable.Range(0, 128).Select(_ =>
+            publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()).ToArray();
+        await publisher.DisposeAsync();
+        Assert.All(publishes, publish => Assert.True(publish.IsCompletedSuccessfully));
+        Assert.Equal(128u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
+        var late = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
+            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+        Assert.True(late.IndependentOfMessage);
+        Assert.True(connection.IsOpen);
+    }
+
+    [Fact]
     public async Task PreCanceledPublish_SendsNothingAndDisposalPreservesCallerConnection()
     {
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
@@ -115,6 +207,193 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await publisher.DisposeAsync();
         Assert.True(connection.IsOpen);
         Assert.Null(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
+    }
+}
+
+/// <summary>Counts channels created through a real connection and how many publishes overlap on them.</summary>
+public class CountingConnection : DispatchProxy
+{
+    private IConnection _inner = null!;
+    private int _created;
+    private int _publishing;
+    private int _maxPublishing;
+    public static IConnection Wrap(IConnection inner)
+    {
+        var proxy = Create<IConnection, CountingConnection>();
+        ((CountingConnection)(object)proxy)._inner = inner;
+        return proxy;
+    }
+    public static int Created(IConnection proxy) => Volatile.Read(ref ((CountingConnection)(object)proxy)._created);
+    public static int MaxConcurrentPublishes(IConnection proxy) => Volatile.Read(ref ((CountingConnection)(object)proxy)._maxPublishing);
+    protected override object? Invoke(MethodInfo? method, object?[]? args)
+    {
+        try
+        {
+            var result = method!.Invoke(_inner, args);
+            if (method.Name != nameof(IConnection.CreateChannelAsync)) return result;
+            Interlocked.Increment(ref _created);
+            return CreateAsync((Task<IChannel>)result!);
+        }
+        catch (TargetInvocationException ex) { throw ex.InnerException!; }
+    }
+    private async Task<IChannel> CreateAsync(Task<IChannel> creating)
+    {
+        var channel = DispatchProxy.Create<IChannel, CountingChannel>();
+        ((CountingChannel)(object)channel).Attach(await creating, this);
+        return channel;
+    }
+    internal async ValueTask Track(ValueTask publishing)
+    {
+        var now = Interlocked.Increment(ref _publishing);
+        for (var max = Volatile.Read(ref _maxPublishing); now > max; max = Volatile.Read(ref _maxPublishing))
+            if (Interlocked.CompareExchange(ref _maxPublishing, now, max) == max) break;
+        try { await publishing; }
+        finally { Interlocked.Decrement(ref _publishing); }
+    }
+}
+
+public class CountingChannel : DispatchProxy
+{
+    private IChannel _inner = null!;
+    private CountingConnection _owner = null!;
+    internal void Attach(IChannel inner, CountingConnection owner) { _inner = inner; _owner = owner; }
+    protected override object? Invoke(MethodInfo? method, object?[]? args)
+    {
+        try
+        {
+            var result = method!.Invoke(_inner, args);
+            return method.Name == nameof(IChannel.BasicPublishAsync) ? _owner.Track((ValueTask)result!) : result;
+        }
+        catch (TargetInvocationException ex) { throw ex.InnerException!; }
+    }
+}
+
+public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+{
+    private const int OversizedBytes = 17 * 1024 * 1024;
+
+    private async Task SeedAsync(params byte[][] contents)
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        for (var i = 0; i < contents.Length; i++)
+            db.OutboxMessages.Add(new OutboxMessageEntity
+            {
+                Id = Guid.NewGuid(), TypeId = 1, Content = contents[i], OccurredOnUtc = DateTime.UtcNow.AddSeconds(i)
+            });
+        await db.SaveChangesAsync();
+    }
+
+    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism) =>
+        new(store, publisher, Options.Create(new OutboxOptions
+        {
+            OutboxProcessorBatchSize = 100, OutboxProcessorMaxParalleism = parallelism,
+            PublishBatchTimeout = TimeSpan.FromSeconds(30), RetryIntervals = [TimeSpan.FromMinutes(1)]
+        }), NullLogger<OutboxDispatcher>.Instance);
+
+    [Fact]
+    public async Task OversizedRowOnASharedChannel_SpendsOnlyItsOwnRetry()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+            var contents = Enumerable.Range(0, 50).Select(i => i == 10 ? new byte[OversizedBytes] : new[] { (byte)i }).ToArray();
+            await SeedAsync(contents);
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            using var store = new NpgsqlOutboxStore(source);
+
+            var result = await Dispatcher(store, publisher, parallelism: 16).DispatchAsync("worker");
+
+            Assert.Equal(49, result.Acknowledged);
+            Assert.Equal(1, result.Retried);
+            await using var db = TestDbContextFactory.CreateDbContext();
+            var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+            Assert.Equal(Enumerable.Range(0, 50).Select(i => i == 10 ? 1 : 0), rows.Select(m => m.RetryCount));
+            var delivered = new HashSet<string>();
+            while (await reader.BasicGetAsync(queue.QueueName, autoAck: true) is { } message) delivered.Add(message.BasicProperties.MessageId!);
+            Assert.Equal(rows.Where(m => m.ProcessedOnUtc is not null).Select(m => m.Id.ToString("D")).Order(), delivered.Order());
+        }
+        finally { await broker.DisposeAsync(); }
+    }
+
+    [Fact]
+    public async Task ExchangeDeletedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            await using var admin = await connection.CreateChannelAsync();
+            var queue = await admin.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+            var exchange = $"outbox-deleted-{Guid.NewGuid():N}";
+            await admin.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
+            await admin.QueueBindAsync(queue.QueueName, exchange, "message");
+            await using var real = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
+            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            using var store = new NpgsqlOutboxStore(source);
+
+            var result = await Dispatcher(store, new DeleteExchangeAfterFirstPublish(real, admin, exchange), parallelism: 1).DispatchAsync("worker");
+
+            Assert.Equal(1, result.Acknowledged);
+            Assert.Equal(0, result.Retried);
+            Assert.Equal(19, result.Released);
+            Assert.True(result.PublisherUnavailable);
+            await using var db = TestDbContextFactory.CreateDbContext();
+            Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+        }
+        finally { await broker.DisposeAsync(); }
+    }
+
+    private sealed class DeleteExchangeAfterFirstPublish(IOutboxPublisher inner, IChannel admin, string exchange) : IOutboxPublisher
+    {
+        private int _calls;
+        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            await inner.PublishAsync(message, ct);
+            if (Interlocked.Increment(ref _calls) == 1) await admin.ExchangeDeleteAsync(exchange, cancellationToken: ct);
+        }
+    }
+
+    [Fact]
+    public async Task MissingExchange_PausesWithoutSpendingRetriesAndResumesOnceDeclared()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+            var exchange = $"outbox-missing-{Guid.NewGuid():N}";
+            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 2 });
+            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            using var store = new NpgsqlOutboxStore(source);
+            var dispatcher = Dispatcher(store, publisher, parallelism: 8);
+
+            var paused = await dispatcher.DispatchAsync("worker");
+            Assert.True(paused.PublisherUnavailable);
+            Assert.Equal(0, paused.Retried);
+            Assert.Equal(20, paused.Released);
+
+            await reader.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: true);
+            await reader.QueueBindAsync(queue.QueueName, exchange, "message");
+            var resumed = await dispatcher.DispatchAsync("worker");
+            Assert.Equal(20, resumed.Acknowledged);
+            await using var db = TestDbContextFactory.CreateDbContext();
+            Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+        }
+        finally { await broker.DisposeAsync(); }
     }
 }
 

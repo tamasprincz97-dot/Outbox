@@ -1,8 +1,8 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
-using System.Threading.Channels;
 using Princz.Outbox.Outbox.Storage;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
@@ -16,21 +16,26 @@ public sealed class RabbitMqOutboxPublisherOptions
 
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
 /// <remarks>
-/// Each channel has one exclusive in-flight publish. The caller owns the connection and topology.
+/// Concurrent publishes share a fixed set of channels, each awaiting its own confirmation; the caller
+/// bounds how many are in flight. The caller owns the connection and topology.
 /// Stored bytes must already match ContentType; raw JSON consumers need raw-JSON configuration.
 /// This adapter does not produce MassTransit's transport envelope.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
 {
-    private sealed class PublishLane(IChannel channel) { internal IChannel? Channel = channel; }
+    private sealed class ChannelSlot(IChannel channel)
+    {
+        internal volatile IChannel? Channel = channel;
+        internal readonly SemaphoreSlim Replacing = new(1, 1);
+    }
     private readonly IConnection _connection;
-    private readonly PublishLane[] _lanes;
-    private readonly Channel<PublishLane> _available;
+    private readonly ChannelSlot[] _slots;
     private readonly CachedString _exchange;
     private readonly CachedString _routingKey;
     private readonly string _contentType;
     private readonly object _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private uint _nextSlot;
     private int _active;
     private bool _disposed;
     private Task? _disposeTask;
@@ -38,12 +43,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private RabbitMqOutboxPublisher(IConnection connection, IChannel[] channels, RabbitMqOutboxPublisherOptions options)
     {
         _connection = connection;
-        _lanes = Array.ConvertAll(channels, static channel => new PublishLane(channel));
+        _slots = Array.ConvertAll(channels, static channel => new ChannelSlot(channel));
         _exchange = new CachedString(options.Exchange);
         _routingKey = new CachedString(options.RoutingKey);
         _contentType = options.ContentType;
-        _available = Channel.CreateBounded<PublishLane>(channels.Length);
-        foreach (var lane in _lanes) _available.Writer.TryWrite(lane);
     }
 
     public static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
@@ -76,29 +79,17 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-        PublishLane lane;
-        try { lane = await _available.Reader.ReadAsync(ct).ConfigureAwait(false); }
-        catch (ChannelClosedException) when (Volatile.Read(ref _disposed)) { throw new ObjectDisposedException(nameof(RabbitMqOutboxPublisher)); }
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
+            if (_disposed) throw new OutboxPublisherUnavailableException("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher))) { IndependentOfMessage = true };
             _active++;
         }
         try
         {
-            // A channel-level broker exception (for example a missing exchange) does not
-            // trigger connection recovery. The exclusive lane recreates that channel on
-            // its next attempt; a failed recreation leaves a retryable empty lane.
-            var channel = lane.Channel;
-            if (channel is null || !channel.IsOpen)
-            {
-                lane.Channel = null;
-                if (channel is not null) await channel.DisposeAsync().ConfigureAwait(false);
-                channel = await _connection.CreateChannelAsync(new CreateChannelOptions(
-                    publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), ct).ConfigureAwait(false);
-                lane.Channel = channel;
-            }
+            var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
+            var channel = slot.Channel;
+            if (channel is not { IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct).ConfigureAwait(false);
             var properties = new BasicProperties
             {
                 Persistent = true,
@@ -112,21 +103,48 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
-            // A channel-level rejection leaves the connection open and stays a message failure.
             throw new OutboxPublisherUnavailableException("The RabbitMQ connection is closed.", ex);
+        }
+        catch (OperationInterruptedException ex)
+        {
+            // The exchange is fixed for this publisher, so these two replies mean no message can be sent.
+            if (ex.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused)
+                throw new OutboxPublisherUnavailableException("The RabbitMQ exchange is missing or not permitted.", ex) { IndependentOfMessage = true };
+            throw new OutboxPublishInterruptedException("The RabbitMQ channel closed during publication.", ex);
         }
         finally
         {
             lock (_gate)
             {
                 _active--;
-                if (_disposed)
-                {
-                    if (_active == 0) _drained.TrySetResult();
-                }
-                else _available.Writer.TryWrite(lane);
+                if (_disposed && _active == 0) _drained.TrySetResult();
             }
         }
+    }
+
+    /// <summary>A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel.</summary>
+    private async ValueTask<IChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
+    {
+        await slot.Replacing.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var closed = slot.Channel;
+            if (closed is { IsOpen: true }) return closed;
+            slot.Channel = null;
+            // Other callers may still hold this channel. Aborting leaves them the close reason, unlike
+            // disposing, and is what removes a closed channel from the connection's recovery list.
+            if (closed is not null) await closed.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            var channel = await _connection.CreateChannelAsync(new CreateChannelOptions(
+                publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), ct).ConfigureAwait(false);
+            slot.Channel = channel;
+            return channel;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // No message was involved; the slot stays empty and the next attempt tries again.
+            throw new OutboxPublisherUnavailableException("A RabbitMQ channel could not be opened.", ex) { IndependentOfMessage = true };
+        }
+        finally { slot.Replacing.Release(); }
     }
 
     public ValueTask DisposeAsync()
@@ -137,14 +155,17 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private async Task DisposeCoreAsync()
     {
         _disposed = true;
-        _available.Writer.TryComplete();
         if (_active == 0) _drained.TrySetResult();
         await _drained.Task.ConfigureAwait(false);
         List<Exception>? errors = null;
-        foreach (var lane in _lanes)
+        foreach (var slot in _slots)
         {
-            if (lane.Channel is not { } channel) continue;
-            try { await channel.DisposeAsync().ConfigureAwait(false); }
+            if (slot.Channel is not { } channel) continue;
+            try
+            {
+                await channel.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+                await channel.DisposeAsync().ConfigureAwait(false);
+            }
             catch (Exception ex) { (errors ??= []).Add(ex); }
         }
         if (errors is not null) throw new AggregateException(errors);

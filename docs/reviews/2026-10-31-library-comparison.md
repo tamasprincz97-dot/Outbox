@@ -134,6 +134,8 @@ schemas and comparable cache baselines, plus native/server accounting.
 
 ## Direct RabbitMQ and buffer experiments
 
+> **2026-11-03:** the publisher now shares channels on RabbitMQ.Client 7.2.2. The description and direct-publisher figures below predate that change; see `2026-10-31-implementation.md`.
+
 `RabbitMqOutboxPublisher` uses RabbitMQ.Client 7.2.0 with exclusive channels, persistent
 messages, mandatory routing and built-in publisher confirmation tracking. It retains
 the dispatch batch until publication finishes. This follows the client's channel
