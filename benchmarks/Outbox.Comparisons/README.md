@@ -24,8 +24,8 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
-- Read and complete: `Princz`, `Princz-asynccommit`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-plainselect`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-plainselect`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
@@ -101,6 +101,16 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 - `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap. Polling every 10, 50 and 100 ms sent duplicates here, though the source shows the race and not that it was the cause. Slower polling narrows it without closing it. No row measures this background agent, because each operation starts just after a poll, so its latency is the polling interval and subtracting that interval leaves nothing. Use `Wolverine-native-pass`.
 
 `is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
+
+`*-delete` and `*-plainselect` rows use the measurement-only stores in `ExperimentalStores.cs`, not library features. `*-plainselect` has no lease, retry or release, so it shows the most a single-dispatcher read mode could gain.
+
+## Serialization and compression
+
+```bash
+dotnet Outbox.Comparisons.dll --serialization --samples 3 --iterations 20 --output artifacts/serialization
+```
+
+This is not in `run-ci.sh`. It saves and dispatches one structured event in each storage format and writes each format's size and decode rate to `footprint.json`. Compare within one run, and read the spread of the `json`, `json-column-lz4` and `json-column-uncompressed` rows at 512 B as the noise floor, because they store identical bytes there. It leaves the column at PostgreSQL's defaults when it finishes.
 
 ## Crash test
 
