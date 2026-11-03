@@ -23,7 +23,7 @@ Measured 2026-11-03 at commit `2252916`. Every number comes from one machine and
 
 **Recommendations:**
 
-1. **Keep parallelism 64 as the default,** but first decide whether to accept the retry cost in [Open risks](#open-risks). Its gain is confirmed on runners at 512 B batch 100, and unconfirmed at 8 KB.
+1. **Offer parallelism 64 as an opt-in, with a default of 4,** because of the retry cost in [Open risks](#open-risks). Its gain is confirmed on runners at 512 B batch 100, and unconfirmed at 8 KB.
 2. **Keep `dispatchDataSource` as an opt-in and leave it off by default.** It speeds dispatch by 1.18x to 1.83x, and a crash can forget completed dispatch work, which publishes those messages again. No acknowledged save was lost in 15 crash rounds.
 3. **Don't publish a "beats Wolverine" claim.** Publish the per-row results and say which question each row answers.
 
@@ -149,7 +149,7 @@ Review fixed two problems with this option:
 - `ReplayAsync` ran on the async source. A crash could forget a replay and silently dead-letter the message again, so replay now forces `synchronous_commit=on`.
 - The parameter was silently ignored when an `IOutboxStore` was already registered. That now throws.
 
-## Option 2: default publish parallelism 64
+## Option 2: publish parallelism 64
 
 `PrinczDispatcher-p64` against `PrinczDispatcher-p4`, end to end:
 
@@ -168,7 +168,7 @@ Parallelism only helps when a batch has more messages than the old limit, so bat
 | 8 KB | 5,867 (5,243–5,983) | 8,064 (6,922–10,402) | 1.37 |
 | 50 KB | 3,512 (2,915–3,628) | 3,176 (3,052–3,693) | 0.90, ranges overlap |
 
-**Verdict:** keep it, subject to the retry risk below. Locally the gain at batch 100 is large and consistent, and costs little allocation. On runners it held at 512 B (1.83x and 1.95x), while 8 KB gave 1.33x and 0.86x, so the 8 KB gain is unconfirmed.
+**Verdict:** offer it as an opt-in, because of the retry risk below, and the default is back to 4. Locally the gain at batch 100 is large and consistent, and costs little allocation. On runners it held at 512 B (1.83x and 1.95x), while 8 KB gave 1.33x and 0.86x, so the 8 KB gain is unconfirmed.
 
 ## Princz against Wolverine, row by row
 
@@ -307,14 +307,13 @@ Why 8 KB differs wasn't investigated. It could be runner noise, or a smaller mac
 
 ## Open risks
 
-**Retry charges at 64 in flight, a decision for the owner.** After one publish in a batch succeeds, a broker-wide stall isn't treated as an outage. All in-flight messages that then time out spend a retry:
+**Retry charges at 64 in flight, why the default is 4.** After one publish in a batch succeeds, a broker-wide stall isn't treated as an outage. All in-flight messages that then time out spend a retry:
 
-- That's up to 63 messages per stall at parallelism 64, against 3 at parallelism 4.
-- Repeated stalls can walk rows towards dead-lettering.
-- `OutboxDispatcher.cs` does this deliberately to handle flapping, and an existing test pins it.
-- This was found by reading the code and wasn't measured. I left the behaviour as it is.
+- That's up to 64 messages per stall at parallelism 64, against 4 at parallelism 4. The successful publish frees a slot that is filled again before the others time out.
+- A review reproduced this with the real dispatcher and an in-memory publisher and store, not a live stalled broker. With rows on their last retry, one stall dead-lettered 64 at parallelism 64 and 4 at parallelism 4. Rows with no retries spent need 5 stalls to get there.
+- `OutboxDispatcher.cs` does this deliberately to handle flapping, and an existing test pins it, so the accounting is unchanged. Changing it needs its own design.
 
-**CI's allocation check can fail on noise.** The first attempt on this pull request failed on `read/Princz/512B/batch100` (24,609 to 27,598 B/op) even after its recheck, and the re-run passed with that cell at +253 B/op. `ClaimAsync` didn't change, and 4 alternating local runs of each commit gave the same allocation, so this isn't a regression. The `process` lane, which runs Princz at parallelism 4 on the base commit and 64 here, didn't trip.
+**CI's allocation check can fail on noise.** The first attempt on this pull request failed on `read/Princz/512B/batch100` (24,609 to 27,598 B/op) even after its recheck, and the re-run passed with that cell at +253 B/op. `ClaimAsync` didn't change, and 4 alternating local runs of each commit gave the same allocation, so this isn't a regression. The `process` lane, which then ran Princz at parallelism 4 on the base commit and 64 here, didn't trip.
 
 **Few runner results.** There are only two attempts, too few to settle the 8 KB rows above. The job fits its 120-minute limit comfortably, at 8 minutes 58 seconds on the passing attempt.
 

@@ -299,10 +299,13 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     }
 
     [Fact]
-    public async Task DefaultOptions_PublishSixtyFourAtOnceOnASingleConnection()
+    public void DefaultOptions_KeepInFlightLow_BecauseAStallChargesAllOfIt()
+        => Assert.Equal(4, new OutboxOptions().OutboxProcessorMaxParalleism);
+
+    [Fact]
+    public async Task SixtyFourAtOnce_PublishOnASingleConnection()
     {
-        var options = new OutboxOptions();
-        Assert.Equal(64, options.OutboxProcessorMaxParalleism);
+        var options = new OutboxOptions { OutboxProcessorMaxParalleism = 64 };
         await SeedAsync(100);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
         using var store = new NpgsqlOutboxStore(source);
