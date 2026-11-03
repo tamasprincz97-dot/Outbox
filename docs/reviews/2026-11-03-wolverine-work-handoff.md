@@ -20,7 +20,7 @@ They also asked for the options to be tested and written up in a detailed docume
 
 Rules from the owner:
 
-- Don't add Claude or Anthropic attribution to commits or pull request descriptions in this repository. They had earlier commits rewritten to remove it.
+- Don't add AI tool attribution to commits or pull request descriptions in this repository. They had earlier commits rewritten to remove it.
 - Merging the pull request is the owner's job.
 - Don't use keys or credentials belonging to other projects. Reading other repositories' credentials was refused earlier and must not be worked around.
 
@@ -40,15 +40,15 @@ This branch is **work in progress**. The owner moved the work to their client ma
 | `compare_results.py` reference rows, plus a test | Done, 22 checker tests pass |
 | `benchmarks/Outbox.Comparisons/README.md` lane table, row guide, crash test | Updated. The builder was stopped before reporting, so check it against the code |
 | `run-ci.sh` | Not changed. Rows are added inside existing lanes, so check the runtime against the 120 minute job limit |
-| Adversarial review | **Not done** |
-| Repeat measurements | **Not run** |
-| Options document | **Not written** |
+| Adversarial review | Done on the client machine. Findings fixed or listed in the options document |
+| Repeat measurements | Done on the client machine: 5 runs and 5 crash rounds at `2252916` |
+| Options document | Written: `docs/reviews/2026-11-03-wolverine-performance-options.md`. Use it over this handoff where they differ |
 
 The harness compiled with 0 errors and the checker tests passed at the last commit. `Princz.Outbox.Test` last built, and its suite last passed, before the final harness edits, which did not touch the library or its tests. Rerun both.
 
 ### Checks the stopped builder never reported
 
-- **`Wolverine-native-recovery`:** a smoke run at 50 ms and 100 ms polling failed the harness's duplicate check, and 250 ms ran. The benchmark README explains why: `RecoverOutgoingMessagesCommand` loads rows with no lock and these commands can overlap. Polling is now fixed at 500 ms to match the README, replacing a debug variable. A short run passed at that setting. The interval is in the clock, so this row's throughput mostly shows poll delay.
+- **`Wolverine-native-recovery`:** removed after review, because its latency is its polling interval and faster polling sent duplicates. The options document explains this.
 - **Crash test:** written and documented, with no results seen by the author of this handoff.
 - **Async-commit rows:** written, final smoke results not seen.
 
@@ -63,7 +63,6 @@ These come from the harness agent reading the WolverineFx source at tag `V6.59.1
 | `Wolverine-native-asynccommit` | endtoend | The same, with the store on an async-commit source and saves on the durable one |
 | `Wolverine-native-confirmed` | endtoend | The flush under `ServerlessWithOutbox`, labelled as confirmed publishes then one batched delete |
 | `Wolverine-native-pass` | endtoend | Rows with no owner, read, sent and deleted by one on-demand durability pass |
-| `Wolverine-native-recovery` | endtoend | Rows with no owner, polled by the durability agent every 500 ms. The interval is in the clock |
 | `Wolverine-native-publish`, `-publish-batched`, `-store-batch` | producer | One insert per publish, one multi-row insert on enlist, and UNNEST on its own connection |
 
 Points the document must get right:
