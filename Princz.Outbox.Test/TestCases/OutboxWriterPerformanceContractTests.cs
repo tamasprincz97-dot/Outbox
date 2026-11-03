@@ -317,6 +317,26 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         Assert.Throws<ObjectDisposedException>(() => factory.Context.Products.Add(new() { Name = "after-failure" }));
     }
 
+    // The caller owns this transaction's lifetime, so the provider can't run it as one retriable
+    // unit. The README states this limit; this test shows if EF's behaviour ever changes.
+    [Fact]
+    public async Task EFProvider_RetryingStrategy_RejectsTheCommitAndSavesNothing()
+    {
+        await ResetAsync();
+        var factory = new FailingTransactionFactory(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
+        var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
+            TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(), TimeProvider.System);
+        await using var unitOfWork = await provider.CreateUnitOfWork();
+        unitOfWork.AddOutboxMessage(new ProductAddedEvent { Id = 1, Name = "retrying", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => unitOfWork.CommitAsync());
+
+        Assert.Contains("does not support user-initiated transactions", failure.Message);
+        await using var context = TestDbContextFactory.CreateDbContext();
+        Assert.False(await context.OutboxMessages.AnyAsync());
+    }
+
     [Fact]
     public async Task V2_SeparateDataSources_DoNotReuseAnotherConnectorsPreparedStatement()
     {

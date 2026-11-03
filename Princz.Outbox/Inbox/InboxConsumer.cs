@@ -73,8 +73,11 @@ namespace Princz.Outbox.Inbox
 
                     // The marker remains uncommitted until the handler succeeds. PostgreSQL
                     // serializes conflicting inserts; an unfinished delivery is never acked.
-                    await using (var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, ct).ConfigureAwait(false))
+                    var processed = false;
+                    await inboxRepository.ExecuteProcessingAsync(async attemptCt =>
                     {
+                        processed = false;
+                        await using var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, attemptCt).ConfigureAwait(false);
                         if (session is null)
                         {
                             OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
@@ -85,9 +88,10 @@ namespace Princz.Outbox.Inbox
                         var handlerSw = Stopwatch.GetTimestamp();
                         try
                         {
-                            await ConsumeMessage(context.Message, session, ct).ConfigureAwait(false);
-                            await session.CommitAsync(ct).ConfigureAwait(false);
+                            await ConsumeMessage(context.Message, session, attemptCt).ConfigureAwait(false);
+                            await session.CommitAsync(attemptCt).ConfigureAwait(false);
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
+                            processed = true;
                         }
                         catch (Exception ex)
                         {
@@ -99,7 +103,8 @@ namespace Princz.Outbox.Inbox
                             // A crash has the same database outcome when the connection closes.
                             throw;
                         }
-                    }
+                    }, ct).ConfigureAwait(false);
+                    if (!processed) return;
 
                     // Best-effort Redis cache update; failure is non-fatal since the DB dedup
                     // record was already committed. Only completed work enters the cache.

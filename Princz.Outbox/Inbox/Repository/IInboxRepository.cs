@@ -28,5 +28,12 @@ namespace Princz.Outbox.Inbox.Repository
         /// </remarks>
         Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
             => throw new NotSupportedException("This inbox repository must implement transactional processing sessions before it can be used by InboxConsumer.");
+
+        /// <summary>
+        /// Runs one whole processing attempt: begin, handler and commit. A repository whose
+        /// database connection retries may run it again, so each attempt must begin its own session.
+        /// </summary>
+        Task ExecuteProcessingAsync(Func<CancellationToken, Task> attempt, CancellationToken ct = default)
+            => attempt(ct);
     }
 }
