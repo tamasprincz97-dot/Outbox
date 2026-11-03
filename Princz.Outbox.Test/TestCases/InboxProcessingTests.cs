@@ -292,6 +292,68 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == successMessage.OutboxMessageId.ToString()));
     }
 
+    private FirstMicroserviceDbContext CreateRetryingContext() => new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+        .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
+
+    [Fact]
+    public async Task RetryingStrategy_CommitsTrackedBusinessChangesAndMarker()
+    {
+        var message = CreateMessage();
+        var name = $"retrying-{message.OutboxMessageId}";
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+        var consumer = new SessionConsumer(repository, session =>
+        {
+            Assert.IsType<FirstMicroserviceDbContext>(session.DbContext).Products.Add(new Product { Name = name });
+            return Task.CompletedTask;
+        });
+
+        await consumer.Consume(CreateContext(message));
+
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+        Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+    }
+
+    [Fact]
+    public async Task RetryingStrategy_TransientFailure_ReplaysHandlerWithoutRepeatingItsWrites()
+    {
+        var message = CreateMessage();
+        var name = $"replayed-{message.OutboxMessageId}";
+        var calls = 0;
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+        var consumer = new SessionConsumer(repository, session =>
+        {
+            Assert.IsType<FirstMicroserviceDbContext>(session.DbContext).Products.Add(new Product { Name = name });
+            return ++calls == 1 ? throw new NpgsqlException("transient", new TimeoutException()) : Task.CompletedTask;
+        });
+
+        await consumer.Consume(CreateContext(message));
+
+        Assert.Equal(2, calls);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+    }
+
+    [Fact]
+    public async Task RetryingStrategy_NonTransientFailure_IsNotReplayedAndLeavesNoMarker()
+    {
+        var message = CreateMessage();
+        var calls = 0;
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+        var consumer = new SessionConsumer(repository, _ =>
+        {
+            calls++;
+            throw new InvalidOperationException("handler failure");
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => consumer.Consume(CreateContext(message)));
+
+        Assert.Equal(1, calls);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+    }
+
     [Fact]
     public async Task CompletedHandler_ReleasesDatabaseConnectionBeforeOptionalCacheUpdate()
     {

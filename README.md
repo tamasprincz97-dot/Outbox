@@ -27,6 +27,9 @@ and publisher, and call `AddOutboxProcessorBackgroundService()`. Alternatively,
 The caller owns a supplied data source. Apply the EF migrations before processing;
 `Princz.Outbox/outbox.sql` contains the idempotent deployment script. Bring-your-own
 contexts need the corresponding model migration in their own migration assembly.
+`EFCoreOutboxUnitOfWorkProvider` doesn't work with a retrying execution strategy such as
+`EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
+the strategy. Register a context without one for producing, or use the Npgsql writer.
 
 Both normal registrations use `OutboxDispatcher`: atomic claim-and-read, unique claim
 tokens, lease renewal, `PublishBatchTimeout`, bounded publish concurrency, and batched
@@ -74,6 +77,12 @@ supported; unrelated connections and external effects require their own idempote
 Custom inbox repositories must implement `BeginProcessingAsync`; the default fails
 explicitly instead of committing a marker before processing.
 
+With a retrying EF execution strategy such as `EnableRetryOnFailure()`, `InboxConsumer`
+runs the claim, handler and commit as one retriable unit. A transient failure can therefore
+run the handler again within one delivery, with its database writes rolled back first, so
+external effects need the same idempotency that redelivery already requires. Code calling
+`BeginProcessingAsync` directly must do so inside `ExecuteProcessingAsync`.
+
 ## Faster dispatch commits
 
 Each claim and completion is a commit that waits for the disk. For a higher dispatch rate,
@@ -111,9 +120,9 @@ tracking. `OutboxProcessorMaxParalleism` (default 64), not `ChannelCount`, sets 
 publishes are in flight, so lower it if the broker cannot take that many. Mandatory returns and nacks fail only
 their own publish. A closed channel fails everything in flight on it: those messages
 are republished one at a time, which can produce duplicates, and only a message that
-closes a channel while alone spends a retry. A missing or forbidden exchange counts as
-an outage and pauses dispatch until it is fixed, even if earlier messages in the batch
-were confirmed, so alert on `PublisherOutages`. It sends stored bytes without deserializing and serializing again. The
+closes a channel while alone spends a retry. A closed connection, or a missing or
+forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
+earlier messages in the batch were confirmed, so alert on `PublisherOutages`. It sends stored bytes without deserializing and serializing again. The
 application owns topology declarations/bindings and supplies a valid routing key.
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
