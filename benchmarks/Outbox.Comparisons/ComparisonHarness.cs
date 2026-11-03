@@ -64,6 +64,7 @@ internal static class Program
         if (args.Contains("--storage", StringComparer.Ordinal)) { await StorageComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--process", StringComparer.Ordinal)) { await ProcessComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--inbox", StringComparer.Ordinal)) { await InboxComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--serialization", StringComparer.Ordinal)) { await SerializationComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--crash", StringComparer.Ordinal)) { await CrashComparison.Run(Arg("--postgres-container", "") is { Length: > 0 } container ? container : throw new ArgumentException("--crash requires --postgres-container"), int.Parse(Arg("--rounds", "5")), output); return; }
         Directory.CreateDirectory(output);
         await using var db = NpgsqlDataSource.Create(ConnectionString);

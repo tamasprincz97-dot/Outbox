@@ -7,6 +7,7 @@ using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 using Npgsql;
@@ -79,16 +80,25 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// waiting for the disk. A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected,
         /// and a replay still waits for the disk.
         /// </param>
-        /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
+        /// <param name="singleDispatcher">
+        /// Runs one active dispatcher per database, reading without a claim commit: see <see cref="NpgsqlSingleDispatcherOutboxStore"/>.
+        /// Every instance must set this, and its dispatch connection cannot go through a transaction-mode pooler.
+        /// </param>
+        /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> or <paramref name="singleDispatcher"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
+        /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set and the dispatch data source's pool allows only one connection.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
-            bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null)
+            bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
-            if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
-                throw new InvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
+            if ((dispatchDataSource is not null || singleDispatcher) && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
+                throw new InvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
+            // The store is created when dispatch first runs, which is too late to fail clearly.
+            if (singleDispatcher) NpgsqlSingleDispatcherOutboxStore.RequireHeadroom(dispatchDataSource ?? dataSource);
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
-            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
+            services.TryAddSingleton<IOutboxStore>(sp => singleDispatcher
+                ? new NpgsqlSingleDispatcherOutboxStore(dispatchDataSource ?? dataSource, sp.GetService<ILogger<NpgsqlSingleDispatcherOutboxStore>>())
+                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy));
