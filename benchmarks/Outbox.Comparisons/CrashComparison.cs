@@ -58,7 +58,7 @@ internal static class CrashComparison
         }
 
         var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore(new NpgsqlOutboxStore(dispatch));
-        var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
         var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stop = new CancellationTokenSource();
         async Task Loop(Func<Task> step)
@@ -84,7 +84,7 @@ internal static class CrashComparison
         var clock = Stopwatch.StartNew();
         while (acknowledged.Count < KillAfterCompletions && clock.Elapsed < KillBound)
         {
-            if ((withSaver && saving.IsCompleted) || dispatching.IsCompleted) { await Task.WhenAll(saving, dispatching); break; }
+            if ((withSaver && saving.IsCompleted) || dispatching.IsCompleted) { stop.Cancel(); await Task.WhenAll(saving, dispatching).WaitAsync(StopBound); break; }
             await Task.Delay(1);
         }
         Program.Assert(acknowledged.Count >= KillAfterCompletions, $"only {acknowledged.Count} completions before the kill");
