@@ -83,6 +83,64 @@ run the handler again within one delivery, with its database writes rolled back 
 external effects need the same idempotency that redelivery already requires. Code calling
 `BeginProcessingAsync` directly must do so inside `ExecuteProcessingAsync`.
 
+## Faster dispatch commits
+
+Each claim and completion is a commit that waits for the disk. For a higher dispatch rate,
+give the dispatcher its own data source that does not wait:
+
+```csharp
+var dispatch = new NpgsqlDataSourceBuilder(connectionString);
+dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
+await using var dispatchDataSource = dispatch.Build();
+
+services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSource);
+```
+
+Saving keeps using `dataSource`, so saved messages stay as durable as your business
+transaction. Leave `synchronous_commit` on there. A PostgreSQL crash or failover can forget the
+last moments of claims and completions, so messages already published can be published again,
+which at-least-once consumers must handle anyway. `ReplayAsync` still waits for the disk.
+Passing this parameter when an `IOutboxStore` is already registered throws, because that
+store would win. `Options` is a startup parameter that a
+connection pooler may reject or drop. Behind one, use a separate database role for dispatch
+and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
+[the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md).
+
+## Single active dispatcher
+
+A dispatcher that claims rows commits on every read. If one active dispatcher per database is
+enough, it can read with a plain `SELECT` instead:
+
+```csharp
+services.AddNpgsqlOutboxServices(dataSource, singleDispatcher: true);
+```
+
+The instance holding a session advisory lock dispatches, and the others read nothing until it
+stops, so they act as standbys. It keeps one connection for as long as it holds the lock, and
+runs its reads and writes on it, so a holder that loses its session can't complete rows.
+
+- **Failover:** a standby takes over on its next poll once the lock frees. That's immediate when
+  a process exits. If a whole host or network fails, PostgreSQL drops an idle session after about
+  45 seconds, and it can take many minutes if the server was sending to it, because the operating
+  system's retransmission limit applies then. Rows sent but not completed are sent again, which
+  at-least-once consumers already have to handle.
+- **The holder keeps the lock while it's alive:** an instance that can't reach the broker pauses
+  and retries, and standbys that could reach it stay idle until it stops. Monitor for this with a
+  health check that restarts the instance.
+- **Write failures:** a holder that can read but not write saves the failed outcomes before it
+  reads again, so it stops sending rather than repeating a batch.
+- **All or none:** every instance must set this. A claiming dispatcher takes no lock, so running
+  both, as a rolling deployment does, can send a row twice. A live lease is respected, so rows
+  aren't lost and its claim stays intact.
+- **Connections:** the holder keeps one connection from the dispatch data source even when the
+  outbox is empty, so a pool smaller than 2 is rejected. Size a shared pool for the holder plus your
+  business transactions. Dispatch can't go through a transaction-mode pooler, because the lock needs the
+  session. Through a session pooler, keepalives only cover the link from server to pooler, so a
+  dead application host may hold the lock until the pooler notices.
+
+It combines with `dispatchDataSource`. See
+[the measurements](docs/reviews/2026-11-03-serialization-and-read-options.md).
+
 ## Direct RabbitMQ publishing
 
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
@@ -93,8 +151,10 @@ dispose the publisher before the connection.
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
-tracking. `OutboxProcessorMaxParalleism`, not `ChannelCount`, sets how many publishes
-are in flight, so raise it to gain throughput. Mandatory returns and nacks fail only
+tracking. `OutboxProcessorMaxParalleism` (default 4), not `ChannelCount`, sets how many
+publishes are in flight. 64 is about 2x faster for small messages in batches, but a broker
+stall after a success charges a retry to everything in flight, so up to 64 messages per stall
+rather than 4. See [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md). Mandatory returns and nacks fail only
 their own publish. A closed channel fails everything in flight on it: those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or

@@ -2,24 +2,32 @@
 
 This executable measures released implementations, rather than hand-written SQL versions of the competitors. It is deliberately isolated from the solution and central package management. The results are local observations and are not an across-machine or full-framework performance guarantee.
 
-The producer lane executes serialization, a database transaction, each library's real storage operation, commit, and disposal. It uses batches of 1 and 100 messages with exactly 512 and 8192 bytes of compact application JSON. MassTransit additionally builds its real transport envelope, outbox state and scoped publishing pipeline. Wolverine uses its public caller-transaction storage API. These are useful producer boundaries with different native envelopes, not identical database schemas or identical functionality.
+The producer lane executes serialization, a database transaction, each library's real storage operation, commit, and disposal. It uses batches of 1 and 100 messages with exactly 512 and 8192 bytes of compact application JSON. MassTransit additionally builds its real transport envelope, outbox state and scoped publishing pipeline. The `Wolverine` row uses its public caller-transaction storage API with hand-built envelopes. The `Wolverine-native-*` rows use its real routing and serializer, listed in [How the comparison stands](#how-the-comparison-stands). These are useful producer boundaries with different native envelopes, not identical database schemas or identical functionality.
 
-The broker lane, whose saved `results` directories predate this, now starts its clock after saving and adds actual PostgreSQL retrieval/claim, RabbitMQ publishing with publisher confirmations, native durable completion and delivery to a real consumer. MassTransit runs its native EF bus outbox delivery service. The other libraries use explicit single-dispatcher adapters around their real storage APIs and a shared MassTransit RabbitMQ publisher. This is a comparison of these particular adapters and durability boundaries; it does not rank the native SlimMessageBus, Wolverine or EricksonLopez background dispatchers. Wolverine uses its official `ServerlessWithOutbox` ownership mode for this lane, and `LoadOutgoingAsync` is not an atomic multiprocess claim.
+The broker lane, whose saved `results` directories predate this, now starts its clock after saving and adds actual PostgreSQL retrieval/claim where a row does one, RabbitMQ publishing, native durable completion and delivery to a real consumer. MassTransit runs its native EF bus outbox delivery service. `PrinczDispatcher-*` and `Wolverine-native-*` run their real dispatchers and senders against one raw queue and one raw consumer. `Princz`, `EricksonLopez`, `SlimMessageBus` and `Wolverine` are explicit single-dispatcher adapters around their real storage APIs and a shared MassTransit RabbitMQ publisher. Those adapter rows do not rank the native SlimMessageBus, Wolverine or EricksonLopez background dispatchers. The `Wolverine` adapter row uses its official `ServerlessWithOutbox` ownership mode, and `LoadOutgoingAsync` is not an atomic multiprocess claim.
 
 ## Run
 
-Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`.
+Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
 
 ```powershell
-docker run -d --name outbox-comparisons-20261031 -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
-docker run -d --name outbox-comparisons-rabbit-20261031 -e RABBITMQ_DEFAULT_USER=compare -e RABBITMQ_DEFAULT_PASS=compare -p 127.0.0.1:55672:5672 rabbitmq:4-alpine
+docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
+docker run -d --name outbox-comparisons-rabbit -e RABBITMQ_DEFAULT_USER=compare -e RABBITMQ_DEFAULT_PASS=compare -p 127.0.0.1:55672:5672 rabbitmq:4-alpine
 
 dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "$env:TEMP/outbox-comparison-agent-artifacts" -p:RunAnalyzers=false -- --samples 5 --iterations 40 --output benchmarks/Outbox.Comparisons/results/producer
 
 dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "$env:TEMP/outbox-comparison-agent-artifacts" -p:RunAnalyzers=false -- --broker --samples 5 --iterations 20 --output benchmarks/Outbox.Comparisons/results/broker
 ```
 
-The default local connection is visible in the source. Override it with `OUTBOX_COMPARISON_CONNECTION`. `OUTBOX_COMPARISON_RABBITMQ` changes the broker address; the disposable broker uses the explicit benchmark-only `compare` user. `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`. The broker lane selects the compatibility and COPY custom writers plus the four libraries; storage and dispatch implementations are real in both lanes. Each broker adapter is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
+The default local connection is visible in the source. Override it with `OUTBOX_COMPARISON_CONNECTION`. `OUTBOX_COMPARISON_RABBITMQ` changes the broker address for MassTransit and `OUTBOX_COMPARISON_AMQP` (an `amqp://` URI) for the raw publisher, raw consumer and Wolverine host; the disposable broker uses the explicit benchmark-only `compare` user. The `Wolverine-native-*` rows of the producer lane hold a connection to that broker and send nothing, so a producer run that selects them needs it running.
+
+`OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
+
+- Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
+- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-single`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-single`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+
+Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.
 
@@ -51,7 +59,7 @@ This separate diagnostic takes full-collection managed-heap snapshots before ini
 - Medians are over independent samples; raw latency arrays and minimum/maximum sample throughput remain available. The host and Docker VM were shared and had measurable throughput variation.
 - The schemas retain their native envelopes, indexes, state and PostgreSQL types. Erickson stores JSONB; the compact JSON byte length describes the application input, not identical persisted bytes. Its schema is the upstream 3.0.0 initial table/default partition, trigger and indexes, with an isolated schema name and non-concurrent initial index creation. Monthly partition management is outside this workload.
 - `Princz` uses the compatibility writer, `PrinczV2` reuses typed parameter holders with connector-safe prepared execution commands, `PrinczArray` selects the provider's reusable typed UNNEST writer, and `PrinczCopy` writes through binary COPY inside the same explicit transaction. Optional optimizations remain distinguishable.
-- Princz buffers inserts until commit, so disposing a non-committed unit verifies that pending work creates no rows. The other adapters execute an insert and dispose/roll back the transaction. Neither check is a crash-injection test.
+- Princz buffers inserts until commit, so disposing a non-committed unit verifies that pending work creates no rows. The other adapters execute an insert and dispose/roll back the transaction. `Wolverine-native-store-batch` takes no caller transaction, so it has no such check. Neither check is a crash-injection test: see [Crash test](#crash-test).
 - MassTransit 8.5.7 matches this repository. Wolverine 6.59.1 is pinned for repeatability. Newer stable versions observed on 2026-10-31 were MassTransit 9.2.5 and Wolverine 6.60.0; those versions are not measured here.
 
 See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md) for source provenance, adopted contracts, results and the publication-readiness judgment.
@@ -62,15 +70,64 @@ See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md)
 
 | Lane | Operation | Libraries |
 | --- | --- | --- |
-| `producer` | Saving messages in a transaction | Princz variants, Erickson, Slim, Wolverine, MassTransit |
-| `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica |
+| `producer` | Saving messages in a transaction | Princz variants, Erickson, Slim, Wolverine, MassTransit, three `Wolverine-native-*` writes |
+| `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica, `Princz-asynccommit`, `Wolverine-asynccommit` |
 | `complete` | Marking read rows done | Same as `read` |
-| `process` | Per-message work between reading and publishing, no I/O | Princz, Erickson, Slim replica, Wolverine, MassTransit |
+| `process` | Per-message work between reading and publishing, no I/O | Princz at its default parallelism, Erickson, Slim replica, Wolverine, MassTransit |
 | `publishers` | Confirmed publishing of stored bytes | Princz's direct and MassTransit publishers |
-| `endtoend` | Stored rows to read, publish, complete and consumer arrival | Princz's real dispatcher at parallelism 4 and 64, plus the adapters described above |
+| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64 and with async commit, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
 | `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
 
-These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
+These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
+
+## How the comparison stands
+
+The row named `Wolverine` in `endtoend` used to be the only Wolverine row. It is the same adapter as the Erickson and Slim rows: `LoadOutgoingAsync`, a shared sequential MassTransit publisher, then `DeleteOutgoingAsync`. That is not how Wolverine sends, so a ratio against it says nothing about Wolverine's sender. It keeps its name so base-commit comparisons still line up. Use these rows instead:
+
+| Question | Row to compare with `PrinczDispatcher-*` | What still differs |
+| --- | --- | --- |
+| Same steps with confirms: read, confirmed publish, complete | `Wolverine-native-pass` | One on-demand pass, sent one at a time, and it runs the pass's other steps. It takes no per-row claim, where Princz commits an atomic lease, so the guarantee between competing dispatchers differs. This is the fair row for a polling dispatcher. |
+| How fast a message leaves when the process that saved it stays up | `Wolverine-native` | No read and no confirms, so a broker crash can lose a sent message. Any lead here is partly guarantee given up. |
+| A hot path with Wolverine's own confirmed mode | `Wolverine-native-confirmed` | No read. Under `ServerlessWithOutbox`, whose flush is a different code path and which also removes local queues and node agents. |
+| What giving up dispatch fsyncs buys | `*-asynccommit` against the same row without it | Both sides then forget recent dispatch writes on a crash. `--crash` measures how many. |
+| Saving alongside business data, through its real publish API | `Princz*` against `Wolverine-native-publish` and `Wolverine-native-publish-batched` in `producer` | The batched one needs publishes to happen before the transaction is enlisted. |
+| Fastest save it offers, without a business transaction | `Wolverine-native-store-batch` | Not an outbox save: it commits alone. Compare it with `PrinczCopy` only for write cost. |
+
+Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and JasperFx at `V2.96.2`:
+
+- `RabbitMqSender.SendAsync` awaits `BasicPublishAsync`. `ConnectionMonitor.CreateChannelAsync` turns on confirms and tracking only if `ConfigureChannelCreation` asks or the mode is `ServerlessWithOutbox`. `WolverineRabbitMqChannelOptions` defaults both to false.
+- `RabbitMqSender` is not a `BatchedSender`, so `MessageBatchSize` does not apply. `DurableSendingAgent` sends through `RetryBlock.PostAsync`, which runs the send and then the delete inline, one envelope at a time, so a flush returns after its deletes. The delete coalescer batches only concurrent callers, and a single flush has none. Publish and delete are therefore one at a time per flush. `ServerlessWithOutbox` flushes and passes publish one at a time and delete together.
+- `MessageContext.PublishAsync` on an enlisted context runs one insert per envelope. Publishing before enlisting and then enlisting writes them through `StoreOutgoingAsync(DbTransaction, Envelope[])`, one round trip of one command holding one insert statement per row. `IMessageOutbox.StoreOutgoingAsync(IReadOnlyList<Envelope>, int)` is the only UNNEST path, and it opens its own connection.
+- `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap. Polling every 10, 50 and 100 ms sent duplicates here, though the source shows the race and not that it was the cause. Slower polling narrows it without closing it. No row measures this background agent, because each operation starts just after a poll, so its latency is the polling interval and subtracting that interval leaves nothing. Use `Wolverine-native-pass`.
+
+`is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
+
+`*-delete` rows use the measurement-only store in `ExperimentalStores.cs`, not a library feature. `*-single` rows are the library's `NpgsqlSingleDispatcherOutboxStore`, where one holder of an advisory lock reads with a plain `SELECT`, so no second dispatcher runs alongside it.
+
+## Serialization and compression
+
+```bash
+dotnet Outbox.Comparisons.dll --serialization --samples 3 --iterations 20 --output artifacts/serialization
+```
+
+This is not in `run-ci.sh`. It saves and dispatches one structured event in each storage format and writes each format's size and decode rate to `footprint.json`. Compare within one run, and read the spread of the `json`, `json-column-lz4` and `json-column-uncompressed` rows at 512 B as the noise floor, because they store identical bytes there. It leaves the column at PostgreSQL's defaults when it finishes.
+
+## Crash test
+
+```bash
+dotnet Outbox.Comparisons.dll --crash --postgres-container outbox-comparisons-pg --rounds 5 --output artifacts/crash
+```
+
+This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs five times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for, then the single-dispatcher store at `on` with a saver and at `off` with no saver:
+
+1. Seed 40,000 rows durably.
+2. Run, where the row has one, a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each id acknowledged by a finished `DispatchAsync`.
+3. After 10,000 acknowledged completions, `docker kill -s KILL` the container, `docker start` it and wait until it accepts connections and has left recovery.
+4. Count acknowledged saves missing, rows handed to the publisher that are gone, and acknowledged completions forgotten (`processed_on_utc` null).
+
+`crash.json` holds per-round numbers and a summary and is rewritten after every round. The run fails if an acknowledged save or a handed row is missing, or if `synchronous_commit=on` forgot a completion, after writing that round. Forgotten completions under `off` are the expected cost: those messages are published again.
+
+Every wait is bounded. The counts have limits, also in `crash.json`: killing the processes spares the operating system, so what PostgreSQL wrote without an fsync survives, and a power loss could lose more. The durable saver's commits also flush earlier async commits, so the rounds with a saver are a floor; read the no-saver rounds for the cost. A no-op publisher runs dispatch faster than a real broker would, so a real dispatcher forgets fewer completions per crash.
 
 On a pull request the base commit is measured first on the same runner, and `compare_results.py` compares the two runs:
 
@@ -104,7 +161,7 @@ three fresh-process retained-memory observations per producer, five broker sampl
 of 20 operations, and a separate publisher-only replacement comparison. The producer
 and optional adapter dependencies resolve Npgsql 10.0.3 through their package graph;
 the default library/test graph pins 10.0.0. No other tests or benchmarks should run
-concurrently. It uses only the dedicated databases and broker above.
+concurrently. It uses only the dedicated databases and broker above. It selects rows by name, so it does not measure the `Wolverine-native*` or `*-asynccommit` rows.
 
 Run just the publisher comparison with `--publishers --samples 5 --iterations 20`.
 It measures already stored compact JSON through confirmed publication and consumer

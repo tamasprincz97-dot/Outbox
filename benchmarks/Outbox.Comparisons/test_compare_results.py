@@ -111,6 +111,16 @@ class CompareResultsTests(unittest.TestCase):
         with open(self.report, encoding="utf-8") as f:
             self.assertIn("0.10x | 1.00x", f.read())
 
+    def test_variant_rows_of_another_library_stay_out_of_the_median(self):
+        lanes = run_rows()
+        lanes["endtoend"] = rows("Princz") + rows("Wolverine", rate=1000.0) + rows("Wolverine-asynccommit", rate=9000.0) \
+            + rows("Wolverine-native", rate=9000.0) + rows("Wolverine-native-asynccommit", rate=9000.0)
+        self.compare(self.write("now", lanes))
+        with open(self.report, encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("| Princz | 512 | 100 | 1,000 | 1,000-1,000 | 1.00x |", report)
+        self.assertIn("| Wolverine-native | 512 | 100 | 9,000 | 9,000-9,000 | 9.00x |", report)
+
     def test_regression_that_does_not_reproduce_passes(self):
         now = self.write("now", run_rows(allocated=13000.0))
         self.assertEqual(1, self.compare(now, self.write("base", run_rows())))

@@ -5,7 +5,7 @@ Prepared on 2026-10-31 for an independent agent reviewing the feature branch.
 ## Review target
 
 - Repository: [tamasprincz97-dot/Outbox](https://github.com/tamasprincz97-dot/Outbox)
-- Feature branch: `codex/feature-outbox-reliability-performance`
+- Feature branch: `feature-outbox-reliability-performance`
 - Base: `main` at `b910f6a764ed15735e34548843e6abf99a020807`
 - Review the complete feature diff against that base. The branch commit contains
   production changes, regressions, migrations, comparison harnesses, raw evidence,
@@ -18,7 +18,7 @@ Prepared on 2026-10-31 for an independent agent reviewing the feature branch.
 
 ```powershell
 git fetch origin
-git switch --track origin/codex/feature-outbox-reliability-performance
+git switch --track origin/feature-outbox-reliability-performance
 git diff --stat b910f6a764ed15735e34548843e6abf99a020807...HEAD
 git diff b910f6a764ed15735e34548843e6abf99a020807...HEAD -- Princz.Outbox Princz.Outbox.Test integrations
 ```
@@ -190,7 +190,7 @@ release work. The main package version remains `1.1.2` on this feature branch.
 
 ## Suggested instruction for the next agent
 
-> Review `codex/feature-outbox-reliability-performance` against
+> Review `feature-outbox-reliability-performance` against
 > `b910f6a764ed15735e34548843e6abf99a020807`. Read this handoff first. Prioritize
 > transaction correctness, lease fencing, async buffer ownership, resource cleanup,
 > DI data-source boundaries, migrations and RabbitMQ channel recovery. Report only

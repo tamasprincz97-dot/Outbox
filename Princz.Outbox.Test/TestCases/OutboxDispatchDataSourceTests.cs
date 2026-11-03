@@ -1,0 +1,176 @@
+using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>
+/// A trigger records, for every written outbox row, the session's application name and synchronous_commit.
+/// The application name tells the two data sources apart, so these tests read what PostgreSQL saw rather than library state.
+/// </summary>
+public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
+{
+    private const string Main = "outbox-main";
+    private const string Dispatch = "outbox-dispatch";
+
+    public async Task InitializeAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TABLE IF NOT EXISTS outbox.write_audit (seq bigserial PRIMARY KEY, write text NOT NULL);
+            CREATE OR REPLACE FUNCTION outbox.audit_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                INSERT INTO outbox.write_audit (write)
+                VALUES (TG_OP || ' ' || current_setting('application_name') || ' ' || current_setting('synchronous_commit'));
+                RETURN NULL;
+            END $$;
+            DROP TRIGGER IF EXISTS audit_write ON outbox.outbox_messages;
+            CREATE TRIGGER audit_write AFTER INSERT OR UPDATE ON outbox.outbox_messages
+                FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
+            TRUNCATE outbox.outbox_messages, outbox.write_audit;
+            """);
+    }
+
+    public Task DisposeAsync() => Task.CompletedTask;
+
+    // Testcontainers starts PostgreSQL with synchronous_commit=off, so the durable source has to ask for "on" where a real server would default to it.
+    private NpgsqlDataSource Source(string name, bool synchronousCommit = true)
+    {
+        var builder = new NpgsqlDataSourceBuilder($"{TestDbContextFactory.ConnectionString};Application Name={name}");
+        builder.ConnectionStringBuilder.Options = $"-c synchronous_commit={(synchronousCommit ? "on" : "off")}";
+        return builder.Build();
+    }
+
+    private static ServiceProvider Provider(NpgsqlDataSource main, NpgsqlDataSource? dispatch, IOutboxPublisher? publisher = null)
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
+        services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+        if (publisher is not null) services.AddSingleton(publisher);
+        return services.BuildServiceProvider();
+    }
+
+    private static async Task SaveAsync(IServiceProvider provider, int count)
+    {
+        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork();
+        for (var i = 0; i < count; i++)
+            unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() });
+        await unit.CommitAsync();
+    }
+
+    private async Task<List<string>> WritesAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        return await db.Database.SqlQueryRaw<string>("""SELECT write AS "Value" FROM outbox.write_audit ORDER BY seq""").ToListAsync();
+    }
+
+    private static IEnumerable<string> Times(int count, string write) => Enumerable.Repeat(write, count);
+
+    [Fact]
+    public async Task WithDispatchSource_EveryStoreWriteSkipsTheDiskWaitAndSavesStayDurable()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        await using var provider = Provider(main, dispatch);
+        await SaveAsync(provider, 3);
+
+        var store = provider.GetRequiredService<IOutboxStore>();
+        using var batch = await store.ClaimAsync(3, "owner", TimeSpan.FromMinutes(1));
+        Assert.Equal(3, batch.Count);
+        var ids = batch.Select(m => m.Id).ToArray();
+        Assert.Equal(3, await store.RenewAsync("owner", TimeSpan.FromMinutes(1)));
+        Assert.Equal(1, await store.CompleteAsync(ids[..1], "owner"));
+        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(ids[1], 0, "temporary") }, "owner", [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]));
+        Assert.Equal(1, await store.ReleaseAsync(ids[2..], "owner"));
+
+        Assert.Equal([.. Times(3, $"INSERT {Main} on"), .. Times(9, $"UPDATE {Dispatch} off")], await WritesAsync());
+    }
+
+    [Fact]
+    public async Task WithoutDispatchSource_StoreWritesOnTheMainSource()
+    {
+        await using var main = Source(Main);
+        await using var provider = Provider(main, dispatch: null);
+        await SaveAsync(provider, 2);
+
+        var store = provider.GetRequiredService<IOutboxStore>();
+        using var batch = await store.ClaimAsync(2, "owner", TimeSpan.FromMinutes(1));
+        Assert.Equal(2, await store.CompleteAsync(batch.Select(m => m.Id).ToArray(), "owner"));
+
+        Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(4, $"UPDATE {Main} on")], await WritesAsync());
+    }
+
+    [Fact]
+    public async Task FullCycle_OverAnUnsynchronizedSource_PublishesAndCompletesEveryMessageOnce()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        var publisher = new RecordingPublisher();
+        await using var provider = Provider(main, dispatch, publisher);
+        await SaveAsync(provider, 5);
+
+        await using var scope = provider.CreateAsyncScope();
+        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        var result = await dispatcher.DispatchAsync("worker");
+        Assert.Equal(new OutboxDispatchResult(5, 5, 5, 0, 0), result);
+        Assert.Equal(default, await dispatcher.DispatchAsync("worker"));
+
+        Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(10, $"UPDATE {Dispatch} off")], await WritesAsync());
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.ToListAsync();
+        Assert.Equal(5, rows.Count);
+        Assert.All(rows, m => { Assert.NotNull(m.ProcessedOnUtc); Assert.Null(m.LockedBy); });
+        Assert.Equal(rows.Select(m => m.Id).Order(), publisher.Ids.Order());
+    }
+
+    [Fact]
+    public async Task Replay_OverAnUnsynchronizedSource_WaitsForTheDisk()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        await using var provider = Provider(main, dispatch);
+        await SaveAsync(provider, 1);
+
+        var store = provider.GetRequiredService<IOutboxStore>();
+        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
+        var id = batch.Select(m => m.Id).Single();
+        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(id, 0, "terminal") }, "owner", [TimeSpan.FromMinutes(1)]));
+        Assert.Equal(1, await store.ReplayAsync(id));
+
+        var writes = await WritesAsync();
+        Assert.Equal($"UPDATE {Dispatch} off", writes[^2]);
+        Assert.Equal($"UPDATE {Dispatch} on", writes[^1]);
+    }
+
+    [Fact]
+    public async Task DispatchSource_WithAStoreAlreadyRegistered_IsRejected()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        var services = new ServiceCollection();
+        services.AddNpgsqlOutboxServices(main);
+
+        var error = Assert.Throws<InvalidOperationException>(() => services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch));
+
+        Assert.Contains(nameof(IOutboxStore), error.Message);
+    }
+
+    private sealed class RecordingPublisher : IOutboxPublisher
+    {
+        public ConcurrentBag<Guid> Ids { get; } = [];
+        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        {
+            Ids.Add(message.Id);
+            return ValueTask.CompletedTask;
+        }
+    }
+}

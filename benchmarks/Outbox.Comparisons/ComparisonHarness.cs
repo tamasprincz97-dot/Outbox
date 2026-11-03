@@ -38,6 +38,20 @@ namespace Outbox.Comparisons;
 internal static class Program
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal static string ConnectionString => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare";
+    /// <summary>For dispatch writes only. Everything that saves a message stays on a durable source.</summary>
+    internal static NpgsqlDataSource CreateAsyncCommitSource()
+    {
+        var builder = new NpgsqlDataSourceBuilder(ConnectionString); builder.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
+        return builder.Build();
+    }
+    /// <summary>A dropped option would make the async rows silently measure durable commits, and a tuned server would make every row meaningless.</summary>
+    internal static async Task AssertCommitModes(NpgsqlDataSource durable, NpgsqlDataSource asynchronous)
+    {
+        Assert(await Scalar(durable, "show fsync") == "on", "fsync must be on");
+        Assert(await Scalar(durable, "show synchronous_commit") == "on", "synchronous_commit must be on");
+        Assert(await Scalar(asynchronous, "show synchronous_commit") == "off", "the async-commit source must have synchronous_commit=off");
+    }
     public static async Task Main(string[] args)
     {
         string Arg(string key, string fallback) => Array.IndexOf(args, key) is var i && i >= 0 ? args[i + 1] : fallback;
@@ -50,11 +64,14 @@ internal static class Program
         if (args.Contains("--storage", StringComparer.Ordinal)) { await StorageComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--process", StringComparer.Ordinal)) { await ProcessComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--inbox", StringComparer.Ordinal)) { await InboxComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--serialization", StringComparer.Ordinal)) { await SerializationComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--crash", StringComparer.Ordinal)) { await CrashComparison.Run(Arg("--postgres-container", "") is { Length: > 0 } container ? container : throw new ArgumentException("--crash requires --postgres-container"), int.Parse(Arg("--rounds", "5")), output); return; }
         Directory.CreateDirectory(output);
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(ConnectionString);
         Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
         Assert(await Scalar(db, "show fsync") == "on", "fsync must be on");
-        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, true), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db)];
+        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, true), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
+            new WolverineNativeAdapter(db, WolverineNativeMode.Publish, "Wolverine-native-publish"), new WolverineNativeAdapter(db, WolverineNativeMode.PublishThenEnlist, "Wolverine-native-publish-batched"), new WolverineNativeAdapter(db, WolverineNativeMode.StoreBatch, "Wolverine-native-store-batch")];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new CommandPoolAdapter(db)];
 #endif
@@ -73,7 +90,7 @@ internal static class Program
                     {
                         await a.Reset(); await a.Write(input, false); await a.Verify(input, 0);
                         await a.Write(input, true); await a.Verify(input, batchSize);
-                        checks.Add(new { a.Name, payloadBytes, batchSize, rollback = true, rowCount = true, payload = true });
+                        checks.Add(new { a.Name, payloadBytes, batchSize, rollback = a.HasCallerTransaction, rowCount = true, payload = true });
                         await a.Reset(); for (var i = 0; i < 15; i++) await a.Write(input, true); await a.Reset();
                     }
                     for (var sample = 0; sample < samples; sample++)
@@ -90,11 +107,12 @@ internal static class Program
                             await Save(output, "samples.json", raw);
                         }
                 }
-            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers", correctness = checks, packages = new { MassTransit = "8.5.7", WolverineFxPostgresql = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
+            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers", correctness = checks, limitations = ProducerLimitations, packages = new { MassTransit = "8.5.7", WolverineFxPostgresql = "6.59.1", WolverineFxRabbitMQ = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
             await Save(output, "summary.json", raw.GroupBy(x => (x.Library, x.PayloadBytes, x.BatchSize)).Select(g => new { g.Key.Library, g.Key.PayloadBytes, g.Key.BatchSize, MedianMessagesPerSecond = Median(g.Select(x => x.MessagesPerSecond)), MedianMeanMilliseconds = Median(g.Select(x => x.MeanMilliseconds)), MedianP95Milliseconds = Median(g.Select(x => x.P95Milliseconds)), MedianAllocatedBytesPerOperation = Median(g.Select(x => x.AllocatedBytesPerOperation)), MinMessagesPerSecond = g.Min(x => x.MessagesPerSecond), MaxMessagesPerSecond = g.Max(x => x.MessagesPerSecond) }));
         }
         finally { foreach (var a in adapters.Reverse()) await a.DisposeAsync(); }
     }
+    private const string ProducerLimitations = "Each sample rotates the order of the libraries. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one command of one insert statement per row through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state.";
     private static Task Save(string directory, string name, object value) => File.WriteAllTextAsync(Path.Combine(directory, name), JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
     internal static void Assert(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
     internal static Adapter[] FilterAdapters(Adapter[] adapters)
@@ -121,6 +139,9 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
 {
     protected NpgsqlDataSource Db { get; } = db;
     public abstract string Name { get; }
+    /// <summary>False for a write that takes no caller transaction, so a write that must not commit is skipped rather than rolled back.</summary>
+    public virtual bool HasCallerTransaction => true;
+    public virtual string BrokerBoundary => "stored-rows-read-confirmed-rabbitmq-native-ack-and-consumer";
     protected abstract string Table { get; }
     protected abstract string PayloadSelect { get; }
     public abstract Task Initialize();
@@ -278,16 +299,17 @@ internal sealed class SlimAdapter(NpgsqlDataSource db) : Adapter(db)
     protected override string PendingCountSql => $"select count(*) from {Table} where delivery_complete=false";
 }
 
-internal sealed class WolverineAdapter(NpgsqlDataSource db, bool broker = false) : Adapter(db)
+/// <summary>Wolverine's storage calls driven by hand. Saves stay on <c>db</c>; <c>storeDb</c>, when given, carries what its store itself writes.</summary>
+internal sealed class WolverineAdapter(NpgsqlDataSource db, bool broker = false, string name = "Wolverine", NpgsqlDataSource? storeDb = null) : Adapter(db)
 {
     private IHost _host = null!; private IMessageDatabase _store = null!;
-    public override string Name => "Wolverine";
+    public override string Name => name;
     internal IMessageDatabase Store => _store;
     protected override string Table => "wolverine.wolverine_outgoing_envelopes";
     protected override string PayloadSelect => $"select body from {Table} limit 1";
     public override async Task Initialize()
     {
-        _host = Host.CreateDefaultBuilder().ConfigureLogging(l => l.ClearProviders()).UseWolverine(o => { o.PersistMessagesWithPostgresql(Db, "wolverine"); o.Durability.DurabilityAgentEnabled = false; if (broker) o.Durability.Mode = DurabilityMode.ServerlessWithOutbox; o.Discovery.DisableConventionalDiscovery(); }).Build();
+        _host = Host.CreateDefaultBuilder().ConfigureLogging(l => l.ClearProviders()).UseWolverine(o => { o.PersistMessagesWithPostgresql(storeDb ?? Db, "wolverine"); o.Durability.DurabilityAgentEnabled = false; if (broker) o.Durability.Mode = DurabilityMode.ServerlessWithOutbox; o.Discovery.DisableConventionalDiscovery(); }).Build();
         var runtime = _host.Services.GetRequiredService<IWolverineRuntime>(); _store = (IMessageDatabase)runtime.Storage; await _store.Admin.MigrateAsync();
     }
     public override async Task Write(ComparisonMessage[] messages, bool commit)

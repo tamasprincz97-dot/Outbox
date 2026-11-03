@@ -39,7 +39,7 @@ try {
     if ($CommandPoolFeed) {
         Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Princz.Outbox.CommandPool/release/Princz.Outbox.CommandPool.dll'),(Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/NpgsqlCommandPool.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'optional-assembly-hashes.json') -Encoding utf8
     }
-    & docker inspect --format '{{.Name}} {{.Config.Image}} {{.Image}}' outbox-comparisons-20261031 outbox-comparisons-rabbit-20261031 | Set-Content -LiteralPath (Join-Path $producerOutput 'container-images.txt')
+    & docker inspect --format '{{.Name}} {{.Config.Image}} {{.Image}}' outbox-comparisons-pg outbox-comparisons-rabbit | Set-Content -LiteralPath (Join-Path $producerOutput 'container-images.txt')
     Invoke-Comparison $producerOutput @('--samples','5','--iterations','40')
     foreach ($library in $producerNames) {
         $env:OUTBOX_COMPARISON_LIBRARIES = $library

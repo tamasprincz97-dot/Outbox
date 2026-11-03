@@ -32,7 +32,9 @@ def is_ours(lane, library):
 
 def is_reference(lane, library):
     # MassTransit's publisher is mostly MassTransit, so it is the reference for the direct publisher.
-    return not library.startswith(("Princz", "RabbitMQ.Client"))
+    # The median takes one row per other library, the one the base commit also measures. Wolverine's extra native rows
+    # would outvote the other libraries, and an asynccommit row gives up durability the other rows keep.
+    return not library.startswith(("Princz", "RabbitMQ.Client", "Wolverine-native")) and not library.endswith("-asynccommit")
 
 
 def load(root):

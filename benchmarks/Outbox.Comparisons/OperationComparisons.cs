@@ -58,9 +58,11 @@ internal static class StorageComparison
 {
     internal static async Task Run(int samples, int iterations, string root)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var asyncDb = Program.CreateAsyncCommitSource();
+        await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = [new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db)];
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new PrinczAdapter(db, customStore: new DeleteOnCompleteStore(db), name: "Princz-delete"), new PrinczAdapter(db, customStore: new NpgsqlSingleDispatcherOutboxStore(db), name: "Princz-single"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -89,7 +91,7 @@ internal static class StorageComparison
             }
             finally { await adapter.DisposeAsync(); }
         }
-        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz, Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost.";
+        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz, Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. In the read lane only Princz can gain, since its claim is a commit and Wolverine's read is a plain select. In the complete lane both can. A PostgreSQL crash can forget those writes: see --crash in README.md. Princz-delete is a measurement-only store in ExperimentalStores.cs that deletes on completion and loses processed history. Princz-single is the library's single-dispatcher store: one holder of an advisory lock reads with a plain select, so it commits nothing to read, and no second dispatcher can run alongside it.";
         await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
         await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
     }
@@ -113,7 +115,7 @@ internal static class ProcessComparison
 
     internal static async Task Run(int samples, int iterations, string output)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         var recorder = new LaneRecorder(output, "stored-message-to-publish-call");
         var serialization = await CaptureMassTransitSerialization();
         var massTransit = new MassTransitAdapter(db);
@@ -150,14 +152,14 @@ internal static class ProcessComparison
         await recorder.Finish(new
         {
             completedAtUtc = DateTimeOffset.UtcNow, samples, iterations,
-            limitations = "The work differs by design. Princz: the real OutboxDispatcher with a memory store and a no-op publisher, which includes batch copying, parallel fan-out and outcome bookkeeping; a direct publish does not deserialize. Erickson: the public ManualOutboxDispatcher with a memory repository and a no-op publisher, not its internal hosted dispatcher. Slim: a replica of its internal send loop through public types (type resolve, payload deserialize, envelope), without grouping or batching. Wolverine: EnvelopeSerializer.Deserialize and IsExpired, which its LoadOutgoingAsync also pays in the read lane, and no payload deserialize. MassTransit: header and body deserialize plus OutboxMessageSendPipe, without the endpoint send pipeline."
+            limitations = "The work differs by design. Princz: the real OutboxDispatcher at its default parallelism with a memory store and a no-op publisher, which includes batch copying, parallel fan-out and outcome bookkeeping; a direct publish does not deserialize. Erickson: the public ManualOutboxDispatcher with a memory repository and a no-op publisher, not its internal hosted dispatcher. Slim: a replica of its internal send loop through public types (type resolve, payload deserialize, envelope), without grouping or batching. Wolverine: EnvelopeSerializer.Deserialize and IsExpired, which its LoadOutgoingAsync also pays in the read lane, and no payload deserialize. MassTransit: header and body deserialize plus OutboxMessageSendPipe, without the endpoint send pipeline."
         });
     }
 
     private static Func<Task> Princz(byte[][] bodies)
     {
         var leased = bodies.Select(b => new OutboxLeasedMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize, OutboxProcessorMaxParalleism = 4 }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync("comparison")).Published == BatchSize, "Princz: published count");
     }
 
@@ -268,7 +270,7 @@ internal static class InboxComparison
 
     internal static async Task Run(int samples, int iterations, string root)
     {
-        await using var db = NpgsqlDataSource.Create(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare");
+        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         LaneRecorder first = new(Path.Combine(root, "inbox-first"), "first-delivery-marker-committed"), duplicate = new(Path.Combine(root, "inbox-duplicate"), "duplicate-rejected");
         var princz = new PrinczAdapter(db); var erickson = new EricksonAdapter(db); var wolverine = new WolverineAdapter(db, true); var massTransit = new MassTransitAdapter(db);
         foreach (var adapter in new Adapter[] { princz, erickson, wolverine, massTransit }) await adapter.Initialize();
