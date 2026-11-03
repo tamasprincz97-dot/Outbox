@@ -90,7 +90,9 @@ services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSou
 Saving keeps using `dataSource`, so saved messages stay as durable as your business
 transaction. Leave `synchronous_commit` on there. A PostgreSQL crash or failover can forget the
 last moments of claims and completions, so messages already published can be published again,
-which at-least-once consumers must handle anyway. `Options` is a startup parameter that a
+which at-least-once consumers must handle anyway. `ReplayAsync` still waits for the disk.
+Passing this parameter when an `IOutboxStore` is already registered throws, because that
+store would win. `Options` is a startup parameter that a
 connection pooler may reject or drop. Behind one, use a separate database role for dispatch
 and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
 [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md).

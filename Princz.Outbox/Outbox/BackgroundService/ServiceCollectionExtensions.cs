@@ -76,12 +76,16 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// <param name="useBinaryCopy">Selects the binary COPY writer.</param>
         /// <param name="dispatchDataSource">
         /// Claims, completes, retries and releases messages, never saves them. Set <c>synchronous_commit=off</c> on it to stop these writes
-        /// waiting for the disk. A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected.
+        /// waiting for the disk. A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected,
+        /// and a replay still waits for the disk.
         /// </param>
+        /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
+            if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
+                throw new InvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
             services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));

@@ -45,6 +45,13 @@ internal static class Program
         var builder = new NpgsqlDataSourceBuilder(ConnectionString); builder.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
         return builder.Build();
     }
+    /// <summary>A dropped option would make the async rows silently measure durable commits, and a tuned server would make every row meaningless.</summary>
+    internal static async Task AssertCommitModes(NpgsqlDataSource durable, NpgsqlDataSource asynchronous)
+    {
+        Assert(await Scalar(durable, "show fsync") == "on", "fsync must be on");
+        Assert(await Scalar(durable, "show synchronous_commit") == "on", "synchronous_commit must be on");
+        Assert(await Scalar(asynchronous, "show synchronous_commit") == "off", "the async-commit source must have synchronous_commit=off");
+    }
     public static async Task Main(string[] args)
     {
         string Arg(string key, string fallback) => Array.IndexOf(args, key) is var i && i >= 0 ? args[i + 1] : fallback;
@@ -104,7 +111,7 @@ internal static class Program
         }
         finally { foreach (var a in adapters.Reverse()) await a.DisposeAsync(); }
     }
-    private const string ProducerLimitations = "Each sample rotates the order of the libraries. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one multi-row insert through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state.";
+    private const string ProducerLimitations = "Each sample rotates the order of the libraries. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one command of one insert statement per row through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state.";
     private static Task Save(string directory, string name, object value) => File.WriteAllTextAsync(Path.Combine(directory, name), JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
     internal static void Assert(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
     internal static Adapter[] FilterAdapters(Adapter[] adapters)

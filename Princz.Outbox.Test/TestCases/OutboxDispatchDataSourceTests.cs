@@ -132,6 +132,38 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         Assert.Equal(rows.Select(m => m.Id).Order(), publisher.Ids.Order());
     }
 
+    [Fact]
+    public async Task Replay_OverAnUnsynchronizedSource_WaitsForTheDisk()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        await using var provider = Provider(main, dispatch);
+        await SaveAsync(provider, 1);
+
+        var store = provider.GetRequiredService<IOutboxStore>();
+        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
+        var id = batch.Select(m => m.Id).Single();
+        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(id, 0, "terminal") }, "owner", [TimeSpan.FromMinutes(1)]));
+        Assert.Equal(1, await store.ReplayAsync(id));
+
+        var writes = await WritesAsync();
+        Assert.Equal($"UPDATE {Dispatch} off", writes[^2]);
+        Assert.Equal($"UPDATE {Dispatch} on", writes[^1]);
+    }
+
+    [Fact]
+    public async Task DispatchSource_WithAStoreAlreadyRegistered_IsRejected()
+    {
+        await using var main = Source(Main);
+        await using var dispatch = Source(Dispatch, synchronousCommit: false);
+        var services = new ServiceCollection();
+        services.AddNpgsqlOutboxServices(main);
+
+        var error = Assert.Throws<InvalidOperationException>(() => services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch));
+
+        Assert.Contains(nameof(IOutboxStore), error.Message);
+    }
+
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = [];

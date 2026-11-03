@@ -21,8 +21,6 @@ internal enum WolverineNativeMode
     Flush,
     /// <summary><see cref="Flush"/> under ServerlessWithOutbox, whose flush is confirmed publishes and then one batched delete.</summary>
     Confirmed,
-    /// <summary>Rows stored with no owner, which only its durability agent reads, sends and deletes.</summary>
-    Recovery,
     /// <summary>Rows stored with no owner, which one on-demand durability pass reads, sends with confirms and deletes in one statement.</summary>
     Pass,
     /// <summary>The publish of <see cref="Flush"/> with nothing sent.</summary>
@@ -41,12 +39,11 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
     private IHost _host = null!; private IWolverineRuntime _runtime = null!; private IMessageDatabase _store = null!;
     private WolverineContext? _committed;
     public override string Name => name;
-    public override bool HasCallerTransaction => mode is not (WolverineNativeMode.StoreBatch or WolverineNativeMode.Recovery or WolverineNativeMode.Pass);
+    public override bool HasCallerTransaction => mode is not (WolverineNativeMode.StoreBatch or WolverineNativeMode.Pass);
     public override string BrokerBoundary => mode switch
     {
         WolverineNativeMode.Flush => "committed-publish-flushed-unconfirmed-rabbitmq-deleted-and-consumer",
         WolverineNativeMode.Confirmed => "committed-publish-flushed-confirmed-rabbitmq-deleted-and-consumer",
-        WolverineNativeMode.Recovery => "stored-rows-polled-read-unconfirmed-rabbitmq-deleted-and-consumer",
         WolverineNativeMode.Pass => "stored-rows-read-confirmed-rabbitmq-deleted-and-consumer",
         _ => throw new NotSupportedException(Name),
     };
@@ -60,8 +57,7 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
             o.Durability.Mode = mode is WolverineNativeMode.Confirmed or WolverineNativeMode.Pass ? DurabilityMode.ServerlessWithOutbox : DurabilityMode.Solo;
             // By default a pass leaves rows younger than a minute for the request that may still be sending them. These rows have no such request.
             if (mode == WolverineNativeMode.Pass) o.Durability.OutboxStaleTime = TimeSpan.Zero;
-            o.Durability.DurabilityAgentEnabled = mode is WolverineNativeMode.Flush or WolverineNativeMode.Recovery;
-            if (mode == WolverineNativeMode.Recovery) { o.Durability.ScheduledJobFirstExecution = TimeSpan.Zero; o.Durability.ScheduledJobPollingTime = BrokerComparison.RecoveryPolling; }
+            o.Durability.DurabilityAgentEnabled = mode == WolverineNativeMode.Flush;
             // There are no handlers to compile, and its runtime compiler is a separate package.
             o.Discovery.DisableConventionalDiscovery(); o.CodeGeneration.TypeLoadMode = TypeLoadMode.Static;
             o.UseSystemTextJsonForSerialization(json => { json.PropertyNamingPolicy = Program.Json.PropertyNamingPolicy; json.PropertyNameCaseInsensitive = Program.Json.PropertyNameCaseInsensitive; json.NumberHandling = Program.Json.NumberHandling; });
@@ -95,7 +91,6 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
     }
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
-        if (mode == WolverineNativeMode.Recovery) return;
         if (mode == WolverineNativeMode.Pass)
         {
             var report = await _host.RunDurabilityPassAsync(TimeSpan.FromSeconds(30), ct);

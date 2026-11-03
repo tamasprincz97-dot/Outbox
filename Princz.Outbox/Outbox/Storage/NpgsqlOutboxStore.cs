@@ -225,6 +225,13 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     {
         ThrowIfDisposed();
         await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+        await using var transaction = await connection.Connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+        // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
+        await using (var durable = connection.Connection.CreateCommand())
+        {
+            durable.CommandText = "SET LOCAL synchronous_commit = on";
+            await durable.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
         await using var command = connection.Connection.CreateCommand();
         command.CommandText = """
             UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
@@ -232,7 +239,9 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
             """;
         command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
-        return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        var replayed = await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        await transaction.CommitAsync(ct).ConfigureAwait(false);
+        return replayed;
     }
 
     private static void ValidateLease(string token, TimeSpan duration)

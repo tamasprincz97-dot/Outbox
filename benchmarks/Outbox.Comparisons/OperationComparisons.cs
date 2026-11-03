@@ -60,6 +60,7 @@ internal static class StorageComparison
     {
         await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         await using var asyncDb = Program.CreateAsyncCommitSource();
+        await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
         Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)

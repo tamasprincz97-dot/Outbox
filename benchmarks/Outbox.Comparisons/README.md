@@ -25,7 +25,7 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
 - Read and complete: `Princz`, `Princz-asynccommit`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`, `Wolverine-native-recovery`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
@@ -75,7 +75,7 @@ See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md)
 | `complete` | Marking read rows done | Same as `read` |
 | `process` | Per-message work between reading and publishing, no I/O | Princz at its default parallelism, Erickson, Slim replica, Wolverine, MassTransit |
 | `publishers` | Confirmed publishing of stored bytes | Princz's direct and MassTransit publishers |
-| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64 and with async commit, the adapters described above, MassTransit's delivery service, and five `Wolverine-native*` rows |
+| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64 and with async commit, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
 | `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
 
 These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
@@ -86,10 +86,9 @@ The row named `Wolverine` in `endtoend` used to be the only Wolverine row. It is
 
 | Question | Row to compare with `PrinczDispatcher-*` | What still differs |
 | --- | --- | --- |
-| Same work and same guarantee: read, confirmed publish, complete | `Wolverine-native-pass` | One on-demand pass, sent one at a time, and it runs the pass's other steps. This is the fair row for a polling dispatcher. |
-| Its background recovery, which is what runs after a crash | `Wolverine-native-recovery` | Unconfirmed, one delete commit per message, and one polling interval (500 ms) in the clock. Subtract that interval before comparing. |
+| Same steps with confirms: read, confirmed publish, complete | `Wolverine-native-pass` | One on-demand pass, sent one at a time, and it runs the pass's other steps. It takes no per-row claim, where Princz commits an atomic lease, so the guarantee between competing dispatchers differs. This is the fair row for a polling dispatcher. |
 | How fast a message leaves when the process that saved it stays up | `Wolverine-native` | No read and no confirms, so a broker crash can lose a sent message. Any lead here is partly guarantee given up. |
-| The same hot path with Wolverine's own confirmed mode | `Wolverine-native-confirmed` | No read. Under `ServerlessWithOutbox`, which also removes local queues and node agents. |
+| A hot path with Wolverine's own confirmed mode | `Wolverine-native-confirmed` | No read. Under `ServerlessWithOutbox`, whose flush is a different code path and which also removes local queues and node agents. |
 | What giving up dispatch fsyncs buys | `*-asynccommit` against the same row without it | Both sides then forget recent dispatch writes on a crash. `--crash` measures how many. |
 | Saving alongside business data, through its real publish API | `Princz*` against `Wolverine-native-publish` and `Wolverine-native-publish-batched` in `producer` | The batched one needs publishes to happen before the transaction is enlisted. |
 | Fastest save it offers, without a business transaction | `Wolverine-native-store-batch` | Not an outbox save: it commits alone. Compare it with `PrinczCopy` only for write cost. |
@@ -98,8 +97,8 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 
 - `RabbitMqSender.SendAsync` awaits `BasicPublishAsync`. `ConnectionMonitor.CreateChannelAsync` turns on confirms and tracking only if `ConfigureChannelCreation` asks or the mode is `ServerlessWithOutbox`. `WolverineRabbitMqChannelOptions` defaults both to false.
 - `RabbitMqSender` is not a `BatchedSender`, so `MessageBatchSize` does not apply. `DurableSendingAgent` sends through `RetryBlock.PostAsync`, which runs the send and then the delete inline, one envelope at a time, so a flush returns after its deletes. The delete coalescer batches only concurrent callers, and a single flush has none. Publish and delete are therefore one at a time per flush. `ServerlessWithOutbox` flushes and passes publish one at a time and delete together.
-- `MessageContext.PublishAsync` on an enlisted context runs one insert per envelope. Publishing before enlisting and then enlisting writes them through `StoreOutgoingAsync(DbTransaction, Envelope[])`, a multi-row insert. `IMessageOutbox.StoreOutgoingAsync(IReadOnlyList<Envelope>, int)` is the only UNNEST path, and it opens its own connection.
-- `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap, so polling faster than that window sends duplicates.
+- `MessageContext.PublishAsync` on an enlisted context runs one insert per envelope. Publishing before enlisting and then enlisting writes them through `StoreOutgoingAsync(DbTransaction, Envelope[])`, one round trip of one command holding one insert statement per row. `IMessageOutbox.StoreOutgoingAsync(IReadOnlyList<Envelope>, int)` is the only UNNEST path, and it opens its own connection.
+- `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap. Polling every 10, 50 and 100 ms sent duplicates here, though the source shows the race and not that it was the cause. Slower polling narrows it without closing it. No row measures this background agent, because each operation starts just after a poll, so its latency is the polling interval and subtracting that interval leaves nothing. Use `Wolverine-native-pass`.
 
 `is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
 
@@ -109,16 +108,16 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 dotnet Outbox.Comparisons.dll --crash --postgres-container outbox-comparisons-pg --rounds 5 --output artifacts/crash
 ```
 
-This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs once with dispatch at `synchronous_commit=on` and once at `off`:
+This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs three times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for:
 
 1. Seed 40,000 rows durably.
-2. Run a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each id acknowledged by a finished `DispatchAsync`.
+2. Run, where the row has one, a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each id acknowledged by a finished `DispatchAsync`.
 3. After 10,000 acknowledged completions, `docker kill -s KILL` the container, `docker start` it and wait until it accepts connections and has left recovery.
 4. Count acknowledged saves missing, rows handed to the publisher that are gone, and acknowledged completions forgotten (`processed_on_utc` null).
 
 `crash.json` holds per-round numbers and a summary and is rewritten after every round. The run fails if an acknowledged save or a handed row is missing, or if `synchronous_commit=on` forgot a completion, after writing that round. Forgotten completions under `off` are the expected cost: those messages are published again.
 
-Every wait is bounded. The counts have limits, also in `crash.json`: killing the processes spares the operating system, so what PostgreSQL wrote without an fsync survives, and a power loss could lose more. The durable saver's commits also flush earlier async commits, which narrows the window. A no-op publisher runs dispatch faster than a real broker would, so a real dispatcher forgets fewer completions per crash.
+Every wait is bounded. The counts have limits, also in `crash.json`: killing the processes spares the operating system, so what PostgreSQL wrote without an fsync survives, and a power loss could lose more. The durable saver's commits also flush earlier async commits, so the rounds with a saver are a floor; read the no-saver rounds for the cost. A no-op publisher runs dispatch faster than a real broker would, so a real dispatcher forgets fewer completions per crash.
 
 On a pull request the base commit is measured first on the same runner, and `compare_results.py` compares the two runs:
 
