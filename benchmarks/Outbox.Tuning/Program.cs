@@ -21,6 +21,7 @@ using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Outbox.DispatchComparison;
 
 namespace Outbox.Tuning;
 
@@ -34,12 +35,13 @@ public partial class Event : IOutboxEvent
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
     bool AsyncCommit = false, bool Single = false, bool SyncRead = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1,
-    bool RowLock = false);
+    bool RowLock = false, string? Preparation = null, int ConnectionLimit = 0);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
     int Iterations, double MessagesPerSecond, double SaveMilliseconds, double DispatchMilliseconds, double P50Milliseconds,
     double P95Milliseconds, double P99Milliseconds, double AllocatedBytesPerMessage, double CpuMillisecondsPerMessage,
-    double WalBytesPerMessage, Dictionary<string, double> StageMilliseconds, double[] OperationMilliseconds);
+    double WalBytesPerMessage, Dictionary<string, double> StageMilliseconds, double[] OperationMilliseconds,
+    int? RetainedPreparedConnections = null, int? DatabaseSessionsAfterRun = null);
 
 internal static class Program
 {
@@ -68,7 +70,11 @@ internal static class Program
         if (samples <= 0 || iterations <= 0 || payloads.Any(p => p <= 0)) throw new ArgumentOutOfRangeException(nameof(args));
         Directory.CreateDirectory(output);
         MessageTypeHelper.Add(TypeId, typeof(Event));
-        await using var admin = NpgsqlDataSource.Create(ConnectionString);
+        var adminSettings = new NpgsqlConnectionStringBuilder(ConnectionString)
+        {
+            MaxPoolSize = 1, MinPoolSize = 0, ApplicationName = "outbox-tuning-observer"
+        };
+        await using var admin = NpgsqlDataSource.Create(adminSettings.ConnectionString);
         var database = await TuningDatabase.Prepare(admin, TypeId);
         if (args.Contains("--row-lock-check"))
         {
@@ -122,6 +128,7 @@ internal static class Program
             CommandPool = ((System.Reflection.AssemblyInformationalVersionAttribute?)Attribute.GetCustomAttribute(typeof(global::NpgsqlCommandPool.PreparedCommandPool<>).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute)))?.InformationalVersion,
 #endif
             samples, iterations, stage, random, payloads, Warmups, QueueType, DurableQueues = true, Configurations = cases, Database = database,
+            ObserverConnectionLimit = 1,
             Guarantees = "Logged durable producer commits, durable RabbitMQ queues, persistent mandatory confirmed publishes, exact consumer payload and identity verification. Claim rows use token fencing; row-lock rows retain the exact transaction through publication and return acknowledgements only after commit.",
             Limitations = "One host shared by client/database/broker; randomized case order; allocation includes harness and receiver work on all managed threads. Latencies cover a producer transaction group through receipt, not individual queue residence. WorkBatches must match when comparing latency. Row-lock is a per-batch benchmark prototype with unpooled outcome commands and the existing dispatcher's token/renewal scaffolding; it holds a connection and transaction during broker I/O. No sustained-load, session-network-failure or power-loss claim."
         };
@@ -135,7 +142,7 @@ internal static class Program
         {
             await using var command = source.CreateCommand("""
                 SELECT COALESCE(wait_event_type, 'Running') || '/' || COALESCE(wait_event, 'Running'), count(*)
-                FROM pg_stat_activity WHERE application_name = 'outbox-tuning' AND state = 'active'
+                FROM pg_stat_activity WHERE application_name IN ('outbox-tuning-producer','outbox-tuning-dispatch') AND state = 'active'
                 GROUP BY wait_event_type, wait_event
                 """);
             await using var reader = await command.ExecuteReaderAsync(ct);
@@ -165,6 +172,16 @@ internal static class Program
 
     private static IEnumerable<Configuration> Cases(string stage)
     {
+        if (stage == "database-dispatch")
+        foreach (var batch in new[] { 1, 100 })
+        {
+            yield return new($"db-current-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, ConnectionLimit: 16);
+            yield return new($"db-explicit-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, Preparation: "explicit", ConnectionLimit: 16);
+            yield return new($"db-auto-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, Preparation: "auto", ConnectionLimit: 16);
+#if COMMAND_POOL
+            yield return new($"db-command-pool-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, CommandPool: true, ConnectionLimit: 16);
+#endif
+        }
         if (stage is "all" or "dispatch" or "row-lock")
         foreach (var batch in new[] { 1, 100 })
         foreach (var parallelism in new[] { 4, 32 })
@@ -226,10 +243,21 @@ internal static class Program
             throw new ArgumentException("Row-lock prototype requires durable polling, no custom/single store and ConcurrentBatches=1.");
         await Sql(admin, "TRUNCATE outbox.outbox_messages");
         var sourceBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
-        sourceBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning";
+        sourceBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning-producer";
+        sourceBuilder.ConnectionStringBuilder.Multiplexing = false;
+        sourceBuilder.ConnectionStringBuilder.MaxAutoPrepare = 0;
+        if (config.ConnectionLimit > 0) sourceBuilder.ConnectionStringBuilder.MaxPoolSize = config.ConnectionLimit;
         await using var source = sourceBuilder.Build();
         var dispatchBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
-        dispatchBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning";
+        dispatchBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning-dispatch";
+        dispatchBuilder.ConnectionStringBuilder.Multiplexing = false;
+        dispatchBuilder.ConnectionStringBuilder.MaxAutoPrepare = 0;
+        if (config.ConnectionLimit > 0) dispatchBuilder.ConnectionStringBuilder.MaxPoolSize = config.ConnectionLimit;
+        if (config.Preparation == "auto")
+        {
+            dispatchBuilder.ConnectionStringBuilder.MaxAutoPrepare = 16;
+            dispatchBuilder.ConnectionStringBuilder.AutoPrepareMinUsages = 1;
+        }
         if (config.AsyncCommit) dispatchBuilder.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
         await using var dispatchSource = dispatchBuilder.Build();
         IOutboxSerializer serializer = config.Codec switch
@@ -271,12 +299,14 @@ internal static class Program
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         services.AddSingleton(serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
+        await using var prepared = config.Preparation is null ? null : new NativePrepareStore(dispatchSource, config.Preparation == "explicit");
+        if (prepared is not null) services.AddSingleton<IOutboxStore>(prepared);
 #if COMMAND_POOL
         CommandPoolOutboxStore? commandPool = null;
         if (config.CommandPool) { commandPool = new CommandPoolOutboxStore(dispatchSource); services.AddSingleton<IOutboxStore>(commandPool); }
 #endif
         // A custom store already selects the dispatch source; do not ask the helper to replace it.
-        services.AddNpgsqlOutboxServices(source, dispatchDataSource: config.CommandPool ? null : dispatchSource,
+        services.AddNpgsqlOutboxServices(source, dispatchDataSource: config.CommandPool || prepared is not null ? null : dispatchSource,
             singleDispatcher: config.Single, writerMode: config.Writer);
         services.Configure<OutboxOptions>(o =>
         {
@@ -362,13 +392,20 @@ internal static class Program
         var messages = iterations * config.Batch * config.WorkBatches;
         if (count != (iterations + (long)Warmups) * config.Batch * config.WorkBatches) throw new InvalidOperationException("Wrong completed row count.");
         Array.Sort(times);
+        int? retainedPreparedConnections = null;
+#if COMMAND_POOL
+        if (commandPool is not null) retainedPreparedConnections = commandPool.RetainedConnectionCount;
+#endif
+        int? databaseSessions = config.ConnectionLimit > 0
+            ? int.Parse((await Scalar(admin, "SELECT count(*)::text FROM pg_stat_activity WHERE application_name IN ('outbox-tuning-producer','outbox-tuning-dispatch')"))!)
+            : null;
 #if COMMAND_POOL
         if (commandPool is not null) await commandPool.DisposeAsync();
 #endif
         return new Result(config.Name, bytes, random, config.Batch, config.WorkBatches, sample, iterations, messages / elapsed,
             saveTotal / iterations, dispatchTotal / iterations, Percentile(times, .50), Percentile(times, .95), Percentile(times, .99),
             (double)allocatedTotal / messages, cpuTotal / messages, (double)walTotal / messages,
-            Stages.ToDictionary(kv => kv.Key, kv => kv.Value.Total / kv.Value.Count), times);
+            Stages.ToDictionary(kv => kv.Key, kv => kv.Value.Total / kv.Value.Count), times, retainedPreparedConnections, databaseSessions);
     }
 
     private static double Percentile(double[] sorted, double p) => sorted[Math.Min(sorted.Length - 1, (int)Math.Ceiling(p * sorted.Length) - 1)];

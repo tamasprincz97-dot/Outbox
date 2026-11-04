@@ -14,6 +14,8 @@ The [next-ideas exploration](next-ideas-2026-11-04.md) adds isolated evidence fo
 
 The [stack/native allocator/library evaluation](stack-native-codec-evaluation-2026-11-04.md) now includes actual mimalloc/snmalloc/TerraFX/XenoAtom builds and buffer trials, a native-memory SQL/RabbitMQ bridge, stackalloc/InlineArray checks, Nino codec measurements, and FastEnum/TurboMqtt review. Reusing an owner reached zero steady-state buffer allocation with ArrayPool too; native allocation did not establish a consistent advantage. Keep existing pooled async storage and prioritize real pool-churn attribution before adding dependencies. The subsequent [JSON writer reuse implementation](json-writer-reuse-2026-11-04.md) uses the existing object pool: actual-assembly median warm allocation fell from 136 to 0 B/message, and the clean regression rerun passed 232/232. The report preserves the initial stalled test attempt and scopes the allocation saving to the JSON buffer-writing overload.
 
+The [COPY/CommandPool comparison](copy-commandpool-comparison-2026-11-04.md) adds 258 verified fresh-process samples, including actual migrated producer saves, isolated stores, confirmed delivery, payload/batch controls and interleaved runtime pool retention. COPY remains workload dependent; CommandPool reduces some isolated allocation without a consistent end-to-end speed win. Runtime retention at 256 arrays per partition cut the measured four-batch core-store allocation about 98.4% and complete confirmed-delivery allocation about 38.7%, while increasing retained memory and leaving latency inconclusive. The next pool work is stable-runner tails and mixed-payload memory budgets; producer megabyte bursts still need an allocation trace.
+
 ## Priority order
 
 | Priority | Next work | Evidence needed before adoption |
@@ -23,7 +25,7 @@ The [stack/native allocator/library evaluation](stack-native-codec-evaluation-20
 | 3 | Validate and harden the two dispatch prototypes | Actual process/network failures, mixed cached/polled traffic, bounded memory and recovery time |
 | 4 | Tune serialization and compression policy | Generated resolver measurements and plain/compressed comparisons on representative message types |
 | 5 | Attribute and reduce remaining allocations | Allocation stacks and retained-memory measurements that separate library, driver, broker and receiver costs |
-| 6 | Revisit CommandPool with controlled comparisons | Interleaved old/new/default-store runs with matched driver, connection budgets and preparation state |
+| 6 | Refine CommandPool retention only where profiles justify it | Current default/native-auto/CommandPool comparison is available; test retention/concurrency tradeoffs and stable-runner tails before changing defaults |
 | 7 | Tune PostgreSQL maintenance and retention | Sustained churn, query plans, dead tuples, WAL/checkpoints, cleanup latency and table/index growth |
 | 8 | Explore distributed wakeups and larger architectural changes | Evidence that polling or the existing storage layout is the limiting stage |
 
@@ -97,7 +99,7 @@ The old `PooledOutboxMessageStructDto` is used by benchmark experiments, not the
 
 ## 6. Re-evaluate CommandPool fairly
 
-Interleave the older pin, newer pin and default store across fresh processes while holding Npgsql version, SQL, workload, warmup, pool capacity and retained connection budget constant. Report preparation cost, active/idle connections, server resource use, retained memory and tail latency alongside throughput. The earlier sequential-version runs had overlapping ranges and do not establish a clear winner.
+The new comparison interleaves current core, paired explicit/native-auto controls and the pinned CommandPool adapter, including confirmed delivery. It found isolated allocation savings but no consistent full-operation speed win. Further comparison of the older and newer pins remains separate: hold Npgsql version, SQL, workload, warmup, pool capacity and retained connection budget constant. Report preparation cost, active/idle connections, server resource use, retained memory and tail latency alongside throughput. The earlier sequential-version runs had overlapping ranges and do not establish a clear winner.
 
 Evaluate retained prepared slots under contention, cold startup, connection churn and failures. Keep automatic replay of uncertain writes disabled; replaying an ambiguous claim can lease a different batch. Broker waits must stay outside pool callbacks/readers.
 

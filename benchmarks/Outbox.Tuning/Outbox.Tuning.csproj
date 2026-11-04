@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
+    <Compile Include="../Outbox.DispatchComparison/NativePrepareStore.cs" Link="NativePrepareStore.cs" />
     <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
     <ProjectReference Include="../../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
     <ProjectReference Include="../../integrations/Princz.Outbox.CommandPool/Princz.Outbox.CommandPool.csproj" Condition="'$(CommandPoolFeed)' != ''" />
