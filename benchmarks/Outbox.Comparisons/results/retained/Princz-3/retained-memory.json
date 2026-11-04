@@ -1,0 +1,28 @@
+{
+  "Library": "Princz",
+  "CompletedAtUtc": "2026-10-31T04:53:08.5501463+00:00",
+  "ProcessId": 17508,
+  "Runtime": ".NET 10.0.10",
+  "OS": "Microsoft Windows 10.0.26200",
+  "ServerGC": false,
+  "IterationsPerScenario": 40,
+  "BeforeInitialization": {
+    "ManagedHeapBytes": 562176,
+    "PrivateMemoryBytes": 14618624,
+    "WorkingSetBytes": 43999232,
+    "LastGCHeapSizeBytes": 599064,
+    "FragmentedBytes": 36888
+  },
+  "AfterWarmup": {
+    "ManagedHeapBytes": 5097056,
+    "PrivateMemoryBytes": 49111040,
+    "WorkingSetBytes": 109109248,
+    "LastGCHeapSizeBytes": 5098032,
+    "FragmentedBytes": 976
+  },
+  "ManagedHeapIncreaseBytes": 4534880,
+  "PrivateMemoryIncreaseBytes": 34492416,
+  "WorkingSetIncreaseBytes": 65110016,
+  "Boundary": "One selected library in a fresh process, warm producer transactions for512B/8192B \u00D7 batches1/100; live adapter and global/runtime caches retained",
+  "Limitations": "Forced full collection is a diagnostic snapshot only, outside throughput/latency runs. Includes runtime/JIT/provider/serializer/global pool caches; native and server resource attribution is unavailable. Process private memory and working set are host observations, not exact library sizes."
+}

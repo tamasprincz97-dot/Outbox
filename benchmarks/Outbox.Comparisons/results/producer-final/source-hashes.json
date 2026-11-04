@@ -1,0 +1,74 @@
+[
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlArrayOutboxUnitOfWork.cs",
+    "Hash": "D26D9CE91E73870DAFD5955A94190798893B6337B149B2FFA4D9017FD5D0682C"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlOutboxUnitOfWork.cs",
+    "Hash": "3345E4298644F0794EDAFAA46EA42B86F759DEF1B07001231B6AA476EC938554"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlOutboxUnitOfWorkProvider.cs",
+    "Hash": "3306F4C0D80F8585F85585E8575DA78097D4FD2AD8E9D38933EF273D8ED103E1"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\NpgsqlOutboxUnitOfWorkV2.cs",
+    "Hash": "84086C51728A0B4B2A9BE10044E0368E5B671DFDF2120126DDE43A89F3EC5D28"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\OutboxContentMetadata.cs",
+    "Hash": "ECB429830D81DDC927F52994EE61438641943DB0F2F9BA315AFD5225D2F08C1F"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\OutboxWriterLifetime.cs",
+    "Hash": "F1C57C95BE500016DBBE69C6FAE9CF60F61B3B16A5F2F81105A1CB392964CD0D"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\Pooling\\Extensions.cs",
+    "Hash": "EDC4467C2C0EFBAFC608FC9559C801BBBB775DA82DAC607F63B16AFAC20B1F89"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\Pooling\\NpgsqlArrayWriteBuffer.cs",
+    "Hash": "63CBF0C3C541DEBA68DB87CA29E949CF6A712DC90544A7C596DA7A7151A9D723"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\UnitOfWork\\Npgsql\\Pooling\\NpgsqlBatchCommandPoolingPolicy.cs",
+    "Hash": "49E2E4F11C132757D78E8CD46F85142974E56300F6EB903075332CBAC4C7E6E9"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\Storage\\IOutboxStore.cs",
+    "Hash": "BAD06DC7B5DBF6A3507B98FA159EA46DA8125C93D935DCB91C9B09FA375F660B"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\Storage\\NpgsqlCommandPool.cs",
+    "Hash": "F33DB33A21EF85FCB61A69D3D1353A028B1190261BB1FEA871935994D22D38D0"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\Storage\\NpgsqlOutboxStore.cs",
+    "Hash": "6F318A631A9ACEB016E2A92A483BA3EBC94A8C10B85FD57291731656C24C5BC4"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\Princz.Outbox\\Outbox\\Storage\\OutboxMessageBatch.cs",
+    "Hash": "F63999D00A173D26DA094B5B74067EB8A69B4328BF51FC051B357540E6B3FBD6"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\BrokerComparison.cs",
+    "Hash": "8FCC94446B9B431FA9AF328DD4485AA1217D6BFE24E6B2001A2572BE4F48998D"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\CommandPoolAdapter.cs",
+    "Hash": "4AEE6A00406B50F25CA617ABA16ABD42C5F08245FC881744F983D6088592E214"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\ComparisonHarness.cs",
+    "Hash": "AEE76AB41085752B5796B3A1F251B89821900BF3946986F6D237B6CC228965A1"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\PublisherComparison.cs",
+    "Hash": "CB6A1A3D8A72A00431ACC107703B679D8402BFFF987C4783D5771D922C4987E8"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\source\\repos\\Outbox\\benchmarks\\Outbox.Comparisons\\RetainedMemoryComparison.cs",
+    "Hash": "5EDE2E75316A98A2ED60454B5C7C5C15D082DCB38972413182F40A1EF2760697"
+  }
+]

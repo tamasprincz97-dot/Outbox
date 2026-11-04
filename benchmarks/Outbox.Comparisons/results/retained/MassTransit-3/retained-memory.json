@@ -1,0 +1,28 @@
+{
+  "Library": "MassTransit",
+  "CompletedAtUtc": "2026-10-31T04:54:06.3089767+00:00",
+  "ProcessId": 35492,
+  "Runtime": ".NET 10.0.10",
+  "OS": "Microsoft Windows 10.0.26200",
+  "ServerGC": false,
+  "IterationsPerScenario": 40,
+  "BeforeInitialization": {
+    "ManagedHeapBytes": 562112,
+    "PrivateMemoryBytes": 14651392,
+    "WorkingSetBytes": 44040192,
+    "LastGCHeapSizeBytes": 598928,
+    "FragmentedBytes": 36816
+  },
+  "AfterWarmup": {
+    "ManagedHeapBytes": 3625256,
+    "PrivateMemoryBytes": 55721984,
+    "WorkingSetBytes": 127524864,
+    "LastGCHeapSizeBytes": 3626288,
+    "FragmentedBytes": 1032
+  },
+  "ManagedHeapIncreaseBytes": 3063144,
+  "PrivateMemoryIncreaseBytes": 41070592,
+  "WorkingSetIncreaseBytes": 83484672,
+  "Boundary": "One selected library in a fresh process, warm producer transactions for512B/8192B \u00D7 batches1/100; live adapter and global/runtime caches retained",
+  "Limitations": "Forced full collection is a diagnostic snapshot only, outside throughput/latency runs. Includes runtime/JIT/provider/serializer/global pool caches; native and server resource attribution is unavailable. Process private memory and working set are host observations, not exact library sizes."
+}

@@ -1,0 +1,220 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Telemetry;
+
+namespace Princz.Outbox.Outbox.BackgroundService;
+
+public readonly record struct OutboxDispatchResult(int Acquired, int Published, int Acknowledged, int Retried, int LostClaims, int Released = 0, bool PublisherUnavailable = false);
+
+/// <summary>Dispatches pooled batches without holding a database transaction or connection across broker I/O.</summary>
+public sealed class OutboxDispatcher(
+    IOutboxStore store,
+    IOutboxPublisher publisher,
+    IOptions<OutboxOptions> options,
+    ILogger<OutboxDispatcher> logger)
+{
+    private readonly OutboxOptions _options = options.Value;
+    private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
+    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
+    private readonly record struct PublishResult(PublishState State, string? Error);
+
+    /// <summary>Await the returned value exactly once. Each acquisition receives a unique fencing token.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxDispatchResult> DispatchAsync(string instanceId, CancellationToken ct = default)
+    {
+        var token = $"{instanceId}/{Guid.NewGuid():N}";
+        var claimStarted = Stopwatch.GetTimestamp();
+        using var batch = await store.ClaimAsync(_options.OutboxProcessorBatchSize, token, _options.LeaseDuration, ct).ConfigureAwait(false);
+        if (batch.Count == 0) return default;
+        OutboxInstrumentation.MessagesClaimed.Add(batch.Count);
+        // A slow result transfer may consume the database lease before publication begins.
+        // Fast claims keep the one-roundtrip path; an aged claim must prove ownership first.
+        if (Stopwatch.GetElapsedTime(claimStarted).Ticks >= _options.LeaseDuration.Ticks / 3)
+        {
+            var owned = await store.RenewAsync(token, _options.LeaseDuration, ct).ConfigureAwait(false);
+            if (owned != batch.Count)
+            {
+                OutboxInstrumentation.ClaimsLost.Add(batch.Count - owned);
+                throw new InvalidOperationException("Outbox lease expired or was reclaimed before publication.");
+            }
+        }
+        var outcomes = ArrayPool<PublishResult>.Shared.Rent(batch.Count);
+        var successes = ArrayPool<Guid>.Shared.Rent(batch.Count);
+        var failures = ArrayPool<OutboxRetry>.Shared.Rent(batch.Count);
+        var unfinished = ArrayPool<Guid>.Shared.Rent(batch.Count);
+        try
+        {
+            // A host stop or lost ownership abandons outstanding work. The deadline alone is
+            // a failed attempt for what is in flight and leaves the rest of the batch unspent.
+            using var abandon = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var publishLifetime = CancellationTokenSource.CreateLinkedTokenSource(abandon.Token);
+            publishLifetime.CancelAfter(_options.PublishBatchTimeout);
+            using var renewalLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var renewal = RenewWhilePublishingAsync(token, batch.Count, abandon, renewalLifetime.Token);
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                await Parallel.ForAsync(0, batch.Count,
+                    new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
+                    (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token, alone: false)).ConfigureAwait(false);
+
+                // An interrupted message shared a channel with whatever closed it. Republished alone,
+                // a repeat is its own fault, so a poison row cannot spend the retries of its neighbours.
+                // Anything not reached stays Interrupted and is released without spending a retry.
+                for (var i = 0; i < batch.Count; i++)
+                {
+                    if (outcomes[i].State != PublishState.Interrupted) continue;
+                    await PublishAtAsync(i, batch, outcomes, publishLifetime.Token, abandon.Token, alone: true).ConfigureAwait(false);
+                    if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
+                }
+            }
+            finally
+            {
+                await renewalLifetime.CancelAsync().ConfigureAwait(false);
+                try { await renewal.ConfigureAwait(false); }
+                catch (OperationCanceledException) when (renewalLifetime.IsCancellationRequested) { }
+                OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            }
+
+            var successful = 0;
+            var failed = 0;
+            var unfinishedCount = 0;
+            // A success proves the broker is reachable, so timeouts and unavailability in the same
+            // batch belong to their messages. Without one, this is an outage and spends no retries.
+            // ponytail: as many individually hanging messages as the publish parallelism also look like an
+            // outage and stall dispatch until one is removed; add an outage time limit if that occurs.
+            var brokerReachable = false;
+            for (var i = 0; i < batch.Count && !brokerReachable; i++)
+                brokerReachable = outcomes[i].State == PublishState.Published;
+            var publisherUnavailable = false;
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var state = outcomes[i].State;
+                if (state == PublishState.Published) successes[successful++] = batch[i].Id;
+                else if (state == PublishState.Failed || (state == PublishState.Unavailable && brokerReachable))
+                    failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
+                else
+                {
+                    publisherUnavailable |= state is PublishState.Unavailable or PublishState.Outage;
+                    unfinished[unfinishedCount++] = batch[i].Id;
+                }
+            }
+            if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
+            OutboxInstrumentation.MessagesPublished.Add(successful);
+
+            // Outcomes must survive a host stop: an unrecorded publish is sent again and
+            // unreleased work waits out its lease. Token fencing keeps these writes safe.
+            using var outcomeLifetime = new CancellationTokenSource();
+            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), outcomeLifetime);
+            var acknowledged = 0;
+            var retried = 0;
+            var released = 0;
+            Exception? acknowledgementError = null;
+            try
+            {
+                if (successful > 0)
+                    acknowledged = await store.CompleteAsync(successes.AsMemory(0, successful), token, outcomeLifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { acknowledgementError = ex; }
+            try
+            {
+                if (unfinishedCount > 0)
+                    released = await store.ReleaseAsync(unfinished.AsMemory(0, unfinishedCount), token, outcomeLifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // Harmless: these rows become claimable again when their lease expires.
+                logger.LogWarning(ex, "Failed to release {Count} unpublished outbox messages", unfinishedCount);
+            }
+            try
+            {
+                if (failed > 0)
+                    retried = await store.RetryAsync(failures.AsMemory(0, failed), token, _options.RetryIntervals, outcomeLifetime.Token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                if (acknowledgementError is not null) throw new AggregateException(acknowledgementError, ex);
+                throw;
+            }
+            if (acknowledgementError is not null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(acknowledgementError).Throw();
+            var lost = successful - acknowledged + failed - retried;
+            OutboxInstrumentation.ClaimsLost.Add(lost);
+            OutboxInstrumentation.MessagesRetried.Add(retried);
+            ct.ThrowIfCancellationRequested();
+            return new OutboxDispatchResult(batch.Count, successful, acknowledged, retried, lost, released, publisherUnavailable);
+        }
+        finally
+        {
+            ArrayPool<PublishResult>.Shared.Return(outcomes, clearArray: true);
+            ArrayPool<Guid>.Shared.Return(successes);
+            ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
+            ArrayPool<Guid>.Shared.Return(unfinished);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PublishAtAsync(int index, OutboxMessageBatch batch, PublishResult[] results,
+        CancellationToken publishToken, CancellationToken abandonToken, bool alone)
+    {
+        if (publishToken.IsCancellationRequested) return;
+        try
+        {
+            await publisher.PublishAsync(batch[index], publishToken).ConfigureAwait(false);
+            results[index] = new PublishResult(PublishState.Published, null);
+        }
+        catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
+        catch (OutboxPublishInterruptedException ex) when (!alone)
+        {
+            results[index] = new PublishResult(PublishState.Interrupted, ex.ToString());
+        }
+        catch (OutboxPublisherUnavailableException ex) when (ex.IndependentOfMessage)
+        {
+            results[index] = new PublishResult(PublishState.Outage, ex.ToString());
+        }
+        catch (Exception ex) when (ex is OutboxPublisherUnavailableException || (ex is OperationCanceledException && publishToken.IsCancellationRequested))
+        {
+            results[index] = new PublishResult(PublishState.Unavailable, ex.ToString());
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Failed to publish outbox message {MessageId}", batch[index].Id);
+            results[index] = new PublishResult(PublishState.Failed, ex.ToString());
+        }
+    }
+
+    private async Task RenewWhilePublishingAsync(string token, int expected, CancellationTokenSource abandon, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(10).Ticks, _options.LeaseDuration.Ticks / 3)));
+        var previousAttemptFailed = false;
+        while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
+        {
+            try
+            {
+                var owned = await store.RenewAsync(token, _options.LeaseDuration, ct).ConfigureAwait(false);
+                previousAttemptFailed = false;
+                if (owned == expected) continue;
+                logger.LogWarning("Outbox lease ownership was lost while publishing: {Owned} of {Expected} messages remain owned", owned, expected);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                // Renewing every third of the lease leaves room for one miss, so a database blip need not abort the batch.
+                if (!previousAttemptFailed)
+                {
+                    previousAttemptFailed = true;
+                    logger.LogWarning(ex, "Outbox lease renewal failed; retrying on the next renewal");
+                    continue;
+                }
+                logger.LogError(ex, "Outbox lease renewal kept failing; abandoning the batch");
+            }
+            await abandon.CancelAsync().ConfigureAwait(false);
+            return;
+        }
+    }
+}

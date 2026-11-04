@@ -1,0 +1,10 @@
+{
+  "completedAtUtc": "2026-10-31T05:05:07.5458832+00:00",
+  "samples": 5,
+  "iterations": 20,
+  "runtime": ".NET 10.0.10",
+  "boundary": "Already stored compact JSON -\u003E four concurrent publishes -\u003E all confirmations and consumer arrival. No PostgreSQL, input serialization or buffer rent in timing.",
+  "durability": "Persistent messages, durable queues, broker confirms; direct uses mandatory routing. Direct routes to its queue; MT publishes its normal envelope through message-type exchange.",
+  "allocation": "Process-wide GC.GetTotalAllocatedBytes(true), producer AND consumer allocations; excludes native and broker memory.",
+  "limitations": "Framework replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receiver vs MT envelope and MT consumer pipeline. One adapter active at a time; sequential adapter order; local Docker shared host. Not a universal transport ranking."
+}

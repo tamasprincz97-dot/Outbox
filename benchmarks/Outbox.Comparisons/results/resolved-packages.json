@@ -1,0 +1,438 @@
+[
+  {
+    "Package": "Ben.Demystifier/0.4.1",
+    "SHA512": "axFeEMfmEORy3ipAzOXG/lE+KcNptRbei3F0C4kQCdeiQtW+qJW90K5iIovITGrdLt8AjhNCwk5qLSX9/rFpoA=="
+  },
+  {
+    "Package": "ByteAether.Ulid/1.3.4",
+    "SHA512": "Mb+UQN1VVYmsApgxHD/9I5pcCJrgemzXMs9YvZybLjwzVF41ZX8Z6oNaF8C+sgs+CV7W0Sv+ZBXBBsvsMrrW0g=="
+  },
+  {
+    "Package": "CommunityToolkit.Diagnostics/8.4.0",
+    "SHA512": "/9Nuy8EWo0ZYQsjn3h4OGxjCWVYXl3TV3fvv29f8IVqplXgXGRzIpbtHEHGOfykh+TPbzUclzIfMCBzmgblKDA=="
+  },
+  {
+    "Package": "CommunityToolkit.HighPerformance/8.4.0",
+    "SHA512": "flxspiBs0G/0GMp7IK2J2ijV9bTG6hEwFc/z6ekHqB6nwRJ4Ry2yLdx+TkbCUYFCl4XhABkAwomeKbT6zM2Zlg=="
+  },
+  {
+    "Package": "Cronos/0.11.0",
+    "SHA512": "ovNrFIuKTbeNYx+1Tne8DkY/nJ+bRoS0/bTrCBzeAuMvLbX2nJprwcdRqZIwwLRsaghqBU932QvJ6mryTycc/A=="
+  },
+  {
+    "Package": "DotNext/5.26.2",
+    "SHA512": "Ih8sc2oMfQmUx99J/WAeM950iBltDi00ZPaA0c+JBszSZP9PBvoVwE+3CADr8D6WWxxje93TyDQxd2feTmlh5Q=="
+  },
+  {
+    "Package": "DotNext.IO/5.26.2",
+    "SHA512": "BUZdw06lOCAq4SUPC6XCbufsC9pYE8WXxOw4Z7XQti7Dn0Q3cpVRDviC0Xg5fMX3XiovK4SoRAKOAvl6M3U4iQ=="
+  },
+  {
+    "Package": "DotNext.Threading/5.26.2",
+    "SHA512": "W5XnQ+0BeCRrUpo0hqtCVYvepOjF6jJENuXR83mCQlLOoSJdHB0mtQi6QAn2xB88R1pcAxja/RySnpJNLWsx/Q=="
+  },
+  {
+    "Package": "DotNext.Unsafe/5.26.2",
+    "SHA512": "KhkBKTxLFb2NXTP7tHoweiNkJo5ioRmnHbWZBZverFRd5Bkz1Opd9d8r8133GgWGp9ywI6EXOnEf0FurIozydQ=="
+  },
+  {
+    "Package": "EFCore.BulkExtensions.Core/10.0.1",
+    "SHA512": "D++Wd1Qy6RM+yMy4nQ3r0nc/cSA0T+AdlFBEuKDhwl6r5bwuBQpluP5h2rvQ3i+CetUGppef6JNH9grg8lo+Bw=="
+  },
+  {
+    "Package": "EFCore.BulkExtensions.PostgreSql/10.0.1",
+    "SHA512": "iZCay5ghyULm4kA0ET6BOrL9J7AhVlgBqILpy4TUBm6yaGALIwcGc/qe6EO/VS+k9/RwJdO4qsRqWiTNrxF1Aw=="
+  },
+  {
+    "Package": "EricksonLopez.Outbox/3.0.0",
+    "SHA512": "/dm8V2gXiBP13UPJWjGCYsQY4llTmDWAroKfq0/ZBfcDrifhBc4pFzjs+P/Bp1nXpA7KRz3/l/YC5lh3Dn/ruA=="
+  },
+  {
+    "Package": "EricksonLopez.Outbox.Abstractions/3.0.0",
+    "SHA512": "/JyIgmJt4YVFTW1Q+LZ3Q/SS/1aPQeXQvK7ollafTC0OD2J136YmiK8uTpg/17we6eSdS9fSt1OHq1kfiOOVAA=="
+  },
+  {
+    "Package": "EricksonLopez.Outbox.Storage.PostgreSql/3.0.0",
+    "SHA512": "ScKFCk2W4vtvg6XJUT7vQV1gK5VinPZhynA8K2ThU5lhBA5Ta0CTchWdxof1Obm7cn5OIQiBW4JeuK/L9XGG3g=="
+  },
+  {
+    "Package": "EricksonLopez.Result/3.0.0",
+    "SHA512": "drCBfHed/QxaMfy003v+DSr+vz8AQhpNklO9FlXxWJ5ioGF5Kzsrmb2vnvGLfiKBfyJfTxxRqGELNw2raol+Cw=="
+  },
+  {
+    "Package": "FastExpressionCompiler/5.4.1",
+    "SHA512": "nqMykMspK5cQd35Y8ulQzAujxCcCwZVUne32pC5xNpXqrbPCuKOPMWkKHJ3LveAZPm6dsVvump0TJ1SZ9RzfTQ=="
+  },
+  {
+    "Package": "ImTools/4.0.0",
+    "SHA512": "dms0JfLKC9AQbQX/EdpRjn59EjEvaCxIgv1z9YxbEQb5SiOVoo7vlIKdEySeEwUkWhN05rZnNpUpG+aw5VqPVQ=="
+  },
+  {
+    "Package": "JasperFx/2.96.2",
+    "SHA512": "FWRnuxoO9spPrVFuI0fS45xDrPhBM55LrKAIYBjFnFwKgkIIKjMsv/gxcC1V2x9L9d5BO6qZRgKH+Q0X4cHvBA=="
+  },
+  {
+    "Package": "JasperFx.Events/2.96.2",
+    "SHA512": "4cQQGJkD54WsNRZFXrXNHV9V/g4fo5prrfx5Ick16mB55KXauBx/2Iax1MR+gONTYA/2SXSz8axpODB4v49giw=="
+  },
+  {
+    "Package": "JasperFx.SourceGenerator/2.96.2",
+    "SHA512": "QN5bXxbGL1V1zPefYf5JWHY+Dtd2tsWRPHFcyT9OODUNK68V7uGIUFukFcXQXBGTqlc6+6zWHVLC9YmLM1wXdA=="
+  },
+  {
+    "Package": "KZDev.PerfUtils/2.0.1",
+    "SHA512": "VhUeLFSNpg2Uw2znZfB/l6Rlyk0BPbwYFi7owayQTKLODEcsVJ7GGOz1OdC2zdCBOvF3iC92Loo3hyWQhF+odQ=="
+  },
+  {
+    "Package": "MassTransit/8.5.7",
+    "SHA512": "ZMJAhl7EHBhHvH1c/Jc6FZdV2sNgf5DETfxVq1Wm7i0By6o8LvrVQakBAvC7GK2ZHMJB2kmeD5YM3JPSGvT3HA=="
+  },
+  {
+    "Package": "MassTransit.Abstractions/8.5.7",
+    "SHA512": "HdS4nzARrW34F+ftZpfykSEwmvEFD8Z+lRulwakt0YU9xg4IE3bUmbls15vuOxfC2YDtcr7y3+SQYzXx6fG/vA=="
+  },
+  {
+    "Package": "MassTransit.EntityFrameworkCore/8.5.7",
+    "SHA512": "ZOx5WseH83PXk/We2c0gWT8+4f0Z27kP0yU2mLq8CSlq9xa+Ke61exu7Th2wjgZCMGSjwtdHlBHMJNZnyQg1vA=="
+  },
+  {
+    "Package": "MassTransit.RabbitMQ/8.5.7",
+    "SHA512": "EgT/5pBsDiSqktP+eHE7ssLW6FTfQ0Cd6Kt2Ug/VwM+VSJx7Ua/8/Hyi+HPpt3/qt40qQI5j2/s9xDOrbAkU3w=="
+  },
+  {
+    "Package": "MedallionTopologicalSort/1.0.0",
+    "SHA512": "dcAqM8TcyZQ/T466CvqNMUUn/G0FQE+4R7l62ngXH7hLFP9yA7yoP/ySsLgiXx3pGUQC3J+cUvXmJOOR/eC+oQ=="
+  },
+  {
+    "Package": "MemoryPack/1.21.4",
+    "SHA512": "wy3JTBNBsO8LfQcBvvYsWr3lm2Oakolrfu0UQ3oSJSEiD+7ye0GUhYTaXuYYBowqsXBXWD9gf2218ae0JRiYVQ=="
+  },
+  {
+    "Package": "MemoryPack.Core/1.21.4",
+    "SHA512": "6RszGorZ0ejNmp37ZcboPBMvvPCuNW2jlrdQfcs/lMzE5b3pmPF6hsm/laDc34hRlbAST1ZxaX/DvYu2DF5sBQ=="
+  },
+  {
+    "Package": "MemoryPack.Generator/1.21.4",
+    "SHA512": "g14EsSS85yn0lHTi0J9ivqlZMf09A2iI51fmI+0KkzIzyCbWOBWPi5mdaY7YWmXprk12aYh9u/qfWHQUYthlwg=="
+  },
+  {
+    "Package": "Microsoft.Bcl.AsyncInterfaces/1.1.0",
+    "SHA512": "1Am6l4Vpn3/K32daEqZI+FFr96OlZkgwK2LcT3pZ2zWubR5zTPW3/FkO1Rat9kb7oQOa4rxgl9LJHc5tspCWfg=="
+  },
+  {
+    "Package": "Microsoft.Bcl.TimeProvider/10.0.0",
+    "SHA512": "bUubrBD6tRJE3V1kvRloYc6NymH3R5oFKjAS9e0ELNx6u0ZR+zjps9dDQyjgqN/rArzl7f+21KGszj3YRN7F2Q=="
+  },
+  {
+    "Package": "Microsoft.EntityFrameworkCore/10.0.8",
+    "SHA512": "EJx+fIBMgBlgD+ublKCn+GTOJkw3UqV7xOjYWBRVdUYyIm8UfvAsmSOPFiIInsWTHyMEYUJ9gCJY1jwX+6UB7w=="
+  },
+  {
+    "Package": "Microsoft.EntityFrameworkCore.Abstractions/10.0.8",
+    "SHA512": "jbKDXWPZQhuPHygMnwzNOqxBADVcpRVytcKYZsA++QqhPkpF93Ta8o5mbJQGrARSjlkr9WtOaADV97EDMOZ7DA=="
+  },
+  {
+    "Package": "Microsoft.EntityFrameworkCore.Relational/10.0.8",
+    "SHA512": "UU3diAD2wwZveye2rnrwaF/wvJ9tm5iL2fuY9TTap6/iGQK1OO29M1BzXZRlRPVH/dByt5w/pISBSFtyR7hTqw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Caching.Abstractions/10.0.8",
+    "SHA512": "EoK2TwVR1daxmfXUPnvIYZSk5XQjHe45sGekox4kvMt88KQZQhDVzYW5Na5+oNwTuRpE48hipyGJg12F1Tm70w=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Caching.Memory/10.0.8",
+    "SHA512": "sYMYQjNprfqPTryuLNnr0/AOtnhlfuZ0ZxyOV0d3AXOEL8j9KV0EbelpZYyIatT2hJiaSGO9XGr5YDRsh22OfQ=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration/10.0.0",
+    "SHA512": "H4SWETCh/cC5L1WtWchHR6LntGk3rDTTznZMssr4cL8IbDmMWBxY+MOGDc/ASnqNolLKPIWHWeuC1ddiL/iNPw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.Abstractions/10.0.12",
+    "SHA512": "8xaGcvS/qZ1otoxPQCEJkNva389CVL/plNcvIETZhQTETYdRkYDPEYhUMoAGONo4FU45ufdfE0j29AfWVVj0wA=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.Binder/10.0.0",
+    "SHA512": "tMF9wNh+hlyYDWB8mrFCQHQmWHlRosol1b/N2Jrefy1bFLnuTlgSYmPyHNmz8xVQgs7DpXytBRWxGhG+mSTp0g=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.CommandLine/10.0.0",
+    "SHA512": "CRj5clwZciVs46GMhAthkFq3+JiNM15Bz9CRlCZLBmRdggD6RwoBphRJ+EUDK2f+cZZ1L2zqVaQrn1KueoU5Kg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.EnvironmentVariables/10.0.0",
+    "SHA512": "TmFegsI/uCdwMBD4yKpmO+OkjVNHQL49Dh/ep83NI5rPUEoBK9OdsJo1zURc1A2FuS/R/Pos3wsTjlyLnguBLA=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.FileExtensions/10.0.0",
+    "SHA512": "LqCTyF0twrG4tyEN6PpSC5ewRBDwCBazRUfCOdRddwaQ3n2S57GDDeYOlTLcbV/V2dxSSZWg5Ofr48h6BsBmxw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.Json/10.0.0",
+    "SHA512": "BIOPTEAZoeWbHlDT9Zudu+rpecZizFwhdIFRiyZKDml7JbayXmfTXKUt+ezifsSXfBkWDdJM10oDOxo8pufEng=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Configuration.UserSecrets/10.0.0",
+    "SHA512": "B4qHB6gQ2B3I52YRohSV7wetp01BQzi8jDmrtiVm6e4l8vH5vjqwxWcR5wumGWjdBkj1asJLLsDIocdyTQSP0A=="
+  },
+  {
+    "Package": "Microsoft.Extensions.DependencyInjection/10.0.8",
+    "SHA512": "daf62xHIrq8pnE709hgaZZN9tSam9TGGepWe1+bE6V3GEuVwJiMs6ib+38lfMCyAJAHiX0vapxBhsuMSV7U+cg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.DependencyInjection.Abstractions/10.0.12",
+    "SHA512": "9/qymSh7hVDMGTGwrLz8MRp5zRyXy9adGDOs4HwRdnLil3oZGYuWeZjbmHgCQ9BL1qBroVfgUK3U/nb61617Cw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Diagnostics/10.0.0",
+    "SHA512": "xjkxIPgrT0mKTfBwb+CVqZnRchyZgzKIfDQOp8z+WUC6vPe3WokIf71z+hJPkH0YBUYJwa7Z/al1R087ib9oiw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Diagnostics.Abstractions/10.0.12",
+    "SHA512": "fMp91qlRlMOuHfMyp7LuAnOS+MOeWTF1obJmyFcs4nZCXu6pr+QB1AbFJcl2qpBltBrqF/Y7+Rn9IuNcSuctig=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Diagnostics.HealthChecks/10.0.12",
+    "SHA512": "Ck8nkBxEYPOGtUCp0whKwfE4qAHBnsK0DY1kgZLKvzf7s9xyr4lASa4K4AKNN1VHy7r3Z1Z57U6C0TMzFjD8ig=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Diagnostics.HealthChecks.Abstractions/10.0.12",
+    "SHA512": "oN4AYFq+50m7a65GgRxRqjdynWS6kVQAH6gHKRTfsrLP/aH7RvxIQ7139fjbnrxBwzfZQtZRhlcjvEIiRzihrg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.FileProviders.Abstractions/10.0.12",
+    "SHA512": "iQseV6HixWzEYQH4i++84ToIroXnM5jC1TJF4EqBz3lWNG1HBTMYDLkRb6Wm3wk5V6WqSfl7NukO/LYsloGyfg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.FileProviders.Physical/10.0.0",
+    "SHA512": "UZUQ74lQMmvcprlG8w+XpxBbyRDQqfb7GAnccITw32hdkUBlmm9yNC4xl4aR9YjgV3ounZcub194sdmLSfBmPA=="
+  },
+  {
+    "Package": "Microsoft.Extensions.FileSystemGlobbing/10.0.0",
+    "SHA512": "5hfVl/e+bx1px2UkN+1xXhd3hu7Ui6ENItBzckFaRDQXfr+SHT/7qrCDrlQekCF/PBtEu2vtk87U2+gDEF8EhQ=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Hosting/10.0.0",
+    "SHA512": "yKJiVdXkSfe9foojGpBRbuDPQI8YD71IO/aE8ehGjRHE0VkEF/YWkW6StthwuFF146pc2lypZrpk/Tks6Plwhw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Hosting.Abstractions/10.0.12",
+    "SHA512": "ZlIxIJtWmrph0Ikj0svSaTkZ+d+ZYpTAhazpf1b3aoFRmlNnNWwkcvqnqT9yKHjKvfBRthvUrkq11OxfItOhpg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging/10.0.8",
+    "SHA512": "K60JhWC2hN/Gi7TP68tBxSzk5ACWOs7lkmPzsfA8Bcf/IXTajujt2ORMf9rSMk1bsng6Lv4Y3fuxp3bm1+15ug=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.Abstractions/10.0.12",
+    "SHA512": "+24lC4plfbEDNfLAdTV/SWKS7dW+16X4HdydO3R++134kSNTzcbYA4KpR1Hdh6uWisB8Za3AzwyOn+K+NxWIug=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.Configuration/10.0.0",
+    "SHA512": "j8zcwhS6bYB6FEfaY3nYSgHdpiL2T+/V3xjpHtslVAegyI1JUbB9yAt/BFdvZdsNbY0Udm4xFtvfT/hUwcOOOg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.Console/10.0.0",
+    "SHA512": "treWetuksp8LVb09fCJ5zNhNJjyDkqzVm83XxcrlWQnAdXznR140UUXo8PyEPBvFlHhjKhFQZEOP3Sk/ByCvEw=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.Debug/10.0.0",
+    "SHA512": "A/4vBtVaySLBGj4qluye+KSbeVCCMa6GcTbxf2YgnSDHs9b9105+VojBJ1eJPel8F1ny0JOh+Ci3vgCKn69tNQ=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.EventLog/10.0.0",
+    "SHA512": "EWda5nSXhzQZr3yJ3+XgIApOek+Hm+txhWCEzWNVPp/OfimL4qmvctgXu87m+S2RXw/AoUP8aLMNicJ2KWblVA=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Logging.EventSource/10.0.0",
+    "SHA512": "+Qc+kgoJi1w2A/Jm+7h04LcK2JoJkwAxKg7kBakkNRcemTmRGocqPa7rVNVGorTYruFrUS25GwkFNtOECnjhXg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.ObjectPool/10.0.12",
+    "SHA512": "opBULzn9F7ZOL8EoFuqM2QjI6x9AG04DFNdnU2ky/kI4aUzbiXEfuy9jvCuu3D/ieccuDHTlalyC62esPD8wGg=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Options/10.0.12",
+    "SHA512": "TDYD33TSRpXKZWlmTXNlj5kCihxatmv2Ec1u6C+bMYLphCS7PoSLE9Pjd/nunDoE7yETk+LLKjVJX78HYtWjpA=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Options.ConfigurationExtensions/10.0.0",
+    "SHA512": "tL9cSl3maS5FPzp/3MtlZI21ExWhni0nnUCF8HY4npTsINw45n9SNDbkKXBMtFyUFGSsQep25fHIDN4f/Vp3AQ=="
+  },
+  {
+    "Package": "Microsoft.Extensions.Primitives/10.0.12",
+    "SHA512": "dYfCLR52UA+3DL7C4I/pvSaRPkNqxrUAQmbFL2u0zvYKKzqgrFCJl08Df+F1aYc8leu9JvpC9bsURUdpExcBXQ=="
+  },
+  {
+    "Package": "NetTopologySuite/2.6.0",
+    "SHA512": "1B1OTacTd4QtFyBeuIOcThwSSLUdRZU3bSFIwM8vk36XiZlBMi3K36u74e4OqwwHRHUuJC1PhbDx4hyI266X1Q=="
+  },
+  {
+    "Package": "NetTopologySuite.IO.PostGis/2.1.0",
+    "SHA512": "3W8XTFz8iP6GQ5jDXK1/LANHiU+988k1kmmuPWNKcJLpmSg6CvFpbTpz+s4+LBzkAp64wHGOldSlkSuzYfrIKA=="
+  },
+  {
+    "Package": "NewId/4.0.1",
+    "SHA512": "jegBasNndmG21G3BmT51suFDCIz/sLN81j+IxmkZ4iWoaDi8LygeHiyNnYbXz5OQh9nCRJFIx1+PJrlYi1Gc9Q=="
+  },
+  {
+    "Package": "Npgsql/10.0.3",
+    "SHA512": "7nb5YzXuvWWJxB0J8DiyL3we+X4FOctZrt0fIBnucOIaIevFEEwGQVZKtiu9olXdlNAK1eNgqSral6r/jlhI4w=="
+  },
+  {
+    "Package": "Npgsql.EntityFrameworkCore.PostgreSQL/10.0.2",
+    "SHA512": "PsNYgPOSW41Xx19gin7y4EdZAPteWr9Cb01XkdObxOsPzi+mgBupBEN7J7+erXFsROPOILM7MlIoO9QzL8+LGQ=="
+  },
+  {
+    "Package": "Npgsql.NetTopologySuite/9.0.4",
+    "SHA512": "7AwBLPz8EPmgAXveZ55K0Tz/9bNb8j4VI4pkTOQjyHrce8wWfAA9pefm3REidy+Kt2UFiAWef34YVi7sb/kB4A=="
+  },
+  {
+    "Package": "NpgsqlCommandPool/0.1.0-outbox.9979822",
+    "SHA512": "jhrNX04mPMEgPEeCC9NCe32axNRO9PJjzH/LUYE4HUhpawQF1EIpd+OXENF7bzd4DItGiJKZA8YQ75rAo3OGmw=="
+  },
+  {
+    "Package": "Pandatech.Analyzers/1.6.0",
+    "SHA512": "cw5VlLGDR5V74jEYGL30D9gFzPfGySA0AebdLu/q2BjHplTQk7WFF4qke1zBr6hNJxdS0nHx/wadFd+sgviCfA=="
+  },
+  {
+    "Package": "Pandatech.EFCore.PostgresExtensions/6.0.0",
+    "SHA512": "3xD8ODXnG77cOJBg2xEgNq3YHqXNxkiE17870PAJaJluV3HLSJX9zrxNVItbCLazybLIVLKJVRwiewQhIUHJlw=="
+  },
+  {
+    "Package": "Patched.DistributedLock.Core/1.0.11",
+    "SHA512": "JUDAhM5ca24AxE+3OGFYGQoPszKkEOLX7jykJgglJxam668Cf5aHmB/MOJR7/fWZPWFC0egwQ9S9yQyzrFaECA=="
+  },
+  {
+    "Package": "Patched.DistributedLock.Postgres/1.3.3",
+    "SHA512": "dCk328m177iENwX1TpUhoYapIAncPwYbeahz8YPb3IXMalteLl6p2w+cSmhDMptlu9zesjUGBYLmHi4Mu3X5fw=="
+  },
+  {
+    "Package": "Pipelines.Sockets.Unofficial/2.2.8",
+    "SHA512": "zG2FApP5zxSx6OcdJQLbZDk2AVlN2BNQD6MorwIfV6gVj0RRxWPEp2LXAxqDGZqeNV1Zp0BNPcNaey/GXmTdvQ=="
+  },
+  {
+    "Package": "Polly/8.6.5",
+    "SHA512": "VqtW2ZE/ALvQMAH1cQY3qZ2cF2OXa3oe/HKMdOv6Q02HCoEW0rsFNfcBONXlHBe1TnjWW1vdRxBEkPeq0/2FHA=="
+  },
+  {
+    "Package": "Polly.Contrib.WaitAndRetry/1.1.1",
+    "SHA512": "1MUQLiSo4KDkQe6nzQRhIU05lm9jlexX5BVsbuw0SL82ynZ+GzAHQxJVDPVBboxV37Po3SG077aX8DuSy8TkaA=="
+  },
+  {
+    "Package": "Polly.Core/8.6.5",
+    "SHA512": "t+sUVrIwvo7UmsgHGgOG9F0GDZSRIm47u2ylH17Gvcv1q5hNEwgD5GoBlFyc0kh/pebmPyrAgvGsR/65ZBaXlg=="
+  },
+  {
+    "Package": "RabbitMQ.Client/7.2.0",
+    "SHA512": "PPQ7cF7lwbhqC4up6en1bTUZlz06YqQwJecOJzsguTtyhNA7oL5uNDZIx/h6ZfcyPZV4V3DYKSCxfm4RUFLcbA=="
+  },
+  {
+    "Package": "RedLock.net/2.3.2",
+    "SHA512": "jlrALAArm4dCE292U3EtRoMnVKJ9M6sunbZn/oG5OuzlGtTpusXBfvDrnGWbgGDlWV027f5E9H5CiVnPxiq8+g=="
+  },
+  {
+    "Package": "ReflectionIT.HighPerformance/1.2.0",
+    "SHA512": "EeCzuO6ySw2IE2DIkfWIm/ZTonzgs38BRb0CEtSBEX2dapq2yIwgTKcbaJJY3CbMKj3lPXDhLdhpm9qIGB+rGw=="
+  },
+  {
+    "Package": "Serilog/4.2.0",
+    "SHA512": "gmoWVOvKgbME8TYR+gwMf7osROiWAURterc6Rt2dQyX7wtjZYpqFiA/pY6ztjGQKKV62GGCyOcmtP1UKMHgSmA=="
+  },
+  {
+    "Package": "Serilog.Extensions.Logging/10.0.0",
+    "SHA512": "vx0kABKl2dWbBhhqAfTOk53/i8aV/5VaT3a6il9gn72Wqs2pM7EK2OB6No6xdqK2IaY6Zf9gdjLuK9BVa2rT+Q=="
+  },
+  {
+    "Package": "SerilogTimings/3.1.0",
+    "SHA512": "hCMeW6+4jzbIDwRJulxVsBlAPEtQjZcbVyw8C5yYpI/shQZlYXeSivrjEexeo3nPO/H14wOPoAjE9NDXAWiPxg=="
+  },
+  {
+    "Package": "SlimMessageBus/3.0.0",
+    "SHA512": "iyRBNUjrJ5NKRh3avXtPNtQTJfgizUiNnwMv16WpEqH/GXLJh0hRMcYSZ43ydUhbGnQOGfgVsMiqbIo+2RN04g=="
+  },
+  {
+    "Package": "SlimMessageBus.Host/3.5.0",
+    "SHA512": "p7rTz+q9oUAjI19+p+cszMdLZaF2m5EuDFKa8wcpOrDhaWO5VY4fDicS6rSBCMFMu7nHoWTqFZuNEha8ZmtsLQ=="
+  },
+  {
+    "Package": "SlimMessageBus.Host.Configuration/3.5.0",
+    "SHA512": "Typ+ABWowtqTnYVzshJQuDzcMV/f44KfBwctMPiSv47v9pSZ13vdolvn24AdT0M0Dav1vmrt/NK1grD3cqS3FA=="
+  },
+  {
+    "Package": "SlimMessageBus.Host.Interceptor/3.0.0",
+    "SHA512": "6yLhUdkM+OGjmjYslQClu/gzJJo8rDSfOFh7fJI/L8PeDCCaejwthrqIPLMowoiCDrGnWsFcGaOOuvC3zn53NA=="
+  },
+  {
+    "Package": "SlimMessageBus.Host.Outbox/3.5.0",
+    "SHA512": "jBJDNpjVI6ZjUZl1lzy0q5o7dunyCvgLT/j5krVAh7DjjTQl0QGVDhd5oBkTHmISN26KKF5cZioK2Wxtb1NyVA=="
+  },
+  {
+    "Package": "SlimMessageBus.Host.Outbox.PostgreSql/3.5.0",
+    "SHA512": "Ck3CwjXhjofIpzcGfDF3IE2stV4czBIUGdNqQDfQHZakQfbE03Vy8db7RULTQsf6ppp5UgXflc/tUfZwIN2HFQ=="
+  },
+  {
+    "Package": "SlimMessageBus.Host.Serialization/3.3.0",
+    "SHA512": "murua12a/XJN9zkkLMvAV36kRo7BHTpbPb/ubVYMM+Sz0rxniZT5cplM4JIifH2RWrbwU3hNVwiNE3gsyRncDg=="
+  },
+  {
+    "Package": "Spectre.Console/0.55.0",
+    "SHA512": "2TVhUHFsDux0Z+y2Hv4bFsOMuON4SuotEEKkMparFkp5Rm259naaaEQrN4Sv6C1cbsiGKPjfkJDGgUp+hZPjTw=="
+  },
+  {
+    "Package": "Spectre.Console.Ansi/0.55.0",
+    "SHA512": "GIfgOvuF8MpU52bprhwtDEtx0gmVIGOepM8bw0lH/TSMD0rg1Xp+5Y53kPG8rFVdcpbNANlhDQ5mEVVPO3/2Tg=="
+  },
+  {
+    "Package": "StackExchange.Redis/2.10.1",
+    "SHA512": "se08WZvD42H3bV4XBW07pupTiE2/72qStKyi/lRqqcijksFWfRtwLTuhFtZ4OX19f4+we/2qruFZBXYJBFc8PQ=="
+  },
+  {
+    "Package": "StringPool/1.0.4",
+    "SHA512": "mLEaHwKF3nZstdvlIDL/XLsdSKFHh26QRGOf2NZA+AKCdzWtCAAwzVkPKq+E2U3yyy8CJ2Big1PnE3sw8U2CXg=="
+  },
+  {
+    "Package": "System.Diagnostics.EventLog/10.0.0",
+    "SHA512": "uaFRda9NjtbJRkdx311eXlAA3n2em7223c1A8d1VWyl+4FL9vkG7y2lpPfBU9HYdj/9KgdRNdn1vFK8ZYCYT/A=="
+  },
+  {
+    "Package": "System.IO.Hashing/9.0.10",
+    "SHA512": "9gv5z71xaWWmcGEs4bXdreIhKp2kYLK2fvPK5gQkgnWMYvZ8ieaxKofDjxL3scZiEYfi/yW2nJTiKV2awcWEdA=="
+  },
+  {
+    "Package": "System.Linq.Dynamic.Core/1.7.4",
+    "SHA512": "2VJGKUdPjA59aqv/ehvBS+oVoFQqqsiVZlbcyDmuwypgy96Ss1/b8U13Yufk0TXtzveMWAPQAfnZzH+bs1r7Vw=="
+  },
+  {
+    "Package": "System.Threading.RateLimiting/8.0.0",
+    "SHA512": "7mu9v0QDv66ar3DpGSZHg9NuNcxDaaAcnMULuZlaTpP9+hwXhrxNGsF5GmLkSHxFdb5bBc1TzeujsRgTrPWi+Q=="
+  },
+  {
+    "Package": "Ulid/1.4.1",
+    "SHA512": "V6crLJ8a29raWeNwxYGfH9RTKA3H0nR0D9LAGzN3KtEsbiiaWkUjDor6OT5Oz7pxCK+NaY2hu2FLoYEOa8oCkA=="
+  },
+  {
+    "Package": "Weasel.Core/9.47.1",
+    "SHA512": "RVlNuFRaOGrna0w4fqQrrkShrTJvUGJIT8hYHiJK/P3vHzy5LF0cXgL04Q0F0a2Uqy+RBf0bftDpx0g5gcDnPg=="
+  },
+  {
+    "Package": "Weasel.Postgresql/9.47.1",
+    "SHA512": "tAmYv7ImmFmvd/PxIE+C684TVu1OHv/4y9dIlTnU25e3FmONsGnPeOuUZoqE3DPtrTr4vn6wMVBFFpsXs4N2+Q=="
+  },
+  {
+    "Package": "WolverineFx/6.59.1",
+    "SHA512": "zNstlfPW59GcvEfbSccU3Wsu9H3uewgRgpYtOsDNAup9ZAWiWMSiLE85/5t6xdlsHwu4wWfOGnDYTwHD/Ek32Q=="
+  },
+  {
+    "Package": "WolverineFx.Postgresql/6.59.1",
+    "SHA512": "+OpGXDpsnYEZLB6aZG36lUJk0EJRphlqinm+Xi4SE7ZtCuN3qHrFNHu5AfCO+3cJhfjGby2rlMJBwMfAfzcTrw=="
+  },
+  {
+    "Package": "WolverineFx.RDBMS/6.59.1",
+    "SHA512": "1xz+Fd5bkNBWyOXcNfp+IYfFk/U3biIeVX7Irbix17oN/aAHEkTnTCtAqWgZbzAcGgwaPUw/57WN68DzR+SBJw=="
+  },
+  {
+    "Package": "ZLinq/1.5.4",
+    "SHA512": "Ogt0vjeHVPKJFOqcoEeHpBft4b1HD6CnOpeQSHWK2WPq0kMtietggm/2viwW44hdalf4F2mYeyWomDXMw9rv1g=="
+  }
+]

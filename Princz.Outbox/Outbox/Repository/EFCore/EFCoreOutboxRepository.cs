@@ -1,3 +1,4 @@
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.OutboxMessage;
 using Microsoft.EntityFrameworkCore;
@@ -90,7 +91,7 @@ namespace Princz.Outbox.Outbox.Repository.EFCore
             var nextRetryAt = isPermanentlyFailed ? (DateTimeOffset?)null
                 : DateTimeOffset.UtcNow.Add(retryIntervals[currentRetryCount]);
             var failedPermanentlyOnUtc = isPermanentlyFailed ? (DateTime?)DateTime.UtcNow : null;
-            var truncatedError = error.Length > 4000 ? error.Substring(0, 4000) : error;
+            var truncatedError = OutboxErrorText.ForStorage(error);
 
             await dbContext.OutboxMessages
                 .Where(m => m.Id == id && m.LockedBy == instanceId)

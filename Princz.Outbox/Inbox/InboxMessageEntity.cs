@@ -20,6 +20,7 @@ namespace Princz.Outbox.Inbox
             builder.Property(e => e.MessageId).HasColumnName("message_id").HasColumnType("text").IsRequired();
             builder.Property(e => e.ConsumerType).HasColumnName("consumer_type").HasColumnType("text").IsRequired();
             builder.Property(e => e.ProcessedOnUtc).HasColumnName("processed_on_utc").HasColumnType("timestamptz").IsRequired();
+            builder.HasIndex(e => e.ProcessedOnUtc).HasDatabaseName("IX_inbox_messages_processed");
         }
     }
 }

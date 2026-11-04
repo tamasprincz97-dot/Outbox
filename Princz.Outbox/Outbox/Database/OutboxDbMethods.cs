@@ -6,7 +6,6 @@ using Princz.Outbox.Telemetry;
 using Princz.Outbox.Utils;
 using Npgsql;
 using NpgsqlTypes;
-using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
 
@@ -22,9 +21,6 @@ namespace Princz.Outbox.Outbox.Database
             LIMIT $1
             FOR UPDATE SKIP LOCKED
             """;
-
-        private static readonly int MaxRetained = Math.Max(2, Environment.ProcessorCount);
-        private static readonly ConcurrentQueue<PooledSlot> _pool = new();
 
         public static async Task<SlicedMemoryOwner<OutboxMessageDto>> QueryUnprocessedOutboxMessages(
             OutboxDbContext dbContext,
@@ -81,111 +77,59 @@ namespace Princz.Outbox.Outbox.Database
             int batchSize,
             CancellationToken cancellationToken)
         {
-            var rented = false;
-            var slot = RentOrCreateSlot(dataSource);
-            try
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = NpgsqlQuerySql;
+            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize });
+            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+
+            var sw = Stopwatch.GetTimestamp();
             {
-                rented = true;
-                ((NpgsqlParameter<int>)slot.Command.Parameters[0]).TypedValue = batchSize;
+                var buffer = MemoryOwner<PooledOutboxMessageDto>.Allocate(batchSize);
 
-                var sw = Stopwatch.GetTimestamp();
+                int actualCount = 0;
+                try
                 {
-                    var buffer = MemoryOwner<PooledOutboxMessageDto>.Allocate(batchSize);
-
-                    int actualCount = 0;
-                    try
+                    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken))
                     {
-                        await using (var reader = await slot.Command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken))
+                        while (await reader.ReadAsync(cancellationToken))
                         {
-                            while (await reader.ReadAsync(cancellationToken))
+                            var guid = reader.GetGuid(0);
+                            var typeId = reader.GetInt32(1);
+                            var contentLength = reader.GetInt32(2);
+
+                            var contentBuffer = new PooledArray<byte>(contentLength);
+
+                            try { reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength); }
+                            catch { contentBuffer.Dispose(); throw; }
+
+                            buffer.Span[actualCount] = new PooledOutboxMessageDto
                             {
-                                var guid = reader.GetGuid(0);
-                                var typeId = reader.GetInt32(1);
-                                var contentLength = reader.GetInt32(2);
-
-                                var contentBuffer = new PooledArray<byte>(contentLength);
-
-                                reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
-
-                                buffer.Span[actualCount] = new PooledOutboxMessageDto
-                                {
-                                    Id = guid,
-                                    TypeId = typeId,
-                                    PooledArrayContent = contentBuffer
-                                };
-                                actualCount++;
-                            }
+                                Id = guid,
+                                TypeId = typeId,
+                                PooledArrayContent = contentBuffer
+                            };
+                            actualCount++;
                         }
-
-                        OutboxInstrumentation.OutboxQueryUnprocessedDuration.Record(Stopwatch.GetElapsedTime(sw).TotalMilliseconds);
-                        return new SlicedMemoryOwner<PooledOutboxMessageDto>() { MemoryOwner = buffer, ActualCount = actualCount };
                     }
-                    catch (Exception ex)
+
+                    OutboxInstrumentation.OutboxQueryUnprocessedDuration.Record(Stopwatch.GetElapsedTime(sw).TotalMilliseconds);
+                    return new SlicedMemoryOwner<PooledOutboxMessageDto>() { MemoryOwner = buffer, ActualCount = actualCount };
+                }
+                catch
+                {
+                    for (int i = 0; i < actualCount; i++)
                     {
-                        for (int i = 0; i < actualCount; i++)
-                        {
-                            buffer.Span[i].PooledArrayContent.Dispose();
-                        }
-                        buffer.Dispose();
-                        throw;
+                        buffer.Span[i].PooledArrayContent.Dispose();
                     }
+                    buffer.Dispose();
+                    throw;
                 }
             }
-            catch
-            {
-                slot?.Dispose();
-                rented = false;
-                throw;
-            }
-            finally
-            {
-                if (rented)
-                    ReturnSlot(slot!);
-            }
         }
 
-        private static PooledSlot RentOrCreateSlot(NpgsqlDataSource dataSource)
-        {
-            if (_pool.TryDequeue(out var slot))
-                return slot;
-
-            var connection = dataSource.CreateConnection();
-            connection.Open();
-
-            var command = new NpgsqlCommand(NpgsqlQuerySql, connection)
-            {
-                CommandTimeout = 300
-            };
-            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer });
-            command.Prepare();
-
-            return new PooledSlot(connection, command);
-        }
-
-        private static void ReturnSlot(PooledSlot slot)
-        {
-            if (_pool.Count < MaxRetained)
-                _pool.Enqueue(slot);
-            else
-                slot.Dispose();
-        }
-
-        public static void DrainPool()
-        {
-            while (_pool.TryDequeue(out var slot))
-                slot.Dispose();
-        }
-
-        private sealed class PooledSlot(NpgsqlConnection connection, NpgsqlCommand command) : IDisposable
-        {
-            public readonly NpgsqlConnection Connection = connection;
-            public readonly NpgsqlCommand Command = command;
-
-            public void Dispose()
-            {
-                Command.Dispose();
-                Connection.Dispose();
-            }
-        }
+        /// <summary>Compatibility hook. Connections are now returned to their owning data source after each operation.</summary>
+        public static void DrainPool() { }
     }
 }

@@ -23,6 +23,10 @@ namespace Princz.Outbox.Telemetry
 
         internal static readonly Meter Meter = new(MeterName, "1.0.0");
 
+        public static readonly Counter<long> MessagesClaimed = Meter.CreateCounter<long>("outbox.messages_claimed", "messages");
+        public static readonly Counter<long> ClaimsLost = Meter.CreateCounter<long>("outbox.claims_lost", "messages");
+        public static readonly Histogram<double> OutboxPublishDuration = Meter.CreateHistogram<double>("outbox.publish_duration", "ms");
+
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.
         /// Instrument name: <c>outbox.messages_published</c>.
@@ -42,6 +46,16 @@ namespace Princz.Outbox.Telemetry
                 "outbox.messages_retried",
                 unit: "messages",
                 description: "Outbox messages scheduled for retry after a publish failure.");
+
+        /// <summary>
+        /// Number of dispatch attempts that found the broker unavailable and spent no retries.
+        /// Instrument name: <c>outbox.publisher_outages</c>.
+        /// </summary>
+        public static readonly Counter<long> PublisherOutages =
+            Meter.CreateCounter<long>(
+                "outbox.publisher_outages",
+                unit: "attempts",
+                description: "Dispatch attempts that found the broker unavailable and spent no retries.");
 
         /// <summary>
         /// Number of outbox messages that have permanently failed (max retries exhausted).

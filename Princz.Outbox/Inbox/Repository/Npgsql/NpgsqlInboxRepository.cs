@@ -1,122 +1,150 @@
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
-using System.Collections.Concurrent;
 
-namespace Princz.Outbox.Inbox.Repository.Npgsql
+namespace Princz.Outbox.Inbox.Repository.Npgsql;
+
+/// <summary>
+/// Direct Npgsql processing sessions. A data-source-backed registration opens a connection
+/// per operation/session and returns it to Npgsql's pool on disposal. Compatibility callers
+/// supplying a connection/transaction retain ownership of those resources.
+/// </summary>
+internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
 {
-    /// <summary>
-    /// Direct-Npgsql inbox dedup repository. NOT registered in DI by the default
-    /// <c>AddInboxServices</c> extensions — the EF Core repository is the wired path.
-    /// <para>
-    /// CONTRACT: the supplied <see cref="NpgsqlTransaction"/> (if any) MUST be committed
-    /// before the consumer handler runs, so the dedup row is durable independently of the
-    /// handler. Enlisting this in the ambient consumer transaction would defer the commit and
-    /// break the "dedup committed before handler" guarantee. The caller owns the connection /
-    /// transaction lifetime; this type does not dispose them.
-    /// </para>
-    /// </summary>
-    internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
+    private readonly NpgsqlDataSource? _dataSource;
+    private readonly NpgsqlConnection? _connection;
+    private readonly NpgsqlTransaction? _transaction;
+    private bool _disposed;
+
+    private const string InsertSql = """
+        INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (message_id, consumer_type) DO NOTHING
+        """;
+
+    public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
+
+    public NpgsqlInboxRepository(NpgsqlConnection connection, NpgsqlTransaction? transaction)
     {
-        private readonly NpgsqlConnection _connection;
-        private readonly NpgsqlTransaction? _transaction;
+        _connection = connection;
+        _transaction = transaction;
+    }
 
-        private static readonly int MaxRetained = Math.Max(2, Environment.ProcessorCount);
+    public async Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_transaction is not null)
+            throw new InvalidOperationException("An inbox processing session must own its transaction. Use a data source or a connection without an existing transaction.");
 
-        private readonly ConcurrentQueue<NpgsqlCommand> _insertPool = new();
-        private readonly ConcurrentQueue<NpgsqlCommand> _deletePool = new();
-
-        private const string InsertSql = """
-            INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (message_id, consumer_type) DO NOTHING
-            """;
-
-        private const string DeleteSql = """
-            DELETE FROM outbox.inbox_messages
-            WHERE message_id = $1 AND consumer_type = $2
-            """;
-
-        public NpgsqlInboxRepository(NpgsqlConnection connection, NpgsqlTransaction? transaction)
+        var connection = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        NpgsqlTransaction? transaction = null;
+        try
         {
-            _connection = connection;
-            _transaction = transaction;
+            transaction = await connection.BeginTransactionAsync(ct).ConfigureAwait(false);
+            await using var command = CreateInsert(connection, transaction, messageId, consumerType);
+            if (await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0)
+                return new ProcessingSession(connection, transaction, _dataSource is not null);
+
+            await transaction.DisposeAsync().ConfigureAwait(false);
+            if (_dataSource is not null)
+                await connection.DisposeAsync().ConfigureAwait(false);
+            return null;
         }
-
-        public async Task<bool> TryAddAsync(string messageId, string consumerType, CancellationToken ct = default)
+        catch
         {
-            var cmd = RentOrCreateInsertCommand();
             try
             {
-                ((NpgsqlParameter<string>)cmd.Parameters[0]).TypedValue = messageId;
-                ((NpgsqlParameter<string>)cmd.Parameters[1]).TypedValue = consumerType;
-                ((NpgsqlParameter<DateTime>)cmd.Parameters[2]).TypedValue = DateTime.UtcNow;
-                var rows = await cmd.ExecuteNonQueryAsync(ct);
-                return rows > 0;
+                if (transaction is not null)
+                    await transaction.DisposeAsync().ConfigureAwait(false);
             }
             finally
             {
-                ReturnCommand(_insertPool, cmd);
+                if (_dataSource is not null)
+                    await connection.DisposeAsync().ConfigureAwait(false);
             }
+            throw;
+        }
+    }
+
+    public async Task<bool> TryAddAsync(string messageId, string consumerType, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var connection = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var command = CreateInsert(connection, _transaction, messageId, consumerType);
+            return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false) > 0;
+        }
+        finally
+        {
+            if (_dataSource is not null)
+                await connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var connection = await OpenConnectionAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await using var command = new NpgsqlCommand("DELETE FROM outbox.inbox_messages WHERE message_id = $1 AND consumer_type = $2", connection, _transaction);
+            command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = messageId });
+            command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = consumerType });
+            await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_dataSource is not null)
+                await connection.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private ValueTask<NpgsqlConnection> OpenConnectionAsync(CancellationToken ct)
+        => _dataSource is not null ? _dataSource.OpenConnectionAsync(ct) : ValueTask.FromResult(_connection!);
+
+    private static NpgsqlCommand CreateInsert(NpgsqlConnection connection, NpgsqlTransaction? transaction, string messageId, string consumerType)
+    {
+        var command = new NpgsqlCommand(InsertSql, connection, transaction);
+        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = messageId });
+        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = consumerType });
+        command.Parameters.Add(new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = DateTime.UtcNow });
+        return command;
+    }
+
+    public void Dispose() => _disposed = true;
+
+    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction, bool ownsConnection) : IInboxProcessingSession
+    {
+        private bool _disposed;
+        private bool _committed;
+        public DbContext? DbContext => null;
+        public DbTransaction Transaction => transaction;
+
+        public async Task CommitAsync(CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_committed)
+                throw new InvalidOperationException("The inbox session has already committed.");
+            await transaction.CommitAsync(ct).ConfigureAwait(false);
+            _committed = true;
         }
 
-        public async Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default)
+        public async ValueTask DisposeAsync()
         {
-            var cmd = RentOrCreateDeleteCommand();
+            if (_disposed)
+                return;
+            _disposed = true;
             try
             {
-                ((NpgsqlParameter<string>)cmd.Parameters[0]).TypedValue = messageId;
-                ((NpgsqlParameter<string>)cmd.Parameters[1]).TypedValue = consumerType;
-                await cmd.ExecuteNonQueryAsync(ct);
+                await transaction.DisposeAsync().ConfigureAwait(false);
             }
             finally
             {
-                ReturnCommand(_deletePool, cmd);
+                if (ownsConnection)
+                    await connection.DisposeAsync().ConfigureAwait(false);
             }
-        }
-
-        public void Dispose()
-        {
-            DrainPool(_insertPool);
-            DrainPool(_deletePool);
-        }
-
-        private NpgsqlCommand RentOrCreateInsertCommand()
-        {
-            if (_insertPool.TryDequeue(out var cmd))
-                return cmd;
-
-            cmd = new NpgsqlCommand(InsertSql, _connection, _transaction);
-            cmd.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text });
-            cmd.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text });
-            cmd.Parameters.Add(new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz });
-            cmd.Prepare();
-            return cmd;
-        }
-
-        private NpgsqlCommand RentOrCreateDeleteCommand()
-        {
-            if (_deletePool.TryDequeue(out var cmd))
-                return cmd;
-
-            cmd = new NpgsqlCommand(DeleteSql, _connection, _transaction);
-            cmd.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text });
-            cmd.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text });
-            cmd.Prepare();
-            return cmd;
-        }
-
-        private void ReturnCommand(ConcurrentQueue<NpgsqlCommand> pool, NpgsqlCommand command)
-        {
-            if (pool.Count < MaxRetained)
-                pool.Enqueue(command);
-            else
-                command.Dispose();
-        }
-
-        private static void DrainPool(ConcurrentQueue<NpgsqlCommand> pool)
-        {
-            while (pool.TryDequeue(out var cmd))
-                cmd.Dispose();
         }
     }
 }

@@ -1,0 +1,10 @@
+[
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Princz.Outbox.CommandPool\\release\\Princz.Outbox.CommandPool.dll",
+    "Hash": "67514D9447C8FC4E2ACA347614611469A0A1762D19A6EC0B4378389D1B8A5781"
+  },
+  {
+    "Path": "C:\\Users\\tamas\\AppData\\Local\\Temp\\outbox-comparison-agent-artifacts\\bin\\Outbox.Comparisons\\release\\NpgsqlCommandPool.dll",
+    "Hash": "12C4BE79FF7A26FAA63E68A17021DED4158DA7CB0C2D3BC8D55E6F3C0B5DDA82"
+  }
+]

@@ -1,0 +1,12 @@
+[
+  {
+    "Name": "outbox-comparisons-20261031",
+    "ImageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+    "ImageTag": "postgres:17-alpine"
+  },
+  {
+    "Name": "outbox-comparisons-rabbit-20261031",
+    "ImageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+    "ImageTag": "rabbitmq:4-alpine"
+  }
+]

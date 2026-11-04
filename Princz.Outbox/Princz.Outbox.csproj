@@ -31,6 +31,7 @@
     <PackageReference Include="EFCore.BulkExtensions.PostgreSql" />
     <PackageReference Include="KZDev.PerfUtils" />
     <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="MemoryPack" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />

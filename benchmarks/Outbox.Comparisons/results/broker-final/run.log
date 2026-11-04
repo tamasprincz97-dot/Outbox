@@ -1,0 +1,147 @@
+Initializing broker Princz
+Princz           payload= 512 batch=  1 sample=0       179 msg/s   5.601 ms/op       39,018 B/op
+Princz           payload= 512 batch=  1 sample=1       171 msg/s   5.839 ms/op       36,878 B/op
+Princz           payload= 512 batch=  1 sample=2       182 msg/s   5.486 ms/op       36,417 B/op
+Princz           payload= 512 batch=  1 sample=3       169 msg/s   5.935 ms/op       36,410 B/op
+Princz           payload= 512 batch=  1 sample=4       179 msg/s   5.586 ms/op       36,539 B/op
+Princz           payload= 512 batch=100 sample=0       783 msg/s 127.664 ms/op    2,901,042 B/op
+Princz           payload= 512 batch=100 sample=1       811 msg/s 123.378 ms/op    2,854,533 B/op
+Princz           payload= 512 batch=100 sample=2       829 msg/s 120.576 ms/op    2,833,162 B/op
+Princz           payload= 512 batch=100 sample=3       823 msg/s 121.565 ms/op    2,826,724 B/op
+Princz           payload= 512 batch=100 sample=4       818 msg/s 122.297 ms/op    2,826,593 B/op
+Princz           payload=8192 batch=  1 sample=0       192 msg/s   5.204 ms/op       96,329 B/op
+Princz           payload=8192 batch=  1 sample=1       195 msg/s   5.122 ms/op       95,966 B/op
+Princz           payload=8192 batch=  1 sample=2       193 msg/s   5.182 ms/op       96,004 B/op
+Princz           payload=8192 batch=  1 sample=3       195 msg/s   5.125 ms/op       95,946 B/op
+Princz           payload=8192 batch=  1 sample=4       195 msg/s   5.136 ms/op       96,064 B/op
+Princz           payload=8192 batch=100 sample=0       916 msg/s 109.120 ms/op    9,539,217 B/op
+Princz           payload=8192 batch=100 sample=1       915 msg/s 109.242 ms/op    8,996,157 B/op
+Princz           payload=8192 batch=100 sample=2       922 msg/s 108.439 ms/op    8,995,247 B/op
+Princz           payload=8192 batch=100 sample=3       920 msg/s 108.674 ms/op    9,094,542 B/op
+Princz           payload=8192 batch=100 sample=4       927 msg/s 107.871 ms/op    8,993,839 B/op
+Initializing broker PrinczCopy
+PrinczCopy       payload= 512 batch=  1 sample=0       174 msg/s   5.761 ms/op       33,667 B/op
+PrinczCopy       payload= 512 batch=  1 sample=1       174 msg/s   5.757 ms/op       33,617 B/op
+PrinczCopy       payload= 512 batch=  1 sample=2       176 msg/s   5.689 ms/op       33,780 B/op
+PrinczCopy       payload= 512 batch=  1 sample=3       175 msg/s   5.727 ms/op       33,725 B/op
+PrinczCopy       payload= 512 batch=  1 sample=4       176 msg/s   5.696 ms/op       33,616 B/op
+PrinczCopy       payload= 512 batch=100 sample=0       833 msg/s 120.057 ms/op    2,708,421 B/op
+PrinczCopy       payload= 512 batch=100 sample=1       832 msg/s 120.135 ms/op    2,706,894 B/op
+PrinczCopy       payload= 512 batch=100 sample=2       830 msg/s 120.412 ms/op    2,705,887 B/op
+PrinczCopy       payload= 512 batch=100 sample=3       829 msg/s 120.569 ms/op    2,706,570 B/op
+PrinczCopy       payload= 512 batch=100 sample=4       825 msg/s 121.155 ms/op    2,706,264 B/op
+PrinczCopy       payload=8192 batch=  1 sample=0       181 msg/s   5.536 ms/op       95,466 B/op
+PrinczCopy       payload=8192 batch=  1 sample=1       185 msg/s   5.413 ms/op       95,511 B/op
+PrinczCopy       payload=8192 batch=  1 sample=2       178 msg/s   5.603 ms/op       95,469 B/op
+PrinczCopy       payload=8192 batch=  1 sample=3       180 msg/s   5.549 ms/op       95,500 B/op
+PrinczCopy       payload=8192 batch=  1 sample=4       181 msg/s   5.526 ms/op       95,484 B/op
+PrinczCopy       payload=8192 batch=100 sample=0       895 msg/s 111.745 ms/op    8,874,766 B/op
+PrinczCopy       payload=8192 batch=100 sample=1       908 msg/s 110.175 ms/op    8,872,158 B/op
+PrinczCopy       payload=8192 batch=100 sample=2       903 msg/s 110.722 ms/op    8,872,508 B/op
+PrinczCopy       payload=8192 batch=100 sample=3       891 msg/s 112.184 ms/op    8,874,528 B/op
+PrinczCopy       payload=8192 batch=100 sample=4       892 msg/s 112.152 ms/op    8,874,991 B/op
+Initializing broker EricksonLopez
+EricksonLopez    payload= 512 batch=  1 sample=0       176 msg/s   5.673 ms/op       44,306 B/op
+EricksonLopez    payload= 512 batch=  1 sample=1       174 msg/s   5.759 ms/op       43,412 B/op
+EricksonLopez    payload= 512 batch=  1 sample=2       174 msg/s   5.760 ms/op       43,392 B/op
+EricksonLopez    payload= 512 batch=  1 sample=3       174 msg/s   5.741 ms/op       43,380 B/op
+EricksonLopez    payload= 512 batch=  1 sample=4       174 msg/s   5.758 ms/op       43,358 B/op
+EricksonLopez    payload= 512 batch=100 sample=0       831 msg/s 120.397 ms/op    2,872,030 B/op
+EricksonLopez    payload= 512 batch=100 sample=1       825 msg/s 121.193 ms/op    2,869,766 B/op
+EricksonLopez    payload= 512 batch=100 sample=2       819 msg/s 122.115 ms/op    2,869,809 B/op
+EricksonLopez    payload= 512 batch=100 sample=3       818 msg/s 122.219 ms/op    2,870,527 B/op
+EricksonLopez    payload= 512 batch=100 sample=4       824 msg/s 121.322 ms/op    2,869,738 B/op
+EricksonLopez    payload=8192 batch=  1 sample=0       184 msg/s   5.449 ms/op      120,807 B/op
+EricksonLopez    payload=8192 batch=  1 sample=1       179 msg/s   5.594 ms/op      120,820 B/op
+EricksonLopez    payload=8192 batch=  1 sample=2       182 msg/s   5.499 ms/op      120,799 B/op
+EricksonLopez    payload=8192 batch=  1 sample=3       179 msg/s   5.587 ms/op      120,822 B/op
+EricksonLopez    payload=8192 batch=  1 sample=4       182 msg/s   5.485 ms/op      120,823 B/op
+EricksonLopez    payload=8192 batch=100 sample=0       825 msg/s 121.216 ms/op   10,565,867 B/op
+EricksonLopez    payload=8192 batch=100 sample=1       814 msg/s 122.895 ms/op   10,565,462 B/op
+EricksonLopez    payload=8192 batch=100 sample=2       824 msg/s 121.351 ms/op   10,565,611 B/op
+EricksonLopez    payload=8192 batch=100 sample=3       826 msg/s 121.110 ms/op   10,567,945 B/op
+EricksonLopez    payload=8192 batch=100 sample=4       823 msg/s 121.569 ms/op   10,566,216 B/op
+Initializing broker SlimMessageBus
+SlimMessageBus   payload= 512 batch=  1 sample=0       190 msg/s   5.262 ms/op       43,820 B/op
+SlimMessageBus   payload= 512 batch=  1 sample=1       191 msg/s   5.245 ms/op       43,839 B/op
+SlimMessageBus   payload= 512 batch=  1 sample=2       186 msg/s   5.362 ms/op       43,562 B/op
+SlimMessageBus   payload= 512 batch=  1 sample=3       189 msg/s   5.300 ms/op       43,566 B/op
+SlimMessageBus   payload= 512 batch=  1 sample=4       184 msg/s   5.437 ms/op       43,558 B/op
+SlimMessageBus   payload= 512 batch=100 sample=0       625 msg/s 160.032 ms/op    3,367,047 B/op
+SlimMessageBus   payload= 512 batch=100 sample=1       633 msg/s 157.946 ms/op    3,367,056 B/op
+SlimMessageBus   payload= 512 batch=100 sample=2       624 msg/s 160.187 ms/op    3,367,030 B/op
+SlimMessageBus   payload= 512 batch=100 sample=3       626 msg/s 159.664 ms/op    3,367,908 B/op
+SlimMessageBus   payload= 512 batch=100 sample=4       633 msg/s 157.998 ms/op    3,367,021 B/op
+SlimMessageBus   payload=8192 batch=  1 sample=0       198 msg/s   5.061 ms/op      120,948 B/op
+SlimMessageBus   payload=8192 batch=  1 sample=1       196 msg/s   5.092 ms/op      120,982 B/op
+SlimMessageBus   payload=8192 batch=  1 sample=2       199 msg/s   5.033 ms/op      120,948 B/op
+SlimMessageBus   payload=8192 batch=  1 sample=3       198 msg/s   5.053 ms/op      121,002 B/op
+SlimMessageBus   payload=8192 batch=  1 sample=4       197 msg/s   5.074 ms/op      120,945 B/op
+SlimMessageBus   payload=8192 batch=100 sample=0       634 msg/s 157.743 ms/op   11,057,249 B/op
+SlimMessageBus   payload=8192 batch=100 sample=1       632 msg/s 158.186 ms/op   11,058,606 B/op
+SlimMessageBus   payload=8192 batch=100 sample=2       647 msg/s 154.455 ms/op   11,057,928 B/op
+SlimMessageBus   payload=8192 batch=100 sample=3       632 msg/s 158.246 ms/op   11,058,116 B/op
+SlimMessageBus   payload=8192 batch=100 sample=4       639 msg/s 156.465 ms/op   11,058,758 B/op
+Initializing broker Wolverine
+Wolverine        payload= 512 batch=  1 sample=0       230 msg/s   4.353 ms/op       47,294 B/op
+Wolverine        payload= 512 batch=  1 sample=1       230 msg/s   4.347 ms/op       47,289 B/op
+Wolverine        payload= 512 batch=  1 sample=2       232 msg/s   4.319 ms/op       47,290 B/op
+Wolverine        payload= 512 batch=  1 sample=3       232 msg/s   4.316 ms/op       47,264 B/op
+Wolverine        payload= 512 batch=  1 sample=4       225 msg/s   4.437 ms/op       47,354 B/op
+Wolverine        payload= 512 batch=100 sample=0       856 msg/s 116.755 ms/op    3,722,414 B/op
+Wolverine        payload= 512 batch=100 sample=1       853 msg/s 117.198 ms/op    3,722,716 B/op
+Wolverine        payload= 512 batch=100 sample=2       841 msg/s 118.915 ms/op    3,721,609 B/op
+Wolverine        payload= 512 batch=100 sample=3       844 msg/s 118.475 ms/op    3,721,696 B/op
+Wolverine        payload= 512 batch=100 sample=4       842 msg/s 118.715 ms/op    3,721,941 B/op
+Wolverine        payload=8192 batch=  1 sample=0       239 msg/s   4.178 ms/op      147,342 B/op
+Wolverine        payload=8192 batch=  1 sample=1       243 msg/s   4.116 ms/op      147,356 B/op
+Wolverine        payload=8192 batch=  1 sample=2       241 msg/s   4.155 ms/op      147,381 B/op
+Wolverine        payload=8192 batch=  1 sample=3       238 msg/s   4.209 ms/op      147,416 B/op
+Wolverine        payload=8192 batch=  1 sample=4       241 msg/s   4.157 ms/op      147,418 B/op
+Wolverine        payload=8192 batch=100 sample=0       910 msg/s 109.872 ms/op   13,717,405 B/op
+Wolverine        payload=8192 batch=100 sample=1       897 msg/s 111.461 ms/op   13,716,229 B/op
+Wolverine        payload=8192 batch=100 sample=2       896 msg/s 111.578 ms/op   13,715,512 B/op
+Wolverine        payload=8192 batch=100 sample=3       905 msg/s 110.492 ms/op   13,716,563 B/op
+Wolverine        payload=8192 batch=100 sample=4       902 msg/s 110.853 ms/op   13,717,203 B/op
+Initializing broker MassTransit
+MassTransit      payload= 512 batch=  1 sample=0        67 msg/s  14.939 ms/op      459,722 B/op
+MassTransit      payload= 512 batch=  1 sample=1        69 msg/s  14.584 ms/op      469,874 B/op
+MassTransit      payload= 512 batch=  1 sample=2        74 msg/s  13.539 ms/op      455,554 B/op
+MassTransit      payload= 512 batch=  1 sample=3        78 msg/s  12.842 ms/op      449,650 B/op
+MassTransit      payload= 512 batch=  1 sample=4        70 msg/s  14.321 ms/op      461,169 B/op
+MassTransit      payload= 512 batch=100 sample=0       660 msg/s 151.563 ms/op   10,115,009 B/op
+MassTransit      payload= 512 batch=100 sample=1       677 msg/s 147.718 ms/op   10,081,276 B/op
+MassTransit      payload= 512 batch=100 sample=2       672 msg/s 148.864 ms/op   10,096,028 B/op
+MassTransit      payload= 512 batch=100 sample=3       673 msg/s 148.660 ms/op   10,065,323 B/op
+MassTransit      payload= 512 batch=100 sample=4       666 msg/s 150.041 ms/op   10,088,842 B/op
+MassTransit      payload=8192 batch=  1 sample=0        75 msg/s  13.402 ms/op      551,793 B/op
+MassTransit      payload=8192 batch=  1 sample=1        82 msg/s  12.235 ms/op      549,973 B/op
+MassTransit      payload=8192 batch=  1 sample=2        73 msg/s  13.679 ms/op      554,654 B/op
+MassTransit      payload=8192 batch=  1 sample=3        88 msg/s  11.390 ms/op      539,683 B/op
+MassTransit      payload=8192 batch=  1 sample=4        74 msg/s  13.507 ms/op      557,678 B/op
+MassTransit      payload=8192 batch=100 sample=0       725 msg/s 137.884 ms/op   20,088,242 B/op
+MassTransit      payload=8192 batch=100 sample=1       723 msg/s 138.367 ms/op   20,122,878 B/op
+MassTransit      payload=8192 batch=100 sample=2       731 msg/s 136.750 ms/op   20,087,961 B/op
+MassTransit      payload=8192 batch=100 sample=3       726 msg/s 137.774 ms/op   20,110,528 B/op
+MassTransit      payload=8192 batch=100 sample=4       713 msg/s 140.271 ms/op   20,132,076 B/op
+Initializing broker PrinczCommandPool
+PrinczCommandPool payload= 512 batch=  1 sample=0       190 msg/s   5.266 ms/op       33,638 B/op
+PrinczCommandPool payload= 512 batch=  1 sample=1       186 msg/s   5.382 ms/op       33,363 B/op
+PrinczCommandPool payload= 512 batch=  1 sample=2       196 msg/s   5.102 ms/op       33,312 B/op
+PrinczCommandPool payload= 512 batch=  1 sample=3       186 msg/s   5.376 ms/op       33,376 B/op
+PrinczCommandPool payload= 512 batch=  1 sample=4       195 msg/s   5.126 ms/op       33,262 B/op
+PrinczCommandPool payload= 512 batch=100 sample=0       833 msg/s 120.099 ms/op    2,832,764 B/op
+PrinczCommandPool payload= 512 batch=100 sample=1       823 msg/s 121.443 ms/op    2,825,838 B/op
+PrinczCommandPool payload= 512 batch=100 sample=2       836 msg/s 119.652 ms/op    2,825,506 B/op
+PrinczCommandPool payload= 512 batch=100 sample=3       826 msg/s 121.098 ms/op    2,825,492 B/op
+PrinczCommandPool payload= 512 batch=100 sample=4       828 msg/s 120.837 ms/op    2,827,197 B/op
+PrinczCommandPool payload=8192 batch=  1 sample=0       205 msg/s   4.881 ms/op       95,219 B/op
+PrinczCommandPool payload=8192 batch=  1 sample=1       207 msg/s   4.827 ms/op       95,241 B/op
+PrinczCommandPool payload=8192 batch=  1 sample=2       204 msg/s   4.909 ms/op       95,168 B/op
+PrinczCommandPool payload=8192 batch=  1 sample=3       207 msg/s   4.840 ms/op       95,231 B/op
+PrinczCommandPool payload=8192 batch=  1 sample=4       199 msg/s   5.032 ms/op       95,192 B/op
+PrinczCommandPool payload=8192 batch=100 sample=0       935 msg/s 106.909 ms/op    9,358,062 B/op
+PrinczCommandPool payload=8192 batch=100 sample=1       931 msg/s 107.356 ms/op    9,084,460 B/op
+PrinczCommandPool payload=8192 batch=100 sample=2       932 msg/s 107.241 ms/op    8,991,257 B/op
+PrinczCommandPool payload=8192 batch=100 sample=3       927 msg/s 107.858 ms/op    8,990,972 B/op
+PrinczCommandPool payload=8192 batch=100 sample=4       939 msg/s 106.547 ms/op    8,991,604 B/op

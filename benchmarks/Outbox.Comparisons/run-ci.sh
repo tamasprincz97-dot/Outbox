@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Builds the comparison and measures every lane into $1: saving, reading, completing, per-message work,
+# publishing, reading through to the consumer, and the inbox.
+# Expects the disposable PostgreSQL and RabbitMQ containers described in README.md.
+set -euo pipefail
+
+results=$(realpath -m "${1:?usage: run-ci.sh <results-directory>}")
+repository=$(realpath "$(dirname "$0")/../..")
+artifacts="${COMPARISON_ARTIFACTS:-$repository/artifacts/comparisons}"
+samples="${COMPARISON_SAMPLES:-3}"
+
+dotnet build "$repository/benchmarks/Outbox.Comparisons" -c Release --artifacts-path "$artifacts" -p:RunAnalyzers=false -v minimal
+comparison="$artifacts/bin/Outbox.Comparisons/release/Outbox.Comparisons.dll"
+
+mkdir -p "$results"
+{
+  git -C "$repository" rev-parse HEAD
+  git -C "$repository" status --short
+  dotnet --info
+  lscpu
+  docker ps --format '{{.Names}} {{.Image}}'
+} > "$results/environment.txt" 2>&1
+
+dotnet "$comparison" --samples "$samples" --iterations 20 --output "$results/producer"
+dotnet "$comparison" --storage --samples "$samples" --iterations 10 --output "$results"
+dotnet "$comparison" --process --samples "$samples" --iterations 40 --output "$results/process"
+dotnet "$comparison" --publishers --samples "$samples" --iterations 10 --output "$results/publishers"
+dotnet "$comparison" --broker --samples "$samples" --iterations 10 --output "$results/endtoend"
+dotnet "$comparison" --inbox --samples "$samples" --iterations 20 --output "$results"

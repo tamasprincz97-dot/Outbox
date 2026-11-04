@@ -93,10 +93,19 @@ namespace Princz.Outbox.Outbox.Database
                 .HasColumnOrder(5)
                 .IsRequired(true);
 
-            // Create a filtered index on unprocessed messages, including all necessary columns
-            builder.HasIndex(e => e.OccurredOnUtc)
-                .IncludeProperties(static e => new { e.Id, e.TypeId, e.Content })
+            // Payload bytes belong in the heap: wide INCLUDE values can exceed the index tuple limit.
+            builder.HasIndex(e => new { e.OccurredOnUtc, e.Id })
+                .HasDatabaseName("IX_outbox_messages_pending")
                 .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL");
+
+            // Retention deletes and dead-letter reads would otherwise scan the whole table.
+            builder.HasIndex(e => e.ProcessedOnUtc)
+                .HasDatabaseName("IX_outbox_messages_processed")
+                .HasFilter("processed_on_utc IS NOT NULL");
+
+            builder.HasIndex(e => new { e.FailedPermanentlyOnUtc, e.Id })
+                .HasDatabaseName("IX_outbox_messages_dead_letters")
+                .HasFilter("failed_permanently_on_utc IS NOT NULL");
 
             builder.HasOne(e => e.Type)
                 .WithMany()

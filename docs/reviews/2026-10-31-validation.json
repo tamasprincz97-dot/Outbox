@@ -1,0 +1,66 @@
+{
+  "completedAtUtc": "2026-10-31T06:06:50.819566+01:00",
+  "mainTests": {
+    "passed": 136,
+    "skipped": 0,
+    "failed": 0
+  },
+  "optionalCommandPoolTests": {
+    "passed": 10,
+    "skipped": 0,
+    "failed": 0
+  },
+  "releaseBuild": {
+    "warnings": 714,
+    "errors": 0,
+    "analyzersEnabled": true
+  },
+  "independentReview": "Original four findings and later RabbitMQ channel recovery finding repaired; source follow-up found no further actionable material issue",
+  "producerSamples": 180,
+  "brokerSamples": 140,
+  "publisherSamples": 60,
+  "retainedObservations": 27,
+  "bufferCases": 30,
+  "packagePublished": false,
+  "reviewBranch": "feature-outbox-reliability-performance",
+  "prePushVerification": {
+    "checkedAtUtc": "2026-10-31T14:53:41.7323724+00:00",
+    "releaseBuild": {
+      "analyzersEnabled": true,
+      "warnings": 714,
+      "errors": 0
+    },
+    "mainTests": "Docker initialization failed; stalled rerun test host stopped",
+    "optionalCommandPoolTests": {
+      "cause": "Docker unavailable during container fixture initialization",
+      "failed": 9,
+      "passed": 1
+    },
+    "dockerStartup": "Inference manager run/dockerInference listener failed; desktop start timed out",
+    "priorPassingResultsApplyToUnchangedProductionAndTestSource": true
+  },
+  "followUp20261102": {
+    "baselineAtB776e4d": {
+      "passed": 136,
+      "failed": 0,
+      "skipped": 0
+    },
+    "mainTests": {
+      "passed": 151,
+      "failed": 0,
+      "skipped": 0
+    },
+    "optionalCommandPoolTests": {
+      "passed": 10,
+      "failed": 0,
+      "skipped": 0
+    },
+    "releaseBuild": {
+      "sdk": "11.0.100-rc.3.26522.148",
+      "analyzersEnabled": true,
+      "warnings": 776,
+      "errors": 0
+    },
+    "comparisonBenchmarksRerun": false
+  }
+}

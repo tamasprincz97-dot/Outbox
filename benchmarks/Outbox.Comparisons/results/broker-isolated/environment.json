@@ -1,0 +1,10 @@
+{
+  "completedAtUtc": "2026-10-31T04:28:11.8992077+00:00",
+  "samples": 5,
+  "iterations": 20,
+  "publisher": "MassTransit8.5.7 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges",
+  "rabbitmq": "rabbitmq:4-alpine",
+  "mode": "Single dispatcher: real storage adapters; MassTransit uses native EF bus-outbox delivery service, others common MassTransit RabbitMQ publisher; not native Slim/Wolverine/Erickson dispatcher comparison",
+  "correctness": "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation",
+  "limitations": "MassTransit native durable-ack completion is observed by PostgreSQL polling inside Operation; other adapters await their native ack directly. Consumer delivery wait is included. GC allocation includes both producer and consumer in one process; retained/native/server memory unmeasured."
+}

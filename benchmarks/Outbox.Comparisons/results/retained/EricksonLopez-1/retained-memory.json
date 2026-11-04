@@ -1,0 +1,28 @@
+{
+  "Library": "EricksonLopez",
+  "CompletedAtUtc": "2026-10-31T04:53:32.9758689+00:00",
+  "ProcessId": 9840,
+  "Runtime": ".NET 10.0.10",
+  "OS": "Microsoft Windows 10.0.26200",
+  "ServerGC": false,
+  "IterationsPerScenario": 40,
+  "BeforeInitialization": {
+    "ManagedHeapBytes": 562112,
+    "PrivateMemoryBytes": 14790656,
+    "WorkingSetBytes": 44191744,
+    "LastGCHeapSizeBytes": 598952,
+    "FragmentedBytes": 36840
+  },
+  "AfterWarmup": {
+    "ManagedHeapBytes": 1072496,
+    "PrivateMemoryBytes": 35868672,
+    "WorkingSetBytes": 73609216,
+    "LastGCHeapSizeBytes": 1073048,
+    "FragmentedBytes": 552
+  },
+  "ManagedHeapIncreaseBytes": 510384,
+  "PrivateMemoryIncreaseBytes": 21078016,
+  "WorkingSetIncreaseBytes": 29417472,
+  "Boundary": "One selected library in a fresh process, warm producer transactions for512B/8192B \u00D7 batches1/100; live adapter and global/runtime caches retained",
+  "Limitations": "Forced full collection is a diagnostic snapshot only, outside throughput/latency runs. Includes runtime/JIT/provider/serializer/global pool caches; native and server resource attribution is unavailable. Process private memory and working set are host observations, not exact library sizes."
+}

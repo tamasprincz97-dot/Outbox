@@ -1,124 +1,93 @@
-using Princz.Outbox.Logging;
-using Princz.Outbox.Outbox.Options;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using System.Threading.Channels;
+using Princz.Outbox.Logging;
+using Princz.Outbox.Outbox.Options;
 
-namespace Princz.Outbox.Outbox.BackgroundService
+namespace Princz.Outbox.Outbox.BackgroundService;
+
+internal sealed class OutboxBackgroundService(
+    IServiceScopeFactory serviceScopeFactory,
+    IOptions<OutboxOptions> outboxOptions,
+    ILogger<OutboxBackgroundService> logger,
+    OutboxNotifier? notifier = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
-    internal sealed class OutboxBackgroundService(
-        IServiceScopeFactory serviceScopeFactory,
-        IOptions<OutboxOptions> outboxOptions,
-        ILogger<OutboxBackgroundService> logger) : Microsoft.Extensions.Hosting.BackgroundService
+    private readonly string _instanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}";
+    private readonly OutboxOptions _options = outboxOptions.Value;
+    private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
+    private int _totalIterations;
+    private int _totalProcessedMessages;
+    private int _consecutiveOutages;
+
+    public void SignalNewMessages() => _notifier.SignalNewMessages();
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        /// <summary>
-        /// Stable per-process identity for lease ownership.
-        /// Format: {MachineName}-{random guid without dashes}.
-        /// </summary>
-        private static readonly string _instanceId =
-            $"{Environment.MachineName}-{Guid.NewGuid():N}";
-
-        private readonly OutboxOptions _outboxOptions = outboxOptions.Value;
-
-        /// <summary>
-        /// Bounded channel (capacity 1, drop-oldest) used to wake the loop immediately
-        /// when new messages are committed rather than waiting for the next timer tick.
-        /// </summary>
-        private readonly Channel<DateTimeOffset> _wakeupChannel = Channel.CreateBounded<DateTimeOffset>(
-            new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
-
-        private int _totalIterations;
-        private int _totalProcessedMessages;
-
-        /// <summary>
-        /// Signal the background service that new messages are available.
-        /// Call this after a UoW commit to trigger immediate processing instead of
-        /// waiting for the next PeriodicTimer tick.
-        /// Non-blocking — if the channel is already full the signal is silently dropped.
-        /// </summary>
-        public void SignalNewMessages() =>
-            _wakeupChannel.Writer.TryWrite(DateTimeOffset.UtcNow);
-
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        OutboxLogger.LogStarting(logger);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var poller = PollAsync(lifetime.Token);
+        _notifier.SignalNewMessages();
+        try
         {
-            OutboxLogger.LogStarting(logger);
-
-            try
+            var consecutiveErrors = 0;
+            while (!stoppingToken.IsCancellationRequested)
             {
-                using var timer = new PeriodicTimer(
-                    TimeSpan.FromSeconds(_outboxOptions.OutboxProcessorFrequencySeconds));
-
-                int consecutiveErrors = 0;
-
-                while (!stoppingToken.IsCancellationRequested)
+                await _notifier.WaitAsync(stoppingToken).ConfigureAwait(false);
+                try
                 {
-                    // Wait for either a wakeup signal or the periodic timer — whichever fires first
-                    await WaitForTriggerAsync(timer, stoppingToken);
-
-                    if (stoppingToken.IsCancellationRequested)
-                        break;
-
-                    // Per-iteration isolation: a single bad iteration must not kill the service
-                    try
+                    int acquired;
+                    do
                     {
-                        await ProcessBatchAsync(stoppingToken);
-                        consecutiveErrors = 0;
-                    }
-                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-                    catch (Exception ex)
-                    {
-                        consecutiveErrors++;
-                        OutboxLogger.LogProcessorTickFailed(logger, ex, consecutiveErrors);
-                        var backoff = TimeSpan.FromSeconds(Math.Min(consecutiveErrors * 2, 30));
-                        await Task.Delay(backoff, stoppingToken);
-                    }
+                        acquired = await ProcessBatchAsync(stoppingToken).ConfigureAwait(false);
+                        if (_consecutiveOutages > 0)
+                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_consecutiveOutages - 1, 5), 30)), stoppingToken).ConfigureAwait(false);
+                    } while (acquired > 0 && !stoppingToken.IsCancellationRequested);
+                    consecutiveErrors = 0;
+                }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception ex)
+                {
+                    OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(consecutiveErrors * 2, 30)), stoppingToken).ConfigureAwait(false);
+                    _notifier.SignalNewMessages();
                 }
             }
-            catch (OperationCanceledException)
-            {
-                OutboxLogger.LogOperationCancelled(logger);
-            }
-            catch (Exception ex)
-            {
-                OutboxLogger.LogError(logger, ex);
-            }
-            finally
-            {
-                OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
-            }
         }
-
-        private async Task ProcessBatchAsync(CancellationToken cancellationToken)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
-            using var scope = serviceScopeFactory.CreateScope();
-            var processor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
-
-            var iterationCount = Interlocked.Increment(ref _totalIterations);
-            OutboxLogger.LogStartingIteration(logger, iterationCount);
-
-            var processed = await processor.Execute(_instanceId, cancellationToken);
-            var total = Interlocked.Add(ref _totalProcessedMessages, processed);
-
-            OutboxLogger.LogIterationCompleted(logger, iterationCount, processed, total);
+            OutboxLogger.LogOperationCancelled(logger);
         }
-
-        /// <summary>
-        /// Returns when either the wakeup channel has an item or the periodic timer fires.
-        /// Drains any pending wakeup signals before returning.
-        /// </summary>
-        private async Task WaitForTriggerAsync(PeriodicTimer timer, CancellationToken cancellationToken)
+        finally
         {
-            var timerTask = timer.WaitForNextTickAsync(cancellationToken).AsTask();
-            var wakeupTask = _wakeupChannel.Reader.WaitToReadAsync(cancellationToken).AsTask();
-
-            await Task.WhenAny(timerTask, wakeupTask);
-
-            // Drain any buffered wakeup signals so they don't accumulate
-            while (_wakeupChannel.Reader.TryRead(out _)) { }
+            await lifetime.CancelAsync().ConfigureAwait(false);
+            try { await poller.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
+    }
+
+    private async Task PollAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds));
+        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            _notifier.SignalNewMessages();
+    }
+
+    private async Task<int> ProcessBatchAsync(CancellationToken cancellationToken)
+    {
+        await using var scope = serviceScopeFactory.CreateAsyncScope();
+        var processor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
+        OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
+        var published = await processor.Execute(_instanceId, cancellationToken).ConfigureAwait(false);
+        _totalProcessedMessages += published;
+        OutboxLogger.LogIterationCompleted(logger, _totalIterations, published, _totalProcessedMessages);
+        if (processor.LastPublisherUnavailable)
+            OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
+        else if (_consecutiveOutages > 0)
+        {
+            OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
+            _consecutiveOutages = 0;
+        }
+        return processor.LastAcquiredCount;
     }
 }

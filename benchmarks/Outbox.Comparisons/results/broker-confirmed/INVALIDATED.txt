@@ -1,0 +1,1 @@
+Stopped incomplete broker run because all native MassTransit idle pollers were active while measuring other adapters. Do not use samples for ranking. Superseded by broker-isolated.

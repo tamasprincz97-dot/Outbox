@@ -1,0 +1,42 @@
+Initializing Princz
+Initializing PrinczV2
+Princz           payload= 512 batch=  1 sample=0       607 msg/s   1.647 ms/op        4,582 B/op
+PrinczV2         payload= 512 batch=  1 sample=0       617 msg/s   1.620 ms/op        3,363 B/op
+PrinczV2         payload= 512 batch=  1 sample=1       630 msg/s   1.589 ms/op        3,380 B/op
+Princz           payload= 512 batch=  1 sample=1       624 msg/s   1.604 ms/op        4,587 B/op
+Princz           payload= 512 batch=  1 sample=2       623 msg/s   1.604 ms/op        4,591 B/op
+PrinczV2         payload= 512 batch=  1 sample=2       623 msg/s   1.605 ms/op        3,553 B/op
+PrinczV2         payload= 512 batch=  1 sample=3       618 msg/s   1.618 ms/op        3,354 B/op
+Princz           payload= 512 batch=  1 sample=3       631 msg/s   1.584 ms/op        4,559 B/op
+Princz           payload= 512 batch=  1 sample=4       637 msg/s   1.571 ms/op        4,596 B/op
+PrinczV2         payload= 512 batch=  1 sample=4       628 msg/s   1.592 ms/op        3,340 B/op
+Princz           payload= 512 batch=100 sample=0    23,373 msg/s   4.279 ms/op      139,844 B/op
+PrinczV2         payload= 512 batch=100 sample=0    20,367 msg/s   4.910 ms/op       75,478 B/op
+PrinczV2         payload= 512 batch=100 sample=1    21,587 msg/s   4.632 ms/op       75,613 B/op
+Princz           payload= 512 batch=100 sample=1    24,762 msg/s   4.039 ms/op      137,954 B/op
+Princz           payload= 512 batch=100 sample=2    23,975 msg/s   4.171 ms/op      137,953 B/op
+PrinczV2         payload= 512 batch=100 sample=2    21,163 msg/s   4.725 ms/op       75,479 B/op
+PrinczV2         payload= 512 batch=100 sample=3    21,916 msg/s   4.563 ms/op       75,857 B/op
+Princz           payload= 512 batch=100 sample=3    26,563 msg/s   3.765 ms/op      137,983 B/op
+Princz           payload= 512 batch=100 sample=4    26,850 msg/s   3.724 ms/op      137,824 B/op
+PrinczV2         payload= 512 batch=100 sample=4    22,099 msg/s   4.525 ms/op       75,362 B/op
+Princz           payload=8192 batch=  1 sample=0       609 msg/s   1.643 ms/op        3,944 B/op
+PrinczV2         payload=8192 batch=  1 sample=0       591 msg/s   1.691 ms/op        2,796 B/op
+PrinczV2         payload=8192 batch=  1 sample=1       636 msg/s   1.571 ms/op        2,773 B/op
+Princz           payload=8192 batch=  1 sample=1       651 msg/s   1.537 ms/op        3,949 B/op
+Princz           payload=8192 batch=  1 sample=2       642 msg/s   1.558 ms/op        3,917 B/op
+PrinczV2         payload=8192 batch=  1 sample=2       616 msg/s   1.624 ms/op        2,750 B/op
+PrinczV2         payload=8192 batch=  1 sample=3       619 msg/s   1.617 ms/op        2,741 B/op
+Princz           payload=8192 batch=  1 sample=3       584 msg/s   1.712 ms/op        3,982 B/op
+Princz           payload=8192 batch=  1 sample=4       623 msg/s   1.606 ms/op        3,958 B/op
+PrinczV2         payload=8192 batch=  1 sample=4       579 msg/s   1.727 ms/op        2,755 B/op
+Princz           payload=8192 batch=100 sample=0    11,216 msg/s   8.916 ms/op      137,313 B/op
+PrinczV2         payload=8192 batch=100 sample=0    10,365 msg/s   9.648 ms/op      101,324 B/op
+PrinczV2         payload=8192 batch=100 sample=1    10,319 msg/s   9.691 ms/op       74,916 B/op
+Princz           payload=8192 batch=100 sample=1    11,198 msg/s   8.930 ms/op      137,328 B/op
+Princz           payload=8192 batch=100 sample=2    11,666 msg/s   8.572 ms/op      137,332 B/op
+PrinczV2         payload=8192 batch=100 sample=2    10,017 msg/s   9.983 ms/op       74,925 B/op
+PrinczV2         payload=8192 batch=100 sample=3    10,091 msg/s   9.909 ms/op       74,902 B/op
+Princz           payload=8192 batch=100 sample=3    10,779 msg/s   9.277 ms/op      137,365 B/op
+Princz           payload=8192 batch=100 sample=4    10,779 msg/s   9.277 ms/op      137,327 B/op
+PrinczV2         payload=8192 batch=100 sample=4     9,702 msg/s  10.307 ms/op       74,911 B/op

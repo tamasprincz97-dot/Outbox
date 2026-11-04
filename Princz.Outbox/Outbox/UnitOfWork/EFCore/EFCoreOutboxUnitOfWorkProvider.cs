@@ -2,6 +2,7 @@
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
+using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
 {
@@ -12,35 +13,36 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
         private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
+        private readonly IOutboxNotifier? _notifier;
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
             IOutboxSerializer serializer,
             IOutboxMessageIdGenerator outboxMessageIdGenerator,
-            TimeProvider timeProvider)
+            TimeProvider timeProvider,
+            IOutboxNotifier? notifier = null)
         {
             _dbFactory = dbFactory;
             _serializer = serializer;
             _outboxMessageIdGenerator = outboxMessageIdGenerator;
             _timeProvider = timeProvider;
+            _notifier = notifier;
         }
 
         public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
         {
-            // 1. Create a fresh DbContext instance (scoped to this UoW)
             var context = await _dbFactory.CreateDbContextAsync();
-
-            // 2. Start the transaction asynchronously
-            var transaction = await context.Database.BeginTransactionAsync();
-
-            // 3. Return the specific UoW implementation
-            return new EFCoreOutboxUnitOfWork<T>(
-                context,
-                transaction,
-                _serializer,
-                _outboxMessageIdGenerator,
-                _timeProvider
-            );
+            try
+            {
+                var transaction = await context.Database.BeginTransactionAsync();
+                return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
+                    _outboxMessageIdGenerator, _timeProvider, _notifier);
+            }
+            catch
+            {
+                await context.DisposeAsync();
+                throw;
+            }
         }
     }
 }
