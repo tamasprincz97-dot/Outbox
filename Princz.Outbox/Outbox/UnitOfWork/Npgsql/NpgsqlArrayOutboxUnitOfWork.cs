@@ -6,11 +6,13 @@ using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
+using System.Diagnostics;
+using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
 /// <summary>Writes a transaction's messages with one typed, positional UNNEST insert.</summary>
-public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
+public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
 {
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
@@ -22,6 +24,11 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
     private readonly OutboxWriterLifetime _lifetime = new();
+    private readonly OutboxCommittedBatchQueue? _committedBatches;
+    private readonly TimeSpan _leaseDuration;
+
+    public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return _connection; } }
+    public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return _transaction; } }
 
     public NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
@@ -30,7 +37,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
 
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
-        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool)
+        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool,
+        OutboxCommittedBatchQueue? committedBatches = null, TimeSpan leaseDuration = default)
     {
         _connection = connection;
         _transaction = transaction;
@@ -41,6 +49,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
         _notifier = notifier;
         _pool = pool;
         _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer();
+        _committedBatches = committedBatches;
+        _leaseDuration = leaseDuration;
     }
 
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
@@ -59,17 +69,34 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
         try
         {
             _lifetime.BeginCommit();
+            OutboxCommittedBatchQueue.Reservation? reservation = null;
+            OutboxMessageBatch? committed = null;
+            var token = _committedBatches is null ? string.Empty : $"commit/{Guid.NewGuid():N}";
+            var started = _committedBatches is null ? 0 : Stopwatch.GetTimestamp();
             try
             {
                 if (_buffer.Count > 0)
                 {
                     _buffer.Bind(_connection, _transaction, _writer.WrittenMemory);
+                    reservation = _committedBatches?.TryReserve(_buffer.Count, _writer.WrittenCount);
+                    if (reservation is not null)
+                    {
+                        committed = _buffer.CopyBatch(_writer.WrittenMemory);
+                        _buffer.BindLease(token, _leaseDuration);
+                    }
                     await _buffer.Command.ExecuteNonQueryAsync(ct);
                 }
                 await _transaction.CommitAsync(ct);
+                if (committed is not null)
+                {
+                    reservation!.Enqueue(committed, token, started);
+                    committed = null;
+                    reservation = null;
+                }
                 _lifetime.Committed(_notifier, _buffer.Count > 0);
             }
             catch { _lifetime.CommitFailed(); throw; }
+            finally { committed?.Dispose(); reservation?.Dispose(); }
         }
         finally { _lifetime.Operation.Release(); }
     }
@@ -99,3 +126,4 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
         finally { _lifetime.Operation.Release(); }
     }
 }
+

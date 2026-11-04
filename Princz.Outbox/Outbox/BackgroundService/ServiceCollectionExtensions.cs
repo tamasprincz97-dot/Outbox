@@ -88,8 +88,24 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set and the dispatch data source's pool allows only one connection.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
+            => AddNpgsqlOutboxServices(services, dataSource, OutboxWriterMode.Compatibility, useArrayInsert, useBinaryCopy, dispatchDataSource, singleDispatcher);
+
+        /// <summary>Selects an explicit producer mode while preserving the original registration overload.</summary>
+        public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
+            OutboxWriterMode writerMode, bool useArrayInsert = false, bool useBinaryCopy = false,
+            NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
+            if (!Enum.IsDefined(writerMode) || (useArrayInsert && useBinaryCopy) ||
+                (writerMode != OutboxWriterMode.Compatibility && (useArrayInsert || useBinaryCopy)))
+                throw new ArgumentException("Select one writer using writerMode or the compatibility flags.");
+            if (writerMode == OutboxWriterMode.PublishAfterCommit)
+            {
+                if (singleDispatcher) throw new ArgumentException("Publish-after-commit leases require the claiming store.");
+                if (services.Any(service => service.ServiceType is var type && (type == typeof(IOutboxStore) || type == typeof(IOutboxUnitOfWorkProvider))))
+                    throw new InvalidOperationException("Publish-after-commit must be selected on the first outbox registration.");
+                services.TryAddSingleton<OutboxCommittedBatchQueue>();
+            }
             if ((dispatchDataSource is not null || singleDispatcher) && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
                 throw new InvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
             // The store is created when dispatch first runs, which is too late to fail clearly.
@@ -98,21 +114,24 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
             services.TryAddSingleton<IOutboxStore>(sp => singleDispatcher
                 ? new NpgsqlSingleDispatcherOutboxStore(dispatchDataSource ?? dataSource, sp.GetService<ILogger<NpgsqlSingleDispatcherOutboxStore>>())
-                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
+                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.UseSynchronousPayloadReads));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
-                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy));
+                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
+                writerMode, sp.GetService<OutboxCommittedBatchQueue>(), sp.GetRequiredService<IOptions<OutboxOptions>>().Value.LeaseDuration));
             services.AddOutboxDispatcher();
         }
 
         /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
         public static void AddOutboxDispatcher(this IServiceCollection services)
         {
+            services.AddOptions<OutboxOptions>();
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
             services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
             services.TryAddScoped<OutboxDispatcher>();
+            services.TryAddSingleton<OutboxPipeline>();
             services.Replace(ServiceDescriptor.Scoped<OutboxProcessor>(sp => new OutboxProcessor(sp.GetRequiredService<OutboxDispatcher>())));
         }
 
@@ -149,3 +168,4 @@ namespace Princz.Outbox.Outbox.BackgroundService
         }
     }
 }
+

@@ -76,6 +76,20 @@ internal sealed class OutboxBackgroundService(
     private async Task<int> ProcessBatchAsync(CancellationToken cancellationToken)
     {
         await using var scope = serviceScopeFactory.CreateAsyncScope();
+        if (_options.ConcurrentBatches > 1)
+        {
+            OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
+            var result = await scope.ServiceProvider.GetRequiredService<OutboxPipeline>().DispatchAsync(_instanceId, cancellationToken).ConfigureAwait(false);
+            _totalProcessedMessages += result.Published;
+            OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);
+            if (result.PublisherUnavailable) OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
+            else if (_consecutiveOutages > 0)
+            {
+                OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
+                _consecutiveOutages = 0;
+            }
+            return result.Acquired;
+        }
         var processor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
         OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
         var published = await processor.Execute(_instanceId, cancellationToken).ConfigureAwait(false);
@@ -91,3 +105,4 @@ internal sealed class OutboxBackgroundService(
         return processor.LastAcquiredCount;
     }
 }
+

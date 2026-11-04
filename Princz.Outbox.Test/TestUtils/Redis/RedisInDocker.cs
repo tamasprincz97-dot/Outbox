@@ -10,7 +10,7 @@ namespace Princz.Outbox.Test.TestUtils.Redis
 
         public RedisInDocker()
         {
-            _redisContainer = new RedisBuilder().Build();
+            _redisContainer = new RedisBuilder().WithImage("redis:7-alpine").Build();
         }
 
         public async Task InitializeAsync()
@@ -24,3 +24,4 @@ namespace Princz.Outbox.Test.TestUtils.Redis
         }
     }
 }
+

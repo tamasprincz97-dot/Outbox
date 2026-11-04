@@ -17,7 +17,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
 
         protected DbInDocker(Func<PostgreSqlBuilder, PostgreSqlBuilder>? additionalPostgreSqlBuilder = null)
         {
-            var postgreSqlBuilder = new PostgreSqlBuilder();
+            var postgreSqlBuilder = new PostgreSqlBuilder().WithImage("postgres:17-alpine");
 
             if (additionalPostgreSqlBuilder != null)
                 postgreSqlBuilder = additionalPostgreSqlBuilder(postgreSqlBuilder);
@@ -38,3 +38,4 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
         }
     }
 }
+

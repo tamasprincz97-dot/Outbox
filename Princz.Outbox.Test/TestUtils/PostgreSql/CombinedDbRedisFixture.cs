@@ -23,7 +23,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
             await ParallelTestHelper.ConcurrentDockerContainersSemaphore.WaitAsync();
             _semaphoreAcquired = true;
 
-            _redisContainer = new RedisBuilder().Build();
+            _redisContainer = new RedisBuilder().WithImage("redis:7-alpine").Build();
             TestDb = new TestDbInDocker();
 
             await Task.WhenAll(
@@ -49,3 +49,4 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
         }
     }
 }
+

@@ -16,8 +16,13 @@ public sealed class OutboxDispatcher(
     IOutboxStore store,
     IOutboxPublisher publisher,
     IOptions<OutboxOptions> options,
-    ILogger<OutboxDispatcher> logger)
+    ILogger<OutboxDispatcher> logger,
+    OutboxCommittedBatchQueue? committedBatches = null)
 {
+    /// <summary>Retains the original constructor for existing compiled integrations.</summary>
+    public OutboxDispatcher(IOutboxStore store, IOutboxPublisher publisher, IOptions<OutboxOptions> options,
+        ILogger<OutboxDispatcher> logger) : this(store, publisher, options, logger, null) { }
+
     private readonly OutboxOptions _options = options.Value;
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
@@ -29,7 +34,28 @@ public sealed class OutboxDispatcher(
     {
         var token = $"{instanceId}/{Guid.NewGuid():N}";
         var claimStarted = Stopwatch.GetTimestamp();
-        using var batch = await store.ClaimAsync(_options.OutboxProcessorBatchSize, token, _options.LeaseDuration, ct).ConfigureAwait(false);
+        var acquisitionStarted = claimStarted;
+        OutboxCommittedBatchQueue.CommittedBatch? committed = null;
+        OutboxMessageBatch? polled = null;
+        if (committedBatches?.TryRead(out committed) != true)
+        {
+            polled = await store.ClaimAsync(_options.OutboxProcessorBatchSize, token, _options.LeaseDuration, ct).ConfigureAwait(false);
+            // A fairness poll with no eligible rows must not put queued work to sleep.
+            if (polled.Count == 0 && committedBatches?.TryRead(out committed, afterPolling: true) == true)
+            {
+                polled.Dispose();
+                polled = null;
+            }
+        }
+        if (committed is not null)
+        {
+            token = committed.Token;
+            claimStarted = committed.Started;
+        }
+        using var reservation = committed;
+        using var batch = committed?.Messages ?? polled!;
+        OutboxInstrumentation.OutboxClaimDuration.Record(Stopwatch.GetElapsedTime(acquisitionStarted).TotalMilliseconds);
+        if (committed is not null) OutboxInstrumentation.CommittedQueueAge.Record(Stopwatch.GetElapsedTime(claimStarted).TotalMilliseconds);
         if (batch.Count == 0) return default;
         OutboxInstrumentation.MessagesClaimed.Add(batch.Count);
         // A slow result transfer may consume the database lease before publication begins.
@@ -45,8 +71,8 @@ public sealed class OutboxDispatcher(
         }
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(batch.Count);
         var successes = ArrayPool<Guid>.Shared.Rent(batch.Count);
-        var failures = ArrayPool<OutboxRetry>.Shared.Rent(batch.Count);
-        var unfinished = ArrayPool<Guid>.Shared.Rent(batch.Count);
+        OutboxRetry[]? failures = null;
+        Guid[]? unfinished = null;
         try
         {
             // A host stop or lost ownership abandons outstanding work. The deadline alone is
@@ -97,11 +123,11 @@ public sealed class OutboxDispatcher(
                 var state = outcomes[i].State;
                 if (state == PublishState.Published) successes[successful++] = batch[i].Id;
                 else if (state == PublishState.Failed || (state == PublishState.Unavailable && brokerReachable))
-                    failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
+                    (failures ??= ArrayPool<OutboxRetry>.Shared.Rent(batch.Count))[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
                 else
                 {
                     publisherUnavailable |= state is PublishState.Unavailable or PublishState.Outage;
-                    unfinished[unfinishedCount++] = batch[i].Id;
+                    (unfinished ??= ArrayPool<Guid>.Shared.Rent(batch.Count))[unfinishedCount++] = batch[i].Id;
                 }
             }
             if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
@@ -115,16 +141,18 @@ public sealed class OutboxDispatcher(
             var retried = 0;
             var released = 0;
             Exception? acknowledgementError = null;
+            var outcomeStarted = Stopwatch.GetTimestamp();
             try
             {
                 if (successful > 0)
                     acknowledged = await store.CompleteAsync(successes.AsMemory(0, successful), token, outcomeLifetime.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException) { acknowledgementError = ex; }
+            finally { OutboxInstrumentation.OutboxCompleteDuration.Record(Stopwatch.GetElapsedTime(outcomeStarted).TotalMilliseconds); }
             try
             {
                 if (unfinishedCount > 0)
-                    released = await store.ReleaseAsync(unfinished.AsMemory(0, unfinishedCount), token, outcomeLifetime.Token).ConfigureAwait(false);
+                    released = await store.ReleaseAsync(unfinished!.AsMemory(0, unfinishedCount), token, outcomeLifetime.Token).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -134,7 +162,7 @@ public sealed class OutboxDispatcher(
             try
             {
                 if (failed > 0)
-                    retried = await store.RetryAsync(failures.AsMemory(0, failed), token, _options.RetryIntervals, outcomeLifetime.Token).ConfigureAwait(false);
+                    retried = await store.RetryAsync(failures!.AsMemory(0, failed), token, _options.RetryIntervals, outcomeLifetime.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -153,8 +181,8 @@ public sealed class OutboxDispatcher(
         {
             ArrayPool<PublishResult>.Shared.Return(outcomes, clearArray: true);
             ArrayPool<Guid>.Shared.Return(successes);
-            ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
-            ArrayPool<Guid>.Shared.Return(unfinished);
+            if (failures is not null) ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
+            if (unfinished is not null) ArrayPool<Guid>.Shared.Return(unfinished);
         }
     }
 
@@ -165,9 +193,11 @@ public sealed class OutboxDispatcher(
         if (publishToken.IsCancellationRequested) return;
         try
         {
-            await publisher.PublishAsync(batch[index], publishToken).ConfigureAwait(false);
+            if (alone) await publisher.PublishIsolatedAsync(batch[index], publishToken).ConfigureAwait(false);
+            else await publisher.PublishAsync(batch[index], publishToken).ConfigureAwait(false);
             results[index] = new PublishResult(PublishState.Published, null);
         }
+        catch (OutboxPublishDeferredException) { }
         catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
         catch (OutboxPublishInterruptedException ex) when (!alone)
         {
@@ -218,3 +248,4 @@ public sealed class OutboxDispatcher(
         }
     }
 }
+

@@ -11,5 +11,9 @@ namespace Princz.Outbox.Serialization
         byte[] Serialize(object message, Type type);
 
         object? Deserialize(ReadOnlySpan<byte> data, Type type);
+
+        /// <summary>Allows serializers that accept memory to avoid copying stored payloads.</summary>
+        object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type) => Deserialize(data.Span, type);
     }
 }
+

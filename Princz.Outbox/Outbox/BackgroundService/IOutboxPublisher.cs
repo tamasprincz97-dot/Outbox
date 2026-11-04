@@ -6,6 +6,9 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 public interface IOutboxPublisher
 {
     ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default);
+
+    /// <summary>Retries without sibling publishes when a coordinator shares this publisher across batches.</summary>
+    ValueTask PublishIsolatedAsync(OutboxLeasedMessage message, CancellationToken ct = default) => PublishAsync(message, ct);
 }
 
 /// <summary>
@@ -25,3 +28,7 @@ public sealed class OutboxPublisherUnavailableException(string message, Exceptio
 /// </summary>
 public sealed class OutboxPublishInterruptedException(string message, Exception? innerException = null)
     : Exception(message, innerException);
+
+internal sealed class OutboxPublishDeferredException(OperationCanceledException inner) : OperationCanceledException(
+    "Publication did not start before the dispatch deadline.", inner, inner.CancellationToken);
+

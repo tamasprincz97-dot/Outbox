@@ -21,7 +21,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         TimeProvider timeProvider,
         IOutboxNotifier? notifier = null,
         ObjectPool<NpgsqlBatchCommand>? commandPool = null,
-        bool useBinaryCopy = false) : IOutboxUnitOfWork
+        bool useBinaryCopy = false) : INpgsqlOutboxUnitOfWork
     {
         private OutboxContentMetadata[] _outboxMessages = ArrayPool<OutboxContentMetadata>.Shared.Rent(_messageBufferSize);
 
@@ -31,6 +31,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         private static readonly ObjectPool<NpgsqlBatchCommand> _commandPool = _objectPoolProvider.Create(new NpgsqlBatchCommandPoolingPolicy());
 
         private readonly OutboxWriterLifetime _lifetime = new();
+
+        public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
+        public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
         private readonly ObjectPool<NpgsqlBatchCommand> _commands = commandPool ?? _commandPool;
         private int _outboxMessagesCount;
 
@@ -191,3 +194,4 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         }
     }
 }
+

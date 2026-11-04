@@ -16,11 +16,14 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider,
-        IOutboxNotifier? notifier = null) : IOutboxUnitOfWork
+        IOutboxNotifier? notifier = null) : INpgsqlOutboxUnitOfWork
     {
         private readonly List<OutboxContentMetadata> _outboxMessages = new();
 
         private readonly OutboxWriterLifetime _lifetime = new();
+
+        public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
+        public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
 
         private const string _insertSql = "INSERT INTO outbox.outbox_messages " +
                 "(id, occurred_on_utc, type_id, content) " +
@@ -103,3 +106,4 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         }
     }
 }
+

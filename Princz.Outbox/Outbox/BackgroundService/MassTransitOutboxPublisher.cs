@@ -11,8 +11,9 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
     public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
     {
         var type = MessageTypeHelper.GetTypeFromId(message.TypeId);
-        var payload = serializer.Deserialize(message.Content.Span, type)
+        var payload = serializer.DeserializeMemory(message.Content, type)
             ?? throw new InvalidOperationException($"Outbox message {message.Id} deserialized to null.");
         return new ValueTask(endpoint.Publish(payload, type, ct));
     }
 }
+

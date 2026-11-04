@@ -26,6 +26,9 @@ namespace Princz.Outbox.Telemetry
         public static readonly Counter<long> MessagesClaimed = Meter.CreateCounter<long>("outbox.messages_claimed", "messages");
         public static readonly Counter<long> ClaimsLost = Meter.CreateCounter<long>("outbox.claims_lost", "messages");
         public static readonly Histogram<double> OutboxPublishDuration = Meter.CreateHistogram<double>("outbox.publish_duration", "ms");
+        public static readonly Histogram<double> OutboxClaimDuration = Meter.CreateHistogram<double>("outbox.claim_duration", "ms");
+        public static readonly Histogram<double> OutboxCompleteDuration = Meter.CreateHistogram<double>("outbox.complete_duration", "ms");
+        public static readonly Histogram<double> CommittedQueueAge = Meter.CreateHistogram<double>("outbox.committed_queue_age", "ms");
 
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.
@@ -119,3 +122,4 @@ namespace Princz.Outbox.Telemetry
                 description: "Duration of the inbox Redis mark-as-processed cache update.");
     }
 }
+

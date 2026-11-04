@@ -33,7 +33,7 @@ Every completed run writes raw per-operation latencies, sample throughput, p95 a
 
 ## Optional user CommandPool candidate
 
-The separate `CommandPool` producer adapter compiles only when `CommandPoolFeed` is explicitly supplied. It uses the actual user library from commit `9979822ccca00f96dbf79918b2f375252cea71d7`, packaged as `NpgsqlCommandPool.0.1.0-outbox.9979822` in an ephemeral local feed. This package is not published on NuGet.org. The normal project has no dependency on it.
+The separate `CommandPool` producer adapter compiles only when `CommandPoolFeed` is explicitly supplied. Current builds default to source `56d4cfdbc9554ef19c27e9a13d076186c349fd16`, packaged locally as `NpgsqlCommandPool.0.1.0-outbox.56d4cfd`, matching the optional storage integration. Historical results below used source `9979822ccca00f96dbf79918b2f375252cea71d7` and package `0.1.0-outbox.9979822`; reproduce that pin with `-p:CommandPoolVersion=0.1.0-outbox.9979822`. These local evaluation packages are not published on NuGet.org. The normal project has no dependency on them.
 
 ```powershell
 $env:OUTBOX_COMPARISON_LIBRARIES='Princz,PrinczArray,CommandPool'
@@ -184,3 +184,4 @@ That runner records its own source and assembly hashes under `publishers-final`.
 Producer/broker manifests identify the earlier verified writer/storage build. The
 later production change affects only direct publisher recovery; those two lanes use
 the normal MassTransit publisher and unchanged writer/store source.
+

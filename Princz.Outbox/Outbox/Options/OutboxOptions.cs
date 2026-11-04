@@ -18,6 +18,18 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>Number of messages leased per processor cycle. Default: 100.</summary>
         public int OutboxProcessorBatchSize { get; set; } = 100;
 
+        /// <summary>Number of overlapping dispatch batches. Each has its own scope; total in-flight publishes remain bounded by OutboxProcessorMaxParalleism.</summary>
+        public int ConcurrentBatches { get; set; } = 1;
+
+        /// <summary>Maximum batches reserved or retained by the publish-after-commit queue.</summary>
+        public int CommittedBatchCapacity { get; set; } = 8;
+
+        /// <summary>Maximum serialized bytes retained per committed batch; larger writes use ordinary polling.</summary>
+        public int MaxCommittedBatchBytes { get; set; } = 1024 * 1024;
+
+        /// <summary>Experimental pooled GetBytes read. Can block a thread on payload I/O; benchmark tail latency before enabling.</summary>
+        public bool UseSynchronousPayloadReads { get; set; }
+
         /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
         public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
 
@@ -45,6 +57,11 @@ namespace Princz.Outbox.Outbox.Options
             if (options.OutboxProcessorBatchSize <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be greater than 0.");
 
+            if (options.ConcurrentBatches is < 1 or > 4)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and 4.");
+            if (options.CommittedBatchCapacity <= 0 || options.MaxCommittedBatchBytes <= 0)
+                return ValidateOptionsResult.Fail("Committed batch capacity and byte limit must be positive.");
+
             if (options.OutboxProcessorFrequencySeconds <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");
 
@@ -64,3 +81,4 @@ namespace Princz.Outbox.Outbox.Options
         }
     }
 }
+

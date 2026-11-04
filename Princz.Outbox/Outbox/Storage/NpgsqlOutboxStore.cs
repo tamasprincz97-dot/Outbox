@@ -13,9 +13,13 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     private readonly NpgsqlConnection? _scopedConnection;
     private readonly IDisposable? _contextOwner;
     private int _disposed;
+    private readonly bool _synchronousReads;
 
     public NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
         _dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
+
+    public NpgsqlOutboxStore(NpgsqlDataSource dataSource, bool useSynchronousPayloadReads) : this(dataSource)
+        => _synchronousReads = useSynchronousPayloadReads;
 
     // Factory-created EF contexts retain their provider/data-source configuration. Each operation
     // closes what it opens; the dispatcher never holds this connection across broker waits.
@@ -95,7 +99,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             ((NpgsqlParameter<int>)command.Parameters[2]).TypedValue = batchSize;
             await command.PrepareAsync(ct).ConfigureAwait(false);
             await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
-            await ReadBatchAsync(reader, batch, ct).ConfigureAwait(false);
+            await ReadBatchAsync(reader, batch, ct, _synchronousReads).ConfigureAwait(false);
             return batch;
         }
         catch { batch.Dispose(); throw; }
@@ -103,7 +107,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     }
 
     /// <summary>Reads id, type id, content length, content and retry count, in that order.</summary>
-    internal static async ValueTask ReadBatchAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
+    internal static async ValueTask ReadBatchAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool synchronousReads = false)
     {
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -113,8 +117,22 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             var buffer = ArrayPool<byte>.Shared.Rent(size);
             try
             {
-                await using (var stream = reader.GetStream(3))
+                if (synchronousReads)
+                {
+                    var offset = 0;
+                    while (offset < size)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        var read = (int)reader.GetBytes(3, offset, buffer, offset, size - offset);
+                        if (read == 0) throw new EndOfStreamException("An outbox payload ended before its declared length.");
+                        offset += read;
+                    }
+                }
+                else
+                {
+                    await using var stream = reader.GetStream(3);
                     await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
+                }
                 var retryCount = reader.GetInt32(4);
                 batch.Add(id, typeId, buffer, size, retryCount);
             }
@@ -293,3 +311,4 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 }
+
