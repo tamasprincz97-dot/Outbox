@@ -110,6 +110,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 throw new InvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
             // The store is created when dispatch first runs, which is too late to fail clearly.
             if (singleDispatcher) NpgsqlSingleDispatcherOutboxStore.RequireHeadroom(dispatchDataSource ?? dataSource);
+            // Options are configured after this call, so this fails when the worker reads them at host startup, not in every dispatch cycle.
+            if (singleDispatcher) services.AddOptions<OutboxOptions>().Validate(static o => o.ConcurrentBatches == 1, $"Single-dispatcher mode requires {nameof(OutboxOptions.ConcurrentBatches)}=1.");
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
             services.TryAddSingleton<IOutboxStore>(sp => singleDispatcher

@@ -23,7 +23,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     private static ProductAddedEvent Message() => new() { Id = 1, Name = "performance", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
 
     private ServiceProvider Build(NpgsqlDataSource source, IOutboxPublisher publisher, OutboxWriterMode mode = OutboxWriterMode.PublishAfterCommit,
-        Action<OutboxOptions>? configure = null, IOutboxStore? store = null)
+        Action<OutboxOptions>? configure = null, IOutboxStore? store = null, bool dispatcherRunning = true)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -32,7 +32,9 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         services.AddNpgsqlOutboxServices(source, writerMode: mode);
         if (store is not null) services.AddSingleton(store);
         services.Configure<OutboxOptions>(o => { o.CommittedBatchCapacity = 1; o.OutboxProcessorBatchSize = 2; o.OutboxProcessorMaxParalleism = 2; configure?.Invoke(o); });
-        return services.BuildServiceProvider();
+        var provider = services.BuildServiceProvider();
+        if (dispatcherRunning) provider.GetService<OutboxCommittedBatchQueue>()?.TryRead(out _, afterPolling: true);
+        return provider;
     }
 
     private async Task<Guid> SaveAsync(ServiceProvider provider)
@@ -127,6 +129,38 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         for (var i = 0; i < 16; i++) Assert.Equal(1, (await dispatcher.DispatchAsync("busy")).Acknowledged);
         Assert.Contains(fallback, publisher.Ids);
+    }
+
+    [Fact]
+    public async Task NoDispatcherInThisProcess_LeavesRowsClaimableElsewhere()
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var provider = Build(source, new Publisher(), dispatcherRunning: false);
+
+        var id = await SaveAsync(provider);
+
+        using var store = new NpgsqlOutboxStore(source);
+        using var polled = await store.ClaimAsync(10, "other-host", TimeSpan.FromMinutes(1));
+        Assert.Equal(id, Assert.Single(polled).Id);
+        Assert.False(provider.GetRequiredService<OutboxCommittedBatchQueue>().TryRead(out _, afterPolling: true));
+    }
+
+    [Fact]
+    public async Task SingleDispatcherWithOverlappingBatches_FailsAtHostStartup()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(Serializer);
+        services.AddNpgsqlOutboxServices(source, singleDispatcher: true);
+        services.AddOutboxProcessorBackgroundService();
+        services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 2);
+        await using var provider = services.BuildServiceProvider();
+
+        var error = Assert.Throws<OptionsValidationException>(() => provider.GetServices<Microsoft.Extensions.Hosting.IHostedService>().ToList());
+
+        Assert.Contains(nameof(OutboxOptions.ConcurrentBatches), error.Message);
     }
 
     [Fact]

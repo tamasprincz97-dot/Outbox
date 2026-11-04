@@ -30,7 +30,7 @@ This mode uses array insertion. The producer inserts a unique lease token and ex
 
 - Queue capacity includes reservations, waiting batches and batches currently publishing.
 - Serialized bytes per queued batch are limited by `MaxCommittedBatchBytes`; descriptor count is limited by `OutboxProcessorBatchSize`.
-- A full queue or an oversized batch uses ordinary unleased inserts and normal polling.
+- A full queue or an oversized batch uses ordinary unleased inserts and normal polling. So does every save until a dispatcher in this process first reads the queue, so a producer-only host writes rows that other hosts can claim at once.
 - Every sixteenth local acquisition attempts database polling, so a busy cache cannot indefinitely starve fallback rows or expired leases. An empty poll immediately resumes queued work.
 - A failed commit returns the reservation and payload memory. An uncertain commit remains recoverable through its durable rows.
 - Lost process/queue state leaves a recoverable lease. The next instance polls the rows after expiry.
@@ -55,7 +55,7 @@ The worker overlaps claim/publish/complete cycles in separate DI scopes. This al
 
 A shared semaphore bounds total publishing within one pipeline call. Interruptions are retried under an exclusive acquisition of that gate, so another batch cannot contaminate a poison-message isolation attempt. Work whose deadline expires while waiting for the gate spends no retry.
 
-This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` claimed descriptors are retained by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration. The built-in single-dispatcher store requires `ConcurrentBatches=1`.
+This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` claimed descriptors are retained by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration. The built-in single-dispatcher store requires `ConcurrentBatches=1`, and `singleDispatcher: true` with a higher value fails at host startup.
 
 ## Optional versioned MessagePack/LZ4
 

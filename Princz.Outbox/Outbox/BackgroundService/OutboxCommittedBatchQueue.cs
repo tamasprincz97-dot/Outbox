@@ -19,6 +19,7 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
     private readonly int _maxMessages;
     private int _disposed;
     private int _readAttempts;
+    private volatile bool _hasDispatcher;
 
     public OutboxCommittedBatchQueue(IOptions<OutboxOptions> options)
     {
@@ -29,12 +30,14 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
 
     internal Reservation? TryReserve(int messageCount, int payloadBytes)
     {
-        if (messageCount > _maxMessages || payloadBytes > _maxBytes || Volatile.Read(ref _disposed) != 0 || !_slots.Wait(0)) return null;
+        // Until a local dispatcher reads, nothing would drain the queue: leased rows would wait out their lease on a producer-only host.
+        if (!_hasDispatcher || messageCount > _maxMessages || payloadBytes > _maxBytes || Volatile.Read(ref _disposed) != 0 || !_slots.Wait(0)) return null;
         return new Reservation(this);
     }
 
     internal bool TryRead(out CommittedBatch? batch, bool afterPolling = false)
     {
+        _hasDispatcher = true;
         // A perpetually busy cache must not starve unleased fallback rows or crash recovery.
         // One database poll per 16 attempts bounds that delay across all local dispatchers.
         if (!afterPolling && Interlocked.Increment(ref _readAttempts) % 16 == 0)
