@@ -76,7 +76,8 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         """;
     internal const string RenewSql = """
         UPDATE outbox.outbox_messages SET leased_until = clock_timestamp() + $2
-        WHERE locked_by = $1 AND processed_on_utc IS NULL AND leased_until > clock_timestamp()
+        WHERE locked_by = $1 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+          AND leased_until > clock_timestamp()
         """;
     private readonly NpgsqlCommandPool _claim = new(() => Command(ClaimSql, Text(), Interval(), Integer()));
     private readonly NpgsqlCommandPool _complete = new(() => Command(CompleteSql, GuidList(), Text()));

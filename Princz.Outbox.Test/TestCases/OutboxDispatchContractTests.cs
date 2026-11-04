@@ -1,7 +1,8 @@
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Repository.EFCore;
+using Princz.Outbox.Outbox.Storage;
+using Npgsql;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
@@ -52,13 +53,9 @@ namespace Princz.Outbox.Test.TestCases
                 // MaxRetries == 2
             });
 
-            var repo = new EFCoreOutboxRepository<FirstMicroserviceDbContext>(dbContext);
-            var proc = new OutboxProcessor(
-                repo,
-                new AlwaysFailingPublishEndpoint(),
-                TestDataFactory.JsonOutboxSerializer,
-                options,
-                NullLogger<OutboxProcessor>.Instance);
+            await using var store = CreateStore();
+            var proc = new OutboxDispatcher(store, new AlwaysFailingPublisher(), options,
+                NullLogger<OutboxDispatcher>.Instance);
 
             var ct = CancellationToken.None;
             int totalIterations = options.Value.MaxRetries + 1; // 3 iterations to exhaust 2 retries
@@ -71,7 +68,7 @@ namespace Princz.Outbox.Test.TestCases
                 await dbContext.Database.ExecuteSqlRawAsync(
                     "UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
 
-                await proc.Execute("test-poison", ct);
+                await proc.DispatchAsync("test-poison", ct);
 
                 // Clear the EF tracking cache so the next Execute sees fresh DB state
                 dbContext.ChangeTracker.Clear();
@@ -114,13 +111,13 @@ namespace Princz.Outbox.Test.TestCases
                 using var scope1 = services.CreateScope();
                 using var scope2 = services.CreateScope();
 
-                var proc1 = scope1.ServiceProvider.GetRequiredService<OutboxProcessor>();
-                var proc2 = scope2.ServiceProvider.GetRequiredService<OutboxProcessor>();
+                var proc1 = scope1.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+                var proc2 = scope2.ServiceProvider.GetRequiredService<OutboxDispatcher>();
 
                 var ct = CancellationToken.None;
                 await Task.WhenAll(
-                    proc1.Execute("inst-1", ct),
-                    proc2.Execute("inst-2", ct));
+                    proc1.DispatchAsync("inst-1", ct).AsTask(),
+                    proc2.DispatchAsync("inst-2", ct).AsTask());
 
                 // Assert — exactly 20 publishes, no duplicates
                 var publishedCount = harness.Published.Count();
@@ -203,20 +200,16 @@ namespace Princz.Outbox.Test.TestCases
                 LeaseDuration = TimeSpan.FromSeconds(30),
             });
 
-            var publishEndpoint = new RecordingPublishEndpoint();
-            await using var repo = new EFCoreOutboxRepository<FirstMicroserviceDbContext>(dbContext);
-            var proc = new OutboxProcessor(
-                repo,
-                publishEndpoint,
-                TestDataFactory.JsonOutboxSerializer,
-                options,
-                NullLogger<OutboxProcessor>.Instance);
+            var publishEndpoint = new RecordingPublisher();
+            await using var store = CreateStore();
+            var proc = new OutboxDispatcher(store, publishEndpoint, options,
+                NullLogger<OutboxDispatcher>.Instance);
 
             // Act
-            var processedCount = await proc.Execute(instanceId, CancellationToken.None);
+            var processedCount = await proc.DispatchAsync(instanceId, CancellationToken.None);
 
             // Assert
-            Assert.Equal(1, processedCount);
+            Assert.Equal(1, processedCount.Published);
             Assert.Equal([freshMessageId], publishEndpoint.PublishedOutboxMessageIds);
 
             dbContext.ChangeTracker.Clear();
@@ -309,19 +302,16 @@ namespace Princz.Outbox.Test.TestCases
                 for (int i = 0; i < 5; i++)
                 {
                     using var verifyContext = dbService.CreateDbContext();
-                    var repo = new EFCoreOutboxRepository<FirstMicroserviceDbContext>(verifyContext);
+                    await using var store = CreateStore();
 
                     // Obtain publish endpoint from the test harness bus
                     var publishEndpoint = services.GetRequiredService<IBus>();
 
-                    var proc = new OutboxProcessor(
-                        repo,
-                        publishEndpoint,
-                        TestDataFactory.JsonOutboxSerializer,
-                        options,
-                        NullLogger<OutboxProcessor>.Instance);
+                    var proc = new OutboxDispatcher(store,
+                        new MassTransitOutboxPublisher(publishEndpoint, TestDataFactory.JsonOutboxSerializer),
+                        options, NullLogger<OutboxDispatcher>.Instance);
 
-                    await proc.Execute($"fifo-{i}", ct);
+                    await proc.DispatchAsync($"fifo-{i}", ct);
 
                     // Find the message that was processed in this iteration
                     var justProcessed = await verifyContext.OutboxMessages
@@ -345,124 +335,26 @@ namespace Princz.Outbox.Test.TestCases
         // Private helpers
         // ---------------------------------------------------------------------------
 
-        private sealed class RecordingPublishEndpoint : IPublishEndpoint
+        private NpgsqlOutboxStore CreateStore()
+        {
+            var context = TestDbContextFactory.CreateDbContext();
+            return new NpgsqlOutboxStore((NpgsqlConnection)context.Database.GetDbConnection(), context);
+        }
+
+        private sealed class RecordingPublisher : IOutboxPublisher
         {
             public List<Guid> PublishedOutboxMessageIds { get; } = [];
-
-            public Task Publish<T>(T message, CancellationToken cancellationToken = default) where T : class
+            public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
             {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish<T>(T message, IPipe<PublishContext<T>> publishPipe, CancellationToken cancellationToken = default) where T : class
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish<T>(T message, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default) where T : class
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish<T>(object values, CancellationToken cancellationToken = default) where T : class
-            {
-                Record(values);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish<T>(object values, IPipe<PublishContext<T>> publishPipe, CancellationToken cancellationToken = default) where T : class
-            {
-                Record(values);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish<T>(object values, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default) where T : class
-            {
-                Record(values);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish(object message, CancellationToken cancellationToken = default)
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish(object message, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default)
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish(object message, Type messageType, CancellationToken cancellationToken = default)
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public Task Publish(object message, Type messageType, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default)
-            {
-                Record(message);
-                return Task.CompletedTask;
-            }
-
-            public ConnectHandle ConnectPublishObserver(IPublishObserver observer) => new NoopConnectHandle();
-
-            private void Record(object? message)
-            {
-                if (message is ProductAddedEvent productAddedEvent)
-                    PublishedOutboxMessageIds.Add(productAddedEvent.OutboxMessageId);
-            }
-
-            private sealed class NoopConnectHandle : ConnectHandle
-            {
-                public void Dispose() { }
-                public void Disconnect() { }
+                PublishedOutboxMessageIds.Add(message.Id);
+                return ValueTask.CompletedTask;
             }
         }
 
-        private sealed class AlwaysFailingPublishEndpoint : IPublishEndpoint
+        private sealed class AlwaysFailingPublisher : IOutboxPublisher
         {
-            public Task Publish<T>(T message, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish<T>(T message, IPipe<PublishContext<T>> publishPipe, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish<T>(T message, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish<T>(object values, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish<T>(object values, IPipe<PublishContext<T>> publishPipe, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish<T>(object values, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default) where T : class
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish(object message, CancellationToken cancellationToken = default)
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish(object message, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default)
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish(object message, Type messageType, CancellationToken cancellationToken = default)
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public Task Publish(object message, Type messageType, IPipe<PublishContext> publishPipe, CancellationToken cancellationToken = default)
-                => throw new InvalidOperationException("Test: simulated broker failure");
-
-            public ConnectHandle ConnectPublishObserver(IPublishObserver observer) => new NoopConnectHandle();
-
-            private sealed class NoopConnectHandle : ConnectHandle
-            {
-                public void Dispose() { }
-                public void Disconnect() { }
-            }
+            public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) =>
+                ValueTask.FromException(new InvalidOperationException("Test: poison message"));
         }
     }
 }

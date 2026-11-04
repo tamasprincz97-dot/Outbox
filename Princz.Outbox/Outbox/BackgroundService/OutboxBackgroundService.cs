@@ -10,11 +10,13 @@ internal sealed class OutboxBackgroundService(
     IServiceScopeFactory serviceScopeFactory,
     IOptions<OutboxOptions> outboxOptions,
     ILogger<OutboxBackgroundService> logger,
-    OutboxNotifier? notifier = null) : Microsoft.Extensions.Hosting.BackgroundService
+    OutboxNotifier? notifier = null,
+    OutboxPipeline? pipeline = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly string _instanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}";
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
+    private readonly OutboxPipeline _pipeline = pipeline ?? new OutboxPipeline(serviceScopeFactory, outboxOptions);
     private int _totalIterations;
     private int _totalProcessedMessages;
     private int _consecutiveOutages;
@@ -75,34 +77,27 @@ internal sealed class OutboxBackgroundService(
 
     private async Task<int> ProcessBatchAsync(CancellationToken cancellationToken)
     {
-        await using var scope = serviceScopeFactory.CreateAsyncScope();
+        OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
+        OutboxDispatchResult result;
         if (_options.ConcurrentBatches > 1)
         {
-            OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
-            var result = await scope.ServiceProvider.GetRequiredService<OutboxPipeline>().DispatchAsync(_instanceId, cancellationToken).ConfigureAwait(false);
-            _totalProcessedMessages += result.Published;
-            OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);
-            if (result.PublisherUnavailable) OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
-            else if (_consecutiveOutages > 0)
-            {
-                OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
-                _consecutiveOutages = 0;
-            }
-            return result.Acquired;
+            result = await _pipeline.DispatchAsync(_instanceId, cancellationToken).ConfigureAwait(false);
         }
-        var processor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
-        OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
-        var published = await processor.Execute(_instanceId, cancellationToken).ConfigureAwait(false);
-        _totalProcessedMessages += published;
-        OutboxLogger.LogIterationCompleted(logger, _totalIterations, published, _totalProcessedMessages);
-        if (processor.LastPublisherUnavailable)
+        else
+        {
+            await using var scope = serviceScopeFactory.CreateAsyncScope();
+            result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(_instanceId, cancellationToken).ConfigureAwait(false);
+        }
+        _totalProcessedMessages += result.Published;
+        OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);
+        if (result.PublisherUnavailable)
             OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
         else if (_consecutiveOutages > 0)
         {
             OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
             _consecutiveOutages = 0;
         }
-        return processor.LastAcquiredCount;
+        return result.Acquired;
     }
 }
 

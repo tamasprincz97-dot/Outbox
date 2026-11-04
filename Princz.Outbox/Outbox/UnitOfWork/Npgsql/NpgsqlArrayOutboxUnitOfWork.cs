@@ -71,8 +71,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             _lifetime.BeginCommit();
             OutboxCommittedBatchQueue.Reservation? reservation = null;
             OutboxMessageBatch? committed = null;
-            var token = _committedBatches is null ? string.Empty : $"commit/{Guid.NewGuid():N}";
-            var started = _committedBatches is null ? 0 : Stopwatch.GetTimestamp();
+            var token = string.Empty;
+            var started = 0L;
             try
             {
                 if (_buffer.Count > 0)
@@ -81,6 +81,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                     reservation = _committedBatches?.TryReserve(_buffer.Count, _writer.WrittenCount);
                     if (reservation is not null)
                     {
+                        token = $"commit/{Guid.NewGuid():N}";
+                        started = Stopwatch.GetTimestamp();
                         committed = _buffer.CopyBatch(_writer.WrittenMemory);
                         _buffer.BindLease(token, _leaseDuration);
                     }

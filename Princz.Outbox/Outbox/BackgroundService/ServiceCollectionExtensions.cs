@@ -134,7 +134,6 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
             services.TryAddScoped<OutboxDispatcher>();
             services.TryAddSingleton<OutboxPipeline>();
-            services.Replace(ServiceDescriptor.Scoped<OutboxProcessor>(sp => new OutboxProcessor(sp.GetRequiredService<OutboxDispatcher>())));
         }
 
         /// <summary>

@@ -33,7 +33,8 @@ public partial class Event : IOutboxEvent
 
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
-    bool AsyncCommit = false, bool Single = false, bool SyncRead = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1);
+    bool AsyncCommit = false, bool Single = false, bool SyncRead = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1,
+    bool RowLock = false);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
     int Iterations, double MessagesPerSecond, double SaveMilliseconds, double DispatchMilliseconds, double P50Milliseconds,
@@ -68,11 +69,13 @@ internal static class Program
         Directory.CreateDirectory(output);
         MessageTypeHelper.Add(TypeId, typeof(Event));
         await using var admin = NpgsqlDataSource.Create(ConnectionString);
-        await Setup(admin);
-        await using (var check = await admin.OpenConnectionAsync())
+        var database = await TuningDatabase.Prepare(admin, TypeId);
+        if (args.Contains("--row-lock-check"))
         {
-            await using var command = new NpgsqlCommand("SHOW synchronous_commit", check);
-            if ((string)(await command.ExecuteScalarAsync())! != "on") throw new InvalidOperationException("Producer commits must be durable.");
+            var checks = await RowLockChecks.Run(admin, TypeId);
+            await File.WriteAllTextAsync(Path.Combine(output, "row-lock-checks.json"), JsonSerializer.Serialize(checks, Json));
+            Console.WriteLine(JsonSerializer.Serialize(checks, Json));
+            return;
         }
         using var metrics = new MeterListener();
         metrics.InstrumentPublished = (instrument, listener) => { if (instrument.Meter.Name == "Princz.Outbox" && instrument.Name.EndsWith("duration")) listener.EnableMeasurementEvents(instrument); };
@@ -118,9 +121,9 @@ internal static class Program
 #if COMMAND_POOL
             CommandPool = ((System.Reflection.AssemblyInformationalVersionAttribute?)Attribute.GetCustomAttribute(typeof(global::NpgsqlCommandPool.PreparedCommandPool<>).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute)))?.InformationalVersion,
 #endif
-            samples, iterations, stage, random, payloads, Warmups, QueueType, DurableQueues = true, Configurations = cases,
-            Guarantees = "Logged durable producer commits, durable RabbitMQ queues, persistent mandatory confirmed publishes, exact consumer payload and identity verification, fenced completion.",
-            Limitations = "One host shared by client/database/broker; randomized case order; allocation includes harness and receiver work on all managed threads. Latencies cover a producer transaction group through receipt, not individual queue residence. WorkBatches must match when comparing latency. No sustained-load or power-loss claim."
+            samples, iterations, stage, random, payloads, Warmups, QueueType, DurableQueues = true, Configurations = cases, Database = database,
+            Guarantees = "Logged durable producer commits, durable RabbitMQ queues, persistent mandatory confirmed publishes, exact consumer payload and identity verification. Claim rows use token fencing; row-lock rows retain the exact transaction through publication and return acknowledgements only after commit.",
+            Limitations = "One host shared by client/database/broker; randomized case order; allocation includes harness and receiver work on all managed threads. Latencies cover a producer transaction group through receipt, not individual queue residence. WorkBatches must match when comparing latency. Row-lock is a per-batch benchmark prototype with unpooled outcome commands and the existing dispatcher's token/renewal scaffolding; it holds a connection and transaction during broker I/O. No sustained-load, session-network-failure or power-loss claim."
         };
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(environment, Json));
     }
@@ -162,6 +165,15 @@ internal static class Program
 
     private static IEnumerable<Configuration> Cases(string stage)
     {
+        if (stage is "all" or "dispatch" or "row-lock")
+        foreach (var batch in new[] { 1, 100 })
+        foreach (var parallelism in new[] { 4, 32 })
+        foreach (var work in new[] { 1, 4 })
+        {
+            var suffix = $"p{parallelism}-b{batch}" + (work == 1 ? "" : "-group4");
+            yield return new($"claim-{suffix}", Batch: batch, Parallelism: parallelism, WorkBatches: work);
+            yield return new($"row-lock-{suffix}", Batch: batch, Parallelism: parallelism, WorkBatches: work, RowLock: true);
+        }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
         foreach (var writer in new[] { OutboxWriterMode.Compatibility, OutboxWriterMode.Prepared, OutboxWriterMode.Array, OutboxWriterMode.Copy })
@@ -210,6 +222,8 @@ internal static class Program
 
     private static async Task<Result> Measure(NpgsqlDataSource admin, Configuration config, int bytes, bool random, int sample, int iterations)
     {
+        if (config.RowLock && (config.Writer == OutboxWriterMode.PublishAfterCommit || config.Single || config.ConcurrentBatches != 1 || config.CommandPool || config.AsyncCommit))
+            throw new ArgumentException("Row-lock prototype requires durable polling, no custom/single store and ConcurrentBatches=1.");
         await Sql(admin, "TRUNCATE outbox.outbox_messages");
         var sourceBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
         sourceBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning";
@@ -299,7 +313,21 @@ internal static class Program
             var completed = 0;
             while (completed < config.Batch * config.WorkBatches)
             {
-                var result = config.ConcurrentBatches == 1 ? await dispatcher.DispatchAsync("tuning") : await pipeline.DispatchAsync("tuning");
+                OutboxDispatchResult result;
+                if (config.RowLock)
+                {
+                    // One store/transaction per batch; provisional results never escape a failed commit.
+                    await using var locked = new RowLockOutboxStore(dispatchSource, provider.GetRequiredService<IOptions<OutboxOptions>>().Value);
+                    var lockedDispatcher = new OutboxDispatcher(locked, publisher, provider.GetRequiredService<IOptions<OutboxOptions>>(),
+                        provider.GetRequiredService<ILogger<OutboxDispatcher>>());
+                    result = await lockedDispatcher.DispatchAsync("tuning-row-lock");
+                    var completeStart = Stopwatch.GetTimestamp();
+                    await locked.CommitAsync();
+                    var finalizeMilliseconds = Stopwatch.GetElapsedTime(completeStart).TotalMilliseconds;
+                    Stages.AddOrUpdate("outbox.row_lock_finalize_duration", (finalizeMilliseconds, 1),
+                        (_, old) => (old.Total + finalizeMilliseconds, old.Count + 1));
+                }
+                else result = config.ConcurrentBatches == 1 ? await dispatcher.DispatchAsync("tuning") : await pipeline.DispatchAsync("tuning");
                 if (result.Acquired == 0 || result.Retried != 0 || result.LostClaims != 0 || result.PublisherUnavailable)
                     throw new InvalidOperationException("Dispatch did not preserve the workload contract.");
                 completed += result.Acknowledged;
@@ -365,16 +393,4 @@ internal static class Program
     {
         await using var command = source.CreateCommand(sql); return (await command.ExecuteScalarAsync())?.ToString();
     }
-    private static Task Setup(NpgsqlDataSource source) => Sql(source, """
-        CREATE SCHEMA IF NOT EXISTS outbox;
-        CREATE TABLE IF NOT EXISTS outbox.outbox_message_types (id integer PRIMARY KEY, assembly_qualified_type_name text NOT NULL);
-        INSERT INTO outbox.outbox_message_types VALUES (9102, 'Outbox.Tuning.Event') ON CONFLICT DO NOTHING;
-        CREATE TABLE IF NOT EXISTS outbox.outbox_messages (
-          id uuid PRIMARY KEY, occurred_on_utc timestamptz NOT NULL, processed_on_utc timestamptz,
-          type_id integer NOT NULL REFERENCES outbox.outbox_message_types(id), content bytea NOT NULL,
-          error text, retry_count integer NOT NULL DEFAULT 0, next_retry_at timestamptz,
-          locked_by text, leased_until timestamptz, failed_permanently_on_utc timestamptz);
-        CREATE INDEX IF NOT EXISTS ix_tuning_pending ON outbox.outbox_messages (occurred_on_utc,id)
-          WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
-        """);
 }

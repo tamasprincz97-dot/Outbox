@@ -1,12 +1,18 @@
 # Remaining performance ideas
 
-Updated 2026-11-04 after implementation `85915fd` and the measurements in [the performance report](results-2026-11-04.md). This is a backlog of experiments and validation work; the gains below are hypotheses unless the report already measures them. It does not change defaults or implement another dispatch design.
+Updated 2026-11-04 after implementation `85915fd` and the [subsequent PR-branch simplification and row-lock pilot](simplification-results-2026-11-04.md). This is a backlog of experiments and validation work; gains are hypotheses unless the reports measure them. Production defaults remain unchanged; the new row-lock design is benchmark-only.
 
 ## What already exists
 
 Selectable compatibility/prepared/array/COPY writers, versioned optional MessagePack/LZ4, lazy failure buffers, stage metrics, the synchronous-read experiment, bounded overlapping dispatch cycles, and the committed-memory prototype are implemented. The newer optional CommandPool pin is `56d4cfd`. Memory handoff has count/byte limits, token fencing, lease-expiry recovery, saturation fallback and a database poll every sixteenth local acquisition.
 
 The remaining work is to validate and refine these options before expanding the design. See [configuration and ownership details](options.md) and [the article review](article-review-2026-11-04.md).
+
+The PR working tree now also removes routine renewal-cancellation exceptions, directly awaits single-message/sequential publishing, defers unused tokens, consolidates the hosted processor flow, and fixes pending-index eligibility for renewal. The compiled no-I/O dispatcher allocates about 91% less at batch one; this is not an end-to-end allocation claim. The transaction-held row-lock pilot passed eight SQL ownership/failure checks but produced mixed live throughput results, so it remains experimental.
+
+The [next-ideas exploration](next-ideas-2026-11-04.md) adds isolated evidence for native array-pool capacity, JSON writer reuse, one-trip producer commit, and completion/next-claim batching. It also checks native buffer ownership transfer, RabbitMQ property reuse and pipeline builder/worker changes. These are ranked experiments, not additional production changes or validated application speedups.
+
+The [stack/native allocator/library evaluation](stack-native-codec-evaluation-2026-11-04.md) now includes actual mimalloc/snmalloc/TerraFX/XenoAtom builds and buffer trials, a native-memory SQL/RabbitMQ bridge, stackalloc/InlineArray checks, Nino codec measurements, and FastEnum/TurboMqtt review. Reusing an owner reached zero steady-state buffer allocation with ArrayPool too; native allocation did not establish a consistent advantage. Keep existing pooled async storage and prioritize real pool-churn attribution before adding dependencies. The subsequent [JSON writer reuse implementation](json-writer-reuse-2026-11-04.md) uses the existing object pool: actual-assembly median warm allocation fell from 136 to 0 B/message, and the clean regression rerun passed 232/232. The report preserves the initial stalled test attempt and scopes the allocation saving to the JSON buffer-writing overload.
 
 ## Priority order
 
@@ -31,9 +37,9 @@ Record distinct producer commit latency, commit-to-receipt latency, broker-confi
 
 Control client, database and broker resources separately. The previous client had a two-core quota while service containers had no explicit CPU quotas. Record each server's CPU, memory, storage and network configuration; collect PostgreSQL/broker CPU and waits rather than relying only on client CPU and managed waiting stacks. Test realistic network RTT and a replicated quorum queue; a one-node quorum is only a sensitivity check.
 
-Use sanitized representative payloads and mixed message types/sizes, including occasional large and poorly compressible rows. Include real consumer decoding, inbox/business work, acknowledgements and consumer backpressure in a separate end-to-end workload; the existing live auto-ack consumer measures a different workload.
+Use sanitized representative payloads and mixed message types/sizes, including occasional large and poorly compressible rows. Include inbox/business work and consumer backpressure in a separate end-to-end workload. The current live consumer already decodes payloads and manually acknowledges them, but performs no business transaction or inbox processing.
 
-For regression tracking, keep correctness CI and store repeatable performance artifacts with exact source/dependency/image hashes. Establish thresholds from variation on a stable runner before making performance a blocking PR check. Builds and tests must remain outside measured runs.
+For regression tracking, keep correctness CI and store repeatable performance artifacts with exact source/dependency/image hashes. The tuning harness now applies production migrations, verifies `fsync=on` and `synchronous_commit=on`, and records the deployed schema/index definitions. Use those results rather than assuming the older reduced-schema runs measured the same database work. Establish thresholds from variation on a stable runner before making performance a blocking PR check. Builds and tests must remain outside measured runs.
 
 ## 2. Finish configuration selection
 

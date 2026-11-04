@@ -44,11 +44,11 @@ namespace Princz.Outbox.Test.TestCases
 
             // Act — a new processor instance acquires the expired lease and processes the message
             using var scope = services.CreateScope();
-            var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
-            var processedCount = await outboxProcessor.Execute("recovery-instance", CancellationToken.None);
+            var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+            var processedCount = await outboxProcessor.DispatchAsync("recovery-instance", CancellationToken.None);
 
             // Assert — the message was published
-            Assert.Equal(1, processedCount);
+            Assert.Equal(1, processedCount.Published);
 
             var publishedMessages = await harness.Published.SelectAsync<ProductAddedEvent>().ToListAsync();
             Assert.Single(publishedMessages);

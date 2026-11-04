@@ -32,13 +32,14 @@ public sealed class OutboxDispatcher(
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxDispatchResult> DispatchAsync(string instanceId, CancellationToken ct = default)
     {
-        var token = $"{instanceId}/{Guid.NewGuid():N}";
+        var token = string.Empty;
         var claimStarted = Stopwatch.GetTimestamp();
         var acquisitionStarted = claimStarted;
         OutboxCommittedBatchQueue.CommittedBatch? committed = null;
         OutboxMessageBatch? polled = null;
         if (committedBatches?.TryRead(out committed) != true)
         {
+            token = $"{instanceId}/{Guid.NewGuid():N}";
             polled = await store.ClaimAsync(_options.OutboxProcessorBatchSize, token, _options.LeaseDuration, ct).ConfigureAwait(false);
             // A fairness poll with no eligible rows must not put queued work to sleep.
             if (polled.Count == 0 && committedBatches?.TryRead(out committed, afterPolling: true) == true)
@@ -81,13 +82,22 @@ public sealed class OutboxDispatcher(
             using var publishLifetime = CancellationTokenSource.CreateLinkedTokenSource(abandon.Token);
             publishLifetime.CancelAfter(_options.PublishBatchTimeout);
             using var renewalLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var renewal = RenewWhilePublishingAsync(token, batch.Count, abandon, renewalLifetime.Token);
+            using var renewalTimer = new PeriodicTimer(TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(10).Ticks, _options.LeaseDuration.Ticks / 3)));
+            var renewal = RenewWhilePublishingAsync(renewalTimer, token, batch.Count, abandon, renewalLifetime.Token);
             var started = Stopwatch.GetTimestamp();
             try
             {
-                await Parallel.ForAsync(0, batch.Count,
-                    new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
-                    (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token, alone: false)).ConfigureAwait(false);
+                if (batch.Count == 1 || _options.OutboxProcessorMaxParalleism == 1)
+                {
+                    for (var index = 0; index < batch.Count; index++)
+                        await PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token, alone: false).ConfigureAwait(false);
+                }
+                else
+                {
+                    await Parallel.ForAsync(0, batch.Count,
+                        new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
+                        (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, abandon.Token, alone: false)).ConfigureAwait(false);
+                }
 
                 // An interrupted message shared a channel with whatever closed it. Republished alone,
                 // a repeat is its own fault, so a poison row cannot spend the retries of its neighbours.
@@ -101,6 +111,9 @@ public sealed class OutboxDispatcher(
             }
             finally
             {
+                // A normal stop completes the timer wait without throwing; cancellation still
+                // interrupts an in-flight renewal, which must finish before outcome writes.
+                renewalTimer.Dispose();
                 await renewalLifetime.CancelAsync().ConfigureAwait(false);
                 try { await renewal.ConfigureAwait(false); }
                 catch (OperationCanceledException) when (renewalLifetime.IsCancellationRequested) { }
@@ -218,9 +231,8 @@ public sealed class OutboxDispatcher(
         }
     }
 
-    private async Task RenewWhilePublishingAsync(string token, int expected, CancellationTokenSource abandon, CancellationToken ct)
+    private async Task RenewWhilePublishingAsync(PeriodicTimer timer, string token, int expected, CancellationTokenSource abandon, CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(10).Ticks, _options.LeaseDuration.Ticks / 3)));
         var previousAttemptFailed = false;
         while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false))
         {
