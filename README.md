@@ -2,6 +2,8 @@
 
 New performance work: [selectable writers, optional versioned MessagePack/LZ4, publish-after-commit and bounded overlapping batches](docs/performance/options.md).
 
+[Remaining performance ideas and validation priorities](docs/performance/remaining-ideas.md).
+
 Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
 
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.

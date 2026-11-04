@@ -99,4 +99,6 @@ Raw samples, traces and packages go under git-ignored `artifacts/`. Published co
 
 See [the local evaluation and selected candidates](results-2026-11-04.md) and [preview release notes](release-notes.md).
 
+Future experiments and their acceptance criteria are listed in [remaining performance ideas](remaining-ideas.md).
+
 See [the article review](article-review-2026-11-04.md) for recommendations intentionally not copied.
