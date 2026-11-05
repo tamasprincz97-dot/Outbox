@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
+using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -34,6 +35,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         """;
 
     private const int Open = 0, Finished = 1, Disposed = 2;
+    private static readonly ObjectPool<List<Guid>> CompletionIds = new DefaultObjectPool<List<Guid>>(new CompletionIdsPolicy());
     private int _state;
 
     public IReadOnlyList<OutboxStoredMessage> Messages => messages;
@@ -54,14 +56,20 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         }
         RequireOwned(confirmed.Span, failures.Span);
 
-        await using var batch = new NpgsqlBatch(connection, transaction);
-        if (!confirmed.IsEmpty) batch.BatchCommands.Add(CompleteCommand(confirmed));
-        if (!failures.IsEmpty) batch.BatchCommands.Add(RetryCommand(failures.Span, retryIntervals));
-        // An aborted transaction would turn COMMIT into a silent ROLLBACK. This statement fails first, even with no outcomes to save.
-        batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT 1"));
-        batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
+        List<Guid>? ids = null;
         try
         {
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            if (!confirmed.IsEmpty)
+            {
+                ids = CompletionIds.Get();
+                ids.AddRange(confirmed.Span);
+                batch.BatchCommands.Add(CompleteCommand(ids));
+            }
+            if (!failures.IsEmpty) batch.BatchCommands.Add(RetryCommand(failures.Span, retryIntervals));
+            // Without an outcome statement, probe first so an aborted transaction cannot silently roll back at COMMIT.
+            if (batch.BatchCommands.Count == 0) batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT 1"));
+            batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
             await batch.PrepareAsync(ct).ConfigureAwait(false);
             await batch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -69,14 +77,29 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         {
             ThrowHelper.ThrowInvalidOperationException("An outbox outcome did not update its row, so the batch was rolled back.", ex);
         }
+        finally
+        {
+            if (ids is not null) CompletionIds.Return(ids);
+        }
         return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
     }
 
-    private static NpgsqlBatchCommand CompleteCommand(ReadOnlyMemory<Guid> confirmed)
+    private static NpgsqlBatchCommand CompleteCommand(List<Guid> confirmed)
     {
         var command = new NpgsqlBatchCommand(CompleteSql);
-        command.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = confirmed.ToArray() });
+        command.Parameters.Add(new NpgsqlParameter<List<Guid>> { DataTypeName = "uuid[]", TypedValue = confirmed });
         return command;
+    }
+
+    private sealed class CompletionIdsPolicy : PooledObjectPolicy<List<Guid>>
+    {
+        public override List<Guid> Create() => new();
+
+        public override bool Return(List<Guid> ids)
+        {
+            ids.Clear();
+            return ids.Capacity <= 4096;
+        }
     }
 
     private static NpgsqlBatchCommand RetryCommand(ReadOnlySpan<OutboxRetry> failures, TimeSpan[] retryIntervals)

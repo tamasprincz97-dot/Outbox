@@ -183,8 +183,10 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         Assert.Equal(0, (await Dispatcher(store, publisher).DispatchAsync()).Acquired);
     }
 
-    [Fact]
-    public async Task AbortedTransaction_CannotReportAReleaseOnlySaveAsCommitted()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AbortedTransaction_CannotReportSaveAsCommitted(bool confirm)
     {
         await SeedAsync(1);
         await using var source = Source();
@@ -192,7 +194,8 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         await using var batch = await store.ReadBatchAsync(10);
         await using (var abort = new NpgsqlCommand("SELECT 1 / 0", ((NpgsqlOutboxReadBatch)batch).Connection))
             await Assert.ThrowsAsync<PostgresException>(() => abort.ExecuteNonQueryAsync());
-        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(default, default, OneRetry));
+        var confirmed = confirm ? Ids(batch) : [];
+        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(confirmed, default, OneRetry));
         Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, error.SqlState);
     }
 

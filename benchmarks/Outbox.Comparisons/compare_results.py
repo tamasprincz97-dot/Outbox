@@ -14,6 +14,7 @@ Throughput is reported, not judged. Four runs of identical code moved a library'
 by a factor of 0.13 to 7.6, and a rule strict enough to stop false alarms missed a planted 3x slowdown.
 """
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -23,6 +24,11 @@ import sys
 LANES = ("producer", "read", "complete", "process", "publishers", "endtoend", "inbox-first", "inbox-duplicate")
 ALLOCATION_LIMIT_RATIO = 0.10
 ALLOCATION_LIMIT_BYTES = 2048.0
+RETIRED_LEASE_ROWS = {
+    ("read", "Princz-delete"), ("read", "Princz-single"),
+    ("complete", "Princz-delete"), ("complete", "Princz-single"),
+    ("endtoend", "PrinczDispatcher-p64-delete"), ("endtoend", "PrinczDispatcher-p64-single"),
+}
 
 
 def is_ours(lane, library):
@@ -86,8 +92,9 @@ def relative(cells, key):
 
 
 def compare(current, baseline):
-    """Returns (report rows, regressions, warnings)."""
+    """Returns (report rows, regressions, warnings, retired cell counts by row)."""
     rows, regressions, warnings = [], [], []
+    retired = Counter()
     for key in sorted(current):
         cell, old = current[key], baseline.get(key)
         ratio = relative(current, key)
@@ -100,12 +107,14 @@ def compare(current, baseline):
                     regressions.append(f"{name(key)}: allocations {old['allocated']:,.0f} -> {cell['allocated']:,.0f} B/op")
         rows.append((key, cell, ratio, relative(baseline, key) if old is not None else None, change))
     for key in sorted(baseline.keys() - current.keys()):
-        if is_ours(key[0], key[1]):
+        if key[:2] in RETIRED_LEASE_ROWS:
+            retired[key[:2]] += 1
+        elif is_ours(key[0], key[1]):
             warnings.append(f"{name(key)}: measured on the base commit but not now")
-    return rows, regressions, warnings
+    return rows, regressions, warnings, retired
 
 
-def render(rows, regressions, warnings, problems, has_baseline):
+def render(rows, regressions, warnings, retired, problems, has_baseline):
     lines = ["# Outbox library comparison", ""]
     lines.append("Throughput and p95 are medians of each cell's samples on a shared runner, so compare within this report. "
                  "B/op is per transaction or batch, the lowest sample and then the highest. The lanes do not measure identical "
@@ -117,6 +126,11 @@ def render(rows, regressions, warnings, problems, has_baseline):
         lines += ["**Allocation regressions:**", ""] + [f"- {r}" for r in regressions] + [""]
     if warnings:
         lines += ["Warnings:", ""] + [f"- {w}" for w in warnings] + [""]
+    if retired:
+        lines += ["**Retired lease-based benchmark rows**", ""] + [
+            f"- `{lane}/{library}` ({count} baseline {'cell' if count == 1 else 'cells'})"
+            for (lane, library), count in sorted(retired.items())
+        ] + [""]
     if not has_baseline:
         lines += ["Nothing was compared: no base commit measurement.", ""]
     elif not problems and not regressions and not warnings:
@@ -152,9 +166,9 @@ def main():
         for key, cell in load(args.recheck)[0].items():
             if key in current:
                 current[key]["allocated"] = min(current[key]["allocated"], cell["allocated"])
-    rows, regressions, warnings = ([], [], []) if problems else compare(current, baseline)
+    rows, regressions, warnings, retired = ([], [], [], {}) if problems else compare(current, baseline)
     with open(args.output, "w", encoding="utf-8") as f:
-        f.write(render(rows, regressions, warnings, problems, bool(baseline)))
+        f.write(render(rows, regressions, warnings, retired, problems, bool(baseline)))
     for problem in problems:
         print(f"::error::{problem}")
     for regression in regressions:

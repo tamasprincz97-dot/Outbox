@@ -18,6 +18,8 @@ The library retired its lease contract (claim token, lease duration, separate co
 
 Lease-era results remain in `results/` for history; they are not comparable with rows measured on the new contract, and the removed rows have no current counterpart.
 
+The CI report lists the former single-dispatcher and delete-on-complete rows under **Retired lease-based benchmark rows** when they appear only in the baseline. Other missing Princz cells still produce warnings, and matching cells still go through the allocation gate.
+
 ## Run
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
