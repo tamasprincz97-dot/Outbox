@@ -1,5 +1,7 @@
 using System.Buffers;
+using System.Text.Json;
 using MessagePack;
+using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -11,6 +13,9 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     public const string ContentType = "application/vnd.princz.outbox.messagepack";
     private static ReadOnlySpan<byte> Magic => "PBOXMPK\0"u8;
     private const int HeaderLength = 10;
+    // The default scratch pool does not retain large UTF-8 size hints.
+    private static readonly MessagePackSerializerOptions RabbitMqDefaults = ContractlessStandardResolver.Options
+        .WithPool(new SequencePool(Environment.ProcessorCount * 2, ArrayPool<byte>.Shared));
     private readonly MessagePackSerializerOptions _plain;
     private readonly MessagePackSerializerOptions _compressed;
     private readonly IOutboxSerializer? _legacy;
@@ -25,7 +30,19 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         _legacy = legacySerializer;
     }
 
+    /// <summary>Creates the direct RabbitMQ default with pooled MessagePack/LZ4, public POCO support and legacy JSON decoding.</summary>
+    /// <remarks>Supply the original legacy serializer for custom JSON settings. Explicit MessagePack options, including their pool, are preserved.</remarks>
+    public static MessagePackOutboxSerializer CreateRabbitMqDefault(bool useLz4 = true,
+        IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+        => new(useLz4,
+            legacySerializer ?? new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+            options ?? RabbitMqDefaults);
+
     private MessagePackSerializerOptions WriteOptions => _useCompression ? _compressed : _plain;
+    public string GetContentType(ReadOnlySpan<byte> data) => data.StartsWith(Magic)
+        ? ContentType
+        : _legacy?.GetContentType(data) ?? "application/octet-stream";
+
     public byte[] Serialize<T>(T payload)
     {
         var writer = new ArrayBufferWriter<byte>();
@@ -72,6 +89,15 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 
 public static class MessagePackOutboxServiceCollectionExtensions
 {
+    /// <summary>Registers the direct RabbitMQ default: versioned MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
+    /// <remarks>First serializer registration wins. Pass the resolved serializer to the RabbitMQ publisher options as well.</remarks>
+    public static IServiceCollection AddRabbitMqOutboxSerializer(this IServiceCollection services,
+        bool useLz4 = true, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+    {
+        services.TryAddSingleton<IOutboxSerializer>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4, legacySerializer, options));
+        return services;
+    }
+
     public static IServiceCollection AddMessagePackOutboxSerializer(this IServiceCollection services,
         bool useLz4 = true, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
     {

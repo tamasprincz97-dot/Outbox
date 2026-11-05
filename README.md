@@ -147,6 +147,15 @@ It combines with `dispatchDataSource`. See
 
 ## Direct RabbitMQ publishing
 
+For new direct RabbitMQ setups, reference the optional
+[MessagePack integration](integrations/Princz.Outbox.MessagePack/README.md) and call
+`services.AddRabbitMqOutboxSerializer()`. It defaults to versioned MessagePack with
+LZ4, supports public event classes without attributes, and can decode existing JSON
+rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
+so each stored row gets the matching content type. Explicit JSON and MemoryPack
+registrations remain supported; the first serializer registration wins. MemoryPack
+requires generated event contracts. See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
+
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
 result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
@@ -168,7 +177,9 @@ application owns topology declarations/bindings and supplies a valid routing key
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
 
-Stored content must match `ContentType`. This adapter uses raw bytes rather than
+An explicit `ContentType` overrides serializer metadata for every row; leave it unset
+for mixed JSON/MessagePack tables. Existing calls without a serializer or override
+retain their JSON content type. This adapter uses raw bytes rather than
 MassTransit's envelope: configure compatible consumers, including raw JSON options
 when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
 existing normal MassTransit consumers.

@@ -4,6 +4,8 @@ Updated 2026-11-04 after implementation `85915fd` and the [subsequent PR-branch 
 
 ## What already exists
 
+The [2026-11-05 codec and incremental-reader evaluation](rabbitmq-codecs-streaming-2026-11-05.md) adds a new RabbitMQ default using pooled MessagePack/LZ4, with explicit JSON/MemoryPack choices and per-row content types for legacy JSON. A built-in scratch-pool configuration removes 393,248 B per warmed 128 KiB encode. The benchmark-only iterator reduced owned payload capacity 100× and improved first-publish time, but held readers across broker waits and did not consistently improve throughput or allocation. Keep the production reader until renewal/backpressure/connection-capacity work is justified.
+
 Selectable compatibility/prepared/array/COPY writers, versioned optional MessagePack/LZ4, lazy failure buffers, stage metrics, the synchronous-read experiment, bounded overlapping dispatch cycles, and the committed-memory prototype are implemented. The newer optional CommandPool pin is `56d4cfd`. Memory handoff has count/byte limits, token fencing, lease-expiry recovery, saturation fallback and a database poll every sixteenth local acquisition.
 
 The remaining work is to validate and refine these options before expanding the design. See [configuration and ownership details](options.md) and [the article review](article-review-2026-11-04.md).

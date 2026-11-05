@@ -57,7 +57,7 @@ A shared semaphore bounds total publishing within one pipeline call. Interruptio
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` claimed descriptors are retained by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration. The built-in single-dispatcher store requires `ConcurrentBatches=1`, and `singleDispatcher: true` with a higher value fails at host startup.
 
-## Optional versioned MessagePack/LZ4
+## Direct RabbitMQ binary default and explicit codecs
 
 Reference `integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj` (package ID `Princz.Outbox.MessagePack`; not published by this change).
 
@@ -65,16 +65,19 @@ Reference `integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.cspr
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
 
-services.AddMessagePackOutboxSerializer(
-    useLz4: true,
+services.AddRabbitMqOutboxSerializer(
     legacySerializer: new SystemTextJsonOutboxSerializer(jsonOptions));
 ```
 
-Message types need MessagePack contracts/resolver support. New payloads carry eight magic bytes, a version byte and a compression byte. The reader accepts both new plain and new compressed rows regardless of its current write option; unmarked existing rows use the explicitly supplied legacy serializer. Unsupported versions or compression values fail explicitly. The default uses MessagePack's untrusted-data security settings.
+The new RabbitMQ helper defaults to MessagePack/LZ4 with a contractless resolver for public event classes. With no explicit legacy serializer, it reads JSON using `JsonSerializerDefaults.Web`; pass the original serializer for custom JSON settings. The first serializer registration wins, so explicit `AddSystemTextJsonSerializer(...)` and `AddMemoryPackSerializer()` remain supported. MemoryPack needs generated event contracts. This helper selects the stored/wire representation for a new RabbitMQ setup; it does not override existing registrations or change MassTransit's transport envelope.
+
+`MessagePackOutboxSerializer.CreateRabbitMqDefault(...)` provides the same selection for constructing a serializer/publisher before building the host; register that serializer instance as `IOutboxSerializer`. The default uses MessagePack's built-in sequence pool backed by `ArrayPool<byte>.Shared`, removing repeated large scratch-buffer allocations at the cost of retaining more reusable memory. See the [paired codec and incremental-reader results](rabbitmq-codecs-streaming-2026-11-05.md) and the integration README for concrete startup code.
+
+The lower-level `AddMessagePackOutboxSerializer(...)` keeps its existing contract-based resolver and explicit legacy-fallback behavior. New payloads carry eight magic bytes, a version byte and a compression byte. The reader accepts both new plain and new compressed rows regardless of its current write option. Unsupported versions or compression values fail explicitly. Both registration helpers use MessagePack's untrusted-data security settings. Set `useLz4: false` for plain MessagePack or supply resolver options for explicit contracts.
 
 The core `IOutboxSerializer.DeserializeMemory` default method preserves existing custom serializers while allowing memory-based codecs to avoid the span-to-array copy. The normal MassTransit publisher now calls that method and continues to produce its usual MassTransit transport envelope.
 
-The direct RabbitMQ adapter sends stored bytes, including the header. Its receivers must use the matching decoder, and the publisher's ContentType should be `MessagePackOutboxSerializer.ContentType`. Switching the stored codec does not make existing raw-JSON receivers understand MessagePack. Mixed legacy tables require receiver fallback support as well.
+The direct RabbitMQ adapter sends stored bytes, including the header. Set `RabbitMqOutboxPublisherOptions.Serializer` to the same resolved serializer used by the producer. `IOutboxSerializer.GetContentType` identifies each row, so legacy JSON retains `application/json` and new MessagePack uses `MessagePackOutboxSerializer.ContentType`. An explicit publisher `ContentType` overrides all rows; omit it for mixed tables. Existing publisher calls without a serializer or override retain JSON metadata. Receivers need the matching decoder and legacy fallback; a raw MessagePack decoder alone does not understand the outbox version header.
 
 ## Payload-read experiment and allocation work
 

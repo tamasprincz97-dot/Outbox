@@ -6,6 +6,9 @@ namespace Princz.Outbox.Serialization
 {
     public class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
     {
+        public const string ContentType = "application/json";
+        public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
+
         private static readonly JsonWriterOptions DefaultWriterOptions = new()
         {
             Indented = false,

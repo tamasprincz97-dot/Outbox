@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Serialization;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 
@@ -10,7 +11,10 @@ public sealed class RabbitMqOutboxPublisherOptions
 {
     public string Exchange { get; set; } = string.Empty;
     public string RoutingKey { get; set; } = string.Empty;
-    public string ContentType { get; set; } = "application/json";
+    /// <summary>Overrides the content type reported by <see cref="Serializer"/> for every message.</summary>
+    public string? ContentType { get; set; }
+    /// <summary>Identifies stored bytes, including legacy rows. Without it or an override, the legacy JSON content type is used.</summary>
+    public IOutboxSerializer? Serializer { get; set; }
     public int ChannelCount { get; set; } = 4;
 }
 
@@ -18,7 +22,7 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// <remarks>
 /// Concurrent publishes share a fixed set of channels, each awaiting its own confirmation; the caller
 /// bounds how many are in flight. The caller owns the connection and topology.
-/// Stored bytes must already match ContentType; raw JSON consumers need raw-JSON configuration.
+/// Stored bytes must match the serializer or explicit ContentType; raw JSON consumers need raw-JSON configuration.
 /// This adapter does not produce MassTransit's transport envelope.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
@@ -32,7 +36,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private readonly ChannelSlot[] _slots;
     private readonly CachedString _exchange;
     private readonly CachedString _routingKey;
-    private readonly string _contentType;
+    private readonly string? _contentType;
+    private readonly IOutboxSerializer? _serializer;
     private readonly object _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
@@ -47,6 +52,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         _exchange = new CachedString(options.Exchange);
         _routingKey = new CachedString(options.RoutingKey);
         _contentType = options.ContentType;
+        _serializer = options.Serializer;
     }
 
     public static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
@@ -56,7 +62,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Exchange);
         ArgumentNullException.ThrowIfNull(options.RoutingKey);
-        ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
+        if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, 64);
         var channels = new IChannel[options.ChannelCount];
@@ -93,7 +99,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             var properties = new BasicProperties
             {
                 Persistent = true,
-                ContentType = _contentType,
+                ContentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? SystemTextJsonOutboxSerializer.ContentType,
                 MessageId = message.Id.ToString("D"),
                 Type = message.TypeId.ToString(CultureInfo.InvariantCulture)
             };

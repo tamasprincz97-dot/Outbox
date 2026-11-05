@@ -10,6 +10,7 @@ using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
+using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -32,6 +33,53 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
 {
     // Above the broker's default 16 MiB max_message_size, which closes the channel.
     private const int OversizedBytes = 17 * 1024 * 1024;
+
+    [Fact]
+    public async Task MixedLegacyJsonAndMessagePack_UseTheStoredRowsContentTypeAndExactBytes()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var json = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var serializer = new MessagePackOutboxSerializer(legacySerializer: json);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, Serializer = serializer });
+        var payload = new MessagePackOutboxTests.Event { OutboxMessageId = Guid.NewGuid(), Text = new string('x', 8192) };
+        foreach (var (bytes, contentType) in new[]
+        {
+            (json.Serialize(payload), SystemTextJsonOutboxSerializer.ContentType),
+            (serializer.Serialize(payload), MessagePackOutboxSerializer.ContentType)
+        })
+        {
+            await publisher.PublishAsync(new OutboxLeasedMessage(payload.OutboxMessageId, 1, bytes, 0));
+            var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
+            Assert.NotNull(delivered);
+            Assert.Equal(contentType, delivered.BasicProperties.ContentType);
+            Assert.Equal(bytes, delivered.Body.ToArray());
+            Assert.True(delivered.BasicProperties.Persistent);
+            var decoded = Assert.IsType<MessagePackOutboxTests.Event>(serializer.DeserializeMemory(delivered.Body, typeof(MessagePackOutboxTests.Event)));
+            Assert.Equal(payload.OutboxMessageId, decoded.OutboxMessageId);
+            Assert.Equal(payload.Text, decoded.Text);
+        }
+    }
+
+    [Fact]
+    public async Task ExplicitContentType_OverridesSerializerMetadata()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var serializer = new MemoryPackOutboxSerializer();
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, Serializer = serializer, ContentType = "application/vnd.example.event" });
+        var payload = new ProductAddedEvent { Id = 1, Name = "explicit", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
+        var bytes = serializer.Serialize(payload);
+        await publisher.PublishAsync(new OutboxLeasedMessage(payload.OutboxMessageId, 1, bytes, 0));
+        var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
+        Assert.NotNull(delivered);
+        Assert.Equal("application/vnd.example.event", delivered.BasicProperties.ContentType);
+        Assert.Equal(bytes, delivered.Body.ToArray());
+    }
 
     [Fact]
     public async Task ConfirmedConcurrentPublishes_PreserveBodyAndPersistentIdentity()

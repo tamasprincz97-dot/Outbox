@@ -5,6 +5,9 @@ namespace Princz.Outbox.Serialization
 {
     public class MemoryPackOutboxSerializer : IOutboxSerializer
     {
+        public const string ContentType = "application/x-memorypack";
+        public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
+
         public object? Deserialize(ReadOnlySpan<byte> data, Type type)
         {
             return MemoryPackSerializer.Deserialize(type, data);
