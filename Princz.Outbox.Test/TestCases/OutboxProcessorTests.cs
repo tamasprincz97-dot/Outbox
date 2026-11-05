@@ -138,7 +138,7 @@ namespace Princz.Outbox.Test.TestCases
             // Act — Execute drives the full lease-based dispatch cycle
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-            var processedCount = await outboxProcessor.DispatchAsync("test-instance", CancellationToken.None);
+            var processedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Assert
             Assert.Equal(eventCount, processedCount.Published);
@@ -189,7 +189,7 @@ namespace Princz.Outbox.Test.TestCases
             // Act — Execute drives acquire → publish → mark-processed in one call
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-            await outboxProcessor.DispatchAsync("test-instance", CancellationToken.None);
+            await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Assert — all messages must have ProcessedOnUtc set
             using var testDbContext = dbService.CreateDbContext();

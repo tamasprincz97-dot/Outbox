@@ -84,15 +84,16 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await SaveAsync(provider, 3);
 
         var store = provider.GetRequiredService<IOutboxStore>();
-        using var batch = await store.ClaimAsync(3, "owner", TimeSpan.FromMinutes(1));
-        Assert.Equal(3, batch.Count);
-        var ids = batch.Select(m => m.Id).ToArray();
-        Assert.Equal(3, await store.RenewAsync("owner", TimeSpan.FromMinutes(1)));
-        Assert.Equal(1, await store.CompleteAsync(ids[..1], "owner"));
-        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(ids[1], 0, "temporary") }, "owner", [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]));
-        Assert.Equal(1, await store.ReleaseAsync(ids[2..], "owner"));
+        await using (var batch = await store.ReadBatchAsync(3))
+        {
+            Assert.Equal(3, batch.Messages.Count);
+            var ids = batch.Messages.Select(m => m.Id).ToArray();
+            Assert.Equal(new OutboxSavedOutcomes(1, 1, 1), await batch.SaveAsync(ids[..1],
+                new OutboxRetry[] { new(ids[1], 0, "temporary") }, [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]));
+        }
 
-        Assert.Equal([.. Times(3, $"INSERT {Main} on"), .. Times(9, $"UPDATE {Dispatch} off")], await WritesAsync());
+        // Reading writes nothing and a released row is never touched, so only the two outcomes write.
+        Assert.Equal([.. Times(3, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Dispatch} off")], await WritesAsync());
     }
 
     [Fact]
@@ -103,10 +104,10 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await SaveAsync(provider, 2);
 
         var store = provider.GetRequiredService<IOutboxStore>();
-        using var batch = await store.ClaimAsync(2, "owner", TimeSpan.FromMinutes(1));
-        Assert.Equal(2, await store.CompleteAsync(batch.Select(m => m.Id).ToArray(), "owner"));
+        await using (var batch = await store.ReadBatchAsync(2))
+            Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default, [TimeSpan.FromMinutes(1)])).Completed);
 
-        Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(4, $"UPDATE {Main} on")], await WritesAsync());
+        Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Main} on")], await WritesAsync());
     }
 
     [Fact]
@@ -120,11 +121,11 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
 
         await using var scope = provider.CreateAsyncScope();
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        var result = await dispatcher.DispatchAsync("worker");
+        var result = await dispatcher.DispatchAsync();
         Assert.Equal(new OutboxDispatchResult(5, 5, 5, 0, 0), result);
-        Assert.Equal(default, await dispatcher.DispatchAsync("worker"));
+        Assert.Equal(default, await dispatcher.DispatchAsync());
 
-        Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(10, $"UPDATE {Dispatch} off")], await WritesAsync());
+        Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(5, $"UPDATE {Dispatch} off")], await WritesAsync());
         await using var db = TestDbContextFactory.CreateDbContext();
         var rows = await db.OutboxMessages.ToListAsync();
         Assert.Equal(5, rows.Count);
@@ -141,9 +142,12 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await SaveAsync(provider, 1);
 
         var store = provider.GetRequiredService<IOutboxStore>();
-        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
-        var id = batch.Select(m => m.Id).Single();
-        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(id, 0, "terminal") }, "owner", [TimeSpan.FromMinutes(1)]));
+        Guid id;
+        await using (var batch = await store.ReadBatchAsync(1))
+        {
+            id = batch.Messages.Single().Id;
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal") }, [TimeSpan.FromMinutes(1)])).Retried);
+        }
         Assert.Equal(1, await store.ReplayAsync(id));
 
         var writes = await WritesAsync();
@@ -167,7 +171,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = [];
-        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Ids.Add(message.Id);
             return ValueTask.CompletedTask;

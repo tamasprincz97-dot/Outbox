@@ -1,8 +1,6 @@
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
-using System.Buffers;
-using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
@@ -49,34 +47,6 @@ internal sealed class NpgsqlArrayWriteBuffer : IDisposable
         ((NpgsqlParameter<List<ReadOnlyMemory<byte>>>)Command.Parameters[3]).TypedValue = _contents;
     }
 
-    internal OutboxMessageBatch CopyBatch(ReadOnlyMemory<byte> content)
-    {
-        var batch = new OutboxMessageBatch(Count);
-        try
-        {
-            for (var i = 0; i < Count; i++)
-            {
-                var (offset, length) = _positions[i];
-                var bytes = ArrayPool<byte>.Shared.Rent(length);
-                content.Span.Slice(offset, length).CopyTo(bytes);
-                batch.Add(_ids[i], _types[i], bytes, length, 0);
-            }
-            return batch;
-        }
-        catch { batch.Dispose(); throw; }
-    }
-
-    internal void BindLease(string token, TimeSpan duration)
-    {
-        Command.CommandText = """
-            INSERT INTO outbox.outbox_messages (id, occurred_on_utc, type_id, content, locked_by, leased_until)
-            SELECT r.*, $5, clock_timestamp() + $6
-            FROM unnest($1::uuid[], $2::timestamptz[], $3::integer[], $4::bytea[]) AS r
-            """;
-        Command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = token });
-        Command.Parameters.Add(new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = duration });
-    }
-
     /// <summary>One Sync covers both commands, so a failed insert skips the COMMIT.</summary>
     internal NpgsqlBatch CreateCommitBatch(NpgsqlConnection connection, NpgsqlTransaction transaction)
     {
@@ -90,14 +60,6 @@ internal sealed class NpgsqlArrayWriteBuffer : IDisposable
 
     internal void Reset()
     {
-        if (Command.Parameters.Count > 4)
-        {
-            while (Command.Parameters.Count > 4) Command.Parameters.RemoveAt(4);
-            Command.CommandText = """
-                INSERT INTO outbox.outbox_messages (id, occurred_on_utc, type_id, content)
-                SELECT * FROM unnest($1::uuid[], $2::timestamptz[], $3::integer[], $4::bytea[])
-                """;
-        }
         _ids.Clear();
         _timestamps.Clear();
         _types.Clear();

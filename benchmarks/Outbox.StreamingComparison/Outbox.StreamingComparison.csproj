@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../LeasedBaseline.props" />
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
@@ -9,7 +10,7 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="$(LeasedBaselineRoot)Princz.Outbox/Princz.Outbox.csproj" />
     <Compile Include="../Outbox.Tuning/TuningDatabase.cs" Link="TuningDatabase.cs" />
     <Compile Include="../Outbox.DispatchComparison/DatabaseBridge.cs" Link="DatabaseBridge.cs" />
     <PackageReference Include="Npgsql" />

@@ -1,0 +1,15 @@
+<Project>
+  <!--
+    Benchmarks written against the retired lease contract (ClaimAsync/CompleteAsync/ReleaseAsync) build against a frozen
+    copy of the library, so their recorded results keep their meaning. The error below gives the
+    git worktree command that creates it.
+  -->
+  <PropertyGroup>
+    <LeasedBaselineCommit>a35dedba77f2ec10d404e8cad983e1a2833debf6</LeasedBaselineCommit>
+    <LeasedBaselineRoot Condition="'$(LeasedBaselineRoot)' == ''">$(MSBuildThisFileDirectory)../artifacts/leased-baseline/</LeasedBaselineRoot>
+  </PropertyGroup>
+  <Target Name="RequireLeasedBaseline" BeforeTargets="Restore;CollectPackageReferences;Build">
+    <Error Condition="!Exists('$(LeasedBaselineRoot)Princz.Outbox/Princz.Outbox.csproj')"
+           Text="This benchmark uses the retired lease contract. Run: git worktree add --detach artifacts/leased-baseline $(LeasedBaselineCommit)" />
+  </Target>
+</Project>

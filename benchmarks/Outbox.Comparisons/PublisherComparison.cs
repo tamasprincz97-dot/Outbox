@@ -77,7 +77,7 @@ internal static class PublisherComparison
                             {
                                 var input = Program.CreateMessages(batchSize, bytes);
                                 // Identical stored input and concurrency. Wire formats and receiver frameworks differ.
-                                var stored = input.Select(m => new OutboxLeasedMessage(m.OutboxMessageId, 1,
+                                var stored = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1,
                                     JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0)).ToArray();
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
                                 var delivered = await Publish(publisher, stored, receiver.Reader, parallelism);
@@ -121,11 +121,11 @@ internal static class PublisherComparison
 
     private static async Task Operation(IOutboxPublisher publisher, ComparisonMessage[] input, ChannelReader<ComparisonMessage> receiver, int parallelism)
     {
-        var messages = input.Select(m => new OutboxLeasedMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0)).ToArray();
+        var messages = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0)).ToArray();
         await Publish(publisher, messages, receiver, parallelism);
     }
 
-    private static async Task<ComparisonMessage[]> Publish(IOutboxPublisher publisher, OutboxLeasedMessage[] messages, ChannelReader<ComparisonMessage> receiver, int parallelism)
+    private static async Task<ComparisonMessage[]> Publish(IOutboxPublisher publisher, OutboxStoredMessage[] messages, ChannelReader<ComparisonMessage> receiver, int parallelism)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         await Parallel.ForAsync(0, messages.Length, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = deadline.Token },

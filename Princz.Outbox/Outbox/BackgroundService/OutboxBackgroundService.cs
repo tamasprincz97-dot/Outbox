@@ -13,13 +13,11 @@ internal sealed class OutboxBackgroundService(
     ILogger<OutboxBackgroundService> logger,
     OutboxNotifier? notifier = null,
     OutboxPipeline? pipeline = null,
-    OutboxCommittedBatchQueue? committedBatches = null,
     TimeProvider? timeProvider = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
-    private readonly string _instanceId = $"{Environment.MachineName}-{Guid.NewGuid():N}";
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
-    private readonly OutboxPipeline _pipeline = pipeline ?? new OutboxPipeline(serviceScopeFactory, outboxOptions, committedBatches);
+    private readonly OutboxPipeline _pipeline = pipeline ?? new OutboxPipeline(serviceScopeFactory, outboxOptions);
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     private int _totalIterations;
     private int _totalProcessedMessages;
@@ -30,8 +28,6 @@ internal sealed class OutboxBackgroundService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
-        // Not disposed on exit: cancellation can finish this method before later-run callbacks, and disposing here would drop this one.
-        _ = stoppingToken.Register(static queue => ((OutboxCommittedBatchQueue?)queue)?.MarkDispatcherStopped(), committedBatches);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var poller = PollAsync(lifetime.Token);
         _notifier.SignalNewMessages();
@@ -91,13 +87,13 @@ internal sealed class OutboxBackgroundService(
         Exception? error = null;
         if (_options.ConcurrentBatches > 1)
         {
-            (result, mayHaveMore, error) = await _pipeline.DrainAsync(_instanceId, cancellationToken).ConfigureAwait(false);
+            (result, mayHaveMore, error) = await _pipeline.DrainAsync(cancellationToken).ConfigureAwait(false);
         }
         else
         {
             await using var scope = serviceScopeFactory.CreateAsyncScope();
-            result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(_instanceId, cancellationToken).ConfigureAwait(false);
-            mayHaveMore = OutboxPipeline.MayHaveMore(result, _options.OutboxProcessorBatchSize, committedBatches);
+            result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(cancellationToken).ConfigureAwait(false);
+            mayHaveMore = OutboxPipeline.MayHaveMore(result, _options.OutboxProcessorBatchSize);
         }
         _totalProcessedMessages += result.Published;
         OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);

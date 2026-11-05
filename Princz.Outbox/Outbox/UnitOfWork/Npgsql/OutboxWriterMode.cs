@@ -7,6 +7,7 @@ public enum OutboxWriterMode
     Prepared,
     Array,
     Copy,
-    /// <summary>Uses array insertion and offers committed, leased bytes to a bounded local queue.</summary>
+    /// <summary>Retired: this mode needed persisted leases. Registration rejects it, so select <see cref="Array"/>.</summary>
+    [Obsolete("Publish-after-commit needed persisted leases and has been removed. Select Array.")]
     PublishAfterCommit
 }

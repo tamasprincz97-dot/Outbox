@@ -163,7 +163,7 @@ internal static class Program
                         for (var i = workerIndex; i < count; i += concurrency)
                         {
                             writer.Reset(); codec.Write(writer);
-                            await publisher.PublishAsync(new OutboxLeasedMessage(ids[i], 9110, writer.WrittenMemory, 0), ct);
+                            await publisher.PublishAsync(new OutboxStoredMessage(ids[i], 9110, writer.WrittenMemory, 0), ct);
                         }
                     }
                 }

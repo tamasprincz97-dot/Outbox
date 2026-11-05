@@ -31,13 +31,10 @@ try {
     $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox/Outbox/Storage') -File -Filter '*.cs' -Recurse)
     $sourceFiles += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.cs')
     $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox/Outbox/BackgroundService') -File -Filter '*.cs')
-    if ($CommandPoolFeed) {
-        $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'integrations/Princz.Outbox.CommandPool') -File -Filter '*.cs')
-    }
     Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFiles.FullName | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'source-hashes.json') -Encoding utf8
     Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/Outbox.Comparisons.dll'),(Join-Path $ArtifactsPath 'bin/Princz.Outbox/release/Princz.Outbox.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'assembly-hashes.json') -Encoding utf8
     if ($CommandPoolFeed) {
-        Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Princz.Outbox.CommandPool/release/Princz.Outbox.CommandPool.dll'),(Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/NpgsqlCommandPool.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'optional-assembly-hashes.json') -Encoding utf8
+        Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/NpgsqlCommandPool.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'optional-assembly-hashes.json') -Encoding utf8
     }
     & docker inspect --format '{{.Name}} {{.Config.Image}} {{.Image}}' outbox-comparisons-pg outbox-comparisons-rabbit | Set-Content -LiteralPath (Join-Path $producerOutput 'container-images.txt')
     Invoke-Comparison $producerOutput @('--samples','5','--iterations','40')
@@ -49,7 +46,6 @@ try {
     }
     if (!$SkipBroker) {
         $brokerNames = @('PrinczDispatcher-p4','PrinczDispatcher-p64','Princz','EricksonLopez','SlimMessageBus','Wolverine','MassTransit')
-        if ($CommandPoolFeed) { $brokerNames += 'PrinczCommandPool' }
         $env:OUTBOX_COMPARISON_LIBRARIES = $brokerNames -join ','
         Invoke-Comparison (Join-Path $outputRoot 'broker-final') @('--broker','--samples','5','--iterations','20')
         Invoke-Comparison (Join-Path $outputRoot 'publishers-final') @('--publishers','--samples','5','--iterations','20')

@@ -20,8 +20,6 @@
     <PackageReference Include="MessagePack" Version="3.1.12" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.2" />
     <PackageReference Include="NpgsqlCommandPool" Version="$(CommandPoolVersion)" Condition="'$(CommandPoolFeed)' != ''" />
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
-    <ProjectReference Include="../../integrations/Princz.Outbox.CommandPool/Princz.Outbox.CommandPool.csproj" Condition="'$(CommandPoolFeed)' != ''" />
-  </ItemGroup>
+    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />  </ItemGroup>
 </Project>
 

@@ -10,7 +10,7 @@ services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Prepar
 
 Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
 
-Modes are `Compatibility` (existing default), `Prepared` (V2 with pooled metadata/parameter holders), `Array` (typed UNNEST), `Copy` (binary COPY), and `PublishAfterCommit`. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
+Modes are `Compatibility` (existing default), `Prepared` (V2 with pooled metadata/parameter holders), `Array` (typed UNNEST), and `Copy` (binary COPY). `PublishAfterCommit` was removed with persisted leases and now throws at registration. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
 
 Prepared statements remain attached to their owning connector; only reusable typed parameter holders are pooled. The optional CommandPool adapter is separate from this producer selection and still cannot join a business transaction.
 
@@ -20,37 +20,13 @@ Prepared statements remain attached to their owning connector; only reusable typ
 services.Configure<OutboxOptions>(options => options.CommitWithInsert = true);
 ```
 
-Off by default. The `Compatibility`, `Prepared`, `Array` and `PublishAfterCommit` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
+Off by default. The `Compatibility`, `Prepared` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
 
 Use it when you accept this cost: the ambiguous window now covers the insert as well as the commit. If the client process dies, loses its connection, or gives up without a successful cancel while the insert waits on a lock, such as behind a migration's table lock, the transaction can still commit after the caller stopped waiting. The server has already received `COMMIT`. The save stays atomic and nothing is lost, but a caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
 
-## Publishing committed bytes from memory
+## Publishing committed bytes from memory (removed)
 
-```csharp
-services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.PublishAfterCommit);
-services.Configure<OutboxOptions>(options =>
-{
-    options.CommittedBatchCapacity = 8;
-    options.MaxCommittedBatchBytes = 1024 * 1024;
-});
-services.AddOutboxProcessorBackgroundService();
-```
-
-This mode uses array insertion. The producer inserts a unique lease token and expiry with the outbox rows inside the business transaction, and reserves a bounded local batch before executing the insert. Only a successful commit hands the owned bytes to the queue. The worker can publish those bytes without a claim/read round trip.
-
-- Queue capacity includes reservations, waiting batches and batches currently publishing.
-- Serialized bytes per queued batch are limited by `MaxCommittedBatchBytes`; descriptor count is limited by `OutboxProcessorBatchSize`.
-- A full queue or an oversized batch uses ordinary unleased inserts and normal polling. So does every save until a dispatcher in this process first reads the queue, so a producer-only host writes rows that other hosts can claim at once.
-- Every sixteenth local acquisition attempts database polling, so a busy cache cannot indefinitely starve fallback rows or expired leases. An empty poll immediately resumes queued work.
-- A failed commit returns the reservation and payload memory. An uncertain commit remains recoverable through its durable rows.
-- Lost process/queue state leaves a recoverable lease. The next instance polls the rows after expiry.
-- An aged queued batch verifies lease ownership before publishing; the usual renewal runs during publication.
-- Payload memory remains owned until every publish completes; producer disposal cannot invalidate it.
-- Shutdown does not flush the local queue to the broker. A queue already closing may leave a committed lease to expire. Once the worker's stop begins, new saves stop taking leases, so other instances can claim them at once.
-- This helps multi-message transactions most. In a local run with 16 producers saving single messages and `CommittedBatchCapacity = 8`, only 6% to 13% of messages used the queue and the rest fell back to polling, with no throughput gain and more completion round trips.
-- Requires the claiming store. Single-dispatcher mode and a pre-registered custom store/provider are rejected.
-
-This is a local acceleration of the durable outbox, not a durable memory queue.
+This mode inserted rows with a lease so a local queue could publish them without reading them back. It depended on persisted leases, which the row-lock dispatcher removed, so selecting it now throws. Its measured gain was small outside multi-message transactions. Earlier results remain in [the result notes](results-2026-11-04.md).
 
 ## Bounded overlapping dispatch batches
 
@@ -62,11 +38,11 @@ services.Configure<OutboxOptions>(options =>
 });
 ```
 
-The worker runs up to `ConcurrentBatches` lanes, each repeating claim/publish/complete in its own DI scope. Lanes start after a full batch and stop on a partial one, so sparse traffic costs one claim and a slow message delays only its own lane. The public `OutboxPipeline.DispatchAsync` remains a finite wave. This allows the database read for one batch to run while another batch waits for broker confirms. Each cycle keeps its own token, renewal, outcome recording, and payload ownership.
+The worker runs up to `ConcurrentBatches` lanes, each repeating read/publish/save in its own DI scope and transaction. Lanes start after a full batch and stop on a partial one, so sparse traffic costs one read and a slow message delays only its own lane. The public `OutboxPipeline.DispatchAsync` remains a finite wave. This allows the database read for one batch to run while another batch waits for broker confirms. Each cycle keeps its own transaction, row locks, outcome commit and payload ownership, and holds one dispatch connection until it commits, so the dispatch pool needs at least `ConcurrentBatches` connections.
 
 A shared semaphore bounds total publishing within one pipeline call. Interruptions are retried under an exclusive acquisition of that gate, so another batch cannot contaminate a poison-message isolation attempt. Work whose deadline expires while waiting for the gate spends no retry.
 
-This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` claimed descriptors are retained by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration. The built-in single-dispatcher store requires `ConcurrentBatches=1`, and `singleDispatcher: true` with a higher value fails at host startup.
+This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 
 ## Direct RabbitMQ binary default and explicit codecs
 
@@ -94,9 +70,9 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 
 Payloads are read with asynchronous streaming. A synchronous `GetBytes` option was removed: it could block a thread on network I/O and showed no consistent gain.
 
-The dispatcher rents failure/release scratch arrays only when needed. Existing pooled payloads and struct descriptors remain in use; the old span-based `PooledOutboxMessageStructDto` is not promoted into the asynchronous publishing path.
+The dispatcher rents failure scratch arrays only when needed. Existing pooled payloads and struct descriptors remain in use; the old span-based `PooledOutboxMessageStructDto` is not promoted into the asynchronous publishing path.
 
-Metrics now include `outbox.claim_duration`, `outbox.complete_duration`, and `outbox.committed_queue_age`, alongside the existing publish duration. The two durations record only when the store call runs, so a memory-queue hit is not a 0 ms claim. `outbox.messages_failed_permanently` counts exhausted messages on the dispatcher path.
+Metrics include `outbox.read_duration`, `outbox.save_duration` (outcomes and commit), `outbox.rollback_duration` (a batch disposed without a successful save), `outbox.transaction_duration` (from opening the connection until it is returned) and `outbox.messages_acquired`, alongside the publish duration. `outbox.messages_failed_permanently` is exact. The lease-era `outbox.claim_duration`, `outbox.complete_duration`, `outbox.committed_queue_age`, `outbox.messages_claimed` and `outbox.claims_lost` were removed.
 
 For a data source used only for dispatch, `No Reset On Close=true` skips Npgsql's state reset on each pool return. A local run showed about 23% more store operations per second, which matters little at batch 100. Do not set it on a source other code shares.
 

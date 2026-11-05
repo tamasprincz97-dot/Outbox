@@ -54,20 +54,8 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error while consuming message")]
         internal static partial void LogConsumeFailed(ILogger logger, Exception exception);
 
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to release {Count} unpublished outbox messages")]
-        internal static partial void LogReleaseFailed(ILogger logger, Exception exception, int count);
-
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}")]
         internal static partial void LogPublishFailed(ILogger logger, Exception exception, Guid messageId);
-
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox lease ownership was lost while publishing: {Owned} of {Expected} messages remain owned")]
-        internal static partial void LogLeaseOwnershipLost(ILogger logger, int owned, int expected);
-
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox lease renewal failed; retrying on the next renewal")]
-        internal static partial void LogRenewalRetrying(ILogger logger, Exception exception);
-
-        [LoggerMessage(Level = LogLevel.Error, Message = "Outbox lease renewal kept failing; abandoning the batch")]
-        internal static partial void LogRenewalAbandoned(ILogger logger, Exception exception);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
         internal static partial void LogCleanupFailed(ILogger logger, Exception exception);

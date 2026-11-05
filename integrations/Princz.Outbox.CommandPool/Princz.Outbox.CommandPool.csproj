@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../../benchmarks/LeasedBaseline.props" />
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -11,7 +12,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="$(LeasedBaselineRoot)Princz.Outbox/Princz.Outbox.csproj" />
     <PackageReference Include="NpgsqlCommandPool" Version="$(CommandPoolVersion)" />
   </ItemGroup>
 </Project>

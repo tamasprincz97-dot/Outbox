@@ -27,16 +27,12 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     private sealed class ObservedStore(IOutboxStore inner) : IOutboxStore
     {
         internal TaskCompletionSource Idle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask<OutboxMessageBatch> ClaimAsync(int size, string token, TimeSpan duration, CancellationToken ct = default)
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int size, CancellationToken ct = default)
         {
-            var batch = await inner.ClaimAsync(size, token, duration, ct);
-            if (batch.Count == 0) Idle.TrySetResult();
+            var batch = await inner.ReadBatchAsync(size, ct);
+            if (batch.Messages.Count == 0) Idle.TrySetResult();
             return batch;
         }
-        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.CompleteAsync(ids, token, ct);
-        public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.ReleaseAsync(ids, token, ct);
-        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string token, TimeSpan[] intervals, CancellationToken ct = default) => inner.RetryAsync(failures, token, intervals, ct);
-        public ValueTask<int> RenewAsync(string token, TimeSpan duration, CancellationToken ct = default) => inner.RenewAsync(token, duration, ct);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
     }
@@ -141,7 +137,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
-        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var call = Interlocked.Increment(ref _calls);
             return call <= failures

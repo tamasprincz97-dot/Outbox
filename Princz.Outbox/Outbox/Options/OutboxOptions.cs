@@ -15,17 +15,14 @@ namespace Princz.Outbox.Outbox.Options
         /// </summary>
         public int OutboxProcessorMaxParalleism { get; set; } = 4;
 
-        /// <summary>Number of messages leased per processor cycle. Default: 100.</summary>
+        /// <summary>Number of messages read per processor cycle. Default: 100.</summary>
         public int OutboxProcessorBatchSize { get; set; } = 100;
 
-        /// <summary>Number of overlapping dispatch batches. Each has its own scope; total in-flight publishes remain bounded by OutboxProcessorMaxParalleism.</summary>
+        /// <summary>
+        /// Number of overlapping dispatch batches. Each has its own scope and holds one database connection while it publishes,
+        /// so the dispatch connection pool needs at least this many connections. Total in-flight publishes remain bounded by OutboxProcessorMaxParalleism.
+        /// </summary>
         public int ConcurrentBatches { get; set; } = 1;
-
-        /// <summary>Maximum batches reserved or retained by the publish-after-commit queue.</summary>
-        public int CommittedBatchCapacity { get; set; } = 8;
-
-        /// <summary>Maximum serialized bytes retained per committed batch; larger writes use ordinary polling.</summary>
-        public int MaxCommittedBatchBytes { get; set; } = 1024 * 1024;
 
         /// <summary>
         /// Sends COMMIT in the same round trip as the outbox insert, for the Npgsql writers other than binary COPY. Default: false.
@@ -35,11 +32,12 @@ namespace Princz.Outbox.Outbox.Options
         /// </summary>
         public bool CommitWithInsert { get; set; }
 
-        /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
-        public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);
+        /// <summary>Maximum duration of opening a connection and reading one batch, including waiting for a pooled connection. Default: 30 seconds.</summary>
+        public TimeSpan BatchReadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
         /// <summary>
-        /// Maximum duration of publishing one batch. The dispatcher renews its lease during this interval.
+        /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
+        /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
         /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
         /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
@@ -64,8 +62,6 @@ namespace Princz.Outbox.Outbox.Options
 
             if (options.ConcurrentBatches is < 1 or > 4)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and 4.");
-            if (options.CommittedBatchCapacity <= 0 || options.MaxCommittedBatchBytes <= 0)
-                return ValidateOptionsResult.Fail("Committed batch capacity and byte limit must be positive.");
 
             if (options.OutboxProcessorFrequencySeconds <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");
@@ -73,8 +69,8 @@ namespace Princz.Outbox.Outbox.Options
             if (options.OutboxProcessorMaxParalleism <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorMaxParalleism)} must be greater than 0.");
 
-            if (options.LeaseDuration <= TimeSpan.Zero)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.LeaseDuration)} must be positive.");
+            if (options.BatchReadTimeout <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.BatchReadTimeout)} must be positive.");
 
             if (options.PublishBatchTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");

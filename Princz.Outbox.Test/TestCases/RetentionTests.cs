@@ -39,7 +39,7 @@ namespace Princz.Outbox.Test.TestCases
 
             using var processorScope = sp.CreateScope();
             var outboxProcessor = processorScope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-            await outboxProcessor.DispatchAsync("retention-test-instance", CancellationToken.None);
+            await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Insert 5 more messages that remain unprocessed
             var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 5);

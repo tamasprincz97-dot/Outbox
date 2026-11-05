@@ -51,7 +51,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             (serializer.Serialize(payload), MessagePackOutboxSerializer.ContentType)
         })
         {
-            await publisher.PublishAsync(new OutboxLeasedMessage(payload.OutboxMessageId, 1, bytes, 0));
+            await publisher.PublishAsync(new OutboxStoredMessage(payload.OutboxMessageId, 1, bytes, 0));
             var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
             Assert.NotNull(delivered);
             Assert.Equal(contentType, delivered.BasicProperties.ContentType);
@@ -74,7 +74,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, Serializer = serializer, ContentType = "application/vnd.example.event" });
         var payload = new ProductAddedEvent { Id = 1, Name = "explicit", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
         var bytes = serializer.Serialize(payload);
-        await publisher.PublishAsync(new OutboxLeasedMessage(payload.OutboxMessageId, 1, bytes, 0));
+        await publisher.PublishAsync(new OutboxStoredMessage(payload.OutboxMessageId, 1, bytes, 0));
         var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
         Assert.NotNull(delivered);
         Assert.Equal("application/vnd.example.event", delivered.BasicProperties.ContentType);
@@ -95,7 +95,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             var payload = new byte[51200];
             id.TryWriteBytes(payload);
             payload[^1] = 77;
-            using var batch = OutboxMessageBatch.CopyFrom(new[] { new OutboxLeasedMessage(id, 1, payload, 0) });
+            using var batch = OutboxMessageBatch.CopyFrom(new[] { new OutboxStoredMessage(id, 1, payload, 0) });
             await publisher.PublishAsync(batch[0]);
         }));
         var received = new HashSet<Guid>();
@@ -121,7 +121,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = $"missing-{Guid.NewGuid():N}" });
         await Assert.ThrowsAsync<PublishReturnException>(async () =>
-            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0)));
     }
 
     [Fact]
@@ -133,7 +133,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var exchange = $"outbox-recovery-{Guid.NewGuid():N}";
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
-        var message = new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0);
+        var message = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0);
         var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () => await publisher.PublishAsync(message));
         Assert.Contains("404", failure.ToString());
 
@@ -161,7 +161,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(counting,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         var ids = Enumerable.Range(0, 256).Select(_ => Guid.NewGuid()).ToArray();
-        await Task.WhenAll(ids.Select(id => publisher.PublishAsync(new OutboxLeasedMessage(id, 1, id.ToByteArray(), 0)).AsTask()));
+        await Task.WhenAll(ids.Select(id => publisher.PublishAsync(new OutboxStoredMessage(id, 1, id.ToByteArray(), 0)).AsTask()));
         Assert.True(CountingConnection.MaxConcurrentPublishes(counting) > 1, "publishes on one channel did not overlap");
         var received = new List<Guid>();
         while (await reader.BasicGetAsync(queue.QueueName, autoAck: true) is { } message)
@@ -182,7 +182,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         for (var i = 0; i < 10; i++)
             await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-                await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
         Assert.Equal(1, recorded.Count);
     }
 
@@ -198,10 +198,10 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         Assert.Equal(1, CountingConnection.Created(counting));
 
         await Assert.ThrowsAsync<OutboxPublishInterruptedException>(async () =>
-            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0)));
 
         await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
-            publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()));
+            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()));
         Assert.Equal(2, CountingConnection.Created(counting));
         Assert.Equal(64u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
     }
@@ -214,7 +214,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
-        var publishes = Enumerable.Range(0, 200).Select(i => publisher.PublishAsync(new OutboxLeasedMessage(
+        var publishes = Enumerable.Range(0, 200).Select(i => publisher.PublishAsync(new OutboxStoredMessage(
             Guid.NewGuid(), 1, i == 100 ? new byte[OversizedBytes] : new byte[] { 1 }, 0)).AsTask()).ToArray();
         var failures = await Task.WhenAll(publishes.Select(async publish => await Record.ExceptionAsync(() => publish)));
         Assert.Contains(failures, failure => failure is not null);
@@ -230,12 +230,12 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
         var publishes = Enumerable.Range(0, 128).Select(_ =>
-            publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()).ToArray();
+            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()).ToArray();
         await publisher.DisposeAsync();
         Assert.All(publishes, publish => Assert.True(publish.IsCompletedSuccessfully));
         Assert.Equal(128u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
         var late = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
         Assert.True(late.IndependentOfMessage);
         Assert.True(connection.IsOpen);
     }
@@ -250,7 +250,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await publisher.PublishAsync(new OutboxLeasedMessage(Guid.NewGuid(), 1, new byte[] { 9 }, 0), canceled.Token));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 9 }, 0), canceled.Token));
         await publisher.DisposeAsync();
         await publisher.DisposeAsync();
         Assert.True(connection.IsOpen);
@@ -356,7 +356,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlOutboxStore(source);
 
-            var result = await Dispatcher(store, publisher, parallelism: 16).DispatchAsync("worker");
+            var result = await Dispatcher(store, publisher, parallelism: 16).DispatchAsync();
 
             Assert.Equal(49, result.Acknowledged);
             Assert.Equal(1, result.Retried);
@@ -389,7 +389,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlOutboxStore(source);
 
-            var result = await Dispatcher(store, new DeleteExchangeAfterFirstPublish(real, admin, exchange), parallelism: 1).DispatchAsync("worker");
+            var result = await Dispatcher(store, new DeleteExchangeAfterFirstPublish(real, admin, exchange), parallelism: 1).DispatchAsync();
 
             Assert.Equal(1, result.Acknowledged);
             Assert.Equal(0, result.Retried);
@@ -404,7 +404,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private sealed class DeleteExchangeAfterFirstPublish(IOutboxPublisher inner, IChannel admin, string exchange) : IOutboxPublisher
     {
         private int _calls;
-        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             await inner.PublishAsync(message, ct);
             if (Interlocked.Increment(ref _calls) == 1) await admin.ExchangeDeleteAsync(exchange, cancellationToken: ct);
@@ -427,7 +427,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlOutboxStore(source);
 
-            var result = await Dispatcher(store, new CloseConnectionAfterFirstPublish(real, connection), parallelism: 1).DispatchAsync("worker");
+            var result = await Dispatcher(store, new CloseConnectionAfterFirstPublish(real, connection), parallelism: 1).DispatchAsync();
 
             Assert.Equal(1, result.Acknowledged);
             Assert.Equal(0, result.Retried);
@@ -442,7 +442,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private sealed class CloseConnectionAfterFirstPublish(IOutboxPublisher inner, IConnection connection) : IOutboxPublisher
     {
         private int _calls;
-        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             await inner.PublishAsync(message, ct);
             if (Interlocked.Increment(ref _calls) == 1) await connection.CloseAsync(ct);
@@ -467,14 +467,14 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             using var store = new NpgsqlOutboxStore(source);
             var dispatcher = Dispatcher(store, publisher, parallelism: 8);
 
-            var paused = await dispatcher.DispatchAsync("worker");
+            var paused = await dispatcher.DispatchAsync();
             Assert.True(paused.PublisherUnavailable);
             Assert.Equal(0, paused.Retried);
             Assert.Equal(20, paused.Released);
 
             await reader.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: true);
             await reader.QueueBindAsync(queue.QueueName, exchange, "message");
-            var resumed = await dispatcher.DispatchAsync("worker");
+            var resumed = await dispatcher.DispatchAsync();
             Assert.Equal(20, resumed.Acknowledged);
             await using var db = TestDbContextFactory.CreateDbContext();
             Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
@@ -508,7 +508,7 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
                 {
                     PublishBatchTimeout = TimeSpan.FromSeconds(2), RetryIntervals = [TimeSpan.Zero]
                 }), NullLogger<OutboxDispatcher>.Instance);
-                var result = await dispatcher.DispatchAsync("worker");
+                var result = await dispatcher.DispatchAsync();
                 Assert.True(result.PublisherUnavailable, publisher.GetType().Name);
                 Assert.Equal(0, result.Retried);
                 await using var db = TestDbContextFactory.CreateDbContext();

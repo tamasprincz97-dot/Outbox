@@ -29,9 +29,9 @@ internal static class CrashComparison
         var results = new List<RoundResult>();
         for (var round = 0; round < rounds; round++)
             // With no saver nothing flushes the WAL but its own writer, the backlog drain async commit is meant for.
-            foreach (var (label, dispatch, withSaver, single) in new[] { ("on", durable, true, false), ("off", asynchronous, true, false), ("off", asynchronous, false, false), ("on", durable, true, true), ("off", asynchronous, false, true) })
+            foreach (var (label, dispatch, withSaver) in new[] { ("on", durable, true), ("off", asynchronous, true), ("off", asynchronous, false) })
             {
-                var result = await Round(container, connection, durable, dispatch, label, withSaver, single, round);
+                var result = await Round(container, connection, durable, dispatch, label, withSaver, round);
                 results.Add(result); Console.WriteLine(result);
                 await Save(output, container, rounds, results);
                 Program.Assert(result.AcknowledgedSavesMissing == 0, $"round {round} synchronous_commit={label}: {result.AcknowledgedSavesMissing} acknowledged saves are missing");
@@ -40,7 +40,7 @@ internal static class CrashComparison
             }
     }
 
-    private static async Task<RoundResult> Round(string container, string connection, NpgsqlDataSource durable, NpgsqlDataSource dispatch, string label, bool withSaver, bool single, int round)
+    private static async Task<RoundResult> Round(string container, string connection, NpgsqlDataSource durable, NpgsqlDataSource dispatch, string label, bool withSaver, int round)
     {
         await Execute(durable, "truncate table outbox.outbox_messages cascade");
         Program.Assert(await Text(durable, "show synchronous_commit") == "on", "saving must use a durable source");
@@ -57,8 +57,8 @@ internal static class CrashComparison
             await uow.CommitAsync(); saved.CommitPending();
         }
 
-        await using var singleStore = single ? new NpgsqlSingleDispatcherOutboxStore(dispatch) : null;
-        var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore((IOutboxStore?)singleStore ?? new NpgsqlOutboxStore(dispatch));
+        await using var store = new NpgsqlOutboxStore(dispatch);
+        var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore(store);
         var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
         var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stop = new CancellationTokenSource();
@@ -77,8 +77,7 @@ internal static class CrashComparison
         }));
         var dispatching = Task.Run(() => Loop(async () =>
         {
-            var result = await dispatcher.DispatchAsync("crash");
-            if (result.Acknowledged == result.Published) acknowledged.ConfirmCompleted();
+            var result = await dispatcher.DispatchAsync();
             if (result.Acquired == 0) Program.Assert(killed.Task.IsCompleted, "dispatcher ran out of rows before the kill");
         }));
 
@@ -107,7 +106,7 @@ internal static class CrashComparison
         Program.Assert(await Text(durable, "select pg_postmaster_start_time()::text") != startedAt, "PostgreSQL did not restart");
 
         var savedIds = saved.Committed(); var handedIds = handed.Distinct().ToArray(); var completedIds = acknowledged.Completed();
-        return new RoundResult(round, label, withSaver, single, SeedRows, savedIds.Length - SeedRows, handedIds.Length, completedIds.Length, killAcknowledged, completionsPerSecond, restartSeconds,
+        return new RoundResult(round, label, withSaver, SeedRows, savedIds.Length - SeedRows, handedIds.Length, completedIds.Length, killAcknowledged, completionsPerSecond, restartSeconds,
             AcknowledgedSavesMissing: await Missing(durable, savedIds),
             AcknowledgedCompletionsForgotten: await Forgotten(durable, completedIds),
             RowsLost: await Missing(durable, handedIds),
@@ -166,9 +165,9 @@ internal static class CrashComparison
 
     private static async Task Save(string output, string container, int rounds, List<RoundResult> results)
     {
-        var summary = results.GroupBy(x => (x.SynchronousCommit, x.WithSaver, x.SingleDispatcher)).Select(g => new
+        var summary = results.GroupBy(x => (x.SynchronousCommit, x.WithSaver)).Select(g => new
         {
-            g.Key.SynchronousCommit, g.Key.WithSaver, g.Key.SingleDispatcher, Rounds = g.Count(),
+            g.Key.SynchronousCommit, g.Key.WithSaver, Rounds = g.Count(),
             AcknowledgedSavesMissing = g.Sum(x => x.AcknowledgedSavesMissing),
             RowsLost = g.Sum(x => x.RowsLost),
             AcknowledgedCompletionsForgottenTotal = g.Sum(x => x.AcknowledgedCompletionsForgotten),
@@ -183,7 +182,7 @@ internal static class CrashComparison
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private sealed record RoundResult(int Round, string SynchronousCommit, bool WithSaver, bool SingleDispatcher, int Seeded, int AcknowledgedDuringRun, int HandedToPublisher, int AcknowledgedCompletions, int AcknowledgedAtKill, double CompletionsPerSecond, double RestartSeconds, long AcknowledgedSavesMissing, long AcknowledgedCompletionsForgotten, long RowsLost, long PendingAfterRestart);
+    private sealed record RoundResult(int Round, string SynchronousCommit, bool WithSaver, int Seeded, int AcknowledgedDuringRun, int HandedToPublisher, int AcknowledgedCompletions, int AcknowledgedAtKill, double CompletionsPerSecond, double RestartSeconds, long AcknowledgedSavesMissing, long AcknowledgedCompletionsForgotten, long RowsLost, long PendingAfterRestart);
 
     /// <summary>Remembers each generated row id, and treats it as saved only after <see cref="CommitPending"/>. One unit of work at a time.</summary>
     private sealed class RecordingIds : IOutboxMessageIdGenerator
@@ -200,29 +199,33 @@ internal static class CrashComparison
 
     private sealed class RecordingPublisher(ConcurrentQueue<Guid> handed) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return default; }
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return default; }
     }
 
-    /// <summary>The real store, remembering which completions the database confirmed until the dispatcher returns from that batch.</summary>
+    /// <summary>The real store. A completion counts as acknowledged only once SaveAsync, the commit, has returned.</summary>
     private sealed class RecordingStore(IOutboxStore inner) : IOutboxStore
     {
-        private readonly List<Guid> _batch = [];
         private readonly ConcurrentQueue<Guid> _completed = new();
         private int _count;
         internal int Count => Volatile.Read(ref _count);
         internal Guid[] Completed() => _completed.ToArray();
-        internal void ConfirmCompleted() { foreach (var id in _batch) _completed.Enqueue(id); Interlocked.Add(ref _count, _batch.Count); _batch.Clear(); }
-        public async ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
-        {
-            var completed = await inner.CompleteAsync(messageIds, claimToken, ct);
-            if (completed == messageIds.Length) _batch.AddRange(messageIds.ToArray());
-            return completed;
-        }
-        public ValueTask<OutboxMessageBatch> ClaimAsync(int batchSize, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => inner.ClaimAsync(batchSize, claimToken, leaseDuration, ct);
-        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string claimToken, TimeSpan[] retryIntervals, CancellationToken ct = default) => inner.RetryAsync(failures, claimToken, retryIntervals, ct);
-        public ValueTask<int> RenewAsync(string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => inner.RenewAsync(claimToken, leaseDuration, ct);
-        public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default) => inner.ReleaseAsync(messageIds, claimToken, ct);
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => new Batch(await inner.ReadBatchAsync(batchSize, ct), this);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
+
+        private sealed class Batch(IOutboxReadBatch inner, RecordingStore owner) : IOutboxReadBatch
+        {
+            public IReadOnlyList<OutboxStoredMessage> Messages => inner.Messages;
+            public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct = default)
+            {
+                // Copied first: the dispatcher returns this pooled memory once the save completes. A throw records nothing.
+                var ids = confirmed.ToArray();
+                var outcomes = await inner.SaveAsync(confirmed, failures, retryIntervals, ct);
+                foreach (var id in ids) owner._completed.Enqueue(id);
+                Interlocked.Add(ref owner._count, ids.Length);
+                return outcomes;
+            }
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
     }
 }

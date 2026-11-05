@@ -7,8 +7,6 @@ using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
-using System.Diagnostics;
-using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
@@ -25,8 +23,6 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
     private readonly OutboxWriterLifetime _lifetime = new();
-    private readonly OutboxCommittedBatchQueue? _committedBatches;
-    private readonly TimeSpan _leaseDuration;
 
     /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
     internal bool CommitWithInsert { get; init; }
@@ -41,8 +37,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
 
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
-        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool,
-        OutboxCommittedBatchQueue? committedBatches = null, TimeSpan leaseDuration = default)
+        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool)
     {
         _connection = connection;
         _transaction = transaction;
@@ -53,8 +48,6 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _notifier = notifier;
         _pool = pool;
         _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer();
-        _committedBatches = committedBatches;
-        _leaseDuration = leaseDuration;
     }
 
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
@@ -73,23 +66,11 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         try
         {
             _lifetime.BeginCommit();
-            OutboxCommittedBatchQueue.Reservation? reservation = null;
-            OutboxMessageBatch? committed = null;
-            var token = string.Empty;
-            var started = 0L;
             try
             {
                 if (_buffer.Count > 0)
                 {
                     _buffer.Bind(_connection, _transaction, _writer.WrittenMemory);
-                    reservation = _committedBatches?.TryReserve(_buffer.Count, _writer.WrittenCount);
-                    if (reservation is not null)
-                    {
-                        token = $"commit/{Guid.NewGuid():N}";
-                        started = Stopwatch.GetTimestamp();
-                        committed = _buffer.CopyBatch(_writer.WrittenMemory);
-                        _buffer.BindLease(token, _leaseDuration);
-                    }
                     if (CommitWithInsert)
                     {
                         await using var batch = _buffer.CreateCommitBatch(_connection, _transaction);
@@ -98,16 +79,9 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                     else await _buffer.Command.ExecuteNonQueryAsync(ct);
                 }
                 if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
-                if (committed is not null)
-                {
-                    reservation!.Enqueue(committed, token, started);
-                    committed = null;
-                    reservation = null;
-                }
                 _lifetime.Committed(_notifier, _buffer.Count > 0);
             }
             catch { _lifetime.CommitFailed(); throw; }
-            finally { committed?.Dispose(); reservation?.Dispose(); }
         }
         finally { _lifetime.Operation.Release(); }
     }

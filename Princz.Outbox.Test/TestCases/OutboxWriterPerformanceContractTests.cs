@@ -432,33 +432,41 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
     }
 
     [Fact]
-    public async Task OneTrip_PublishAfterCommit_EnqueuesOnlyAfterSuccess()
+    public async Task OneTrip_ArrayWriter_SavesOnlyOnSuccess_AndLeavesRowsUnowned()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var queue = new OutboxCommittedBatchQueue(Microsoft.Extensions.Options.Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { CommittedBatchCapacity = 1 }));
-        Assert.False(queue.TryRead(out _, afterPolling: true)); // A local dispatcher is now reading.
         var id = Guid.NewGuid();
         NpgsqlOutboxUnitOfWorkProvider Provider() => new(source, TestDataFactory.JsonOutboxSerializer, new FixedIdGenerator(id),
-            TimeProvider.System, null, writerMode: OutboxWriterMode.PublishAfterCommit, committedBatches: queue,
-            leaseDuration: TimeSpan.FromMinutes(1), commitWithInsert: true);
+            TimeProvider.System, null, writerMode: OutboxWriterMode.Array, commitWithInsert: true);
         await using (var saved = await Provider().CreateUnitOfWork())
         {
             saved.AddOutboxMessage(Message(1));
             await saved.CommitAsync();
         }
-        Assert.True(queue.TryRead(out var batch, afterPolling: true));
-        Assert.Equal(id, batch!.Value.Messages[0].Id);
-        batch.Value.Dispose();
         await using (var duplicate = await Provider().CreateUnitOfWork())
         {
             duplicate.AddOutboxMessage(Message(2));
             await Assert.ThrowsAsync<PostgresException>(() => duplicate.CommitAsync());
         }
 
-        Assert.False(queue.TryRead(out _, afterPolling: true));
-        await using var leased = source.CreateCommand("SELECT count(*) FROM outbox.outbox_messages WHERE locked_by IS NOT NULL");
-        Assert.Equal(1L, await leased.ExecuteScalarAsync());
+        await using var rows = source.CreateCommand("SELECT count(*) FROM outbox.outbox_messages");
+        Assert.Equal(1L, await rows.ExecuteScalarAsync());
+        // A writer takes no ownership, so the committed row is free for any dispatcher to read.
+        await using var owned = source.CreateCommand("SELECT count(*) FROM outbox.outbox_messages WHERE locked_by IS NOT NULL OR leased_until IS NOT NULL");
+        Assert.Equal(0L, await owned.ExecuteScalarAsync());
+    }
+
+    [Fact]
+    public async Task PublishAfterCommitProvider_IsRejected()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+#pragma warning disable CS0618 // The retired mode is what this rejects.
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(),
+            TimeProvider.System, null, writerMode: OutboxWriterMode.PublishAfterCommit);
+#pragma warning restore CS0618
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWork().AsTask());
     }
 
     [Fact]

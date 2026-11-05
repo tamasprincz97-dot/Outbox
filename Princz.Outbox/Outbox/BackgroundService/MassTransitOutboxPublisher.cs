@@ -9,7 +9,7 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// <summary>Preserves MassTransit's normal message serialization and transport contract.</summary>
 public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutboxSerializer serializer) : IOutboxPublisher
 {
-    public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+    public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         var type = MessageTypeHelper.GetTypeFromId(message.TypeId);
         var payload = serializer.DeserializeMemory(message.Content, type)

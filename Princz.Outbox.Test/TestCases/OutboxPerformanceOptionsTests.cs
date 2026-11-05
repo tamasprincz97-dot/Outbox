@@ -22,19 +22,16 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     private static readonly IOutboxSerializer Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
     private static ProductAddedEvent Message() => new() { Id = 1, Name = "performance", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
 
-    private ServiceProvider Build(NpgsqlDataSource source, IOutboxPublisher publisher, OutboxWriterMode mode = OutboxWriterMode.PublishAfterCommit,
-        Action<OutboxOptions>? configure = null, IOutboxStore? store = null, bool dispatcherRunning = true)
+    private ServiceProvider Build(NpgsqlDataSource source, IOutboxPublisher publisher, OutboxWriterMode mode = OutboxWriterMode.Array,
+        Action<OutboxOptions>? configure = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(Serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source, writerMode: mode);
-        if (store is not null) services.AddSingleton(store);
-        services.Configure<OutboxOptions>(o => { o.CommittedBatchCapacity = 1; o.OutboxProcessorBatchSize = 2; o.OutboxProcessorMaxParalleism = 2; configure?.Invoke(o); });
-        var provider = services.BuildServiceProvider();
-        if (dispatcherRunning) provider.GetService<OutboxCommittedBatchQueue>()?.TryRead(out _, afterPolling: true);
-        return provider;
+        services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 2; o.OutboxProcessorMaxParalleism = 2; configure?.Invoke(o); });
+        return services.BuildServiceProvider();
     }
 
     private async Task<Guid> SaveAsync(ServiceProvider provider)
@@ -83,23 +80,21 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     }
 
     [Fact]
-    public async Task QueuedBatches_DrainWithoutWaitingForThePoll()
+    public async Task SavedBatches_DrainWithoutWaitingForThePoll()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var provider = Build(source, new Publisher(), configure: o =>
         {
-            o.CommittedBatchCapacity = 8;
-            o.OutboxProcessorBatchSize = 100;
+            o.OutboxProcessorBatchSize = 1;
             o.OutboxProcessorFrequencySeconds = 3600;
         });
         for (var i = 0; i < 3; i++) await SaveAsync(provider);
 
-        // One startup signal covers all three batches, and each comes back as a partial batch.
+        // One startup signal covers all three batches: each full batch keeps the worker reading.
         using var worker = new OutboxBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
             provider.GetRequiredService<IOptions<OutboxOptions>>(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxBackgroundService>.Instance,
-            committedBatches: provider.GetRequiredService<OutboxCommittedBatchQueue>());
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxBackgroundService>.Instance);
         await worker.StartAsync(default);
         await using var db = TestDbContextFactory.CreateDbContext();
         var deadline = DateTime.UtcNow.AddSeconds(5);
@@ -112,137 +107,26 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     }
 
     [Fact]
-    public async Task CommittedPayload_SurvivesWriterDisposal_AndSkipsClaimRead()
+    public async Task CommittedPayload_IsReadableAtOnceByAnyWorker_AndPublishesIntact()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var publisher = new Publisher();
         await using var provider = Build(source, publisher);
         var id = await SaveAsync(provider);
-        using var competing = await new NpgsqlOutboxStore(source).ClaimAsync(10, "other", TimeSpan.FromMinutes(1));
-        Assert.Empty(competing);
-        var queue = provider.GetRequiredService<OutboxCommittedBatchQueue>();
-        var dispatcher = new OutboxDispatcher(new NoClaimStore(new NpgsqlOutboxStore(source)), publisher,
-            provider.GetRequiredService<IOptions<OutboxOptions>>(), Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxDispatcher>.Instance, queue);
-        Assert.Equal(1, (await dispatcher.DispatchAsync("memory")).Acknowledged);
+        // The writer takes no ownership: another worker can read the row as soon as it commits, and its abandoned read costs nothing.
+        using (var other = new NpgsqlOutboxStore(source))
+        await using (var competing = await other.ReadBatchAsync(10))
+            Assert.Equal(id, Assert.Single(competing.Messages).Id);
+        await using var scope = provider.CreateAsyncScope();
+        Assert.Equal(1, (await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync()).Acknowledged);
         Assert.Equal(id, Assert.Single(publisher.Ids));
         var decoded = Assert.IsType<ProductAddedEvent>(Serializer.DeserializeMemory(publisher.Payload!, typeof(ProductAddedEvent)));
         Assert.Equal("performance", decoded.Name);
-    }
-
-    [Fact]
-    public async Task SaturatedQueue_FallsBackToUnleasedRows_AndReleasesCapacityAfterDispatch()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var provider = Build(source, new Publisher());
-        var first = await SaveAsync(provider);
-        var second = await SaveAsync(provider);
-        using var store = new NpgsqlOutboxStore(source);
-        using var polled = await store.ClaimAsync(10, "poller", TimeSpan.FromMinutes(1));
-        Assert.Equal(second, Assert.Single(polled).Id);
-        await store.ReleaseAsync(new[] { second }, "poller");
-        await using var scope = provider.CreateAsyncScope();
-        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        Assert.Equal(1, (await dispatcher.DispatchAsync("memory")).Acknowledged);
-        await SaveAsync(provider);
-        Assert.Equal(1, (await dispatcher.DispatchAsync("memory")).Acknowledged);
-        Assert.Equal(1, (await dispatcher.DispatchAsync("poll")).Acknowledged);
-    }
-
-    [Fact]
-    public async Task BusyCommittedQueue_DoesNotStarveOrdinaryPolling()
-    {
-        await ResetAsync();
-        var fallback = Guid.NewGuid();
-        await using (var db = TestDbContextFactory.CreateDbContext())
-        {
-            db.OutboxMessages.Add(new OutboxMessageEntity { Id = fallback, TypeId = 1, Content = [1], OccurredOnUtc = DateTime.UtcNow });
-            await db.SaveChangesAsync();
-        }
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var publisher = new Publisher();
-        await using var provider = Build(source, publisher, configure: o => o.CommittedBatchCapacity = 32);
-        for (var i = 0; i < 17; i++) await SaveAsync(provider);
-        await using var scope = provider.CreateAsyncScope();
-        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        for (var i = 0; i < 16; i++) Assert.Equal(1, (await dispatcher.DispatchAsync("busy")).Acknowledged);
-        Assert.Contains(fallback, publisher.Ids);
-    }
-
-    [Fact]
-    public async Task NoDispatcherInThisProcess_LeavesRowsClaimableElsewhere()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var provider = Build(source, new Publisher(), dispatcherRunning: false);
-
-        var id = await SaveAsync(provider);
-
-        using var store = new NpgsqlOutboxStore(source);
-        using var polled = await store.ClaimAsync(10, "other-host", TimeSpan.FromMinutes(1));
-        Assert.Equal(id, Assert.Single(polled).Id);
-        Assert.False(provider.GetRequiredService<OutboxCommittedBatchQueue>().TryRead(out _, afterPolling: true));
-    }
-
-    [Fact]
-    public async Task SingleDispatcherWithOverlappingBatches_FailsAtHostStartup()
-    {
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton(Serializer);
-        services.AddNpgsqlOutboxServices(source, singleDispatcher: true);
-        services.AddOutboxProcessorBackgroundService();
-        services.Configure<OutboxOptions>(o => o.ConcurrentBatches = 2);
-        await using var provider = services.BuildServiceProvider();
-
-        var error = Assert.Throws<OptionsValidationException>(() => provider.GetServices<Microsoft.Extensions.Hosting.IHostedService>().ToList());
-
-        Assert.Contains(nameof(OutboxOptions.ConcurrentBatches), error.Message);
-    }
-
-    [Fact]
-    public async Task OversizeBatch_UsesPollingWithoutRetainingBytes()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var provider = Build(source, new Publisher(), configure: o => o.MaxCommittedBatchBytes = 1);
-        var id = await SaveAsync(provider);
-        using var store = new NpgsqlOutboxStore(source);
-        using var polled = await store.ClaimAsync(10, "poll", TimeSpan.FromMinutes(1));
-        Assert.Equal(id, Assert.Single(polled).Id);
-    }
-
-    [Fact]
-    public async Task LostLocalQueue_IsRecoveredByLeaseExpiry()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var provider = Build(source, new Publisher(), configure: o => o.LeaseDuration = TimeSpan.FromMilliseconds(100));
-        var id = await SaveAsync(provider);
-        provider.GetRequiredService<OutboxCommittedBatchQueue>().Dispose();
-        await Task.Delay(200);
-        using var store = new NpgsqlOutboxStore(source);
-        using var recovered = await store.ClaimAsync(10, "recovered", TimeSpan.FromMinutes(1));
-        Assert.Equal(id, Assert.Single(recovered).Id);
-    }
-
-    [Fact]
-    public async Task ReclaimedQueuedMessage_IsNeverPublishedByStaleOwner()
-    {
-        await ResetAsync();
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var publisher = new Publisher();
-        await using var provider = Build(source, publisher, configure: o => o.LeaseDuration = TimeSpan.FromMilliseconds(100));
-        await SaveAsync(provider);
-        await Task.Delay(200);
-        using var store = new NpgsqlOutboxStore(source);
-        using var other = await store.ClaimAsync(10, "other", TimeSpan.FromMinutes(1));
-        Assert.Single(other);
-        await using var scope = provider.CreateAsyncScope();
-        await Assert.ThrowsAsync<InvalidOperationException>(async () => await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync("stale"));
-        Assert.Empty(publisher.Ids);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var row = await db.OutboxMessages.SingleAsync();
+        Assert.Equal(0, row.RetryCount);
+        Assert.NotNull(row.ProcessedOnUtc);
     }
 
     [Fact]
@@ -258,12 +142,12 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
-        using var batch = await store.ClaimAsync(10, "reader", TimeSpan.FromMinutes(1));
-        Assert.Equal(bytes, Assert.Single(batch).Content.ToArray());
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
 
     [Fact]
-    public async Task Pipeline_OverlapsBatches_RespectsGlobalConcurrencyAndFencing()
+    public async Task Pipeline_OverlapsBatches_RespectsGlobalConcurrencyAndOwnership()
     {
         await ResetAsync();
         await using (var db = TestDbContextFactory.CreateDbContext())
@@ -275,23 +159,28 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var publisher = new Publisher(delay: 20);
         await using var provider = Build(source, publisher, OutboxWriterMode.Prepared, o => o.ConcurrentBatches = 2);
-        var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync("pipeline");
+        var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(4, result.Acknowledged);
         Assert.Equal(4, publisher.Ids.Distinct().Count());
         Assert.InRange(publisher.MaxActive, 1, 2);
-        Assert.Equal(4, (await provider.GetRequiredService<OutboxPipeline>().DispatchAsync("pipeline")).Acknowledged);
+        Assert.Equal(4, (await provider.GetRequiredService<OutboxPipeline>().DispatchAsync()).Acknowledged);
         Assert.Equal(8, publisher.Ids.Distinct().Count());
     }
 
     [Fact]
-    public void IncompatibleHotPathRegistration_IsRejected()
+    public void PublishAfterCommitRegistration_IsRejected()
     {
         using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddNpgsqlOutboxServices(source, singleDispatcher: true, writerMode: OutboxWriterMode.PublishAfterCommit));
+        var services = new ServiceCollection();
+#pragma warning disable CS0618 // The retired mode is what this rejects.
+        var error = Assert.Throws<ArgumentException>(() => services.AddNpgsqlOutboxServices(source, OutboxWriterMode.PublishAfterCommit));
+#pragma warning restore CS0618
+        Assert.Equal("writerMode", error.ParamName);
+        Assert.Empty(services);
     }
 
     [Fact]
-    public async Task FailedCommit_ReleasesQueueReservation_AndRollsBackEveryRow()
+    public async Task FailedCommit_RollsBackEveryRow_AndTheNextCommitIsReadableAtOnce()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -309,11 +198,14 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        Assert.NotNull((await db.OutboxMessages.SingleAsync(x => x.Id == id)).LockedBy);
+        Assert.Null((await db.OutboxMessages.SingleAsync(x => x.Id == id)).LockedBy);
+        using var store = new NpgsqlOutboxStore(source);
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal(id, Assert.Single(batch.Messages).Id);
     }
 
     [Fact]
-    public async Task OversizeMessageCount_FallsBackWithoutExceedingQueueBatchLimit()
+    public async Task MultiMessageUnit_IsReadableInOneBatch()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -324,8 +216,8 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await unit.CommitAsync();
         }
         using var store = new NpgsqlOutboxStore(source);
-        using var batch = await store.ClaimAsync(10, "poll", TimeSpan.FromMinutes(1));
-        Assert.Equal(3, batch.Count);
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal(3, batch.Messages.Count);
     }
 
     [Fact]
@@ -341,7 +233,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var publisher = new InterruptedPublisher();
         await using var provider = Build(source, publisher, OutboxWriterMode.Prepared, o => o.ConcurrentBatches = 2);
-        var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync("pipeline");
+        var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(3, result.Acknowledged);
         Assert.Equal(1, result.Retried);
         Assert.False(publisher.ConcurrentRetry);
@@ -377,12 +269,12 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         private int _active;
         public bool ConcurrentRetry;
         public int IsolatedCalls;
-        public ValueTask PublishIsolatedAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Interlocked.Increment(ref IsolatedCalls);
             return PublishAsync(message, ct);
         }
-        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var active = Interlocked.Increment(ref _active);
             var attempt = _attempts.AddOrUpdate(message.Id, 1, (_, previous) => previous + 1);
@@ -402,7 +294,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         public byte[]? Payload;
         private int _active;
         public int MaxActive;
-        public async ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var active = Interlocked.Increment(ref _active);
             int previous;
@@ -415,16 +307,5 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             }
             finally { Interlocked.Decrement(ref _active); }
         }
-    }
-
-    private sealed class NoClaimStore(IOutboxStore inner) : IOutboxStore
-    {
-        public ValueTask<OutboxMessageBatch> ClaimAsync(int n, string token, TimeSpan lease, CancellationToken ct = default) => throw new InvalidOperationException("The memory path must skip the claim read.");
-        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.CompleteAsync(ids, token, ct);
-        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> rows, string token, TimeSpan[] delays, CancellationToken ct = default) => inner.RetryAsync(rows, token, delays, ct);
-        public ValueTask<int> RenewAsync(string token, TimeSpan lease, CancellationToken ct = default) => inner.RenewAsync(token, lease, ct);
-        public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.ReleaseAsync(ids, token, ct);
-        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int n, CancellationToken ct = default) => inner.GetDeadLettersAsync(n, ct);
-        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
     }
 }

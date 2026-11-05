@@ -125,7 +125,7 @@ internal static class SerializationComparison
 
                                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                                 before = GC.GetTotalAllocatedBytes(true); start = Stopwatch.GetTimestamp();
-                                var result = await dispatcher.DispatchAsync("serialization", timeout.Token);
+                                var result = await dispatcher.DispatchAsync(timeout.Token);
                                 for (var arrived = 0; arrived < batchSize; arrived++) await received.Reader.ReadAsync(timeout.Token);
                                 dispatchTicks += Stopwatch.GetElapsedTime(start).TotalSeconds; dispatchAllocated += GC.GetTotalAllocatedBytes(true) - before;
                                 Program.Assert(result.Acknowledged == batchSize, $"{row.Name}: acknowledged {result.Acknowledged} of {batchSize}");

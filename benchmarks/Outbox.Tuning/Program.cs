@@ -21,7 +21,6 @@ using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
-using Outbox.DispatchComparison;
 
 namespace Outbox.Tuning;
 
@@ -34,8 +33,7 @@ public partial class Event : IOutboxEvent
 
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
-    bool AsyncCommit = false, bool Single = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1,
-    bool RowLock = false, string? Preparation = null, int ConnectionLimit = 0);
+    bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
     int Iterations, double MessagesPerSecond, double SaveMilliseconds, double DispatchMilliseconds, double P50Milliseconds,
@@ -76,13 +74,6 @@ internal static class Program
         };
         await using var admin = NpgsqlDataSource.Create(adminSettings.ConnectionString);
         var database = await TuningDatabase.Prepare(admin, TypeId);
-        if (args.Contains("--row-lock-check"))
-        {
-            var checks = await RowLockChecks.Run(admin, TypeId);
-            await File.WriteAllTextAsync(Path.Combine(output, "row-lock-checks.json"), JsonSerializer.Serialize(checks, Json));
-            Console.WriteLine(JsonSerializer.Serialize(checks, Json));
-            return;
-        }
         using var metrics = new MeterListener();
         metrics.InstrumentPublished = (instrument, listener) => { if (instrument.Meter.Name == "Princz.Outbox" && instrument.Name.EndsWith("duration")) listener.EnableMeasurementEvents(instrument); };
         metrics.SetMeasurementEventCallback<double>((instrument, measurement, _, _) =>
@@ -124,13 +115,10 @@ internal static class Program
             Library = ((System.Reflection.AssemblyInformationalVersionAttribute?)Attribute.GetCustomAttribute(typeof(OutboxDispatcher).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute)))?.InformationalVersion,
             Npgsql = typeof(NpgsqlConnection).Assembly.GetName().Version?.ToString(),
             RabbitMqClient = typeof(ConnectionFactory).Assembly.GetName().Version?.ToString(),
-#if COMMAND_POOL
-            CommandPool = ((System.Reflection.AssemblyInformationalVersionAttribute?)Attribute.GetCustomAttribute(typeof(global::NpgsqlCommandPool.PreparedCommandPool<>).Assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute)))?.InformationalVersion,
-#endif
             samples, iterations, stage, random, payloads, Warmups, QueueType, DurableQueues = true, Configurations = cases, Database = database,
             ObserverConnectionLimit = 1,
-            Guarantees = "Logged durable producer commits, durable RabbitMQ queues, persistent mandatory confirmed publishes, exact consumer payload and identity verification. Claim rows use token fencing; row-lock rows retain the exact transaction through publication and return acknowledgements only after commit.",
-            Limitations = "One host shared by client/database/broker; randomized case order; allocation includes harness and receiver work on all managed threads. Latencies cover a producer transaction group through receipt, not individual queue residence. WorkBatches must match when comparing latency. Row-lock is a per-batch benchmark prototype with unpooled outcome commands and the existing dispatcher's token/renewal scaffolding; it holds a connection and transaction during broker I/O. No sustained-load, session-network-failure or power-loss claim."
+            Guarantees = "Logged durable producer commits, durable RabbitMQ queues, persistent mandatory confirmed publishes, exact consumer payload and identity verification. Each batch holds its row locks in one transaction through publication; acknowledgements are counted only after its outcome commit.",
+            Limitations = "One host shared by client/database/broker; randomized case order; allocation includes harness and receiver work on all managed threads. Latencies cover a producer transaction group through receipt, not individual queue residence. WorkBatches must match when comparing latency. Each active batch holds a connection and transaction during broker I/O. Lease-contract controls come from the frozen baseline build in benchmarks/LeasedBaseline.props, run as a separate process. No sustained-load, session-network-failure or power-loss claim."
         };
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(environment, Json));
     }
@@ -161,12 +149,10 @@ internal static class Program
         await Sql(source, "UPDATE outbox.outbox_messages SET processed_on_utc=NULL; ANALYZE outbox.outbox_messages");
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.ClaimSql, connection, transaction);
-        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "profile" });
-        command.Parameters.Add(new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = TimeSpan.FromMinutes(1) });
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.ReadSql, connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = 100 });
         var plan = (string)(await command.ExecuteScalarAsync())!;
-        await File.WriteAllTextAsync(Path.Combine(output, "claim-plan.json"), plan);
+        await File.WriteAllTextAsync(Path.Combine(output, "read-plan.json"), plan);
         await transaction.RollbackAsync();
     }
 
@@ -174,14 +160,8 @@ internal static class Program
     {
         if (stage == "database-dispatch")
         foreach (var batch in new[] { 1, 100 })
-        {
             yield return new($"db-current-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, ConnectionLimit: 16);
-            yield return new($"db-explicit-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, Preparation: "explicit", ConnectionLimit: 16);
-            yield return new($"db-auto-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, Preparation: "auto", ConnectionLimit: 16);
-#if COMMAND_POOL
-            yield return new($"db-command-pool-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32, CommandPool: true, ConnectionLimit: 16);
-#endif
-        }
+        // Same names as the baseline build's claim-* cases, so the two processes' rows pair up.
         if (stage is "all" or "dispatch" or "row-lock")
         foreach (var batch in new[] { 1, 100 })
         foreach (var parallelism in new[] { 4, 32 })
@@ -189,7 +169,7 @@ internal static class Program
         {
             var suffix = $"p{parallelism}-b{batch}" + (work == 1 ? "" : "-group4");
             yield return new($"claim-{suffix}", Batch: batch, Parallelism: parallelism, WorkBatches: work);
-            yield return new($"row-lock-{suffix}", Batch: batch, Parallelism: parallelism, WorkBatches: work, RowLock: true);
+            yield return new($"claim-{suffix}-overlap4", Batch: batch, Parallelism: parallelism, WorkBatches: work, ConcurrentBatches: 4);
         }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
@@ -202,15 +182,10 @@ internal static class Program
             foreach (var channels in new[] { 1, 8 }) yield return new($"channels-{channels}", Parallelism: 32, Channels: channels);
             yield return new("prepared-p32", Writer: OutboxWriterMode.Prepared, Parallelism: 32);
             yield return new("async-commit", Parallelism: 32, AsyncCommit: true);
-            yield return new("single", Parallelism: 32, Single: true);
             yield return new("overlap-1", Parallelism: 32, WorkBatches: 2);
             yield return new("overlap-2", Parallelism: 32, WorkBatches: 2, ConcurrentBatches: 2);
             yield return new("overlap-4", Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4);
             yield return new("overlap-1x4", Parallelism: 32, WorkBatches: 4);
-            foreach (var batch in new[] { 1, 100 }) yield return new($"after-commit-b{batch}", Writer: OutboxWriterMode.PublishAfterCommit, Batch: batch, Parallelism: 32);
-#if COMMAND_POOL
-            yield return new("command-pool", Parallelism: 32, CommandPool: true);
-#endif
         }
         if (stage is "all" or "codecs")
         foreach (var codec in new[] { "json", "memorypack", "messagepack", "messagepack-lz4" })
@@ -222,24 +197,17 @@ internal static class Program
                 yield return new($"baseline-b{batch}", Batch: batch);
                 yield return new($"prepared-b{batch}", Writer: OutboxWriterMode.Prepared, Batch: batch, Parallelism: 32);
                 yield return new($"array-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32);
-                yield return new($"memory-b{batch}", Writer: OutboxWriterMode.PublishAfterCommit, Batch: batch, Parallelism: 32);
             }
             yield return new("group-baseline", WorkBatches: 4);
             yield return new("group-p32", Parallelism: 32, WorkBatches: 4);
             yield return new("group-p32-overlap", Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4);
             yield return new("group-array-overlap", Writer: OutboxWriterMode.Array, Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4);
-            yield return new("group-memory", Writer: OutboxWriterMode.PublishAfterCommit, Parallelism: 32, WorkBatches: 4);
-            yield return new("group-memory-overlap", Writer: OutboxWriterMode.PublishAfterCommit, Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4);
             yield return new("group-lz4", Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4, Codec: "messagepack-lz4");
-            yield return new("group-memory-lz4", Writer: OutboxWriterMode.PublishAfterCommit, Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4, Codec: "messagepack-lz4");
-            yield return new("group-memory-lz4-b256", Writer: OutboxWriterMode.PublishAfterCommit, Batch: 256, Parallelism: 32, WorkBatches: 4, ConcurrentBatches: 4, Codec: "messagepack-lz4");
         }
     }
 
     private static async Task<Result> Measure(NpgsqlDataSource admin, Configuration config, int bytes, bool random, int sample, int iterations)
     {
-        if (config.RowLock && (config.Writer == OutboxWriterMode.PublishAfterCommit || config.Single || config.ConcurrentBatches != 1 || config.CommandPool || config.AsyncCommit))
-            throw new ArgumentException("Row-lock prototype requires durable polling, no custom/single store and ConcurrentBatches=1.");
         await Sql(admin, "TRUNCATE outbox.outbox_messages");
         var sourceBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
         sourceBuilder.ConnectionStringBuilder.ApplicationName = "outbox-tuning-producer";
@@ -252,11 +220,6 @@ internal static class Program
         dispatchBuilder.ConnectionStringBuilder.Multiplexing = false;
         dispatchBuilder.ConnectionStringBuilder.MaxAutoPrepare = 0;
         if (config.ConnectionLimit > 0) dispatchBuilder.ConnectionStringBuilder.MaxPoolSize = config.ConnectionLimit;
-        if (config.Preparation == "auto")
-        {
-            dispatchBuilder.ConnectionStringBuilder.MaxAutoPrepare = 16;
-            dispatchBuilder.ConnectionStringBuilder.AutoPrepareMinUsages = 1;
-        }
         if (config.AsyncCommit) dispatchBuilder.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
         await using var dispatchSource = dispatchBuilder.Build();
         IOutboxSerializer serializer = config.Codec switch
@@ -298,15 +261,7 @@ internal static class Program
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         services.AddSingleton(serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
-        await using var prepared = config.Preparation is null ? null : new NativePrepareStore(dispatchSource, config.Preparation == "explicit");
-        if (prepared is not null) services.AddSingleton<IOutboxStore>(prepared);
-#if COMMAND_POOL
-        CommandPoolOutboxStore? commandPool = null;
-        if (config.CommandPool) { commandPool = new CommandPoolOutboxStore(dispatchSource); services.AddSingleton<IOutboxStore>(commandPool); }
-#endif
-        // A custom store already selects the dispatch source; do not ask the helper to replace it.
-        services.AddNpgsqlOutboxServices(source, dispatchDataSource: config.CommandPool || prepared is not null ? null : dispatchSource,
-            singleDispatcher: config.Single, writerMode: config.Writer);
+        services.AddNpgsqlOutboxServices(source, dispatchDataSource: dispatchSource, writerMode: config.Writer);
         services.Configure<OutboxOptions>(o =>
         {
             o.OutboxProcessorBatchSize = config.Batch; o.OutboxProcessorMaxParalleism = config.Parallelism;
@@ -343,28 +298,15 @@ internal static class Program
             while (completed < config.Batch * config.WorkBatches)
             {
                 OutboxDispatchResult result;
-                if (config.RowLock)
-                {
-                    // One store/transaction per batch; provisional results never escape a failed commit.
-                    await using var locked = new RowLockOutboxStore(dispatchSource, provider.GetRequiredService<IOptions<OutboxOptions>>().Value);
-                    var lockedDispatcher = new OutboxDispatcher(locked, publisher, provider.GetRequiredService<IOptions<OutboxOptions>>(),
-                        provider.GetRequiredService<ILogger<OutboxDispatcher>>());
-                    result = await lockedDispatcher.DispatchAsync("tuning-row-lock");
-                    var completeStart = Stopwatch.GetTimestamp();
-                    await locked.CommitAsync();
-                    var finalizeMilliseconds = Stopwatch.GetElapsedTime(completeStart).TotalMilliseconds;
-                    Stages.AddOrUpdate("outbox.row_lock_finalize_duration", (finalizeMilliseconds, 1),
-                        (_, old) => (old.Total + finalizeMilliseconds, old.Count + 1));
-                }
-                else if (config.ConcurrentBatches == 1) result = await dispatcher.DispatchAsync("tuning");
+                if (config.ConcurrentBatches == 1) result = await dispatcher.DispatchAsync();
                 else
                 {
                     // Measures the worker's real path, not the finite public wave.
-                    var drained = await pipeline.DrainAsync("tuning", CancellationToken.None);
+                    var drained = await pipeline.DrainAsync(CancellationToken.None);
                     if (drained.Error is not null) throw drained.Error;
                     result = drained.Result;
                 }
-                if (result.Acquired == 0 || result.Retried != 0 || result.LostClaims != 0 || result.PublisherUnavailable)
+                if (result.Acquired == 0 || result.Retried != 0 || result.PublisherUnavailable)
                     throw new InvalidOperationException("Dispatch did not preserve the workload contract.");
                 completed += result.Acknowledged;
             }
@@ -399,15 +341,9 @@ internal static class Program
         if (count != (iterations + (long)Warmups) * config.Batch * config.WorkBatches) throw new InvalidOperationException("Wrong completed row count.");
         Array.Sort(times);
         int? retainedPreparedConnections = null;
-#if COMMAND_POOL
-        if (commandPool is not null) retainedPreparedConnections = commandPool.RetainedConnectionCount;
-#endif
         int? databaseSessions = config.ConnectionLimit > 0
             ? int.Parse((await Scalar(admin, "SELECT count(*)::text FROM pg_stat_activity WHERE application_name IN ('outbox-tuning-producer','outbox-tuning-dispatch')"))!)
             : null;
-#if COMMAND_POOL
-        if (commandPool is not null) await commandPool.DisposeAsync();
-#endif
         return new Result(config.Name, bytes, random, config.Batch, config.WorkBatches, sample, iterations, messages / elapsed,
             saveTotal / iterations, dispatchTotal / iterations, Percentile(times, .50), Percentile(times, .95), Percentile(times, .99),
             (double)allocatedTotal / messages, cpuTotal / messages, (double)walTotal / messages,

@@ -62,7 +62,7 @@ namespace Princz.Outbox.Test.TestCases
                 // Act — dispatch acquired messages to MassTransit
                 using var scope = sp.CreateScope();
                 var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-                var publishedCount = await outboxProcessor.DispatchAsync("e2e-instance", CancellationToken.None);
+                var publishedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
                 Assert.Equal(3, publishedCount.Published);
 

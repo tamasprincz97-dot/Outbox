@@ -23,7 +23,7 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public async Task ExpiredLease_RecoveredAndProcessed()
+        public async Task ExpiredLegacyLease_IsDispatched_AndTheSaveClearsIt()
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
@@ -34,7 +34,7 @@ namespace Princz.Outbox.Test.TestCases
 
             var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 1);
 
-            // Simulate a crashed instance that acquired a lease but never marked the message processed
+            // Simulate an old-version worker that leased the row and crashed before marking it processed
             await dbContext.Database.ExecuteSqlRawAsync(
                 "UPDATE outbox.outbox_messages SET locked_by = 'crashed-instance', leased_until = {0}",
                 DateTimeOffset.UtcNow.AddMinutes(-10));
@@ -45,7 +45,7 @@ namespace Princz.Outbox.Test.TestCases
             // Act — a new processor instance acquires the expired lease and processes the message
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-            var processedCount = await outboxProcessor.DispatchAsync("recovery-instance", CancellationToken.None);
+            var processedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Assert — the message was published
             Assert.Equal(1, processedCount.Published);
@@ -59,6 +59,40 @@ namespace Princz.Outbox.Test.TestCases
             Assert.NotNull(message);
             Assert.NotNull(message!.ProcessedOnUtc);
             Assert.Null(message.LockedBy);
+            Assert.Null(message.LeasedUntil);
+        }
+
+        [Fact]
+        public async Task UnexpiredLegacyLease_IsSkipped()
+        {
+            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
+            using var dbContext = dbService.CreateDbContext();
+            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
+            await TestDataFactory.CreateTestData(dbService, count: 1);
+
+            // An old-version worker still inside its lease may be publishing this row right now.
+            await dbContext.Database.ExecuteSqlRawAsync(
+                "UPDATE outbox.outbox_messages SET locked_by = 'legacy-worker', leased_until = {0}",
+                DateTimeOffset.UtcNow.AddMinutes(10));
+
+            var harness = services.GetRequiredService<ITestHarness>();
+            await harness.Start();
+            try
+            {
+                using var scope = services.CreateScope();
+                var result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(CancellationToken.None);
+
+                Assert.Equal(default, result);
+                Assert.False(await harness.Published.Any<ProductAddedEvent>());
+                using var verifyContext = dbService.CreateDbContext();
+                var message = await verifyContext.OutboxMessages.SingleAsync();
+                Assert.Null(message.ProcessedOnUtc);
+                Assert.Equal("legacy-worker", message.LockedBy);
+                Assert.Equal(0, message.RetryCount);
+            }
+            finally { await harness.Stop(); }
         }
 
         [Fact]

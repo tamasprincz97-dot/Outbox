@@ -1,3 +1,17 @@
+# 1.2.0-preview.2
+
+Local preview only; no package is published by this change. This preview breaks the dispatch API.
+
+- Dispatch owns rows with PostgreSQL row locks instead of persisted claims. Each batch reads with `SELECT … FOR UPDATE SKIP LOCKED`, publishes while its transaction stays open, then saves outcomes and commits in one round trip. No claim token, lease, renewal or release write remains in the runtime.
+- `IOutboxStore` is now `ReadBatchAsync` plus dead-letter listing and replay. `IOutboxReadBatch.SaveAsync` validates that every outcome belongs to the batch once, checks each update's row count inside the transaction, and returns counts only after `COMMIT` succeeds. Disposal without a save rolls back. `OutboxLeasedMessage` is renamed `OutboxStoredMessage`.
+- `OutboxDispatcher.DispatchAsync` and `OutboxPipeline.DispatchAsync` no longer take an instance id. `OutboxDispatchResult.LostClaims` is removed. A failed save now throws instead of reporting lost claims.
+- New `OutboxOptions.BatchReadTimeout` bounds the connection wait and read; the save has a fixed 30-second limit. Removed: `LeaseDuration`, `CommittedBatchCapacity`, `MaxCommittedBatchBytes`.
+- Retired: `singleDispatcher` and `OutboxWriterMode.PublishAfterCommit` throw at registration. `NpgsqlSingleDispatcherOutboxStore`, `OutboxCommittedBatchQueue` and the internal lease repositories are deleted.
+- Metrics: `outbox.read_duration`, `outbox.save_duration`, `outbox.rollback_duration`, `outbox.transaction_duration` and `outbox.messages_acquired` replace the claim, completion, queue-age and lost-claim instruments.
+- The CommandPool adapter cannot hand a transaction from read to save, so it is unsupported for dispatch and builds only against the frozen lease-contract library (`benchmarks/LeasedBaseline.props`), as do the dispatch and streaming comparison benchmarks.
+
+Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. Rows with an unexpired legacy lease are skipped until it expires. The `locked_by` and `leased_until` columns are kept and cleared on save; drop them in a later migration once no old executable can run. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
+
 # 1.2.0-preview.1
 
 Local preview only; no package is published by this change.

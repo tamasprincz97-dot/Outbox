@@ -1,5 +1,11 @@
 # Optional CommandPool storage adapter
 
+> **Unsupported for dispatch since the row-lock change.** Dispatch now keeps one transaction open from reading a batch
+> until its outcomes commit, so the store must hand that transaction's connection to the save. `PreparedCommandPool`
+> scopes each slot and its connection to one callback, so it cannot do that, and recreating persisted claims to fit it
+> would bring back the engine that change removed. This project therefore builds only against the frozen lease-contract
+> library described in `benchmarks/LeasedBaseline.props`, to keep its recorded comparisons reproducible.
+
 `CommandPoolOutboxStore` implements `IOutboxStore` with the real `NpgsqlCommandPool`
 runtime. It is an optional project outside the default solution. Building and testing
 the default Outbox solution does not require the private package or an authenticated

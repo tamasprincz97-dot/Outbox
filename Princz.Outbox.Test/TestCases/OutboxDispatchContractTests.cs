@@ -48,7 +48,6 @@ namespace Princz.Outbox.Test.TestCases
                 OutboxProcessorBatchSize = 10,
                 OutboxProcessorFrequencySeconds = 60,
                 OutboxProcessorMaxParalleism = 1,
-                LeaseDuration = TimeSpan.FromSeconds(30),
                 RetryIntervals = [TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1)],
                 // MaxRetries == 2
             });
@@ -68,7 +67,7 @@ namespace Princz.Outbox.Test.TestCases
                 await dbContext.Database.ExecuteSqlRawAsync(
                     "UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
 
-                await proc.DispatchAsync("test-poison", ct);
+                await proc.DispatchAsync(ct);
 
                 // Clear the EF tracking cache so the next Execute sees fresh DB state
                 dbContext.ChangeTracker.Clear();
@@ -116,8 +115,8 @@ namespace Princz.Outbox.Test.TestCases
 
                 var ct = CancellationToken.None;
                 await Task.WhenAll(
-                    proc1.DispatchAsync("inst-1", ct).AsTask(),
-                    proc2.DispatchAsync("inst-2", ct).AsTask());
+                    proc1.DispatchAsync(ct).AsTask(),
+                    proc2.DispatchAsync(ct).AsTask());
 
                 // Assert — exactly 20 publishes, no duplicates
                 var publishedCount = harness.Published.Count();
@@ -141,7 +140,7 @@ namespace Princz.Outbox.Test.TestCases
         /// proving FIFO ordering is honoured by the SQL ORDER BY occurred_on_utc clause.
         /// </summary>
         [Fact]
-        public async Task Execute_DoesNotPublishPreviouslyLeasedRowsOwnedBySameInstance()
+        public async Task Execute_SkipsRowsUnderAnUnexpiredLegacyLease()
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
@@ -197,7 +196,6 @@ namespace Princz.Outbox.Test.TestCases
                 OutboxProcessorBatchSize = 1,
                 OutboxProcessorFrequencySeconds = 60,
                 OutboxProcessorMaxParalleism = 1,
-                LeaseDuration = TimeSpan.FromSeconds(30),
             });
 
             var publishEndpoint = new RecordingPublisher();
@@ -206,7 +204,7 @@ namespace Princz.Outbox.Test.TestCases
                 NullLogger<OutboxDispatcher>.Instance);
 
             // Act
-            var processedCount = await proc.DispatchAsync(instanceId, CancellationToken.None);
+            var processedCount = await proc.DispatchAsync(CancellationToken.None);
 
             // Assert
             Assert.Equal(1, processedCount.Published);
@@ -292,7 +290,6 @@ namespace Princz.Outbox.Test.TestCases
                     OutboxProcessorBatchSize = 1,   // exactly one message per Execute call
                     OutboxProcessorFrequencySeconds = 60,
                     OutboxProcessorMaxParalleism = 1,
-                    LeaseDuration = TimeSpan.FromSeconds(30),
                 });
 
                 // Act — run Execute 5 times; after each call, record which message was just processed
@@ -311,7 +308,7 @@ namespace Princz.Outbox.Test.TestCases
                         new MassTransitOutboxPublisher(publishEndpoint, TestDataFactory.JsonOutboxSerializer),
                         options, NullLogger<OutboxDispatcher>.Instance);
 
-                    await proc.DispatchAsync($"fifo-{i}", ct);
+                    await proc.DispatchAsync(ct);
 
                     // Find the message that was processed in this iteration
                     var justProcessed = await verifyContext.OutboxMessages
@@ -344,7 +341,7 @@ namespace Princz.Outbox.Test.TestCases
         private sealed class RecordingPublisher : IOutboxPublisher
         {
             public List<Guid> PublishedOutboxMessageIds { get; } = [];
-            public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+            public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
             {
                 PublishedOutboxMessageIds.Add(message.Id);
                 return ValueTask.CompletedTask;
@@ -353,7 +350,7 @@ namespace Princz.Outbox.Test.TestCases
 
         private sealed class AlwaysFailingPublisher : IOutboxPublisher
         {
-            public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) =>
+            public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
                 ValueTask.FromException(new InvalidOperationException("Test: poison message"));
         }
     }
