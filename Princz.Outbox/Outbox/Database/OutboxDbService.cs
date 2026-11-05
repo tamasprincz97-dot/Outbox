@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Princz.Outbox.Outbox.Database
 {
-    public class OutboxDbService<T>(IDbContextFactory<T> dbContextFactory, IOutboxSerializer outboxSerializer, TimeProvider timeProvider) : IOutboxDbService<T> where T : DbContext
+    public sealed class OutboxDbService<T>(IDbContextFactory<T> dbContextFactory, IOutboxSerializer outboxSerializer, TimeProvider timeProvider) : IOutboxDbService<T> where T : DbContext
     {
         public T CreateDbContext() => dbContextFactory.CreateDbContext();
 

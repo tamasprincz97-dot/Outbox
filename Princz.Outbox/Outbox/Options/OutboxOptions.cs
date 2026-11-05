@@ -27,8 +27,13 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>Maximum serialized bytes retained per committed batch; larger writes use ordinary polling.</summary>
         public int MaxCommittedBatchBytes { get; set; } = 1024 * 1024;
 
-        /// <summary>Experimental pooled GetBytes read. Can block a thread on payload I/O; benchmark tail latency before enabling.</summary>
-        public bool UseSynchronousPayloadReads { get; set; }
+        /// <summary>
+        /// Sends COMMIT in the same round trip as the outbox insert, for the Npgsql writers other than binary COPY. Default: false.
+        /// Saves stay atomic and durable, and the EF writer ignores this. The cost is a wider ambiguous window: if the client dies, loses its
+        /// connection, or gives up without a successful cancel while the insert waits on a lock, the transaction can still commit after the
+        /// caller stopped waiting. A caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
+        /// </summary>
+        public bool CommitWithInsert { get; set; }
 
         /// <summary>How long a message stays leased before being re-acquirable by another instance after a crash.</summary>
         public TimeSpan LeaseDuration { get; set; } = TimeSpan.FromMinutes(5);

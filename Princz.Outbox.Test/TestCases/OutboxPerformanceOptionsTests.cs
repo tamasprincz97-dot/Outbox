@@ -73,6 +73,45 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     }
 
     [Fact]
+    public async Task CommitWithInsertOption_ReachesTheRegisteredWriter()
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var provider = Build(source, new Publisher(), OutboxWriterMode.Array, o => o.CommitWithInsert = true);
+        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork();
+        Assert.True(Assert.IsType<NpgsqlArrayOutboxUnitOfWork>(unit).CommitWithInsert);
+    }
+
+    [Fact]
+    public async Task QueuedBatches_DrainWithoutWaitingForThePoll()
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var provider = Build(source, new Publisher(), configure: o =>
+        {
+            o.CommittedBatchCapacity = 8;
+            o.OutboxProcessorBatchSize = 100;
+            o.OutboxProcessorFrequencySeconds = 3600;
+        });
+        for (var i = 0; i < 3; i++) await SaveAsync(provider);
+
+        // One startup signal covers all three batches, and each comes back as a partial batch.
+        using var worker = new OutboxBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
+            provider.GetRequiredService<IOptions<OutboxOptions>>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxBackgroundService>.Instance,
+            committedBatches: provider.GetRequiredService<OutboxCommittedBatchQueue>());
+        await worker.StartAsync(default);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (DateTime.UtcNow < deadline && await db.OutboxMessages.CountAsync(m => m.ProcessedOnUtc != null) < 3)
+            await Task.Delay(20);
+        var processed = await db.OutboxMessages.CountAsync(m => m.ProcessedOnUtc != null);
+        await worker.StopAsync(default);
+
+        Assert.Equal(3, processed);
+    }
+
+    [Fact]
     public async Task CommittedPayload_SurvivesWriterDisposal_AndSkipsClaimRead()
     {
         await ResetAsync();
@@ -206,10 +245,8 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         Assert.Empty(publisher.Ids);
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BothPayloadReadModes_PreserveLargeRandomPayloads(bool synchronous)
+    [Fact]
+    public async Task PayloadRead_PreservesLargeRandomPayload()
     {
         await ResetAsync();
         var bytes = new byte[128 * 1024];
@@ -220,7 +257,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source, synchronous);
+        using var store = new NpgsqlOutboxStore(source);
         using var batch = await store.ClaimAsync(10, "reader", TimeSpan.FromMinutes(1));
         Assert.Equal(bytes, Assert.Single(batch).Content.ToArray());
     }

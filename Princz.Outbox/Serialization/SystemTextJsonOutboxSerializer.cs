@@ -1,10 +1,11 @@
 ﻿using System.Buffers;
+using CommunityToolkit.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox.Serialization
 {
-    public class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
+    public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
     {
         public const string ContentType = "application/json";
         public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
@@ -67,9 +68,13 @@ namespace Princz.Outbox.Serialization
         private sealed class ParkingBuffer : IBufferWriter<byte>
         {
             public static readonly ParkingBuffer Instance = new();
-            public void Advance(int count) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
-            public Memory<byte> GetMemory(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
-            public Span<byte> GetSpan(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
+            public void Advance(int count) => ThrowHelper.ThrowInvalidOperationException("The parked JSON writer cannot be written to.");
+            public Memory<byte> GetMemory(int sizeHint = 0) => ThrowHelper.ThrowInvalidOperationException<Memory<byte>>("The parked JSON writer cannot be written to.");
+            public Span<byte> GetSpan(int sizeHint = 0)
+            {
+                ThrowHelper.ThrowInvalidOperationException("The parked JSON writer cannot be written to.");
+                return default;
+            }
         }
     }
 }

@@ -1,4 +1,5 @@
 ﻿using Princz.Outbox.Outbox.Database;
+using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
@@ -6,7 +7,7 @@ using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
 {
-    public class EFCoreOutboxUnitOfWorkProvider<T> : IOutboxUnitOfWorkProvider
+    public sealed class EFCoreOutboxUnitOfWorkProvider<T> : IOutboxUnitOfWorkProvider
         where T : DbContext, IOutboxDbContext
     {
         private readonly IDbContextFactory<T> _dbFactory;
@@ -28,6 +29,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             _timeProvider = timeProvider;
             _notifier = notifier;
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
         public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
         {

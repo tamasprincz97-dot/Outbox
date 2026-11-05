@@ -34,7 +34,7 @@ public partial class Event : IOutboxEvent
 
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
-    bool AsyncCommit = false, bool Single = false, bool SyncRead = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1,
+    bool AsyncCommit = false, bool Single = false, int ConcurrentBatches = 1, bool CommandPool = false, int WorkBatches = 1,
     bool RowLock = false, string? Preparation = null, int ConnectionLimit = 0);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
@@ -201,7 +201,6 @@ internal static class Program
             foreach (var p in new[] { 4, 16, 32, 64 }) yield return new($"parallel-{p}", Parallelism: p);
             foreach (var channels in new[] { 1, 8 }) yield return new($"channels-{channels}", Parallelism: 32, Channels: channels);
             yield return new("prepared-p32", Writer: OutboxWriterMode.Prepared, Parallelism: 32);
-            yield return new("sync-read", Parallelism: 32, SyncRead: true);
             yield return new("async-commit", Parallelism: 32, AsyncCommit: true);
             yield return new("single", Parallelism: 32, Single: true);
             yield return new("overlap-1", Parallelism: 32, WorkBatches: 2);
@@ -311,7 +310,7 @@ internal static class Program
         services.Configure<OutboxOptions>(o =>
         {
             o.OutboxProcessorBatchSize = config.Batch; o.OutboxProcessorMaxParalleism = config.Parallelism;
-            o.ConcurrentBatches = config.ConcurrentBatches; o.UseSynchronousPayloadReads = config.SyncRead;
+            o.ConcurrentBatches = config.ConcurrentBatches;
         });
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
@@ -357,7 +356,14 @@ internal static class Program
                     Stages.AddOrUpdate("outbox.row_lock_finalize_duration", (finalizeMilliseconds, 1),
                         (_, old) => (old.Total + finalizeMilliseconds, old.Count + 1));
                 }
-                else result = config.ConcurrentBatches == 1 ? await dispatcher.DispatchAsync("tuning") : await pipeline.DispatchAsync("tuning");
+                else if (config.ConcurrentBatches == 1) result = await dispatcher.DispatchAsync("tuning");
+                else
+                {
+                    // Measures the worker's real path, not the finite public wave.
+                    var drained = await pipeline.DrainAsync("tuning", CancellationToken.None);
+                    if (drained.Error is not null) throw drained.Error;
+                    result = drained.Result;
+                }
                 if (result.Acquired == 0 || result.Retried != 0 || result.LostClaims != 0 || result.PublisherUnavailable)
                     throw new InvalidOperationException("Dispatch did not preserve the workload contract.");
                 completed += result.Acknowledged;

@@ -136,6 +136,26 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     }
 
     [Fact]
+    public async Task RenewByIds_ExtendsOnlyTheNamedRowsThatTheTokenOwns()
+    {
+        await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        using var owned = await store.ClaimAsync(2, "owner", TimeSpan.FromSeconds(1));
+        using var foreign = await store.ClaimAsync(1, "other", TimeSpan.FromSeconds(1));
+        Guid[] ownedIds = [owned[0].Id, owned[1].Id];
+
+        Assert.Equal(0, await store.RenewAsync(ownedIds.AsMemory(), "other", TimeSpan.FromMinutes(1)));
+        Assert.Equal(0, await store.RenewAsync(new[] { foreign[0].Id }.AsMemory(), "owner", TimeSpan.FromMinutes(1)));
+        Assert.Equal(0, await store.RenewAsync(ReadOnlyMemory<Guid>.Empty, "owner", TimeSpan.FromMinutes(1)));
+        Assert.Equal(2, await store.RenewAsync(ownedIds.AsMemory(), "owner", TimeSpan.FromMinutes(1)));
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var limit = DateTimeOffset.UtcNow.AddSeconds(30);
+        Assert.Equal(2, await db.OutboxMessages.CountAsync(m => m.LeasedUntil > limit));
+    }
+
+    [Fact]
     public async Task Release_RequeuesOnlyOwnedMessagesWithoutSpendingARetry()
     {
         var ids = await SeedAsync(1);

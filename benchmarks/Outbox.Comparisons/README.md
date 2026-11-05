@@ -23,9 +23,9 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
-- Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
+- Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `PrinczAfterCommit`, `PrinczAfterCommitOneTrip`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
 - Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-single`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-single`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-single`, `PrinczDispatcher-p64-aftercommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
@@ -101,6 +101,8 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 - `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap. Polling every 10, 50 and 100 ms sent duplicates here, though the source shows the race and not that it was the cause. Slower polling narrows it without closing it. No row measures this background agent, because each operation starts just after a poll, so its latency is the polling interval and subtracting that interval leaves nothing. Use `Wolverine-native-pass`.
 
 `is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
+
+`PrinczDispatcher-p64-aftercommit` moves the lease and a copy of the payloads into the save, outside its clock, so read it with `PrinczAfterCommit` in `producer`. It is called directly, so it has no wake-up delay, as for the other `PrinczDispatcher-*` rows. `*OneTrip` rows set `OutboxOptions.CommitWithInsert`, whose cost is described in [the options page](../../docs/performance/options.md).
 
 `*-delete` rows use the measurement-only store in `ExperimentalStores.cs`, not a library feature. `*-single` rows are the library's `NpgsqlSingleDispatcherOutboxStore`, where one holder of an advisory lock reads with a plain `SELECT`, so no second dispatcher runs alongside it.
 

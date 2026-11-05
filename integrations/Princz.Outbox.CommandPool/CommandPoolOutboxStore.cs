@@ -30,7 +30,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
         var maxConnections = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString).MaxPoolSize;
         var budget = options.RetentionBudget ?? (maxConnections == 1 ? new RetentionBudget(0) : RetentionBudget.For(dataSource));
         if (budget.Capacity >= maxConnections)
-            throw new ArgumentOutOfRangeException(nameof(options), "The retention budget must leave at least one connection available for business work.");
+            CommunityToolkit.Diagnostics.ThrowHelper.ThrowArgumentOutOfRangeException(nameof(options), "The retention budget must leave at least one connection available for business work.");
 
         PreparedCommandPoolOptions PoolOptions() => new()
         {
@@ -151,6 +151,12 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
         return _renew.ExecuteNonQueryAsync((claimToken, leaseDuration), static (slot, state) => slot.Bind(state.claimToken, state.leaseDuration), ct);
     }
 
+    public ValueTask<int> RenewAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        return _administration.RenewAsync(messageIds, claimToken, leaseDuration, ct);
+    }
+
     public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -174,7 +180,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
     private static void ValidateLease(string claimToken, TimeSpan duration)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(claimToken);
-        if (duration <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(duration));
+        if (duration <= TimeSpan.Zero) CommunityToolkit.Diagnostics.ThrowHelper.ThrowArgumentOutOfRangeException(nameof(duration));
     }
 
     public void Dispose()

@@ -38,6 +38,9 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
             legacySerializer ?? new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)),
             options ?? RabbitMqDefaults);
 
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn, System.Diagnostics.StackTraceHidden]
+    private static void ThrowInvalidData(string message) => throw new InvalidDataException(message);
+
     private MessagePackSerializerOptions WriteOptions => _useCompression ? _compressed : _plain;
     public string GetContentType(ReadOnlySpan<byte> data) => data.StartsWith(Magic)
         ? ContentType
@@ -79,10 +82,10 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         if (!data.Span.StartsWith(Magic))
         {
             if (_legacy is not null) return _legacy.DeserializeMemory(data, type);
-            throw new InvalidDataException("Unmarked outbox payload; configure its original legacy serializer.");
+            ThrowInvalidData("Unmarked outbox payload; configure its original legacy serializer.");
         }
         if (data.Length < HeaderLength || data.Span[8] != 1 || data.Span[9] > 1)
-            throw new InvalidDataException("Unsupported or truncated outbox MessagePack header.");
+            ThrowInvalidData("Unsupported or truncated outbox MessagePack header.");
         return MessagePackSerializer.Deserialize(type, data[HeaderLength..], data.Span[9] == 1 ? _compressed : _plain);
     }
 }

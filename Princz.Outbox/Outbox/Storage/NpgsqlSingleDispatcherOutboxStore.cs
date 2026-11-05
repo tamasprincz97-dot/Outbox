@@ -1,3 +1,6 @@
+using CommunityToolkit.Diagnostics;
+using System.Runtime.CompilerServices;
+using Princz.Outbox.Logging;
 using System.Data;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -65,9 +68,10 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     {
         var settings = new NpgsqlConnectionStringBuilder(dataSource.ConnectionString);
         if (settings.Pooling && settings.MaxPoolSize < 2)
-            throw new ArgumentException($"Single-dispatcher mode needs a Maximum Pool Size of at least 2, because the lock holder keeps one connection. This data source has {settings.MaxPoolSize}.", nameof(dataSource));
+            ThrowHelper.ThrowArgumentException(nameof(dataSource), $"Single-dispatcher mode needs a Maximum Pool Size of at least 2, because the lock holder keeps one connection. This data source has {settings.MaxPoolSize}.");
         return dataSource;
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public async ValueTask<OutboxMessageBatch> ClaimAsync(int batchSize, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default)
     {
@@ -93,6 +97,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
         catch (Exception ex) { DropIfLost(ex); throw; }
         finally { _gate.Release(); }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public async ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
     {
@@ -110,6 +115,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
         }
         finally { _gate.Release(); }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public async ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string claimToken, TimeSpan[] retryIntervals, CancellationToken ct = default)
     {
@@ -131,6 +137,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     }
 
     /// <summary>A live session is what ownership means here, so this proves the session and reports the batch it read.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> RenewAsync(string claimToken, TimeSpan leaseDuration, CancellationToken ct = default)
     {
         await EnterAsync(ct).ConfigureAwait(false);
@@ -152,6 +159,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
 
     /// <summary>Works on any instance, holding the lock or not.</summary>
     public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => _administration.ReplayAsync(id, ct);
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     private async ValueTask<int> SaveCompletionsAsync(ReadOnlyMemory<Guid> messageIds, CancellationToken ct)
     {
@@ -165,6 +173,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
         }
         finally { ids.Clear(); }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     private async ValueTask<int> SaveRetriesAsync(ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct)
     {
@@ -184,6 +193,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
             ((NpgsqlParameter<List<TimeSpan>>)_retry.Parameters[3]).TypedValue!.Clear();
         }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     private async ValueTask SaveUnsavedOutcomesAsync(CancellationToken ct)
     {
@@ -198,6 +208,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
             _unsavedRetries = null;
         }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     private async ValueTask<bool> TryAcquireAsync(CancellationToken ct)
     {
@@ -210,7 +221,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
             if (held)
             {
                 _holder = connection;
-                _logger.LogInformation("This instance is now the active outbox dispatcher");
+                OutboxLogger.LogDispatchLockAcquired(_logger);
             }
             return held;
         }
@@ -227,6 +238,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     }
 
     /// <summary>A pooled connection resets only when reused, so closing alone would keep the lock.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask UnlockAsync(NpgsqlConnection connection)
     {
         try
@@ -234,18 +246,18 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
             await using var unlock = new NpgsqlCommand($"SELECT pg_advisory_unlock({LockKey})", connection);
             await unlock.ExecuteScalarAsync().ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException) { _logger.LogDebug(ex, "The outbox dispatch lock ended with its session"); }
+        catch (Exception ex) when (ex is NpgsqlException or InvalidOperationException) { OutboxLogger.LogDispatchLockEnded(_logger, ex); }
     }
 
     private void RequireHolder()
     {
-        if (_holder is null) throw new InvalidOperationException("The outbox dispatch lock was lost, so another instance may be sending these messages.");
+        if (_holder is null) ThrowHelper.ThrowInvalidOperationException("The outbox dispatch lock was lost, so another instance may be sending these messages.");
     }
 
     private bool DropIfLost(Exception ex)
     {
         if (_holder is null || _holder.FullState is not (ConnectionState.Broken or ConnectionState.Closed)) return false;
-        _logger.LogWarning(ex, "Lost the outbox dispatch lock with its database session");
+        OutboxLogger.LogDispatchLockLost(_logger, ex);
         _holder.Dispose();
         _holder = null;
         _claimed = 0;
@@ -254,6 +266,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
         _unsavedRetries = null;
         return true;
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     private async ValueTask EnterAsync(CancellationToken ct)
     {
@@ -266,6 +279,7 @@ public sealed class NpgsqlSingleDispatcherOutboxStore(NpgsqlDataSource dataSourc
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     public async ValueTask DisposeAsync()
     {

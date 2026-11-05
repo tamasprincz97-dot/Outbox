@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Data;
 using System.Runtime.CompilerServices;
@@ -13,13 +14,9 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     private readonly NpgsqlConnection? _scopedConnection;
     private readonly IDisposable? _contextOwner;
     private int _disposed;
-    private readonly bool _synchronousReads;
 
     public NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
-        _dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
-
-    public NpgsqlOutboxStore(NpgsqlDataSource dataSource, bool useSynchronousPayloadReads) : this(dataSource)
-        => _synchronousReads = useSynchronousPayloadReads;
+        _dataSource = dataSource ?? ThrowHelper.ThrowArgumentNullException<NpgsqlDataSource>(nameof(dataSource));
 
     // Factory-created EF contexts retain their provider/data-source configuration. Each operation
     // closes what it opens; the dispatcher never holds this connection across broker waits.
@@ -79,6 +76,12 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         WHERE locked_by = $1 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
           AND leased_until > clock_timestamp()
         """;
+    internal const string RenewByIdSql = """
+        UPDATE outbox.outbox_messages SET leased_until = clock_timestamp() + $3
+        WHERE id = ANY($1) AND locked_by = $2 AND processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+          AND leased_until > clock_timestamp()
+        """;
+    private readonly NpgsqlCommandPool _renewById = new(() => Command(RenewByIdSql, GuidList(), Text(), Interval()));
     private readonly NpgsqlCommandPool _claim = new(() => Command(ClaimSql, Text(), Interval(), Integer()));
     private readonly NpgsqlCommandPool _complete = new(() => Command(CompleteSql, GuidList(), Text()));
     private readonly NpgsqlCommandPool _retry = new(() => Command(RetrySql, GuidList(), IntList(), StringList(), IntervalList(), Text(), Integer()));
@@ -100,7 +103,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             ((NpgsqlParameter<int>)command.Parameters[2]).TypedValue = batchSize;
             await command.PrepareAsync(ct).ConfigureAwait(false);
             await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
-            await ReadBatchAsync(reader, batch, ct, _synchronousReads).ConfigureAwait(false);
+            await ReadBatchAsync(reader, batch, ct).ConfigureAwait(false);
             return batch;
         }
         catch { batch.Dispose(); throw; }
@@ -108,7 +111,8 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     }
 
     /// <summary>Reads id, type id, content length, content and retry count, in that order.</summary>
-    internal static async ValueTask ReadBatchAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool synchronousReads = false)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask ReadBatchAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
     {
         while (await reader.ReadAsync(ct).ConfigureAwait(false))
         {
@@ -118,22 +122,8 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             var buffer = ArrayPool<byte>.Shared.Rent(size);
             try
             {
-                if (synchronousReads)
-                {
-                    var offset = 0;
-                    while (offset < size)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        var read = (int)reader.GetBytes(3, offset, buffer, offset, size - offset);
-                        if (read == 0) throw new EndOfStreamException("An outbox payload ended before its declared length.");
-                        offset += read;
-                    }
-                }
-                else
-                {
-                    await using var stream = reader.GetStream(3);
+                await using (var stream = reader.GetStream(3))
                     await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
-                }
                 var retryCount = reader.GetInt32(4);
                 batch.Add(id, typeId, buffer, size, retryCount);
             }
@@ -216,6 +206,27 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         finally { _renew.Return(command); }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<int> RenewAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ValidateLease(claimToken, leaseDuration);
+        if (messageIds.IsEmpty) return 0;
+        await using var connection = await OpenAsync(ct).ConfigureAwait(false);
+        var command = _renewById.Rent(connection.Connection);
+        try
+        {
+            var ids = ((NpgsqlParameter<List<Guid>>)command.Parameters[0]).TypedValue!;
+            foreach (var id in messageIds.Span) ids.Add(id);
+            ((NpgsqlParameter<string>)command.Parameters[1]).TypedValue = claimToken;
+            ((NpgsqlParameter<TimeSpan>)command.Parameters[2]).TypedValue = leaseDuration;
+            await command.PrepareAsync(ct).ConfigureAwait(false);
+            return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+        finally { _renewById.Return(command); }
+    }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+
     public async ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -231,6 +242,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = claimToken });
         return await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public async ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default)
     {
@@ -251,6 +263,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetDateTime(4)));
         return items;
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public async ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default)
     {
@@ -278,7 +291,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     private static void ValidateLease(string token, TimeSpan duration)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(token);
-        if (duration <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(duration));
+        if (duration <= TimeSpan.Zero) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(duration));
     }
 
     internal static NpgsqlCommand Command(string sql, params NpgsqlParameter[] parameters)
@@ -298,14 +311,15 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _claim.Dispose(); _complete.Dispose(); _retry.Dispose(); _renew.Dispose();
+        _claim.Dispose(); _complete.Dispose(); _retry.Dispose(); _renew.Dispose(); _renewById.Dispose();
         _contextOwner?.Dispose();
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _claim.Dispose(); _complete.Dispose(); _retry.Dispose(); _renew.Dispose();
+        _claim.Dispose(); _complete.Dispose(); _retry.Dispose(); _renew.Dispose(); _renewById.Dispose();
         if (_contextOwner is IAsyncDisposable owner) await owner.DisposeAsync().ConfigureAwait(false);
         else _contextOwner?.Dispose();
     }

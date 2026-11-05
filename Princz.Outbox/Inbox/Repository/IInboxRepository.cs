@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 namespace Princz.Outbox.Inbox.Repository
 {
     public interface IInboxRepository
@@ -27,7 +28,7 @@ namespace Princz.Outbox.Inbox.Repository
         /// unavailable.
         /// </remarks>
         Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
-            => throw new NotSupportedException("This inbox repository must implement transactional processing sessions before it can be used by InboxConsumer.");
+            => ThrowHelper.ThrowNotSupportedException<Task<IInboxProcessingSession?>>("This inbox repository must implement transactional processing sessions before it can be used by InboxConsumer.");
 
         /// <summary>
         /// Runs one whole processing attempt: begin, handler and commit. A repository whose

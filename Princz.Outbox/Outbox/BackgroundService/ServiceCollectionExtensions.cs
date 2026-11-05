@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
@@ -29,7 +30,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.AddHostedService<OutboxBackgroundService>();
-            services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         }
 
         /// <summary>
@@ -60,8 +61,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 var context = sp.GetRequiredService<IDbContextFactory<T>>().CreateDbContext();
                 try
                 {
-                    if (context.Database.GetDbConnection() is not NpgsqlConnection connection)
-                        throw new NotSupportedException("The outbox store requires a PostgreSQL DbContext.");
+                    var connection = context.Database.GetDbConnection() as NpgsqlConnection
+                        ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
                     return new NpgsqlOutboxStore(connection, context);
                 }
                 catch { context.Dispose(); throw; }
@@ -98,16 +99,16 @@ namespace Princz.Outbox.Outbox.BackgroundService
             ArgumentNullException.ThrowIfNull(dataSource);
             if (!Enum.IsDefined(writerMode) || (useArrayInsert && useBinaryCopy) ||
                 (writerMode != OutboxWriterMode.Compatibility && (useArrayInsert || useBinaryCopy)))
-                throw new ArgumentException("Select one writer using writerMode or the compatibility flags.");
+                ThrowHelper.ThrowArgumentException(null, "Select one writer using writerMode or the compatibility flags.");
             if (writerMode == OutboxWriterMode.PublishAfterCommit)
             {
-                if (singleDispatcher) throw new ArgumentException("Publish-after-commit leases require the claiming store.");
+                if (singleDispatcher) ThrowHelper.ThrowArgumentException(null, "Publish-after-commit leases require the claiming store.");
                 if (services.Any(service => service.ServiceType is var type && (type == typeof(IOutboxStore) || type == typeof(IOutboxUnitOfWorkProvider))))
-                    throw new InvalidOperationException("Publish-after-commit must be selected on the first outbox registration.");
+                    ThrowHelper.ThrowInvalidOperationException("Publish-after-commit must be selected on the first outbox registration.");
                 services.TryAddSingleton<OutboxCommittedBatchQueue>();
             }
             if ((dispatchDataSource is not null || singleDispatcher) && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
-                throw new InvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
+                ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
             // The store is created when dispatch first runs, which is too late to fail clearly.
             if (singleDispatcher) NpgsqlSingleDispatcherOutboxStore.RequireHeadroom(dispatchDataSource ?? dataSource);
             // Options are configured after this call, so this fails when the worker reads them at host startup, not in every dispatch cycle.
@@ -116,11 +117,12 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
             services.TryAddSingleton<IOutboxStore>(sp => singleDispatcher
                 ? new NpgsqlSingleDispatcherOutboxStore(dispatchDataSource ?? dataSource, sp.GetService<ILogger<NpgsqlSingleDispatcherOutboxStore>>())
-                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.UseSynchronousPayloadReads));
+                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
-                writerMode, sp.GetService<OutboxCommittedBatchQueue>(), sp.GetRequiredService<IOptions<OutboxOptions>>().Value.LeaseDuration));
+                writerMode, sp.GetService<OutboxCommittedBatchQueue>(), sp.GetRequiredService<IOptions<OutboxOptions>>().Value.LeaseDuration,
+                sp.GetRequiredService<IOptions<OutboxOptions>>().Value.CommitWithInsert));
             services.AddOutboxDispatcher();
         }
 
@@ -130,7 +132,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.AddOptions<OutboxOptions>();
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
-            services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
             services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
             services.TryAddScoped<OutboxDispatcher>();
             services.TryAddSingleton<OutboxPipeline>();

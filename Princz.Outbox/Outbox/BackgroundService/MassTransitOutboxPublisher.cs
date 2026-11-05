@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using MassTransit;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
@@ -12,7 +13,7 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
     {
         var type = MessageTypeHelper.GetTypeFromId(message.TypeId);
         var payload = serializer.DeserializeMemory(message.Content, type)
-            ?? throw new InvalidOperationException($"Outbox message {message.Id} deserialized to null.");
+            ?? ThrowHelper.ThrowInvalidOperationException<object>($"Outbox message {message.Id} deserialized to null.");
         return new ValueTask(endpoint.Publish(payload, type, ct));
     }
 }

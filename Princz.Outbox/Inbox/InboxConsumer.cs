@@ -96,7 +96,7 @@ namespace Princz.Outbox.Inbox
                         catch (Exception ex)
                         {
                             var demistifiedException = ex.Demystify();
-                            logger.LogError(demistifiedException, "Unexpected error while consuming message");
+                            OutboxLogger.LogConsumeFailed(logger, demistifiedException);
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
 
                             // Session disposal rolls back the marker and enlisted business writes.
@@ -128,7 +128,7 @@ namespace Princz.Outbox.Inbox
 
         /// <summary>Compatibility handler. Override this or the session-aware overload.</summary>
         protected virtual Task ConsumeMessage(T message)
-            => throw new NotImplementedException("Override a ConsumeMessage overload to handle inbox deliveries.");
+            => OutboxThrowHelper.ThrowNotImplemented<Task>("Override a ConsumeMessage overload to handle inbox deliveries.");
 
         /// <summary>
         /// Handles a delivery while its dedup marker is uncommitted. Use the session's context

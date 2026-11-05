@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
@@ -26,6 +27,9 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly OutboxWriterLifetime _lifetime = new();
     private readonly OutboxCommittedBatchQueue? _committedBatches;
     private readonly TimeSpan _leaseDuration;
+
+    /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
+    internal bool CommitWithInsert { get; init; }
 
     public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return _connection; } }
     public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return _transaction; } }
@@ -86,9 +90,14 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
                         committed = _buffer.CopyBatch(_writer.WrittenMemory);
                         _buffer.BindLease(token, _leaseDuration);
                     }
-                    await _buffer.Command.ExecuteNonQueryAsync(ct);
+                    if (CommitWithInsert)
+                    {
+                        await using var batch = _buffer.CreateCommitBatch(_connection, _transaction);
+                        await batch.ExecuteNonQueryAsync(ct);
+                    }
+                    else await _buffer.Command.ExecuteNonQueryAsync(ct);
                 }
-                await _transaction.CommitAsync(ct);
+                if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
                 if (committed is not null)
                 {
                     reservation!.Enqueue(committed, token, started);
@@ -102,6 +111,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         }
         finally { _lifetime.Operation.Release(); }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     public async ValueTask DisposeAsync()
     {

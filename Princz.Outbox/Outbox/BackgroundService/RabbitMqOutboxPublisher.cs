@@ -1,3 +1,4 @@
+using Princz.Outbox.Utils;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Storage;
@@ -54,6 +55,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         _contentType = options.ContentType;
         _serializer = options.Serializer;
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
     public static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
         RabbitMqOutboxPublisherOptions options, CancellationToken ct = default)
@@ -88,7 +90,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         lock (_gate)
         {
             // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
-            if (_disposed) throw new OutboxPublisherUnavailableException("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher))) { IndependentOfMessage = true };
+            if (_disposed) OutboxThrowHelper.ThrowBrokerOutage("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher)));
             _active++;
         }
         try
@@ -99,7 +101,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             var properties = new BasicProperties
             {
                 Persistent = true,
-                ContentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? SystemTextJsonOutboxSerializer.ContentType,
+                ContentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span),
                 MessageId = message.Id.ToString("D"),
                 Type = message.TypeId.ToString(CultureInfo.InvariantCulture)
             };
@@ -110,14 +112,14 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
             // No message can be sent, whatever succeeded earlier, so this must not charge one.
-            throw new OutboxPublisherUnavailableException("The RabbitMQ connection is closed.", ex) { IndependentOfMessage = true };
+            OutboxThrowHelper.ThrowBrokerOutage("The RabbitMQ connection is closed.", ex);
         }
         catch (OperationInterruptedException ex)
         {
             // The exchange is fixed for this publisher, so these two replies mean no message can be sent.
             if (ex.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused)
-                throw new OutboxPublisherUnavailableException("The RabbitMQ exchange is missing or not permitted.", ex) { IndependentOfMessage = true };
-            throw new OutboxPublishInterruptedException("The RabbitMQ channel closed during publication.", ex);
+                OutboxThrowHelper.ThrowBrokerOutage("The RabbitMQ exchange is missing or not permitted.", ex);
+            OutboxThrowHelper.ThrowPublishInterrupted("The RabbitMQ channel closed during publication.", ex);
         }
         finally
         {
@@ -129,7 +131,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         }
     }
 
+    /// <summary>Keeps the legacy JSON label for JSON events, and stops labelling bytes that cannot be a JSON object or array as JSON.</summary>
+    internal static string UnconfiguredContentType(ReadOnlySpan<byte> body) =>
+        body is [(byte)'{' or (byte)'[', ..] ? SystemTextJsonOutboxSerializer.ContentType : "application/octet-stream";
+
     /// <summary>A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<IChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
     {
         await slot.Replacing.WaitAsync(ct).ConfigureAwait(false);
@@ -149,7 +156,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // No message was involved; the slot stays empty and the next attempt tries again.
-            throw new OutboxPublisherUnavailableException("A RabbitMQ channel could not be opened.", ex) { IndependentOfMessage = true };
+            return OutboxThrowHelper.ThrowBrokerOutage<IChannel>("A RabbitMQ channel could not be opened.", ex);
         }
         finally { slot.Replacing.Release(); }
     }
@@ -175,6 +182,6 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             }
             catch (Exception ex) { (errors ??= []).Add(ex); }
         }
-        if (errors is not null) throw new AggregateException(errors);
+        if (errors is not null) OutboxThrowHelper.ThrowAggregate(errors);
     }
 }

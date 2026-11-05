@@ -50,5 +50,38 @@ namespace Princz.Outbox.Logging
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to remove inbox dedup record for message {MessageId} after a handler failure — redelivery may be suppressed and the message lost")]
         internal static partial void LogInboxDedupRemovalFailed(ILogger logger, string messageId, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error while consuming message")]
+        internal static partial void LogConsumeFailed(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to release {Count} unpublished outbox messages")]
+        internal static partial void LogReleaseFailed(ILogger logger, Exception exception, int count);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}")]
+        internal static partial void LogPublishFailed(ILogger logger, Exception exception, Guid messageId);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox lease ownership was lost while publishing: {Owned} of {Expected} messages remain owned")]
+        internal static partial void LogLeaseOwnershipLost(ILogger logger, int owned, int expected);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox lease renewal failed; retrying on the next renewal")]
+        internal static partial void LogRenewalRetrying(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Outbox lease renewal kept failing; abandoning the batch")]
+        internal static partial void LogRenewalAbandoned(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
+        internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "Outbox cleanup: {Processed} processed, {Failed} failed, {Inbox} inbox records deleted")]
+        internal static partial void LogCleanupCompleted(ILogger logger, int processed, int failed, int inbox);
+
+        [LoggerMessage(Level = LogLevel.Information, Message = "This instance is now the active outbox dispatcher")]
+        internal static partial void LogDispatchLockAcquired(ILogger logger);
+
+        [LoggerMessage(Level = LogLevel.Debug, Message = "The outbox dispatch lock ended with its session")]
+        internal static partial void LogDispatchLockEnded(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Lost the outbox dispatch lock with its database session")]
+        internal static partial void LogDispatchLockLost(ILogger logger, Exception exception);
     }
 }

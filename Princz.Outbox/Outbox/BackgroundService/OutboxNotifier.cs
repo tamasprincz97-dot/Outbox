@@ -14,9 +14,6 @@ public sealed class OutboxNotifier : IOutboxNotifier
 
     public void SignalNewMessages() => _channel.Writer.TryWrite(0);
 
-    internal async ValueTask WaitAsync(CancellationToken cancellationToken)
-    {
-        await _channel.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-        while (_channel.Reader.TryRead(out _)) { }
-    }
+    internal ValueTask<byte> WaitAsync(CancellationToken cancellationToken) =>
+        _channel.Reader.ReadAsync(cancellationToken);
 }

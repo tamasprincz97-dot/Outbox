@@ -3,7 +3,7 @@ using System.Buffers;
 
 namespace Princz.Outbox.Serialization
 {
-    public class MemoryPackOutboxSerializer : IOutboxSerializer
+    public sealed class MemoryPackOutboxSerializer : IOutboxSerializer
     {
         public const string ContentType = "application/x-memorypack";
         public string GetContentType(ReadOnlySpan<byte> data) => ContentType;

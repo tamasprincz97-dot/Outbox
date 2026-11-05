@@ -1,4 +1,6 @@
 ﻿using DotNext.Buffers;
+using CommunityToolkit.Diagnostics;
+using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Npgsql;
@@ -18,24 +20,28 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         bool useBinaryCopy = false,
         OutboxWriterMode writerMode = OutboxWriterMode.Compatibility,
         OutboxCommittedBatchQueue? committedBatches = null,
-        TimeSpan leaseDuration = default) : IOutboxUnitOfWorkProvider
+        TimeSpan leaseDuration = default,
+        bool commitWithInsert = false) : IOutboxUnitOfWorkProvider
     {
         /// <summary>Retains the original constructor signature for existing compiled callers.</summary>
         public NpgsqlOutboxUnitOfWorkProvider(NpgsqlDataSource dataSource, IOutboxSerializer outboxSerializer,
             IOutboxMessageIdGenerator messageIdGenerator, TimeProvider timeProvider, IOutboxNotifier? notifier,
             bool useArrayInsert, bool useBinaryCopy)
             : this(dataSource, outboxSerializer, messageIdGenerator, timeProvider, notifier, useArrayInsert,
-                useBinaryCopy, OutboxWriterMode.Compatibility, null, default) { }
+                useBinaryCopy, OutboxWriterMode.Compatibility, null, default, false) { }
 
         private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = new DefaultObjectPool<NpgsqlArrayWriteBuffer>(new NpgsqlArrayWriteBufferPolicy());
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
         {
             if (useArrayInsert && useBinaryCopy)
-                throw new InvalidOperationException("Select either array insertion or binary COPY, not both.");
+                ThrowHelper.ThrowInvalidOperationException("Select either array insertion or binary COPY, not both.");
             if (!Enum.IsDefined(writerMode) || (writerMode != OutboxWriterMode.Compatibility && (useArrayInsert || useBinaryCopy)))
-                throw new InvalidOperationException("Select one writer using writerMode or the compatibility flags.");
+                ThrowHelper.ThrowInvalidOperationException("Select one writer using writerMode or the compatibility flags.");
             if (writerMode == OutboxWriterMode.PublishAfterCommit && (committedBatches is null || leaseDuration <= TimeSpan.Zero))
-                throw new InvalidOperationException("Publish-after-commit requires a committed batch queue and a positive lease duration.");
+                ThrowHelper.ThrowInvalidOperationException("Publish-after-commit requires a committed batch queue and a positive lease duration.");
+            if (commitWithInsert && (useBinaryCopy || writerMode == OutboxWriterMode.Copy))
+                ThrowHelper.ThrowInvalidOperationException("Binary COPY has no batch to carry COMMIT, so it cannot commit with the insert.");
             var bufferWriter = new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared);
             NpgsqlConnection? connection = null;
             NpgsqlTransaction? transaction = null;
@@ -46,15 +52,15 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 if (useArrayInsert || writerMode is OutboxWriterMode.Array or OutboxWriterMode.PublishAfterCommit)
                     return new NpgsqlArrayOutboxUnitOfWork(connection, transaction, outboxSerializer,
                         messageIdGenerator, bufferWriter, timeProvider, notifier, _arrayBuffers,
-                        writerMode == OutboxWriterMode.PublishAfterCommit ? committedBatches : null, leaseDuration);
+                        writerMode == OutboxWriterMode.PublishAfterCommit ? committedBatches : null, leaseDuration) { CommitWithInsert = commitWithInsert };
                 if (useBinaryCopy || writerMode == OutboxWriterMode.Copy)
                     return new NpgsqlOutboxUnitOfWorkV2(connection, transaction, outboxSerializer,
                         messageIdGenerator, bufferWriter, timeProvider, notifier, useBinaryCopy: true);
                 if (writerMode == OutboxWriterMode.Prepared)
                     return new NpgsqlOutboxUnitOfWorkV2(connection, transaction, outboxSerializer,
-                        messageIdGenerator, bufferWriter, timeProvider, notifier);
+                        messageIdGenerator, bufferWriter, timeProvider, notifier) { CommitWithInsert = commitWithInsert };
                 return new NpgsqlOutboxUnitOfWork(connection, transaction, outboxSerializer,
-                    messageIdGenerator, bufferWriter, timeProvider, notifier);
+                    messageIdGenerator, bufferWriter, timeProvider, notifier) { CommitWithInsert = commitWithInsert };
             }
             catch
             {

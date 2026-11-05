@@ -2,7 +2,7 @@
 
 namespace Princz.Outbox.Inbox
 {
-    public class InboxService : IInboxService
+    public sealed class InboxService : IInboxService
     {
         // All locks have an expiration in case the client crashes while holding it
         private static readonly TimeSpan expiry = TimeSpan.FromMinutes(2);

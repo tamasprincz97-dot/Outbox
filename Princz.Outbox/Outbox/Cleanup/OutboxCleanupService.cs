@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using Princz.Outbox.Logging;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Microsoft.EntityFrameworkCore;
@@ -46,17 +48,18 @@ namespace Princz.Outbox.Outbox.Cleanup
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(
-                Math.Max(_options.OutboxProcessorFrequencySeconds * 60, 60)));
+                Math.Max(_options.OutboxProcessorFrequencySeconds * 60, 60)), timeProvider);
 
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
                 try { await CleanupAsync(stoppingToken); }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex) { logger.LogError(ex, "Outbox cleanup iteration failed"); }
+                catch (Exception ex) { OutboxLogger.LogCleanupFailed(logger, ex); }
             }
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
-        internal async Task CleanupAsync(CancellationToken ct = default)
+        internal async ValueTask CleanupAsync(CancellationToken ct = default)
         {
             using var scope = scopeFactory.CreateScope();
             var factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<TDbContext>>();
@@ -71,16 +74,15 @@ namespace Princz.Outbox.Outbox.Cleanup
             var deletedFailed    = await BatchDeleteAsync(db, DeleteFailedSql, failedCutoff, ct);
             var deletedInbox     = await BatchDeleteAsync(db, DeleteInboxSql, inboxCutoff, ct);
 
-            logger.LogInformation(
-                "Outbox cleanup: {Processed} processed, {Failed} failed, {Inbox} inbox records deleted",
-                deletedProcessed, deletedFailed, deletedInbox);
+            OutboxLogger.LogCleanupCompleted(logger, deletedProcessed, deletedFailed, deletedInbox);
         }
 
         /// <summary>
         /// Repeatedly runs a LIMIT-bounded DELETE until fewer than a full batch is removed,
         /// so a large backlog is purged in small, lock-friendly chunks.
         /// </summary>
-        private static async Task<int> BatchDeleteAsync(DbContext db, string sql, DateTime cutoff, CancellationToken ct)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        private static async ValueTask<int> BatchDeleteAsync(DbContext db, string sql, DateTime cutoff, CancellationToken ct)
         {
             int total = 0;
             int deleted;

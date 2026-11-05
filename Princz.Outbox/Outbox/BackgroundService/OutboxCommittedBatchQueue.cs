@@ -20,6 +20,12 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
     private int _disposed;
     private int _readAttempts;
     private volatile bool _hasDispatcher;
+    private volatile bool _dispatcherStopped;
+
+    internal bool HasQueued => _batches.Reader.TryPeek(out _);
+
+    /// <summary>New saves stop taking leases that nothing here would publish, so other instances can claim them at once.</summary>
+    internal void MarkDispatcherStopped() => _dispatcherStopped = true;
 
     public OutboxCommittedBatchQueue(IOptions<OutboxOptions> options)
     {
@@ -31,7 +37,7 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
     internal Reservation? TryReserve(int messageCount, int payloadBytes)
     {
         // Until a local dispatcher reads, nothing would drain the queue: leased rows would wait out their lease on a producer-only host.
-        if (!_hasDispatcher || messageCount > _maxMessages || payloadBytes > _maxBytes || Volatile.Read(ref _disposed) != 0 || !_slots.Wait(0)) return null;
+        if (!_hasDispatcher || _dispatcherStopped || messageCount > _maxMessages || payloadBytes > _maxBytes || Volatile.Read(ref _disposed) != 0 || !_slots.Wait(0)) return null;
         return new Reservation(this);
     }
 
@@ -45,7 +51,13 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
             batch = null;
             return false;
         }
-        return _batches.Reader.TryRead(out batch);
+        if (!_batches.Reader.TryRead(out var next))
+        {
+            batch = null;
+            return false;
+        }
+        batch = next;
+        return true;
     }
 
     internal sealed class Reservation(OutboxCommittedBatchQueue owner) : IDisposable
@@ -71,7 +83,7 @@ public sealed class OutboxCommittedBatchQueue : IDisposable
         }
     }
 
-    internal sealed record CommittedBatch(OutboxMessageBatch Messages, string Token, long Started, Reservation Reservation) : IDisposable
+    internal readonly record struct CommittedBatch(OutboxMessageBatch Messages, string Token, long Started, Reservation Reservation) : IDisposable
     {
         public void Dispose() { Messages.Dispose(); Reservation.Dispose(); }
     }

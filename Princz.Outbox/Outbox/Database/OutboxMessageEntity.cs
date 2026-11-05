@@ -20,7 +20,7 @@ namespace Princz.Outbox.Outbox.Database
         public DateTime? FailedPermanentlyOnUtc { get; set; }  // set after MaxRetries exhausted
     }
 
-    public class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessageEntity>
+    public sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessageEntity>
     {
         public void Configure(EntityTypeBuilder<OutboxMessageEntity> builder)
         {

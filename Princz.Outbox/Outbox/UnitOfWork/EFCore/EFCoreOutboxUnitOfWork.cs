@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -74,6 +75,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             }
             finally { _lifetime.Operation.Release(); }
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
         public async ValueTask DisposeAsync()
         {

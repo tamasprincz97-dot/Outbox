@@ -6,7 +6,7 @@ using System.Net.Sockets;
 
 namespace Princz.Outbox.Inbox
 {
-    public class InboxRedisClient(IConnectionMultiplexer connectionMultiplexer) : IInboxRedisClient
+    public sealed class InboxRedisClient(IConnectionMultiplexer connectionMultiplexer) : IInboxRedisClient
     {
         private readonly IConnectionMultiplexer _connectionMultiplexer = connectionMultiplexer;
 

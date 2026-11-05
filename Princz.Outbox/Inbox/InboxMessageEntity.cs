@@ -11,7 +11,7 @@ namespace Princz.Outbox.Inbox
         public DateTime ProcessedOnUtc { get; set; }
     }
 
-    public class InboxMessageConfiguration : IEntityTypeConfiguration<InboxMessageEntity>
+    public sealed class InboxMessageConfiguration : IEntityTypeConfiguration<InboxMessageEntity>
     {
         public void Configure(EntityTypeBuilder<InboxMessageEntity> builder)
         {

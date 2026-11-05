@@ -1,3 +1,5 @@
+using CommunityToolkit.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -35,7 +37,7 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_transaction is not null)
-            throw new InvalidOperationException("An inbox processing session must own its transaction. Use a data source or a connection without an existing transaction.");
+            ThrowHelper.ThrowInvalidOperationException("An inbox processing session must own its transaction. Use a data source or a connection without an existing transaction.");
 
         var connection = await OpenConnectionAsync(ct).ConfigureAwait(false);
         NpgsqlTransaction? transaction = null;
@@ -126,10 +128,11 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
-                throw new InvalidOperationException("The inbox session has already committed.");
+                ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
             await transaction.CommitAsync(ct).ConfigureAwait(false);
             _committed = true;
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
         public async ValueTask DisposeAsync()
         {
