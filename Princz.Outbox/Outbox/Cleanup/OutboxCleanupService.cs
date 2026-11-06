@@ -3,7 +3,6 @@ using Princz.Outbox.Logging;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -15,7 +14,7 @@ namespace Princz.Outbox.Outbox.Cleanup
     /// Run frequency: OutboxProcessorFrequencySeconds * 60 (check every ~1 min by default).
     /// </summary>
     public sealed class OutboxCleanupService<TDbContext>(
-        IServiceScopeFactory scopeFactory,
+        IDbContextFactory<TDbContext> dbContextFactory,
         IOptions<OutboxOptions> options,
         TimeProvider timeProvider,
         ILogger<OutboxCleanupService<TDbContext>> logger)
@@ -61,9 +60,7 @@ namespace Princz.Outbox.Outbox.Cleanup
 
         internal async ValueTask CleanupAsync(CancellationToken ct = default)
         {
-            using var scope = scopeFactory.CreateScope();
-            var factory = scope.ServiceProvider.GetRequiredService<IDbContextFactory<TDbContext>>();
-            await using var db = await factory.CreateDbContextAsync(ct);
+            await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
 
             var now = timeProvider.GetUtcNow().UtcDateTime;
             var processedCutoff = now - _options.ProcessedRetentionDuration;

@@ -1,4 +1,5 @@
 using CommunityToolkit.Diagnostics;
+using MassTransit;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
@@ -117,6 +118,17 @@ namespace Princz.Outbox.Outbox.BackgroundService
         }
 
         /// <summary>
+        /// Registers a singleton publisher that delivers directly through MassTransit's <see cref="IBus"/>.
+        /// Call before registering dispatch and use a singleton <see cref="IOutboxSerializer"/>.
+        /// </summary>
+        /// <remarks>This bypasses the scoped publish endpoint, including MassTransit's Bus Outbox.</remarks>
+        public static void AddOutboxMassTransitBusPublisher(this IServiceCollection services)
+        {
+            services.TryAddSingleton<IOutboxPublisher>(sp =>
+                new MassTransitOutboxPublisher(sp.GetRequiredService<IBus>(), sp.GetRequiredService<IOutboxSerializer>()));
+        }
+
+        /// <summary>
         /// Registers a <see cref="System.Text.Json"/>-based outbox serializer.
         /// Safe to call multiple times — first registration wins.
         /// </summary>
@@ -137,7 +149,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
 
         /// <summary>
         /// Registers the background cleanup service that purges old outbox and inbox records.
-        /// Call after AddOutboxServices&lt;T&gt;.
+        /// Call after AddOutboxServices&lt;T&gt; and register the DbContext factory as a singleton.
         /// </summary>
         public static void AddOutboxCleanupService<T>(this IServiceCollection services)
             where T : DbContext, IOutboxDbContext

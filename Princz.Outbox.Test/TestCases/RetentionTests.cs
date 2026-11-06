@@ -63,7 +63,7 @@ namespace Princz.Outbox.Test.TestCases
             });
 
             var cleanup = new OutboxCleanupService<FirstMicroserviceDbContext>(
-                sp.GetRequiredService<IServiceScopeFactory>(),
+                TestDbContextFactory,
                 cleanupOptions,
                 TimeProvider.System,
                 NullLogger<OutboxCleanupService<FirstMicroserviceDbContext>>.Instance);
@@ -113,7 +113,7 @@ namespace Princz.Outbox.Test.TestCases
             });
 
             var cleanup = new OutboxCleanupService<FirstMicroserviceDbContext>(
-                sp.GetRequiredService<IServiceScopeFactory>(),
+                TestDbContextFactory,
                 cleanupOptions,
                 TimeProvider.System,
                 NullLogger<OutboxCleanupService<FirstMicroserviceDbContext>>.Instance);

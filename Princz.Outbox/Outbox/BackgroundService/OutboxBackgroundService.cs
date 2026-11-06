@@ -44,7 +44,7 @@ internal sealed class OutboxBackgroundService(
                     {
                         mayHaveMore = await ProcessBatchAsync(stoppingToken).ConfigureAwait(false);
                         if (_consecutiveOutages > 0)
-                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_consecutiveOutages - 1, 5), 30)), _timeProvider, stoppingToken).ConfigureAwait(false);
+                            await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, stoppingToken).ConfigureAwait(false);
                     } while (mayHaveMore && !stoppingToken.IsCancellationRequested);
                     consecutiveErrors = 0;
                 }
@@ -52,7 +52,7 @@ internal sealed class OutboxBackgroundService(
                 catch (Exception ex)
                 {
                     OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(consecutiveErrors * 2, 30)), _timeProvider, stoppingToken).ConfigureAwait(false);
+                    await Task.Delay(GetWorkerErrorDelay(consecutiveErrors), _timeProvider, stoppingToken).ConfigureAwait(false);
                     _notifier.SignalNewMessages();
                 }
             }
@@ -69,6 +69,17 @@ internal sealed class OutboxBackgroundService(
             OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
     }
+    private static TimeSpan GetPublisherOutageDelay(int consecutiveOutages)
+    {
+        const int maxDelaySeconds = 30;
+        return consecutiveOutages >= 6
+            ? TimeSpan.FromSeconds(maxDelaySeconds)
+            : TimeSpan.FromSeconds(1 << (consecutiveOutages - 1));
+    }
+
+    private static TimeSpan GetWorkerErrorDelay(int consecutiveErrors) =>
+        TimeSpan.FromSeconds(2 * Math.Min(consecutiveErrors, 15));
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     private async ValueTask PollAsync(CancellationToken cancellationToken)

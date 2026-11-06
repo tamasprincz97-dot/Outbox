@@ -11,9 +11,6 @@ using Princz.Outbox.Telemetry;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
-/// <summary>What one batch achieved. Acknowledged, Retried and Released are durable, because their commit succeeded.</summary>
-public readonly record struct OutboxDispatchResult(int Acquired, int Published, int Acknowledged, int Retried, int Released = 0, bool PublisherUnavailable = false);
-
 /// <summary>
 /// Dispatches one batch while its transaction holds the row locks: read, publish, save the outcomes, commit.
 /// The batch holds one connection across broker I/O, so every phase has a time limit.
@@ -31,8 +28,11 @@ public sealed class OutboxDispatcher(
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once.</summary>
+    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) =>
+        DispatchAsync(null, ct);
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
+    internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxPublishConcurrency? publishConcurrency, CancellationToken ct)
     {
         var transactionStarted = Stopwatch.GetTimestamp();
         var owned = await ReadAsync(ct).ConfigureAwait(false);
@@ -61,13 +61,13 @@ public sealed class OutboxDispatcher(
                 if (count == 1 || _options.OutboxProcessorMaxParalleism == 1)
                 {
                     for (var index = 0; index < count; index++)
-                        await PublishAtAsync(index, batch, outcomes, publishLifetime.Token, ct, alone: false).ConfigureAwait(false);
+                        await PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false).ConfigureAwait(false);
                 }
                 else
                 {
                     await Parallel.ForAsync(0, count,
                         new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
-                        (index, _) => PublishAtAsync(index, batch, outcomes, publishLifetime.Token, ct, alone: false)).ConfigureAwait(false);
+                        (index, _) => PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false)).ConfigureAwait(false);
                 }
 
                 // An interrupted message shared a channel with whatever closed it. Republished alone,
@@ -76,7 +76,7 @@ public sealed class OutboxDispatcher(
                 for (var i = 0; i < count; i++)
                 {
                     if (outcomes[i].State != PublishState.Interrupted) continue;
-                    await PublishAtAsync(i, batch, outcomes, publishLifetime.Token, ct, alone: true).ConfigureAwait(false);
+                    await PublishAtAsync(i, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: true).ConfigureAwait(false);
                     if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
                 }
             }
@@ -155,13 +155,19 @@ public sealed class OutboxDispatcher(
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishAtAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        CancellationToken publishToken, CancellationToken abandonToken, bool alone)
+        OutboxPublishConcurrency? publishConcurrency, CancellationToken publishToken, CancellationToken abandonToken, bool alone)
     {
         if (publishToken.IsCancellationRequested) return;
         try
         {
-            if (alone) await publisher.PublishIsolatedAsync(batch[index], publishToken).ConfigureAwait(false);
-            else await publisher.PublishAsync(batch[index], publishToken).ConfigureAwait(false);
+            var message = batch[index];
+            if (publishConcurrency is not null)
+                await publishConcurrency.PublishAsync(publisher, message, alone, publishToken).ConfigureAwait(false);
+            else if (alone)
+                await publisher.PublishIsolatedAsync(message, publishToken).ConfigureAwait(false);
+            else
+                await publisher.PublishAsync(message, publishToken).ConfigureAwait(false);
+
             results[index] = new PublishResult(PublishState.Published, null);
         }
         catch (OutboxPublishDeferredException) { }

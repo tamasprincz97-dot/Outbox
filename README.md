@@ -173,6 +173,13 @@ MassTransit's envelope: configure compatible consumers, including raw JSON optio
 when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
 existing normal MassTransit consumers.
 
+For a worker that should publish already-persisted outbox rows directly through the
+MassTransit bus, call `services.AddOutboxMassTransitBusPublisher()` before
+`AddOutboxServices<T>()`, `AddNpgsqlOutboxServices(...)`, or `AddOutboxDispatcher()`.
+The publisher uses the singleton `IBus` and requires a singleton serializer. It
+uses MassTransit's message format and bypasses the scoped publish endpoint, including
+the MassTransit Bus Outbox and publish behavior that depends on the caller's scope.
+
 ## Performance choices and evidence
 
 The compatibility Npgsql producer remains the default. `useArrayInsert: true` selects

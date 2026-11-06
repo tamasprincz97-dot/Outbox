@@ -1,16 +1,10 @@
 using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
-using Princz.Outbox.Utils;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
-
-/// <summary>What one drain achieved. Results already recorded stay valid when <paramref name="Error"/> is set.</summary>
-internal readonly record struct OutboxDrainResult(OutboxDispatchResult Result, bool MayHaveMore, Exception? Error);
 
 /// <summary>
 /// Overlaps a bounded number of read/publish/save cycles, each with its own DI scope and transaction.
@@ -27,10 +21,14 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     {
         var settings = options.Value;
         if (settings.ConcurrentBatches is < 1 or > 4) ThrowHelper.ThrowInvalidOperationException("ConcurrentBatches must be between 1 and 4.");
-        using var gate = new SemaphoreSlim(settings.OutboxProcessorMaxParalleism);
-        using var isolation = new SemaphoreSlim(1);
+        if (settings.ConcurrentBatches == 1)
+            return await RunBatchAsync(null, ct).ConfigureAwait(false);
+
+        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
         var tasks = new Task<OutboxDispatchResult>[settings.ConcurrentBatches];
-        for (var i = 0; i < tasks.Length; i++) tasks[i] = RunBatchAsync(gate, isolation, ct).AsTask();
+        for (var i = 0; i < tasks.Length; i++)
+            tasks[i] = RunBatchAsync(publishConcurrency, ct).AsTask();
+
         var results = await Task.WhenAll(tasks).ConfigureAwait(false);
         var total = default(OutboxDispatchResult);
         foreach (var result in results) total = Add(total, result);
@@ -45,51 +43,75 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
     {
         var settings = options.Value;
-        using var gate = new SemaphoreSlim(settings.OutboxProcessorMaxParalleism);
-        using var isolation = new SemaphoreSlim(1);
-        var sync = new object();
+        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
+        var drainLock = new Lock();
         var total = default(OutboxDispatchResult);
-        var remaining = BatchesPerDrain;
-        var more = false;
-        var stop = false;
+        var remainingBatches = BatchesPerDrain;
+        var needsAnotherPass = false;
+        var stopStartingBatches = false;
         List<Exception>? errors = null;
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
-        async ValueTask<bool> StepAsync()
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        async ValueTask<bool> TryDispatchNextBatchAsync()
         {
-            lock (sync)
+            lock (drainLock)
             {
-                if (stop || remaining == 0) return false;
-                remaining--;
+                if (stopStartingBatches || remainingBatches == 0)
+                    return false;
+
+                remainingBatches--;
             }
+
             OutboxDispatchResult result;
-            try { result = await RunBatchAsync(gate, isolation, ct).ConfigureAwait(false); }
+            try
+            {
+                result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+            }
             catch (Exception ex)
             {
-                lock (sync) { (errors ??= []).Add(ex); stop = true; }
+                lock (drainLock)
+                {
+                    (errors ??= []).Add(ex);
+                    stopStartingBatches = true;
+                }
+
                 return false;
             }
-            lock (sync)
+
+            lock (drainLock)
             {
                 total = Add(total, result);
-                more |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
-                stop |= result.PublisherUnavailable;
+                needsAnotherPass |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
+                stopStartingBatches |= result.PublisherUnavailable;
             }
+
             return !result.PublisherUnavailable && MayHaveMore(result, settings.OutboxProcessorBatchSize);
         }
 
-        async Task LaneAsync() { while (await StepAsync().ConfigureAwait(false)) { } }
+        async Task RunLaneAsync()
+        {
+            while (await TryDispatchNextBatchAsync().ConfigureAwait(false))
+            {
+            }
+        }
 
-        // Lanes start only after a read proves there is a backlog.
-        if (await StepAsync().ConfigureAwait(false))
+        // A partial batch without retries or releases needs no parallel follow-up reads.
+        if (await TryDispatchNextBatchAsync().ConfigureAwait(false))
         {
             var lanes = new Task[settings.ConcurrentBatches];
-            for (var i = 0; i < lanes.Length; i++) lanes[i] = LaneAsync();
+            for (var i = 0; i < lanes.Length; i++)
+                lanes[i] = RunLaneAsync();
+
             await Task.WhenAll(lanes).ConfigureAwait(false);
         }
-        more |= remaining == 0;
-        var error = errors is null ? null : errors.Count == 1 ? errors[0] : new AggregateException(errors);
-        return new OutboxDrainResult(total, more, error);
+
+        var error = errors switch
+        {
+            null => null,
+            { Count: 1 } => errors[0],
+            _ => new AggregateException(errors)
+        };
+        return new OutboxDrainResult(total, needsAnotherPass || remainingBatches == 0, error);
     }
 
     /// <summary>
@@ -102,51 +124,12 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     private static OutboxDispatchResult Add(in OutboxDispatchResult a, in OutboxDispatchResult b) => new(
         a.Acquired + b.Acquired, a.Published + b.Published, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
-    private async ValueTask<OutboxDispatchResult> RunBatchAsync(SemaphoreSlim gate, SemaphoreSlim isolation, CancellationToken ct)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxPublishConcurrency? publishConcurrency, CancellationToken ct)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
-        var services = scope.ServiceProvider;
-        var store = services.GetRequiredService<IOutboxStore>();
-        var publisher = new LimitedPublisher(services.GetRequiredService<IOutboxPublisher>(), gate, isolation, options.Value.OutboxProcessorMaxParalleism);
-        var dispatcher = new OutboxDispatcher(store, publisher, options,
-            services.GetRequiredService<ILogger<OutboxDispatcher>>());
-        return await dispatcher.DispatchAsync(ct).ConfigureAwait(false);
-    }
-
-    private sealed class LimitedPublisher(IOutboxPublisher inner, SemaphoreSlim gate, SemaphoreSlim isolation, int parallelism) : IOutboxPublisher
-    {
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            try { await gate.WaitAsync(ct).ConfigureAwait(false); }
-            catch (OperationCanceledException ex) { OutboxThrowHelper.ThrowPublishDeferred(ex); }
-            try { await inner.PublishAsync(message, ct).ConfigureAwait(false); }
-            finally { gate.Release(); }
-        }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-
-        public async ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            var acquired = 0;
-            var isolated = false;
-            try
-            {
-                try
-                {
-                    await isolation.WaitAsync(ct).ConfigureAwait(false);
-                    isolated = true;
-                    for (; acquired < parallelism; acquired++) await gate.WaitAsync(ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException ex) { OutboxThrowHelper.ThrowPublishDeferred(ex); }
-                await inner.PublishIsolatedAsync(message, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                if (acquired > 0) gate.Release(acquired);
-                if (isolated) isolation.Release();
-            }
-        }
+        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        return await dispatcher.DispatchAsync(publishConcurrency, ct).ConfigureAwait(false);
     }
 }
