@@ -41,8 +41,7 @@
     </PackageReference>
     <PackageReference Include="Microsoft.Extensions.ObjectPool" />
     <PackageReference Include="Pandatech.EFCore.PostgresExtensions" />
-    <PackageReference Include="Polly" />
-    <PackageReference Include="Polly.Contrib.WaitAndRetry" />
+    <PackageReference Include="Polly.Core" />
     <PackageReference Include="RedLock.net" />
     <PackageReference Include="ReflectionIT.HighPerformance" />
     <PackageReference Include="Serilog.Extensions.Logging" />

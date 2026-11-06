@@ -53,8 +53,7 @@
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />
     <PackageVersion Include="Microsoft.VisualStudio.Azure.Containers.Tools.Targets" Version="1.23.0" />
     <PackageVersion Include="Pandatech.EFCore.PostgresExtensions" Version="6.0.0" />
-    <PackageVersion Include="Polly" Version="8.6.5" />
-    <PackageVersion Include="Polly.Contrib.WaitAndRetry" Version="1.1.1" />
+    <PackageVersion Include="Polly.Core" Version="8.6.5" />
     <PackageVersion Include="RedLock.net" Version="2.3.2" />
     <PackageVersion Include="ReflectionIT.HighPerformance" Version="1.2.0" />
     <PackageVersion Include="Serilog.Extensions.Logging" Version="10.0.0" />

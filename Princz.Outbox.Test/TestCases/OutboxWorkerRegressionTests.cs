@@ -24,11 +24,15 @@ namespace Princz.Outbox.Test.TestCases;
 
 public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
-    private sealed class ObservedStore(IOutboxStore inner) : IOutboxStore
+    private sealed class ObservedStore(IOutboxStore inner, Func<int, bool>? failRead = null) : IOutboxStore
     {
+        private int _readCount;
         internal TaskCompletionSource Idle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int size, CancellationToken ct = default)
         {
+            if (failRead?.Invoke(Interlocked.Increment(ref _readCount)) == true)
+                throw new InvalidOperationException("simulated read failure");
+
             var batch = await inner.ReadBatchAsync(size, ct);
             if (batch.Messages.Count == 0) Idle.TrySetResult();
             return batch;
@@ -174,14 +178,16 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         }
     }
 
-    [Fact]
-    public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff(bool interruptOutageWithWorkerErrors)
     {
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
-        var observed = new ObservedStore(store);
+        var observed = new ObservedStore(store, read => interruptOutageWithWorkerErrors && read is 3 or 4);
         var publisher = new OutagePublisher(failures: 2);
         var clock = new WorkerClock();
         var services = new ServiceCollection();
@@ -205,13 +211,26 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
             Assert.Equal(0, publisher.Calls);
             poll.Fire();
 
-            for (var attempt = 1; attempt <= 2; attempt++)
+            var firstOutage = await clock.NextTimerAsync();
+            Assert.Equal(TimeSpan.FromSeconds(1), firstOutage.DueTime);
+            Assert.Equal(1, publisher.Calls);
+            firstOutage.Fire();
+
+            if (interruptOutageWithWorkerErrors)
             {
-                var backoff = await clock.NextTimerAsync();
-                Assert.Equal(TimeSpan.FromSeconds(attempt), backoff.DueTime);
-                Assert.Equal(attempt, publisher.Calls);
-                backoff.Fire();
+                foreach (var delaySeconds in new[] { 2, 4 })
+                {
+                    var workerBackoff = await clock.NextTimerAsync();
+                    Assert.Equal(TimeSpan.FromSeconds(delaySeconds), workerBackoff.DueTime);
+                    Assert.Equal(1, publisher.Calls);
+                    workerBackoff.Fire();
+                }
             }
+
+            var secondOutage = await clock.NextTimerAsync();
+            Assert.Equal(TimeSpan.FromSeconds(2), secondOutage.DueTime);
+            Assert.Equal(2, publisher.Calls);
+            secondOutage.Fire();
 
             await WaitForProcessedAsync(1, worker);
             Assert.Equal(3, publisher.Calls);

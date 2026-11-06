@@ -67,9 +67,17 @@ namespace Princz.Outbox.Inbox
             new ResiliencePipelineBuilder()
                 .AddRetry(new RetryStrategyOptions
                 {
-                    ShouldHandle = args =>
-                        ValueTask.FromResult(args.Outcome.Exception is not null &&
-                        RedisExceptions.Contains(args.Outcome.Exception.GetType())),
+                    ShouldHandle = static args =>
+                    {
+                        if (args.Outcome.Exception is not { } exception)
+                            return PredicateResult.False();
+
+                        var exceptionType = exception.GetType();
+                        return ValueTask.FromResult(
+                            exceptionType == typeof(RedisConnectionException) ||
+                            exceptionType == typeof(SocketException) ||
+                            exceptionType == typeof(RedisTimeoutException));
+                    },
                     BackoffType = DelayBackoffType.Exponential,
                     UseJitter = true,
                     Delay = TimeSpan.FromMilliseconds(100),

@@ -5,6 +5,8 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Polly;
+using Polly.Retry;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Telemetry;
@@ -24,6 +26,18 @@ public sealed class OutboxDispatcher(
     private readonly OutboxOptions _options = options.Value;
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
+    private static readonly ResiliencePipeline<PublishState> IsolatedPublishRetry =
+        new ResiliencePipelineBuilder<PublishState>()
+            .AddRetry(new RetryStrategyOptions<PublishState>
+            {
+                Name = "outbox-isolated-publish",
+                MaxRetryAttempts = 1,
+                Delay = TimeSpan.Zero,
+                ShouldHandle = static args => ValueTask.FromResult(
+                    args.Outcome.Exception is null && args.Outcome.Result == PublishState.Interrupted)
+            })
+            .Build();
+
     private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
     private readonly record struct PublishResult(PublishState State, string? Error);
 
@@ -76,7 +90,9 @@ public sealed class OutboxDispatcher(
                 for (var i = 0; i < count; i++)
                 {
                     if (outcomes[i].State != PublishState.Interrupted) continue;
-                    await PublishAtAsync(i, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: true).ConfigureAwait(false);
+                    if (publishLifetime.IsCancellationRequested) break;
+                    await RetryInterruptedPublishAsync(i, batch, outcomes, publishConcurrency, publishLifetime.Token, ct)
+                        .ConfigureAwait(false);
                     if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
                 }
             }
@@ -150,6 +166,33 @@ public sealed class OutboxDispatcher(
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             return ThrowHelper.ThrowTimeoutException<IOutboxReadBatch>($"Reading an outbox batch took longer than {nameof(OutboxOptions.BatchReadTimeout)}.", ex);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask RetryInterruptedPublishAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
+        OutboxPublishConcurrency? publishConcurrency, CancellationToken publishToken, CancellationToken abandonToken)
+    {
+        var firstAttempt = true;
+        try
+        {
+            await IsolatedPublishRetry.ExecuteAsync(async token =>
+            {
+                // The first publish already ran in the parallel pass. Only the retry sends again.
+                if (firstAttempt)
+                {
+                    firstAttempt = false;
+                    return PublishState.Interrupted;
+                }
+
+                await PublishAtAsync(index, batch, results, publishConcurrency, token, abandonToken, alone: true)
+                    .ConfigureAwait(false);
+                return results[index].State;
+            }, publishToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (ex.CancellationToken == publishToken && publishToken.IsCancellationRequested)
+        {
+            // Save completed publishes even if Polly cancels before the isolated retry starts.
         }
     }
 

@@ -110,6 +110,29 @@ public sealed class OutboxDispatcherAllocationTests
         Assert.False(result.PublisherUnavailable);
     }
 
+    [Fact]
+    public async Task StoppingBeforeIsolation_SavesConfirmedMessagesAndReleasesInterruptedMessages()
+    {
+        using var stopping = new CancellationTokenSource();
+        var store = new MemoryStore(2);
+        var publisher = new DelegatePublisher((message, _) =>
+        {
+            if (message.Content.Span[0] == 0)
+                return ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"));
+
+            stopping.Cancel();
+            return ValueTask.CompletedTask;
+        }, (_, _) => throw new InvalidOperationException("An isolated publish started during shutdown."));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => Dispatcher(store, publisher, parallelism: 1).DispatchAsync(stopping.Token).AsTask());
+
+        var batch = Assert.Single(store.Batches);
+        Assert.Equal(store.Messages[1].Id, Assert.Single(batch.Confirmed!));
+        Assert.Empty(batch.Failures!);
+        Assert.True(batch.Disposed);
+    }
+
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism = 4) =>
