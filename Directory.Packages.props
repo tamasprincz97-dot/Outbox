@@ -64,7 +64,6 @@
     <PackageVersion Include="Testcontainers.RabbitMq" Version="4.8.1" />
     <PackageVersion Include="Testcontainers.Redis" Version="4.9.0" />
     <PackageVersion Include="Ulid" Version="1.4.1" />
-    <PackageVersion Include="ValueTaskSupplement" Version="1.1.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
     <PackageVersion Include="ZLinq" Version="1.5.4" />

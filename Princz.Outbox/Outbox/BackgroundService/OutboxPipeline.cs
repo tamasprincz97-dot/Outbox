@@ -4,7 +4,6 @@ using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Outbox.Options;
-using ValueTaskSupplement;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
@@ -27,25 +26,27 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             return await RunBatchAsync(null, ct).ConfigureAwait(false);
 
         using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
-        var batches = new ValueTask<OutboxDispatchResult>[settings.ConcurrentBatches];
-        for (var i = 0; i < batches.Length; i++)
-            batches[i] = RunBatchAsync(publishConcurrency, ct);
+        var batches = new (OutboxDispatchResult Result, Exception? Error)[settings.ConcurrentBatches];
+        // Capture batch failures inside the loop so the other batches can finish using the shared limiter.
+        await Parallel.ForAsync(0, batches.Length, new ParallelOptions { MaxDegreeOfParallelism = batches.Length }, async (index, _) =>
+        {
+            try
+            {
+                batches[index].Result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                batches[index].Error = ex;
+            }
+        }).ConfigureAwait(false);
 
-        // Every batch must finish before the publish limiter is disposed, even if a sibling fails.
         Exception? error = null;
         var total = default(OutboxDispatchResult);
         foreach (var batch in batches)
         {
-            try
-            {
-                var result = await batch.ConfigureAwait(false);
-                total = Add(total, result);
-            }
-            catch (Exception ex)
-            {
-                if (error is null || (error is OperationCanceledException && ex is not OperationCanceledException))
-                    error = ex;
-            }
+            total = Add(total, batch.Result);
+            if (batch.Error is not null && (error is null || (error is OperationCanceledException && batch.Error is not OperationCanceledException)))
+                error = batch.Error;
         }
 
         if (error is not null)
@@ -116,12 +117,10 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         // A partial batch without retries or releases needs no parallel follow-up reads.
         if (await TryDispatchNextBatchAsync().ConfigureAwait(false))
         {
-            var lanes = new ValueTask[settings.ConcurrentBatches];
-            for (var i = 0; i < lanes.Length; i++)
-                lanes[i] = RunLaneAsync();
-
             // Each lane reports batch failures through the drain state and completes successfully.
-            await ValueTaskEx.WhenAll(lanes).ConfigureAwait(false);
+            await Parallel.ForAsync(0, settings.ConcurrentBatches,
+                new ParallelOptions { MaxDegreeOfParallelism = settings.ConcurrentBatches },
+                (_, _) => RunLaneAsync()).ConfigureAwait(false);
         }
 
         var error = errors switch
