@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
-using MassTransit;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -9,7 +8,6 @@ using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
@@ -18,23 +16,6 @@ namespace Princz.Outbox.Test.TestCases;
 public sealed class OutboxDrainAndMetricsTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
-
-    [Fact]
-    public async Task MassTransitBusPublisher_IsSharedAcrossDispatchScopes()
-    {
-        var services = new ServiceCollection();
-        services.AddMassTransit(configure => configure.UsingInMemory());
-        services.AddSingleton<IOutboxSerializer>(TestDataFactory.JsonOutboxSerializer);
-        services.AddOutboxMassTransitBusPublisher();
-        services.AddOutboxDispatcher();
-
-        await using var provider = services.BuildServiceProvider(validateScopes: true);
-        var publisher = provider.GetRequiredService<IOutboxPublisher>();
-        await using var scope = provider.CreateAsyncScope();
-
-        Assert.IsType<MassTransitOutboxPublisher>(publisher);
-        Assert.Same(publisher, scope.ServiceProvider.GetRequiredService<IOutboxPublisher>());
-    }
 
     [Fact]
     public void SingleDispatcherRegistration_IsRejected()

@@ -1,5 +1,4 @@
 using CommunityToolkit.Diagnostics;
-using MassTransit;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
@@ -115,17 +114,6 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
             services.TryAddScoped<OutboxDispatcher>();
             services.TryAddSingleton<OutboxPipeline>();
-        }
-
-        /// <summary>
-        /// Registers a singleton publisher that delivers directly through MassTransit's <see cref="IBus"/>.
-        /// Call before registering dispatch and use a singleton <see cref="IOutboxSerializer"/>.
-        /// </summary>
-        /// <remarks>This bypasses the scoped publish endpoint, including MassTransit's Bus Outbox.</remarks>
-        public static void AddOutboxMassTransitBusPublisher(this IServiceCollection services)
-        {
-            services.TryAddSingleton<IOutboxPublisher>(sp =>
-                new MassTransitOutboxPublisher(sp.GetRequiredService<IBus>(), sp.GetRequiredService<IOutboxSerializer>()));
         }
 
         /// <summary>
