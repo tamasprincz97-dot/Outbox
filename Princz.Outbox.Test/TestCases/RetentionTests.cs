@@ -38,8 +38,8 @@ namespace Princz.Outbox.Test.TestCases
             await harness.Start();
 
             using var processorScope = sp.CreateScope();
-            var outboxProcessor = processorScope.ServiceProvider.GetRequiredService<OutboxProcessor>();
-            await outboxProcessor.Execute("retention-test-instance", CancellationToken.None);
+            var outboxProcessor = processorScope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+            await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Insert 5 more messages that remain unprocessed
             var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 5);

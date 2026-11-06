@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork;
@@ -12,7 +13,7 @@ internal sealed class OutboxWriterLifetime
         var state = Volatile.Read(ref _state);
         ObjectDisposedException.ThrowIf(state == 4, this);
         if (state != 0)
-            throw new InvalidOperationException("The outbox unit of work is no longer accepting changes.");
+            ThrowHelper.ThrowInvalidOperationException("The outbox unit of work is no longer accepting changes.");
     }
 
     internal void BeginCommit() { EnsureActive(); Volatile.Write(ref _state, 1); }

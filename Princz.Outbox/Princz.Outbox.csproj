@@ -6,7 +6,7 @@
 
     <!-- NuGet packaging -->
     <PackageId>Princz.Outbox</PackageId>
-    <Version>1.1.2</Version>
+    <Version>1.2.0-preview.1</Version>
     <Authors>Tamás Princz</Authors>
     <Description>Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;masstransit;rabbitmq;postgresql;redis;dotnet</PackageTags>
@@ -142,3 +142,4 @@
   </ItemGroup>
 
 </Project>
+

@@ -1,3 +1,5 @@
+using CommunityToolkit.Diagnostics;
+using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -72,11 +74,12 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_committed)
-                    throw new InvalidOperationException("The inbox session has already committed.");
+                    ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
                 await context.SaveChangesAsync(ct).ConfigureAwait(false);
                 await transaction.CommitAsync(ct).ConfigureAwait(false);
                 _committed = true;
             }
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
             public async ValueTask DisposeAsync()
             {

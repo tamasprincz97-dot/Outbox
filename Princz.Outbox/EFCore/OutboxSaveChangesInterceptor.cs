@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
@@ -59,7 +60,7 @@ namespace Princz.Outbox.EFCore
         {
             ArgumentNullException.ThrowIfNull(dbContext);
             if (dbContext is not IOutboxDbContext)
-                throw new ArgumentException($"The context must implement {nameof(IOutboxDbContext)}.", nameof(dbContext));
+                ThrowHelper.ThrowArgumentException(nameof(dbContext), $"The context must implement {nameof(IOutboxDbContext)}.");
             ValidateMessage(messageType, message);
             var state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
             lock (state)
@@ -74,9 +75,9 @@ namespace Princz.Outbox.EFCore
             ArgumentNullException.ThrowIfNull(messageType);
             ArgumentNullException.ThrowIfNull(message);
             if (message is not IOutboxEvent)
-                throw new ArgumentException($"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.", nameof(message));
+                ThrowHelper.ThrowArgumentException(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
             if (!messageType.IsInstanceOfType(message))
-                throw new ArgumentException("The message must be assignable to its declared message type.", nameof(message));
+                ThrowHelper.ThrowArgumentException(nameof(message), "The message must be assignable to its declared message type.");
         }
 
         public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
@@ -143,7 +144,7 @@ namespace Princz.Outbox.EFCore
             {
                 state.ResetForLease(dbContext.ContextId);
                 if (state.Attempt is not null)
-                    throw new InvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
+                    ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
                 if (state.Pending.Count == 0 && ambientHead is null)
                     return;
                 attempt = new SaveAttempt();

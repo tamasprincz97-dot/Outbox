@@ -1,0 +1,141 @@
+using System.Runtime.ExceptionServices;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Test.TestUtils;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+public sealed class OutboxDispatcherAllocationTests
+{
+    private static readonly AsyncLocal<object?> DispatchScope = new();
+
+    [Theory]
+    [InlineData(1, 4)]
+    [InlineData(3, 1)]
+    public async Task SuccessfulDispatch_ThrowsNoCancellationExceptions(int count, int parallelism)
+    {
+        var store = new MemoryStore(count);
+        var published = new List<byte>();
+        var publisher = new DelegatePublisher(async (message, _) =>
+        {
+            await Task.Yield();
+            published.Add(message.Content.Span[0]);
+        });
+        var cancellations = 0;
+        var operation = new object();
+        DispatchScope.Value = operation;
+        EventHandler<FirstChanceExceptionEventArgs> capture = (_, args) =>
+        {
+            if (ReferenceEquals(DispatchScope.Value, operation) && args.Exception is OperationCanceledException)
+                Interlocked.Increment(ref cancellations);
+        };
+        OutboxDispatchResult result;
+        AppDomain.CurrentDomain.FirstChanceException += capture;
+        try { result = await Dispatcher(store, publisher, parallelism).DispatchAsync(); }
+        finally
+        {
+            AppDomain.CurrentDomain.FirstChanceException -= capture;
+            DispatchScope.Value = null;
+        }
+
+        Assert.Equal(count, result.Acknowledged);
+        Assert.Equal(Enumerable.Range(0, count).Select(i => (byte)i), published);
+        Assert.Equal(0, cancellations);
+        var batch = Assert.Single(store.Batches);
+        Assert.Equal(store.Messages.Select(m => m.Id).Order(), batch.Confirmed!.Order());
+        Assert.True(batch.Disposed);
+    }
+
+    [Fact]
+    public async Task PayloadOwner_OutlivesEveryPublisher_AndIsDisposedOnlyAfterTheSave()
+    {
+        var entered = Signal();
+        var release = Signal();
+        var store = new MemoryStore(1);
+        var publisher = new DelegatePublisher(async (message, ct) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            // The payload is pooled memory owned by the batch, so it must still be intact here.
+            Assert.Equal(0, message.Content.Span[0]);
+        });
+        var dispatch = Dispatcher(store, publisher).DispatchAsync().AsTask();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var batch = Assert.Single(store.Batches);
+            Assert.Equal(0, batch.SaveCalls);
+            Assert.False(batch.Disposed);
+        }
+        finally { release.TrySetResult(); }
+        Assert.Equal(1, (await dispatch.WaitAsync(TimeSpan.FromSeconds(5))).Acknowledged);
+        var saved = Assert.Single(store.Batches);
+        Assert.Equal(1, saved.SaveCalls);
+        Assert.True(saved.Disposed);
+    }
+
+    [Fact]
+    public async Task SequentialDispatch_KeepsIsolatedRetriesAndReleasesDeferredMessages()
+    {
+        var store = new MemoryStore(3);
+        var normal = new List<byte>();
+        var isolated = new List<byte>();
+        var publisher = new DelegatePublisher((message, _) =>
+        {
+            var index = message.Content.Span[0];
+            normal.Add(index);
+            return index switch
+            {
+                0 => ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed")),
+                1 => ValueTask.FromException(new OutboxPublishDeferredException(new OperationCanceledException())),
+                _ => ValueTask.CompletedTask
+            };
+        }, (message, _) =>
+        {
+            isolated.Add(message.Content.Span[0]);
+            return ValueTask.CompletedTask;
+        });
+
+        var result = await Dispatcher(store, publisher, parallelism: 1).DispatchAsync();
+
+        Assert.Equal(new byte[] { 0, 1, 2 }, normal);
+        Assert.Equal(new byte[] { 0 }, isolated);
+        Assert.Equal(2, result.Acknowledged);
+        Assert.Equal(1, result.Released);
+        Assert.Equal(0, result.Retried);
+        Assert.False(result.PublisherUnavailable);
+    }
+
+    private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism = 4) =>
+        new(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
+
+    private sealed class DelegatePublisher(Func<OutboxStoredMessage, CancellationToken, ValueTask> publish,
+        Func<OutboxStoredMessage, CancellationToken, ValueTask>? isolated = null) : IOutboxPublisher
+    {
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
+        public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default) => (isolated ?? publish)(message, ct);
+    }
+
+    private sealed class MemoryStore(int count) : IOutboxStore
+    {
+        internal OutboxStoredMessage[] Messages { get; } = Enumerable.Range(0, count)
+            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
+        internal List<FakeOutboxReadBatch> Batches { get; } = [];
+
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
+        {
+            var batch = new FakeOutboxReadBatch(Messages);
+            Batches.Add(batch);
+            return ValueTask.FromResult<IOutboxReadBatch>(batch);
+        }
+
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+}

@@ -1,0 +1,28 @@
+# 1.2.0-preview.2
+
+Local preview only; no package is published by this change. This preview breaks the dispatch API.
+
+- Dispatch owns rows with PostgreSQL row locks instead of persisted claims. Each batch reads with `SELECT … FOR UPDATE SKIP LOCKED`, publishes while its transaction stays open, then saves outcomes and commits in one round trip. No claim token, lease, renewal or release write remains in the runtime.
+- `IOutboxStore` is now `ReadBatchAsync` plus dead-letter listing and replay. `IOutboxReadBatch.SaveAsync` validates that every outcome belongs to the batch once, checks each update's row count inside the transaction, and returns counts only after `COMMIT` succeeds. Disposal without a save rolls back. `OutboxLeasedMessage` is renamed `OutboxStoredMessage`.
+- `OutboxDispatcher.DispatchAsync` and `OutboxPipeline.DispatchAsync` no longer take an instance id. `OutboxDispatchResult.LostClaims` is removed. A failed save now throws instead of reporting lost claims.
+- New `OutboxOptions.BatchReadTimeout` bounds the connection wait and read; the save has a fixed 30-second limit. Removed: `LeaseDuration`, `CommittedBatchCapacity`, `MaxCommittedBatchBytes`.
+- Retired: `singleDispatcher` and `OutboxWriterMode.PublishAfterCommit` throw at registration. `NpgsqlSingleDispatcherOutboxStore`, `OutboxCommittedBatchQueue` and the internal lease repositories are deleted.
+- Metrics: `outbox.read_duration`, `outbox.save_duration`, `outbox.rollback_duration`, `outbox.transaction_duration` and `outbox.messages_acquired` replace the claim, completion, queue-age and lost-claim instruments.
+- The CommandPool adapter cannot hand a transaction from read to save, so it is unsupported for dispatch and builds only against the frozen lease-contract library (`benchmarks/LeasedBaseline.props`), as do the dispatch and streaming comparison benchmarks.
+
+Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. Rows with an unexpired legacy lease are skipped until it expires. The `locked_by` and `leased_until` columns are kept and cleared on save; drop them in a later migration once no old executable can run. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
+
+# 1.2.0-preview.1
+
+Local preview only; no package is published by this change.
+
+- Explicit `OutboxWriterMode` selection exposes the existing prepared, array and COPY producers. Existing registration flags/defaults and original constructor/method signatures remain available.
+- `INpgsqlOutboxUnitOfWork` exposes the unit's active connection and transaction so factory-created producers can share business writes. Commit/disposal still belong to the unit.
+- Opt-in publish-after-commit reuses owned bytes after the durable business commit. Bounded local capacity falls back to polling; process loss recovers through persisted lease expiry. Shutdown does not flush this cache.
+- Opt-in overlapping batches use independent scopes and leases, with bounded total publishing and exclusive poison-message isolation. Single-dispatcher mode requires one batch.
+- Optional versioned MessagePack/LZ4 project reads explicitly configured legacy formats. Direct RabbitMQ consumers need the new decoder before enabling writes; MassTransit continues sending its normal envelope.
+- Experimental synchronous pooled payload reads remain disabled by default. Failure scratch buffers are rented only when required. Claim, completion and committed-queue age histograms are added.
+- Optional CommandPool integration pins upstream `56d4cfd` and permits an explicit version override for comparison. It remains separate from business-transaction producers and the default solution.
+- PR regression CI builds the solution and runs database, Redis and RabbitMQ tests with disposable containers. Test fixtures pin PostgreSQL 17/Redis 7 alpine images and run collections sequentially to bound test resource use.
+
+No schema migration or change to the delivery guarantee is included. Duplicate delivery and reordering remain possible. Defaults for batch size, publish concurrency, polling, serialization and writer mode are unchanged. Prototype options should be tested against production latency, broker topology and crash recovery before rollout.

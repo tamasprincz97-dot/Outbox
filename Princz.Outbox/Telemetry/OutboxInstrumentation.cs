@@ -23,9 +23,13 @@ namespace Princz.Outbox.Telemetry
 
         internal static readonly Meter Meter = new(MeterName, "1.0.0");
 
-        public static readonly Counter<long> MessagesClaimed = Meter.CreateCounter<long>("outbox.messages_claimed", "messages");
-        public static readonly Counter<long> ClaimsLost = Meter.CreateCounter<long>("outbox.claims_lost", "messages");
+        public static readonly Counter<long> MessagesAcquired = Meter.CreateCounter<long>("outbox.messages_acquired", "messages");
         public static readonly Histogram<double> OutboxPublishDuration = Meter.CreateHistogram<double>("outbox.publish_duration", "ms");
+        public static readonly Histogram<double> OutboxReadDuration = Meter.CreateHistogram<double>("outbox.read_duration", "ms");
+        public static readonly Histogram<double> OutboxSaveDuration = Meter.CreateHistogram<double>("outbox.save_duration", "ms");
+        public static readonly Histogram<double> OutboxRollbackDuration = Meter.CreateHistogram<double>("outbox.rollback_duration", "ms");
+        /// <summary>How long one batch held its connection and row locks, from before the connection was opened until it was returned.</summary>
+        public static readonly Histogram<double> OutboxTransactionDuration = Meter.CreateHistogram<double>("outbox.transaction_duration", "ms");
 
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.
@@ -119,3 +123,4 @@ namespace Princz.Outbox.Telemetry
                 description: "Duration of the inbox Redis mark-as-processed cache update.");
     }
 }
+

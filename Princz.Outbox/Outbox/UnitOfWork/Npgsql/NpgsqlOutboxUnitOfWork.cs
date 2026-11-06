@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -16,11 +17,17 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider,
-        IOutboxNotifier? notifier = null) : IOutboxUnitOfWork
+        IOutboxNotifier? notifier = null) : INpgsqlOutboxUnitOfWork
     {
         private readonly List<OutboxContentMetadata> _outboxMessages = new();
 
         private readonly OutboxWriterLifetime _lifetime = new();
+
+        /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
+        internal bool CommitWithInsert { get; init; }
+
+        public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
+        public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
 
         private const string _insertSql = "INSERT INTO outbox.outbox_messages " +
                 "(id, occurred_on_utc, type_id, content) " +
@@ -71,10 +78,11 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                             });
                             batch.BatchCommands.Add(command);
                         }
+                        if (CommitWithInsert) batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
                         await batch.PrepareAsync(ct);
                         await batch.ExecuteNonQueryAsync(ct);
                     }
-                    await transaction.CommitAsync(ct);
+                    if (!CommitWithInsert || _outboxMessages.Count == 0) await transaction.CommitAsync(ct);
                     _lifetime.Committed(notifier, _outboxMessages.Count > 0);
                 }
                 catch
@@ -85,6 +93,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             }
             finally { _lifetime.Operation.Release(); }
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
         public async ValueTask DisposeAsync()
         {
@@ -103,3 +112,4 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         }
     }
 }
+

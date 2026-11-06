@@ -10,7 +10,7 @@ namespace Princz.Outbox.CommandPool.Tests;
 
 public sealed class CommandPoolPostgres : IAsyncLifetime
 {
-    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder().Build();
+    private readonly PostgreSqlContainer _container = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
     public string ConnectionString => _container.GetConnectionString();
     public async Task InitializeAsync()
     {
@@ -201,3 +201,4 @@ public sealed class CommandPoolOutboxStoreTests(CommandPoolPostgres fixture) : I
             await store.RenewAsync("owner", TimeSpan.FromMinutes(1)));
     }
 }
+

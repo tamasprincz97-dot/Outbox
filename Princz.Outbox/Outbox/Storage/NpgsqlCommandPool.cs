@@ -22,6 +22,7 @@ internal sealed class NpgsqlCommandPool(Func<NpgsqlCommand> factory) : IDisposab
 
     internal void Return(NpgsqlCommand command)
     {
+        command.Transaction = null;
         command.Connection = null;
         var retain = true;
         foreach (NpgsqlParameter parameter in command.Parameters)

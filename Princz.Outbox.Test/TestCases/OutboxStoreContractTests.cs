@@ -28,22 +28,23 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         return ids;
     }
 
+    private static readonly TimeSpan[] Intervals = [TimeSpan.FromMinutes(1)];
+
     [Fact]
-    public async Task ConcurrentClaimsAndAcknowledgements_ReuseCommandsAcrossPhysicalConnectionsSafely()
+    public async Task ConcurrentReadsAndSaves_ReuseCommandsAcrossPhysicalConnectionsSafely()
     {
         var ids = await SeedAsync(64);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=8");
         using var store = new NpgsqlOutboxStore(source);
-        var completed = await Task.WhenAll(Enumerable.Range(0, 8).Select(async worker =>
+        var completed = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
         {
             var count = 0;
             while (true)
             {
-                var token = $"{worker}/{Guid.NewGuid():N}";
-                using var batch = await store.ClaimAsync(2, token, TimeSpan.FromMinutes(1));
-                if (batch.Count == 0) return count;
-                var batchIds = batch.Select(m => m.Id).ToArray();
-                count += await store.CompleteAsync(batchIds, token);
+                await using var batch = await store.ReadBatchAsync(2);
+                if (batch.Messages.Count == 0) return count;
+                var batchIds = batch.Messages.Select(m => m.Id).ToArray();
+                count += (await batch.SaveAsync(batchIds, default, Intervals)).Completed;
             }
         }));
         Assert.Equal(ids.Length, completed.Sum());
@@ -52,38 +53,23 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     }
 
     [Fact]
-    public async Task Claim_CommitsOwnershipAndReturnsOnlyItsOwnPayloads()
+    public async Task Read_OwnsRowsWithoutWritingThem_AndReturnsOnlyItsOwnPayloads()
     {
         var ids = await SeedAsync(3, 8192);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
-        using var first = await store.ClaimAsync(2, "claim-one", TimeSpan.FromMinutes(1));
-        Assert.Equal(2, first.Count);
-        Assert.Equal(ids[0], first[0].Id);
-        Assert.All(first[0].Content.ToArray(), b => Assert.Equal(1, b));
+        await using var first = await store.ReadBatchAsync(2);
+        Assert.Equal(2, first.Messages.Count);
+        Assert.Equal(ids[0], first.Messages[0].Id);
+        Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
 
         await using var verify = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(2, await verify.OutboxMessages.CountAsync(m => m.LockedBy == "claim-one"));
-        using var second = await store.ClaimAsync(2, "claim-two", TimeSpan.FromMinutes(1));
-        Assert.Single(second);
-        Assert.Equal(ids[2], second[0].Id);
-        Assert.All(first[0].Content.ToArray(), b => Assert.Equal(1, b));
-    }
-
-    [Fact]
-    public async Task ExpiredClaim_CannotAcknowledgeTheNewOwnersMessage()
-    {
-        var ids = await SeedAsync(1);
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
-        using var first = await store.ClaimAsync(1, "old-claim", TimeSpan.FromMinutes(1));
-        await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("UPDATE outbox.outbox_messages SET leased_until = NOW() - INTERVAL '1 second'");
-        using var second = await store.ClaimAsync(1, "new-claim", TimeSpan.FromMinutes(1));
-        Assert.Single(second);
-        Assert.Equal(0, await store.CompleteAsync(ids, "old-claim"));
-        Assert.Equal(1, await store.CompleteAsync(ids, "new-claim"));
-        Assert.Equal(0, await store.CompleteAsync(ids, "new-claim"));
+        Assert.Equal(0, await verify.OutboxMessages.CountAsync(m => m.LockedBy != null || m.LeasedUntil != null));
+        await using var second = await store.ReadBatchAsync(2);
+        Assert.Single(second.Messages);
+        Assert.Equal(ids[2], second.Messages[0].Id);
+        Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
+        Assert.All(second.Messages[0].Content.ToArray(), b => Assert.Equal(3, b));
     }
 
     [Fact]
@@ -93,59 +79,52 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
         var intervals = new[] { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2) };
-        using (var first = await store.ClaimAsync(3, "first", TimeSpan.FromMinutes(1)))
+        await using (var first = await store.ReadBatchAsync(3))
         {
-            Assert.Equal(2, await store.RetryAsync(new OutboxRetry[]
+            var saved = await first.SaveAsync(new[] { ids[2] }, new OutboxRetry[]
             {
                 new(ids[0], 0, "temporary"), new(ids[1], 0, "temporary")
-            }, "first", intervals));
-            Assert.Equal(1, await store.CompleteAsync(new[] { ids[2] }, "first"));
+            }, intervals);
+            Assert.Equal(new OutboxSavedOutcomes(1, 2, 0), saved);
         }
-        using (var waiting = await store.ClaimAsync(3, "too-early", TimeSpan.FromMinutes(1)))
-            Assert.Empty(waiting);
+        await using (var waiting = await store.ReadBatchAsync(3))
+            Assert.Empty(waiting.Messages);
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync("UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE processed_on_utc IS NULL");
-        using (var retry = await store.ClaimAsync(3, "second", TimeSpan.FromMinutes(1)))
+        await using (var retry = await store.ReadBatchAsync(3))
         {
-            Assert.Equal(2, retry.Count);
-            Assert.Equal(2, await store.RetryAsync(new OutboxRetry[]
+            Assert.Equal(2, retry.Messages.Count);
+            Assert.All(retry.Messages, m => Assert.Equal(1, m.RetryCount));
+            Assert.Equal(2, (await retry.SaveAsync(default, new OutboxRetry[]
             {
                 new(ids[0], 1, "permanent"), new(ids[1], 1, "permanent")
-            }, "second", intervals));
+            }, intervals)).Retried);
         }
         Assert.Equal(2, (await store.GetDeadLettersAsync(10)).Count);
         Assert.Equal(1, await store.ReplayAsync(ids[0]));
-        using var replay = await store.ClaimAsync(3, "replay", TimeSpan.FromMinutes(1));
-        var message = Assert.Single(replay);
+        await using var replay = await store.ReadBatchAsync(3);
+        var message = Assert.Single(replay.Messages);
         Assert.Equal(ids[0], message.Id);
         Assert.Equal(0, message.RetryCount);
         Assert.Equal(1, (await store.GetDeadLettersAsync(10)).Count);
     }
 
     [Fact]
-    public async Task Renew_RejectsStaleTokenAndExtendsOnlyOwnedLease()
+    public async Task ReleasedRows_AreImmediatelyReadable_WithoutSpendingARetry()
     {
-        await SeedAsync(1);
+        var ids = await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
-        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromSeconds(1));
-        Assert.Equal(0, await store.RenewAsync("other", TimeSpan.FromMinutes(1)));
-        Assert.Equal(1, await store.RenewAsync("owner", TimeSpan.FromMinutes(1)));
+        await using (var first = await store.ReadBatchAsync(2))
+            Assert.Equal(new OutboxSavedOutcomes(1, 0, 1), await first.SaveAsync(new[] { ids[0] }, default, Intervals));
+        await using var next = await store.ReadBatchAsync(2);
+        var released = Assert.Single(next.Messages);
+        Assert.Equal(ids[1], released.Id);
+        Assert.Equal(0, released.RetryCount);
         await using var db = TestDbContextFactory.CreateDbContext();
-        Assert.True((await db.OutboxMessages.SingleAsync()).LeasedUntil > DateTimeOffset.UtcNow.AddSeconds(30));
-    }
-
-    [Fact]
-    public async Task Release_RequeuesOnlyOwnedMessagesWithoutSpendingARetry()
-    {
-        var ids = await SeedAsync(1);
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
-        using var first = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
-        Assert.Equal(0, await store.ReleaseAsync(ids, "other"));
-        Assert.Equal(1, await store.ReleaseAsync(ids, "owner"));
-        using var next = await store.ClaimAsync(1, "next", TimeSpan.FromMinutes(1));
-        Assert.Equal(0, Assert.Single(next).RetryCount);
+        var row = await db.OutboxMessages.SingleAsync(m => m.Id == ids[1]);
+        Assert.Null(row.NextRetryAt);
+        Assert.Null(row.Error);
     }
 
     public static TheoryData<string> UnstorableErrors => new()
@@ -161,30 +140,37 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         var ids = await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
-        using var batch = await store.ClaimAsync(1, "owner", TimeSpan.FromMinutes(1));
-        Assert.Equal(1, await store.RetryAsync(new OutboxRetry[] { new(ids[0], 0, error) }, "owner", [TimeSpan.FromMinutes(1)]));
+        await using (var batch = await store.ReadBatchAsync(1))
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(ids[0], 0, error) }, [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1)])).Retried);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var row = await db.OutboxMessages.SingleAsync();
+        Assert.Equal(1, row.RetryCount);
+        Assert.False(string.IsNullOrEmpty(row.Error));
     }
 
     [Fact]
-    public async Task RepeatedDisposalAndCanceledClaim_LeaveOtherBatchesAndConnectionsUsable()
+    public async Task RepeatedDisposalAndCanceledRead_LeaveOtherBatchesAndConnectionsUsable()
     {
         var ids = await SeedAsync(3, 8192);
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=2");
+        // Each held batch owns a connection, so two batches need two.
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=2;Timeout=2");
         using var store = new NpgsqlOutboxStore(source);
-        using var first = await store.ClaimAsync(1, "first", TimeSpan.FromMinutes(1));
-        using var second = await store.ClaimAsync(1, "second", TimeSpan.FromMinutes(1));
-        first.Dispose();
-        first.Dispose();
-        using var third = await store.ClaimAsync(1, "third", TimeSpan.FromMinutes(1));
-        Assert.Equal(ids[1], second[0].Id);
-        Assert.All(second[0].Content.ToArray(), b => Assert.Equal(2, b));
-        Assert.All(third[0].Content.ToArray(), b => Assert.Equal(3, b));
+        var first = await store.ReadBatchAsync(1);
+        await using var second = await store.ReadBatchAsync(1);
+        await first.DisposeAsync();
+        await first.DisposeAsync();
+        // The abandoned batch rolled back, so its row is the oldest eligible one again.
+        await using var third = await store.ReadBatchAsync(1);
+        Assert.Equal(ids[0], third.Messages[0].Id);
+        Assert.Equal(ids[1], second.Messages[0].Id);
+        Assert.All(second.Messages[0].Content.ToArray(), b => Assert.Equal(2, b));
+        Assert.All(third.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
         {
-            using var unused = await store.ClaimAsync(1, "canceled", TimeSpan.FromMinutes(1), canceled.Token);
+            await using var unused = await store.ReadBatchAsync(1, canceled.Token);
         });
-        Assert.Equal(1, await store.CompleteAsync(new[] { ids[1] }, "second"));
+        Assert.Equal(1, (await second.SaveAsync(new[] { ids[1] }, default, Intervals)).Completed);
     }
 }

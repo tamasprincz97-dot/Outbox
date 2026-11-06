@@ -1,13 +1,11 @@
+using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Repository;
-using Princz.Outbox.Outbox.Repository.EFCore;
 using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 using Npgsql;
@@ -29,7 +27,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.AddHostedService<OutboxBackgroundService>();
-            services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         }
 
         /// <summary>
@@ -45,23 +43,15 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddSingleton<IOutboxDbService<T>, OutboxDbService<T>>();
 
-            // Create a fresh DbContext per scope via IDbContextFactory<T> so the
-            // repository owns a dedicated connection/lifetime independent of any
-            // application-layer DbContext that may be registered in the same scope.
-            services.TryAddScoped<IOutboxRepository>(sp =>
-            {
-                var factory = sp.GetRequiredService<IDbContextFactory<T>>();
-                var dbContext = factory.CreateDbContext();
-                return new EFCoreOutboxRepository<T>(dbContext);
-            });
-
+            // A fresh DbContext per scope gives each batch's transaction a dedicated connection,
+            // independent of any application-layer DbContext registered in the same scope.
             services.TryAddScoped<IOutboxStore>(sp =>
             {
                 var context = sp.GetRequiredService<IDbContextFactory<T>>().CreateDbContext();
                 try
                 {
-                    if (context.Database.GetDbConnection() is not NpgsqlConnection connection)
-                        throw new NotSupportedException("The outbox store requires a PostgreSQL DbContext.");
+                    var connection = context.Database.GetDbConnection() as NpgsqlConnection
+                        ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
                     return new NpgsqlOutboxStore(connection, context);
                 }
                 catch { context.Dispose(); throw; }
@@ -69,51 +59,61 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.AddOutboxDispatcher();
         }
 
-        /// <summary>Registers a transaction-bound Npgsql writer and the pooled atomic claim/read dispatcher.</summary>
+        /// <summary>Registers a transaction-bound Npgsql writer and the row-locking dispatcher.</summary>
         /// <remarks>The caller owns the data sources. Configure the serializer and MassTransit separately.</remarks>
         /// <param name="services">The service collection.</param>
         /// <param name="dataSource">Saves messages, and dispatches them too unless <paramref name="dispatchDataSource"/> is given.</param>
         /// <param name="useArrayInsert">Selects the reusable typed UNNEST writer.</param>
         /// <param name="useBinaryCopy">Selects the binary COPY writer.</param>
         /// <param name="dispatchDataSource">
-        /// Claims, completes, retries and releases messages, never saves them. Set <c>synchronous_commit=off</c> on it to stop these writes
-        /// waiting for the disk. A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected,
-        /// and a replay still waits for the disk.
+        /// Reads messages and saves their outcomes, and holds one connection per active batch while publishing. Use a separate source so this
+        /// cannot exhaust the connections of business writes. Set <c>synchronous_commit=off</c> on it to stop outcome commits waiting for the disk.
+        /// A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected, and a replay still waits for the disk.
         /// </param>
-        /// <param name="singleDispatcher">
-        /// Runs one active dispatcher per database, reading without a claim commit: see <see cref="NpgsqlSingleDispatcherOutboxStore"/>.
-        /// Every instance must set this, and its dispatch connection cannot go through a transaction-mode pooler.
-        /// </param>
-        /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> or <paramref name="singleDispatcher"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
-        /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set and the dispatch data source's pool allows only one connection.</exception>
+        /// <param name="singleDispatcher">Retired, because row locks already let several workers run safely. Passing <c>true</c> throws.</param>
+        /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
+        /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set, or <paramref name="writerMode"/> is the retired publish-after-commit mode.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
+            => AddNpgsqlOutboxServices(services, dataSource, OutboxWriterMode.Compatibility, useArrayInsert, useBinaryCopy, dispatchDataSource, singleDispatcher);
+
+        /// <summary>Selects an explicit producer mode while preserving the original registration overload.</summary>
+        public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
+            OutboxWriterMode writerMode, bool useArrayInsert = false, bool useBinaryCopy = false,
+            NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
-            if ((dispatchDataSource is not null || singleDispatcher) && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
-                throw new InvalidOperationException($"{nameof(dispatchDataSource)} and {nameof(singleDispatcher)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register them once, on the first call.");
-            // The store is created when dispatch first runs, which is too late to fail clearly.
-            if (singleDispatcher) NpgsqlSingleDispatcherOutboxStore.RequireHeadroom(dispatchDataSource ?? dataSource);
+            if (!Enum.IsDefined(writerMode) || (useArrayInsert && useBinaryCopy) ||
+                (writerMode != OutboxWriterMode.Compatibility && (useArrayInsert || useBinaryCopy)))
+                ThrowHelper.ThrowArgumentException(null, "Select one writer using writerMode or the compatibility flags.");
+#pragma warning disable CS0618 // Rejecting the retired mode has to name it.
+            if (writerMode == OutboxWriterMode.PublishAfterCommit)
+                ThrowHelper.ThrowArgumentException(nameof(writerMode), "Publish-after-commit needed persisted leases and has been removed. Select OutboxWriterMode.Array.");
+#pragma warning restore CS0618
+            if (singleDispatcher)
+                ThrowHelper.ThrowArgumentException(nameof(singleDispatcher), "Single-dispatcher mode has been removed. Row locks let several workers run safely, so remove this argument and set ConcurrentBatches as needed.");
+            if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
+                ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
-            services.TryAddSingleton<IOutboxStore>(sp => singleDispatcher
-                ? new NpgsqlSingleDispatcherOutboxStore(dispatchDataSource ?? dataSource, sp.GetService<ILogger<NpgsqlSingleDispatcherOutboxStore>>())
-                : new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
+            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
-                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy));
+                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
+                writerMode, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.CommitWithInsert));
             services.AddOutboxDispatcher();
         }
 
         /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
         public static void AddOutboxDispatcher(this IServiceCollection services)
         {
+            services.AddOptions<OutboxOptions>();
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
-            services.TryAddSingleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>();
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
             services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
             services.TryAddScoped<OutboxDispatcher>();
-            services.Replace(ServiceDescriptor.Scoped<OutboxProcessor>(sp => new OutboxProcessor(sp.GetRequiredService<OutboxDispatcher>())));
+            services.TryAddSingleton<OutboxPipeline>();
         }
 
         /// <summary>
@@ -149,3 +149,4 @@ namespace Princz.Outbox.Outbox.BackgroundService
         }
     }
 }
+

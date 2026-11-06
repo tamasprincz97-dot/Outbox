@@ -5,7 +5,7 @@ using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
-using Princz.Outbox.Outbox.Repository;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils;
@@ -20,7 +20,7 @@ namespace Princz.Outbox.Test.TestCases
     /// Regression coverage for "bring your own DbContext": a context that does NOT derive from
     /// <see cref="OutboxDbContext"/> but implements <see cref="IOutboxDbContext"/> and maps the
     /// outbox/inbox tables via <c>modelBuilder.AddOutboxEntities()</c> must work end-to-end with
-    /// <c>AddOutboxServices&lt;T&gt;</c> and the generic EF Core repositories.
+    /// <c>AddOutboxServices&lt;T&gt;</c> and its scoped outbox store.
     /// </summary>
     public class BringYourOwnDbContextTests : TestDbTestBase
     {
@@ -96,18 +96,28 @@ namespace Princz.Outbox.Test.TestCases
                 await writeContext.SaveChangesAsync();
             }
 
-            // Act — lease + read back via the (now generic) EF Core repository.
-            using var scope = sp.CreateScope();
-            var repository = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
-            const string instanceId = "byo-instance";
-            var leasedIds = await repository.AcquireLeaseAsync(10, instanceId, TimeSpan.FromMinutes(1));
-            var leased = await repository.GetLeasedMessagesAsync(leasedIds, instanceId);
+            // Act — read back through the scoped store, which runs on its own factory-created context.
+            await using (var scope = sp.CreateAsyncScope())
+            {
+                var store = scope.ServiceProvider.GetRequiredService<IOutboxStore>();
+                await using var batch = await store.ReadBatchAsync(10);
 
-            // Assert — the message round-tripped through a context that never touched OutboxDbContext.
-            Assert.Contains(written.Id, leasedIds);
-            var dto = Assert.Single(leased, m => m.Id == written.Id);
-            Assert.Equal(written.TypeId, dto.TypeId);
-            Assert.Equal(written.Content, dto.Content);
+                // Assert — the message round-tripped through a context that never touched OutboxDbContext.
+                var read = Assert.Single(batch.Messages);
+                Assert.Equal(written.Id, read.Id);
+                Assert.Equal(written.TypeId, read.TypeId);
+                Assert.Equal(written.Content, read.Content.ToArray());
+
+                // One scoped context holds one transaction, so a second batch on it must be refused, not interleaved.
+                await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ReadBatchAsync(10));
+
+                Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default, [TimeSpan.FromMinutes(1)]));
+            }
+
+            using var verify = dbService.CreateDbContext();
+            var row = await verify.OutboxMessages.SingleAsync(m => m.Id == written.Id);
+            Assert.NotNull(row.ProcessedOnUtc);
+            Assert.Equal(0, row.RetryCount);
         }
 
         [Fact]

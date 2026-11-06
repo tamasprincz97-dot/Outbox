@@ -14,6 +14,7 @@ using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
 using System.Text.Json;
+using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork;
@@ -26,15 +27,12 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     private sealed class ObservedStore(IOutboxStore inner) : IOutboxStore
     {
         internal TaskCompletionSource Idle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask<OutboxMessageBatch> ClaimAsync(int size, string token, TimeSpan duration, CancellationToken ct = default)
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int size, CancellationToken ct = default)
         {
-            var batch = await inner.ClaimAsync(size, token, duration, ct);
-            if (batch.Count == 0) Idle.TrySetResult();
+            var batch = await inner.ReadBatchAsync(size, ct);
+            if (batch.Messages.Count == 0) Idle.TrySetResult();
             return batch;
         }
-        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => inner.CompleteAsync(ids, token, ct);
-        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string token, TimeSpan[] intervals, CancellationToken ct = default) => inner.RetryAsync(failures, token, intervals, ct);
-        public ValueTask<int> RenewAsync(string token, TimeSpan duration, CancellationToken ct = default) => inner.RenewAsync(token, duration, ct);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
     }
@@ -138,44 +136,85 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     private sealed class OutagePublisher(int failures) : IOutboxPublisher
     {
         private int _calls;
-        private long _firstCall;
         internal int Calls => Volatile.Read(ref _calls);
-        internal TimeSpan FirstToLastCall { get; private set; }
-        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default)
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var call = Interlocked.Increment(ref _calls);
-            if (call == 1) _firstCall = System.Diagnostics.Stopwatch.GetTimestamp();
-            FirstToLastCall = System.Diagnostics.Stopwatch.GetElapsedTime(_firstCall);
             return call <= failures
                 ? ValueTask.FromException(new OutboxPublisherUnavailableException("broker down"))
                 : ValueTask.CompletedTask;
         }
     }
 
+    private sealed class WorkerClock : TimeProvider
+    {
+        private readonly Channel<ScheduledTimer> _timers = Channel.CreateUnbounded<ScheduledTimer>();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ScheduledTimer(dueTime, period, callback, state);
+            _timers.Writer.TryWrite(timer);
+            return timer;
+        }
+
+        internal async Task<ScheduledTimer> NextTimerAsync()
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            return await _timers.Reader.ReadAsync(timeout.Token);
+        }
+
+        internal sealed class ScheduledTimer(TimeSpan dueTime, TimeSpan period, TimerCallback callback, object? state) : ITimer
+        {
+            internal TimeSpan DueTime { get; } = dueTime;
+            internal TimeSpan Period { get; } = period;
+            internal void Fire() => callback(state);
+            public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
     [Fact]
-    public async Task BrokerOutage_PausesWithoutSpinningAndDeliversWithFullRetryBudgetOnRecovery()
+    public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff()
     {
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
-        await AddMessagesAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+        var observed = new ObservedStore(store);
         var publisher = new OutagePublisher(failures: 2);
+        var clock = new WorkerClock();
         var services = new ServiceCollection();
         services.AddLogging();
+        services.AddSingleton<TimeProvider>(clock);
+        services.AddSingleton<IOutboxStore>(observed);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+        services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
         await using var provider = services.BuildServiceProvider();
-        using var worker = new OutboxBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<IOptions<OutboxOptions>>(), provider.GetRequiredService<ILogger<OutboxBackgroundService>>());
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
         await worker.StartAsync(CancellationToken.None);
         try
         {
+            var poll = await clock.NextTimerAsync();
+            Assert.Equal(TimeSpan.FromHours(1), poll.Period);
+            await observed.Idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await AddMessagesAsync(1);
+            Assert.Equal(0, publisher.Calls);
+            poll.Fire();
+
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                var backoff = await clock.NextTimerAsync();
+                Assert.Equal(TimeSpan.FromSeconds(attempt), backoff.DueTime);
+                Assert.Equal(attempt, publisher.Calls);
+                backoff.Fire();
+            }
+
             await WaitForProcessedAsync(1, worker);
             Assert.Equal(3, publisher.Calls);
-            // Pauses of one and two seconds separate the three attempts; spinning would not.
-            Assert.True(publisher.FirstToLastCall >= TimeSpan.FromSeconds(2.9), publisher.FirstToLastCall.ToString());
         }
         finally { await worker.StopAsync(CancellationToken.None); }
         await using var verify = TestDbContextFactory.CreateDbContext();

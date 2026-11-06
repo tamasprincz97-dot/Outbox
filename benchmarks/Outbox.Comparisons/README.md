@@ -6,6 +6,20 @@ The producer lane executes serialization, a database transaction, each library's
 
 The broker lane, whose saved `results` directories predate this, now starts its clock after saving and adds actual PostgreSQL retrieval/claim where a row does one, RabbitMQ publishing, native durable completion and delivery to a real consumer. MassTransit runs its native EF bus outbox delivery service. `PrinczDispatcher-*` and `Wolverine-native-*` run their real dispatchers and senders against one raw queue and one raw consumer. `Princz`, `EricksonLopez`, `SlimMessageBus` and `Wolverine` are explicit single-dispatcher adapters around their real storage APIs and a shared MassTransit RabbitMQ publisher. Those adapter rows do not rank the native SlimMessageBus, Wolverine or EricksonLopez background dispatchers. The `Wolverine` adapter row uses its official `ServerlessWithOutbox` ownership mode, and `LoadOutgoingAsync` is not an atomic multiprocess claim.
 
+## Storage contract change
+
+The library retired its lease contract (claim token, lease duration, separate complete/retry/renew/release calls). A Princz dispatcher now reads with `FOR UPDATE SKIP LOCKED` in an open transaction, holds those row locks while it publishes, and `IOutboxReadBatch.SaveAsync` saves the outcomes and commits. The `Princz` read/complete rows therefore time `ReadBatchAsync` (no commit) and `SaveAsync` (the only commit). These rows went with the old contract:
+
+- `PrinczAfterCommit`, `PrinczAfterCommitOneTrip`, `PrinczDispatcher-p64-aftercommit`: the publish-after-commit writer and its committed-batch queue were removed.
+- `Princz-single`, `PrinczDispatcher-p64-single`: `NpgsqlSingleDispatcherOutboxStore` was removed.
+- `Princz-delete`, `PrinczDispatcher-p64-delete`: the measurement-only `ExperimentalStores.cs` store wrapped the old complete call. Deleting inside the batch's transaction needs the library's internal batch, so it was dropped.
+- `PrinczCommandPool`: `CommandPoolOutboxStore` no longer implements dispatch. The `CommandPool` producer row stays.
+- `--crash` no longer runs the two single-dispatcher rounds.
+
+Lease-era results remain in `results/` for history; they are not comparable with rows measured on the new contract, and the removed rows have no current counterpart.
+
+The CI report lists the former single-dispatcher and delete-on-complete rows under **Retired lease-based benchmark rows** when they appear only in the baseline. Other missing Princz cells still produce warnings, and matching cells still go through the allocation gate.
+
 ## Run
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
@@ -23,9 +37,9 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
-- Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
-- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-single`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p64-single`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
+- Read and complete: `Princz`, `Princz-asynccommit`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
@@ -33,15 +47,14 @@ Every completed run writes raw per-operation latencies, sample throughput, p95 a
 
 ## Optional user CommandPool candidate
 
-The separate `CommandPool` producer adapter compiles only when `CommandPoolFeed` is explicitly supplied. It uses the actual user library from commit `9979822ccca00f96dbf79918b2f375252cea71d7`, packaged as `NpgsqlCommandPool.0.1.0-outbox.9979822` in an ephemeral local feed. This package is not published on NuGet.org. The normal project has no dependency on it.
+The separate `CommandPool` producer adapter compiles only when `CommandPoolFeed` is explicitly supplied. Current builds default to source `56d4cfdbc9554ef19c27e9a13d076186c349fd16`, packaged locally as `NpgsqlCommandPool.0.1.0-outbox.56d4cfd`, matching the optional storage integration. Historical results below used source `9979822ccca00f96dbf79918b2f375252cea71d7` and package `0.1.0-outbox.9979822`; reproduce that pin with `-p:CommandPoolVersion=0.1.0-outbox.9979822`. These local evaluation packages are not published on NuGet.org. The normal project has no dependency on them.
 
 ```powershell
 $env:OUTBOX_COMPARISON_LIBRARIES='Princz,PrinczArray,CommandPool'
 dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "$env:TEMP/outbox-comparison-agent-artifacts" -p:RunAnalyzers=false -p:CommandPoolFeed=C:/path/to/pinned-main/packages -- --samples 5 --iterations 40 --output benchmarks/Outbox.Comparisons/results/commandpool
 ```
 
-The slot contains one prepared UNNEST command, retained typed lists and one retained open connection, with a shared retention budget of one. The callback creates and commits or rolls back a real transaction. Broken-connection retries are disabled for writes. This retained connection and prepared statement are additional client/server resources and must be considered alongside allocation measurements. The comparison is an integration candidate using that actual pool, not a claim that the existing library automatically uses this outbox schema. The optional `PrinczCommandPool` broker adapter uses the actual separately packaged `CommandPoolOutboxStore` with the compatibility producer, allowing the dispatch-store choice to be isolated from producer serialization.
-
+The slot contains one prepared UNNEST command, retained typed lists and one retained open connection, with a shared retention budget of one. The callback creates and commits or rolls back a real transaction. Broken-connection retries are disabled for writes. This retained connection and prepared statement are additional client/server resources and must be considered alongside allocation measurements. The comparison is an integration candidate using that actual pool, not a claim that the existing library automatically uses this outbox schema.
 ## Retained-memory diagnostic
 
 Run exactly one selected producer per fresh process. Use a different output directory for each library and repetition:
@@ -86,7 +99,7 @@ The row named `Wolverine` in `endtoend` used to be the only Wolverine row. It is
 
 | Question | Row to compare with `PrinczDispatcher-*` | What still differs |
 | --- | --- | --- |
-| Same steps with confirms: read, confirmed publish, complete | `Wolverine-native-pass` | One on-demand pass, sent one at a time, and it runs the pass's other steps. It takes no per-row claim, where Princz commits an atomic lease, so the guarantee between competing dispatchers differs. This is the fair row for a polling dispatcher. |
+| Same steps with confirms: read, confirmed publish, complete | `Wolverine-native-pass` | One on-demand pass, sent one at a time, and it runs the pass's other steps. It takes no per-row lock, where Princz holds row locks in its open transaction, so the guarantee between competing dispatchers differs. This is the fair row for a polling dispatcher. |
 | How fast a message leaves when the process that saved it stays up | `Wolverine-native` | No read and no confirms, so a broker crash can lose a sent message. Any lead here is partly guarantee given up. |
 | A hot path with Wolverine's own confirmed mode | `Wolverine-native-confirmed` | No read. Under `ServerlessWithOutbox`, whose flush is a different code path and which also removes local queues and node agents. |
 | What giving up dispatch fsyncs buys | `*-asynccommit` against the same row without it | Both sides then forget recent dispatch writes on a crash. `--crash` measures how many. |
@@ -102,7 +115,7 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 
 `is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
 
-`*-delete` rows use the measurement-only store in `ExperimentalStores.cs`, not a library feature. `*-single` rows are the library's `NpgsqlSingleDispatcherOutboxStore`, where one holder of an advisory lock reads with a plain `SELECT`, so no second dispatcher runs alongside it.
+`PrinczDispatcher-*` rows are called directly, so they have no wake-up delay. `*OneTrip` rows set `OutboxOptions.CommitWithInsert`, whose cost is described in [the options page](../../docs/performance/options.md).
 
 ## Serialization and compression
 
@@ -118,10 +131,10 @@ This is not in `run-ci.sh`. It saves and dispatches one structured event in each
 dotnet Outbox.Comparisons.dll --crash --postgres-container outbox-comparisons-pg --rounds 5 --output artifacts/crash
 ```
 
-This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs five times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for, then the single-dispatcher store at `on` with a saver and at `off` with no saver:
+This is not in `run-ci.sh`, because it kills its database. `--postgres-container` must name the container behind `OUTBOX_COMPARISON_CONNECTION`, and the run checks that `pg_postmaster_start_time` changed after each kill. Each round runs three times: dispatch at `synchronous_commit=on` with a saver, at `off` with a saver, and at `off` with no saver, which is the backlog drain async commit is meant for:
 
 1. Seed 40,000 rows durably.
-2. Run, where the row has one, a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each id acknowledged by a finished `DispatchAsync`.
+2. Run, where the row has one, a durable saver through real units of work, recording each id only after `CommitAsync` returned, and a real `OutboxDispatcher` at its defaults with a no-op publisher, recording each id handed to it and each confirmed id once `IOutboxReadBatch.SaveAsync`, the commit, has returned.
 3. After 10,000 acknowledged completions, `docker kill -s KILL` the container, `docker start` it and wait until it accepts connections and has left recovery.
 4. Count acknowledged saves missing, rows handed to the publisher that are gone, and acknowledged completions forgotten (`processed_on_utc` null).
 
@@ -184,3 +197,4 @@ That runner records its own source and assembly hashes under `publishers-final`.
 Producer/broker manifests identify the earlier verified writer/storage build. The
 later production change affects only direct publisher recovery; those two lanes use
 the normal MassTransit publisher and unchanged writer/store source.
+

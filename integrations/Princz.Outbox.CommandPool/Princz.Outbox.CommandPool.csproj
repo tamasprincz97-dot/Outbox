@@ -1,4 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <Import Project="../../benchmarks/LeasedBaseline.props" />
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -7,10 +8,12 @@
     <IsPackable>false</IsPackable>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <RestoreAdditionalProjectSources Condition="'$(CommandPoolFeed)' != ''">$(CommandPoolFeed)</RestoreAdditionalProjectSources>
+    <CommandPoolVersion Condition="'$(CommandPoolVersion)' == ''">0.1.0-outbox.56d4cfd</CommandPoolVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="*.cs" />
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
-    <PackageReference Include="NpgsqlCommandPool" Version="0.1.0-outbox.9979822" />
+    <ProjectReference Include="$(LeasedBaselineRoot)Princz.Outbox/Princz.Outbox.csproj" />
+    <PackageReference Include="NpgsqlCommandPool" Version="$(CommandPoolVersion)" />
   </ItemGroup>
 </Project>
+

@@ -1,5 +1,9 @@
 # Princz.Outbox
 
+New performance work: [selectable writers, optional versioned MessagePack/LZ4 and bounded overlapping batches](docs/performance/options.md).
+
+[Remaining performance ideas and validation priorities](docs/performance/remaining-ideas.md).
+
 Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
 
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.
@@ -31,12 +35,26 @@ contexts need the corresponding model migration in their own migration assembly.
 `EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
 the strategy. Register a context without one for producing, or use the Npgsql writer.
 
-Both normal registrations use `OutboxDispatcher`: atomic claim-and-read, unique claim
-tokens, lease renewal, `PublishBatchTimeout`, bounded publish concurrency, and batched
-completion/retry with actual affected counts. Connections and readers are released
-before broker I/O. A process crash leaves a recoverable lease. A crash after broker
-confirmation but before the completion write can redeliver the message; consumers
-must handle that case. Delivery is at least once.
+Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
+`SELECT … FOR UPDATE SKIP LOCKED` takes up to `OutboxProcessorBatchSize` rows, the batch
+publishes them with bounded concurrency while holding that transaction, then saves the
+confirmed successes and the failures and commits, in one round trip. No claim is written:
+other workers simply skip the locked rows, and rows left unfinished are readable again the
+moment the transaction ends. A count check inside the transaction rolls the batch back if any
+outcome fails to update its row, so a reported acknowledgement is always durable.
+
+Because a batch holds a connection while it publishes, each phase has a limit:
+`BatchReadTimeout` (connection wait and read), `PublishBatchTimeout`, and a fixed 30-second
+save. Size the dispatch pool for `ConcurrentBatches` connections, preferably with a separate
+`dispatchDataSource`, and keep PostgreSQL's `idle_in_transaction_session_timeout` above
+`PublishBatchTimeout`. A process crash or lost connection rolls the batch back; anything it had
+already published is published again, so consumers must handle duplicates. Delivery is at least
+once.
+
+Upgrading from the lease-based dispatcher: stop every old worker before starting new ones,
+because old and new workers do not coordinate. Rows an old worker leased are skipped until their
+lease expires, then dispatched normally. The `locked_by` and `leased_until` columns stay for now
+and are cleared when a row is saved; a later migration can drop them.
 
 A broker outage does not spend retries. When no message in a batch succeeds and the
 failures are `PublishBatchTimeout` expiries or `OutboxPublisherUnavailableException`,
@@ -85,7 +103,7 @@ external effects need the same idempotency that redelivery already requires. Cod
 
 ## Faster dispatch commits
 
-Each claim and completion is a commit that waits for the disk. For a higher dispatch rate,
+Each batch's outcome commit waits for the disk. For a higher dispatch rate,
 give the dispatcher its own data source that does not wait:
 
 ```csharp
@@ -98,7 +116,7 @@ services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSou
 
 Saving keeps using `dataSource`, so saved messages stay as durable as your business
 transaction. Leave `synchronous_commit` on there. A PostgreSQL crash or failover can forget the
-last moments of claims and completions, so messages already published can be published again,
+last moments of outcome commits, so messages already published can be published again,
 which at-least-once consumers must handle anyway. `ReplayAsync` still waits for the disk.
 Passing this parameter when an `IOutboxStore` is already registered throws, because that
 store would win. `Options` is a startup parameter that a
@@ -106,42 +124,26 @@ connection pooler may reject or drop. Behind one, use a separate database role f
 and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
 [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md).
 
-## Single active dispatcher
+## Retired options
 
-A dispatcher that claims rows commits on every read. If one active dispatcher per database is
-enough, it can read with a plain `SELECT` instead:
-
-```csharp
-services.AddNpgsqlOutboxServices(dataSource, singleDispatcher: true);
-```
-
-The instance holding a session advisory lock dispatches, and the others read nothing until it
-stops, so they act as standbys. It keeps one connection for as long as it holds the lock, and
-runs its reads and writes on it, so a holder that loses its session can't complete rows.
-
-- **Failover:** a standby takes over on its next poll once the lock frees. That's immediate when
-  a process exits. If a whole host or network fails, PostgreSQL drops an idle session after about
-  45 seconds, and it can take many minutes if the server was sending to it, because the operating
-  system's retransmission limit applies then. Rows sent but not completed are sent again, which
-  at-least-once consumers already have to handle.
-- **The holder keeps the lock while it's alive:** an instance that can't reach the broker pauses
-  and retries, and standbys that could reach it stay idle until it stops. Monitor for this with a
-  health check that restarts the instance.
-- **Write failures:** a holder that can read but not write saves the failed outcomes before it
-  reads again, so it stops sending rather than repeating a batch.
-- **All or none:** every instance must set this. A claiming dispatcher takes no lock, so running
-  both, as a rolling deployment does, can send a row twice. A live lease is respected, so rows
-  aren't lost and its claim stays intact.
-- **Connections:** the holder keeps one connection from the dispatch data source even when the
-  outbox is empty, so a pool smaller than 2 is rejected. Size a shared pool for the holder plus your
-  business transactions. Dispatch can't go through a transaction-mode pooler, because the lock needs the
-  session. Through a session pooler, keepalives only cover the link from server to pooler, so a
-  dead application host may hold the lock until the pooler notices.
-
-It combines with `dispatchDataSource`. See
-[the measurements](docs/reviews/2026-11-03-serialization-and-read-options.md).
+- `singleDispatcher: true` and `OutboxWriterMode.PublishAfterCommit` now throw at registration.
+  Row locks already let several workers dispatch safely, and publish-after-commit depended on
+  persisted leases. Use `OutboxWriterMode.Array` and `ConcurrentBatches` instead.
+- `OutboxOptions.LeaseDuration`, `CommittedBatchCapacity` and `MaxCommittedBatchBytes` were removed.
+- Custom `IOutboxStore` implementations now implement `ReadBatchAsync` and return an
+  `IOutboxReadBatch` whose `SaveAsync` commits on the reading transaction. See
+  [the release notes](docs/performance/release-notes.md).
 
 ## Direct RabbitMQ publishing
+
+For new direct RabbitMQ setups, reference the optional
+[MessagePack integration](integrations/Princz.Outbox.MessagePack/README.md) and call
+`services.AddRabbitMqOutboxSerializer()`. It defaults to versioned MessagePack with
+LZ4, supports public event classes without attributes, and can decode existing JSON
+rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
+so each stored row gets the matching content type. Explicit JSON and MemoryPack
+registrations remain supported; the first serializer registration wins. MemoryPack
+requires generated event contracts. See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
 
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
@@ -164,7 +166,9 @@ application owns topology declarations/bindings and supplies a valid routing key
 Broker-closed channels are recreated on the next attempt, so a repaired exchange or
 binding can recover through the same publisher instance.
 
-Stored content must match `ContentType`. This adapter uses raw bytes rather than
+An explicit `ContentType` overrides serializer metadata for every row; leave it unset
+for mixed JSON/MessagePack tables. Existing calls without a serializer or override
+retain their JSON content type. This adapter uses raw bytes rather than
 MassTransit's envelope: configure compatible consumers, including raw JSON options
 when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
 existing normal MassTransit consumers.
@@ -202,3 +206,4 @@ allocator is introduced into the production payload path. See the
 [library comparison](docs/reviews/2026-10-31-library-comparison.md), and
 [implementation record](docs/reviews/2026-10-31-implementation.md) for measurements,
 validation, and the distinction between allocation and retained memory.
+

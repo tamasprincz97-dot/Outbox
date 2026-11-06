@@ -10,7 +10,7 @@ namespace Princz.Outbox.Outbox.Database
         public required string AssemblyQualifiedTypeName { get; set; }
     }
 
-    public class OutboxMessageEntityTypeConfiguration : IEntityTypeConfiguration<OutboxMessageEntityType>
+    public sealed class OutboxMessageEntityTypeConfiguration : IEntityTypeConfiguration<OutboxMessageEntityType>
     {
         public void Configure(EntityTypeBuilder<OutboxMessageEntityType> builder)
         {

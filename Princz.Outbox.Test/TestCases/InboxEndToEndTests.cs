@@ -59,12 +59,12 @@ namespace Princz.Outbox.Test.TestCases
 
             try
             {
-                // Act — run OutboxProcessor to acquire leases and publish to MassTransit
+                // Act — dispatch acquired messages to MassTransit
                 using var scope = sp.CreateScope();
-                var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxProcessor>();
-                var publishedCount = await outboxProcessor.Execute("e2e-instance", CancellationToken.None);
+                var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+                var publishedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-                Assert.Equal(3, publishedCount);
+                Assert.Equal(3, publishedCount.Published);
 
                 // Wait for all consumers to finish processing
                 await harness.InactivityTask;

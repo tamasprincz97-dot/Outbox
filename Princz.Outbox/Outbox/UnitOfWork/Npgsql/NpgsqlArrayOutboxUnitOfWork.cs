@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
@@ -10,7 +11,7 @@ using Princz.Outbox.Utils;
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
 /// <summary>Writes a transaction's messages with one typed, positional UNNEST insert.</summary>
-public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
+public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
 {
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
@@ -22,6 +23,12 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
     private readonly OutboxWriterLifetime _lifetime = new();
+
+    /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
+    internal bool CommitWithInsert { get; init; }
+
+    public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return _connection; } }
+    public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return _transaction; } }
 
     public NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
@@ -64,15 +71,21 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
                 if (_buffer.Count > 0)
                 {
                     _buffer.Bind(_connection, _transaction, _writer.WrittenMemory);
-                    await _buffer.Command.ExecuteNonQueryAsync(ct);
+                    if (CommitWithInsert)
+                    {
+                        await using var batch = _buffer.CreateCommitBatch(_connection, _transaction);
+                        await batch.ExecuteNonQueryAsync(ct);
+                    }
+                    else await _buffer.Command.ExecuteNonQueryAsync(ct);
                 }
-                await _transaction.CommitAsync(ct);
+                if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
                 _lifetime.Committed(_notifier, _buffer.Count > 0);
             }
             catch { _lifetime.CommitFailed(); throw; }
         }
         finally { _lifetime.Operation.Release(); }
     }
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
     public async ValueTask DisposeAsync()
     {
@@ -99,3 +112,4 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : IOutboxUnitOfWork
         finally { _lifetime.Operation.Release(); }
     }
 }
+

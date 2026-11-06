@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
@@ -21,7 +22,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         TimeProvider timeProvider,
         IOutboxNotifier? notifier = null,
         ObjectPool<NpgsqlBatchCommand>? commandPool = null,
-        bool useBinaryCopy = false) : IOutboxUnitOfWork
+        bool useBinaryCopy = false) : INpgsqlOutboxUnitOfWork
     {
         private OutboxContentMetadata[] _outboxMessages = ArrayPool<OutboxContentMetadata>.Shared.Rent(_messageBufferSize);
 
@@ -31,6 +32,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         private static readonly ObjectPool<NpgsqlBatchCommand> _commandPool = _objectPoolProvider.Create(new NpgsqlBatchCommandPoolingPolicy());
 
         private readonly OutboxWriterLifetime _lifetime = new();
+
+        public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
+        public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
         private readonly ObjectPool<NpgsqlBatchCommand> _commands = commandPool ?? _commandPool;
         private int _outboxMessagesCount;
 
@@ -73,6 +77,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             _outboxMessages = larger;
         }
 
+        /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
+        internal bool CommitWithInsert { get; init; }
+
         public async Task CommitAsync(CancellationToken ct = default)
         {
             await _lifetime.Operation.WaitAsync(ct);
@@ -110,6 +117,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                                 command.SetValues(in message, in slice);
                                 batch.BatchCommands.Add(command);
                             }
+                            // Not rented: only the insert commands return to the pool below.
+                            if (CommitWithInsert) batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
                             await batch.PrepareAsync(ct);
                             await batch.ExecuteNonQueryAsync(ct);
                         }
@@ -137,7 +146,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                             }
                         }
                     }
-                    await transaction.CommitAsync(ct);
+                    if (!CommitWithInsert || _outboxMessagesCount == 0) await transaction.CommitAsync(ct);
                     _lifetime.Committed(notifier, _outboxMessagesCount > 0);
                 }
                 catch
@@ -148,8 +157,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             }
             finally { _lifetime.Operation.Release(); }
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
-        private async Task WriteCopyAsync(CancellationToken ct)
+        private async ValueTask WriteCopyAsync(CancellationToken ct)
         {
             await using var importer = await connection.BeginBinaryImportAsync(
                 "COPY outbox.outbox_messages (id, occurred_on_utc, type_id, content) FROM STDIN (FORMAT BINARY)", ct);
@@ -165,6 +175,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             }
             await importer.CompleteAsync(ct);
         }
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
         public async ValueTask DisposeAsync()
         {
@@ -191,3 +202,4 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         }
     }
 }
+

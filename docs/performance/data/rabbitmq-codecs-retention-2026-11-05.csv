@@ -1,0 +1,17 @@
+dataset,codec,chars,entropy,samples,liveManagedBytesAfter_median,liveManagedBytesAfter_min,liveManagedBytesAfter_max,retainedWriterBytes_median,retainedWriterBytes_min,retainedWriterBytes_max
+pool-micro-v2,contractless-lz4,8192,False,3,431024,430944,431120,16384,16384,16384
+pool-micro-v2,contractless-lz4,8192,True,3,439368,439272,439368,16384,16384,16384
+pool-micro-v2,contractless-lz4,131072,False,3,1664536,1663336,1664536,262144,262144,262144
+pool-micro-v2,contractless-lz4,131072,True,3,1795576,1795568,1795664,262144,262144,262144
+pool-micro-v2,contractless-lz4-pooled,8192,False,3,433328,433328,441368,16384,16384,16384
+pool-micro-v2,contractless-lz4-pooled,8192,True,3,441576,441576,449800,16384,16384,16384
+pool-micro-v2,contractless-lz4-pooled,131072,False,3,2453128,2452944,2453136,262144,262144,262144
+pool-micro-v2,contractless-lz4-pooled,131072,True,3,2584344,2584248,2584344,262144,262144,262144
+pool-broker-v2,contractless-lz4,8192,False,3,1778360,1745808,1789624,524288,524288,524288
+pool-broker-v2,contractless-lz4,8192,True,3,2870152,2817840,2885960,524288,524288,524288
+pool-broker-v2,contractless-lz4,131072,False,3,9756848,9756832,9757424,8388608,8388608,8388608
+pool-broker-v2,contractless-lz4,131072,True,3,32361576,24001096,35177080,8388608,8388608,8388608
+pool-broker-v2,contractless-lz4-pooled,8192,False,3,1774224,1772528,1996696,524288,524288,524288
+pool-broker-v2,contractless-lz4-pooled,8192,True,3,3350216,3014208,3923368,524288,524288,524288
+pool-broker-v2,contractless-lz4-pooled,131072,False,3,13758144,13757864,13761368,8388608,8388608,8388608
+pool-broker-v2,contractless-lz4-pooled,131072,True,3,25213232,22757664,25382424,8388608,8388608,8388608

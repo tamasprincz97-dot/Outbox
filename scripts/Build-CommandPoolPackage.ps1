@@ -1,10 +1,10 @@
 param(
-    [string]$CommandPoolCheckout = (Join-Path $PSScriptRoot '../../Pkcs11Toolkit/CommandPool'),
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../artifacts/local-packages')
+    [string]$CommandPoolCheckout = (Join-Path $PSScriptRoot '../../CommandPool'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '../artifacts/local-packages'),
+    [string]$Commit = '56d4cfdbc9554ef19c27e9a13d076186c349fd16',
+    [string]$Version = '0.1.0-outbox.56d4cfd'
 )
 $ErrorActionPreference = 'Stop'
-$commit = '9979822ccca00f96dbf79918b2f375252cea71d7'
-$version = '0.1.0-outbox.9979822'
 $checkout = (Resolve-Path -LiteralPath $CommandPoolCheckout).Path
 $snapshotRoot = Join-Path $env:TEMP ('outbox-commandpool-package-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $snapshotRoot | Out-Null
@@ -24,3 +24,4 @@ $package = Join-Path $feed "NpgsqlCommandPool.$version.nupkg"
 Get-FileHash -LiteralPath $package -Algorithm SHA256 | ConvertTo-Json | Set-Content (Join-Path $feed 'commandpool-package-hash.json')
 Write-Output "Created $package"
 Write-Output "Build the integration with -p:CommandPoolFeed=$feed"
+

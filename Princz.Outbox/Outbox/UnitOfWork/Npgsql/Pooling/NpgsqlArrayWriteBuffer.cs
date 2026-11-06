@@ -47,6 +47,17 @@ internal sealed class NpgsqlArrayWriteBuffer : IDisposable
         ((NpgsqlParameter<List<ReadOnlyMemory<byte>>>)Command.Parameters[3]).TypedValue = _contents;
     }
 
+    /// <summary>One Sync covers both commands, so a failed insert skips the COMMIT.</summary>
+    internal NpgsqlBatch CreateCommitBatch(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        var batch = new NpgsqlBatch(connection, transaction);
+        var insert = new NpgsqlBatchCommand(Command.CommandText);
+        foreach (NpgsqlParameter parameter in Command.Parameters) insert.Parameters.Add(parameter.Clone());
+        batch.BatchCommands.Add(insert);
+        batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
+        return batch;
+    }
+
     internal void Reset()
     {
         _ids.Clear();
@@ -76,3 +87,4 @@ internal sealed class NpgsqlArrayWriteBufferPolicy : PooledObjectPolicy<NpgsqlAr
         return false;
     }
 }
+

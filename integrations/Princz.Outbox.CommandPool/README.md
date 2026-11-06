@@ -1,15 +1,21 @@
 # Optional CommandPool storage adapter
 
+> **Unsupported for dispatch since the row-lock change.** Dispatch now keeps one transaction open from reading a batch
+> until its outcomes commit, so the store must hand that transaction's connection to the save. `PreparedCommandPool`
+> scopes each slot and its connection to one callback, so it cannot do that, and recreating persisted claims to fit it
+> would bring back the engine that change removed. This project therefore builds only against the frozen lease-contract
+> library described in `benchmarks/LeasedBaseline.props`, to keep its recorded comparisons reproducible.
+
 `CommandPoolOutboxStore` implements `IOutboxStore` with the real `NpgsqlCommandPool`
 runtime. It is an optional project outside the default solution. Building and testing
 the default Outbox solution does not require the private package or an authenticated
 GitHub checkout.
 
 The adapter pins CommandPool source commit
-`9979822ccca00f96dbf79918b2f375252cea71d7` from
-[`tamasprincz97-dot/CommandPool`](https://github.com/tamasprincz97-dot/CommandPool/tree/9979822ccca00f96dbf79918b2f375252cea71d7).
+`56d4cfdbc9554ef19c27e9a13d076186c349fd16` from
+[`tamasprincz97-dot/CommandPool`](https://github.com/tamasprincz97-dot/CommandPool/tree/56d4cfdbc9554ef19c27e9a13d076186c349fd16).
 That source declares version `0.1.0`; the local build uses
-`0.1.0-outbox.9979822` to distinguish it from older artifacts with the same upstream
+`0.1.0-outbox.56d4cfd` to distinguish it from older artifacts with the same upstream
 version. On 2026-10-31, the NuGet.org flat-container lookup for `NpgsqlCommandPool`
 returned HTTP 404. The package is not tracked in this repository. The reproducible
 `scripts/Build-CommandPoolPackage.ps1` bootstrap writes it to the ignored
@@ -22,9 +28,9 @@ a review branch; these commands archive the exact commit without switching branc
 or editing that checkout. Run from the Outbox repository root in PowerShell:
 
 ```powershell
-$commandPoolCheckout = 'C:\Users\tamas\source\repos\Pkcs11Toolkit\CommandPool'
-$commandPoolCommit = '9979822ccca00f96dbf79918b2f375252cea71d7'
-$commandPoolVersion = '0.1.0-outbox.9979822'
+$commandPoolCheckout = '../CommandPool'
+$commandPoolCommit = '56d4cfdbc9554ef19c27e9a13d076186c349fd16'
+$commandPoolVersion = '0.1.0-outbox.56d4cfd'
 $bootstrapRoot = Join-Path $env:TEMP ('outbox-commandpool-' + [guid]::NewGuid().ToString('N'))
 $snapshot = Join-Path $bootstrapRoot 'source'
 $archive = Join-Path $bootstrapRoot 'source.zip'
@@ -56,11 +62,7 @@ For later builds, pass `-p:CommandPoolFeed=<the packages directory>` or use an e
 `dotnet restore --source <feed> --source https://api.nuget.org/v3/index.json` first.
 Do not add a machine-specific private-feed path to the main repository's NuGet sources.
 
-At the pinned commit there is no repository-wide license file or package license
-declaration. The vendored `ValueTaskSupplement/LICENSE` covers that component; it is
-not a license declaration for all CommandPool code. This adapter and local package
-are for the authorized private integration/evaluation. Publishing the dependency is
-a separate repository/package task.
+The current pinned commit declares an MIT package license and includes third-party notices. Historical measurements used the older pin; those results do not describe this version. Package publication remains separate from building the local evaluation package.
 
 ## Use the adapter
 
@@ -142,3 +144,4 @@ allocation and retained-memory comparisons must identify this adapter separately
 the default store: keeping prepared connections open changes the retention baseline.
 The optional adapter is not selected as the default by these tests, and no blanket
 performance improvement is claimed.
+

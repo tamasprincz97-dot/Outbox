@@ -62,7 +62,7 @@ internal static class StorageComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new PrinczAdapter(db, customStore: new DeleteOnCompleteStore(db), name: "Princz-delete"), new PrinczAdapter(db, customStore: new NpgsqlSingleDispatcherOutboxStore(db), name: "Princz-single"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -91,7 +91,7 @@ internal static class StorageComparison
             }
             finally { await adapter.DisposeAsync(); }
         }
-        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz, Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. In the read lane only Princz can gain, since its claim is a commit and Wolverine's read is a plain select. In the complete lane both can. A PostgreSQL crash can forget those writes: see --crash in README.md. Princz-delete is a measurement-only store in ExperimentalStores.cs that deletes on completion and loses processed history. Princz-single is the library's single-dispatcher store: one holder of an advisory lock reads with a plain select, so it commits nothing to read, and no second dispatcher can run alongside it.";
+        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz's read opens a transaction and locks the rows with FOR UPDATE SKIP LOCKED, committing nothing until its complete (which saves and commits), Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. Neither read commits, so only the complete lane can gain. A PostgreSQL crash can forget those writes: see --crash in README.md.";
         await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
         await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
     }
@@ -158,9 +158,9 @@ internal static class ProcessComparison
 
     private static Func<Task> Princz(byte[][] bodies)
     {
-        var leased = bodies.Select(b => new OutboxLeasedMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(leased), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
-        return async () => Program.Assert((await dispatcher.DispatchAsync("comparison")).Published == BatchSize, "Princz: published count");
+        var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
+        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
+        return async () => Program.Assert((await dispatcher.DispatchAsync()).Published == BatchSize, "Princz: published count");
     }
 
     private static Func<Task> Erickson(byte[][] bodies)
@@ -224,17 +224,23 @@ internal static class ProcessComparison
 
     private sealed class NoopPublisher : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxLeasedMessage message, CancellationToken ct = default) => default;
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
     }
 
-    private sealed class MemoryStore(OutboxLeasedMessage[] messages) : IOutboxStore
+    /// <summary>Copies the messages into a pooled batch per read, as the real store does, and saves without I/O.</summary>
+    private sealed class MemoryStore(OutboxStoredMessage[] messages) : IOutboxStore
     {
-        public ValueTask<OutboxMessageBatch> ClaimAsync(int batchSize, string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => ValueTask.FromResult(OutboxMessageBatch.CopyFrom(messages));
-        public ValueTask<int> CompleteAsync(ReadOnlyMemory<Guid> messageIds, string claimToken, CancellationToken ct = default) => ValueTask.FromResult(messageIds.Length);
-        public ValueTask<int> RetryAsync(ReadOnlyMemory<OutboxRetry> failures, string claimToken, TimeSpan[] retryIntervals, CancellationToken ct = default) => ValueTask.FromResult(failures.Length);
-        public ValueTask<int> RenewAsync(string claimToken, TimeSpan leaseDuration, CancellationToken ct = default) => ValueTask.FromResult(messages.Length);
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+
+        private sealed class Batch(OutboxMessageBatch messages) : IOutboxReadBatch
+        {
+            public IReadOnlyList<OutboxStoredMessage> Messages => messages;
+            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+                ValueTask.FromResult(new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length));
+            public ValueTask DisposeAsync() { messages.Dispose(); return default; }
+        }
     }
 
     private sealed class EmptyServiceProvider : IServiceProvider
