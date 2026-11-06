@@ -1,8 +1,10 @@
 using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Outbox.Options;
+using ValueTaskSupplement;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
@@ -25,13 +27,30 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             return await RunBatchAsync(null, ct).ConfigureAwait(false);
 
         using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
-        var tasks = new Task<OutboxDispatchResult>[settings.ConcurrentBatches];
-        for (var i = 0; i < tasks.Length; i++)
-            tasks[i] = RunBatchAsync(publishConcurrency, ct).AsTask();
+        var batches = new ValueTask<OutboxDispatchResult>[settings.ConcurrentBatches];
+        for (var i = 0; i < batches.Length; i++)
+            batches[i] = RunBatchAsync(publishConcurrency, ct);
 
-        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        // Every batch must finish before the publish limiter is disposed, even if a sibling fails.
+        Exception? error = null;
         var total = default(OutboxDispatchResult);
-        foreach (var result in results) total = Add(total, result);
+        foreach (var batch in batches)
+        {
+            try
+            {
+                var result = await batch.ConfigureAwait(false);
+                total = Add(total, result);
+            }
+            catch (Exception ex)
+            {
+                if (error is null || (error is OperationCanceledException && ex is not OperationCanceledException))
+                    error = ex;
+            }
+        }
+
+        if (error is not null)
+            ExceptionDispatchInfo.Throw(error);
+
         return total;
     }
 
@@ -54,18 +73,25 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         async ValueTask<bool> TryDispatchNextBatchAsync()
         {
-            lock (drainLock)
-            {
-                if (stopStartingBatches || remainingBatches == 0)
-                    return false;
-
-                remainingBatches--;
-            }
-
-            OutboxDispatchResult result;
             try
             {
-                result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+                lock (drainLock)
+                {
+                    if (stopStartingBatches || remainingBatches == 0)
+                        return false;
+
+                    remainingBatches--;
+                }
+
+                var result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+                lock (drainLock)
+                {
+                    total = Add(total, result);
+                    needsAnotherPass |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
+                    stopStartingBatches |= result.PublisherUnavailable;
+                }
+
+                return !result.PublisherUnavailable && MayHaveMore(result, settings.OutboxProcessorBatchSize);
             }
             catch (Exception ex)
             {
@@ -77,18 +103,10 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 
                 return false;
             }
-
-            lock (drainLock)
-            {
-                total = Add(total, result);
-                needsAnotherPass |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
-                stopStartingBatches |= result.PublisherUnavailable;
-            }
-
-            return !result.PublisherUnavailable && MayHaveMore(result, settings.OutboxProcessorBatchSize);
         }
 
-        async Task RunLaneAsync()
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        async ValueTask RunLaneAsync()
         {
             while (await TryDispatchNextBatchAsync().ConfigureAwait(false))
             {
@@ -98,11 +116,12 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         // A partial batch without retries or releases needs no parallel follow-up reads.
         if (await TryDispatchNextBatchAsync().ConfigureAwait(false))
         {
-            var lanes = new Task[settings.ConcurrentBatches];
+            var lanes = new ValueTask[settings.ConcurrentBatches];
             for (var i = 0; i < lanes.Length; i++)
                 lanes[i] = RunLaneAsync();
 
-            await Task.WhenAll(lanes).ConfigureAwait(false);
+            // Each lane reports batch failures through the drain state and completes successfully.
+            await ValueTaskEx.WhenAll(lanes).ConfigureAwait(false);
         }
 
         var error = errors switch

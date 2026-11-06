@@ -50,6 +50,7 @@
     <PackageReference Include="StackExchange.Redis" />
     <PackageReference Include="StringPool" />
     <PackageReference Include="Ulid" />
+    <PackageReference Include="ValueTaskSupplement" />
     <PackageReference Include="ZLinq" />
   </ItemGroup>
 

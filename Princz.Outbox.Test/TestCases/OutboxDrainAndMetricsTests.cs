@@ -85,6 +85,45 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Fact]
+    public async Task DispatchWave_WaitsForSiblingAfterBatchFailure()
+    {
+        var siblingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSibling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publisher = new Publisher
+        {
+            Hold = position =>
+            {
+                if (position == 1)
+                    return Task.CompletedTask;
+
+                siblingStarted.SetResult();
+                return releaseSibling.Task;
+            }
+        };
+        var store = new Store(2) { FailSaveAt = 1 };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.OutboxProcessorBatchSize = 1; });
+        var dispatch = provider.GetRequiredService<OutboxPipeline>().DispatchAsync().AsTask();
+        try
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            await siblingStarted.Task.WaitAsync(patience.Token);
+            while (!store.Batches.Any(batch => batch.Disposed))
+                await Task.Delay(5, patience.Token);
+
+            Assert.False(dispatch.IsCompleted);
+        }
+        finally
+        {
+            releaseSibling.SetResult();
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => dispatch.WaitAsync(Patience));
+        Assert.Equal("database rejected the outcome", error.Message);
+        Assert.Equal(2, publisher.Published);
+        Assert.All(store.Batches, batch => Assert.True(batch.Disposed));
+    }
+
+    [Fact]
     public async Task Drain_FailedLaneKeepsSiblingOutcomes()
     {
         var store = new Store(10) { FailSaveAt = 3 };
