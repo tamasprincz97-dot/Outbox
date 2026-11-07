@@ -208,3 +208,28 @@ BEGIN
 END $EF$;
 COMMIT;
 
+START TRANSACTION;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261107195246_DropLegacyLeaseColumns') THEN
+    ALTER TABLE outbox.outbox_messages DROP COLUMN leased_until;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261107195246_DropLegacyLeaseColumns') THEN
+    ALTER TABLE outbox.outbox_messages DROP COLUMN locked_by;
+    END IF;
+END $EF$;
+
+DO $EF$
+BEGIN
+    IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261107195246_DropLegacyLeaseColumns') THEN
+    INSERT INTO "__EFMigrationsHistory" ("MigrationId", "ProductVersion")
+    VALUES ('20261107195246_DropLegacyLeaseColumns', '10.0.8');
+    END IF;
+END $EF$;
+COMMIT;
+

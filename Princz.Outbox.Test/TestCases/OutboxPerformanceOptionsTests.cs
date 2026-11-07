@@ -237,7 +237,6 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        Assert.Null((await db.OutboxMessages.SingleAsync(x => x.Id == id)).LockedBy);
         using var store = new NpgsqlOutboxStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(id, Assert.Single(batch.Messages).Id);

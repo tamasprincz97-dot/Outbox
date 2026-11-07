@@ -14,8 +14,6 @@ namespace Princz.Outbox.Outbox.Database
         public DateTime? ProcessedOnUtc { get; set; }
         public string? Error { get; set; }
         public int RetryCount { get; set; }           // incremented on each failed publish attempt
-        public string? LockedBy { get; set; }         // instanceId that holds the current lease
-        public DateTimeOffset? LeasedUntil { get; set; }   // lease expiry; null = not leased
         public DateTimeOffset? NextRetryAt { get; set; }   // null = ready; set after failure
         public DateTime? FailedPermanentlyOnUtc { get; set; }  // set after MaxRetries exhausted
     }
@@ -66,16 +64,6 @@ namespace Princz.Outbox.Outbox.Database
                 .HasColumnType("integer")
                 .HasDefaultValue(0)
                 .IsRequired();
-
-            builder.Property(e => e.LockedBy)
-                .HasColumnName("locked_by")
-                .HasColumnType("text")
-                .IsRequired(false);
-
-            builder.Property(e => e.LeasedUntil)
-                .HasColumnName("leased_until")
-                .HasColumnType("timestamptz")
-                .IsRequired(false);
 
             builder.Property(e => e.NextRetryAt)
                 .HasColumnName("next_retry_at")

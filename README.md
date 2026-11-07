@@ -51,10 +51,10 @@ save. Size the dispatch pool for `ConcurrentBatches` connections, preferably wit
 already published is published again, so consumers must handle duplicates. Delivery is at least
 once.
 
-Upgrading from the lease-based dispatcher: stop every old worker before starting new ones,
-because old and new workers do not coordinate. Rows an old worker leased are skipped until their
-lease expires, then dispatched normally. The `locked_by` and `leased_until` columns stay for now
-and are cleared when a row is saved; a later migration can drop them.
+Upgrading from the lease-based dispatcher: stop every old worker, then apply the migrations and
+start new ones. The `DropLegacyLeaseColumns` migration removes the `locked_by` and `leased_until`
+columns, so an old worker cannot run against the new schema. Rows an old worker was publishing
+when it stopped are dispatched again at once; delivery is at least once.
 
 A broker outage does not spend retries. When no message in a batch succeeds and the
 failures are `PublishBatchTimeout` expiries or `OutboxPublisherUnavailableException`,

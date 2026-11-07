@@ -20,7 +20,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
     // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same batch never runs.
     internal const string CompleteSql = """
         WITH updated AS (
-            UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp(), locked_by = NULL, leased_until = NULL
+            UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
             WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
             RETURNING id
         )
@@ -31,8 +31,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
             UPDATE outbox.outbox_messages m
             SET retry_count = r.count + 1, error = r.error,
                 next_retry_at = CASE WHEN r.count + 1 >= $5 THEN NULL ELSE clock_timestamp() + r.delay END,
-                failed_permanently_on_utc = CASE WHEN r.count + 1 >= $5 THEN clock_timestamp() ELSE NULL END,
-                locked_by = NULL, leased_until = NULL
+                failed_permanently_on_utc = CASE WHEN r.count + 1 >= $5 THEN clock_timestamp() ELSE NULL END
             FROM unnest($1::uuid[], $2::integer[], $3::text[], $4::interval[]) AS r(id, count, error, delay)
             WHERE m.id = r.id AND m.processed_on_utc IS NULL
             RETURNING m.id

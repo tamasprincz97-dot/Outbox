@@ -129,7 +129,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await using var db = TestDbContextFactory.CreateDbContext();
         var rows = await db.OutboxMessages.ToListAsync();
         Assert.Equal(5, rows.Count);
-        Assert.All(rows, m => { Assert.NotNull(m.ProcessedOnUtc); Assert.Null(m.LockedBy); });
+        Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
         Assert.Equal(rows.Select(m => m.Id).Order(), publisher.Ids.Order());
     }
 

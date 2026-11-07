@@ -56,14 +56,12 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     [Fact]
     public async Task ConcurrentReads_OwnDisjointEligibleRows_WithoutWaiting()
     {
-        await SeedAsync(7);
+        await SeedAsync(6);
         await SqlAsync("""
             WITH rows AS (SELECT id, row_number() OVER (ORDER BY occurred_on_utc, id) n FROM outbox.outbox_messages)
             UPDATE outbox.outbox_messages m SET
-              locked_by = CASE WHEN r.n = 5 THEN 'legacy-worker' END,
-              leased_until = CASE WHEN r.n = 5 THEN clock_timestamp() + interval '5 minutes' END,
-              next_retry_at = CASE WHEN r.n = 6 THEN clock_timestamp() + interval '5 minutes' END,
-              failed_permanently_on_utc = CASE WHEN r.n = 7 THEN clock_timestamp() END
+              next_retry_at = CASE WHEN r.n = 5 THEN clock_timestamp() + interval '5 minutes' END,
+              failed_permanently_on_utc = CASE WHEN r.n = 6 THEN clock_timestamp() END
             FROM rows r WHERE m.id = r.id
             """);
         await using var source = Source();
@@ -79,7 +77,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         await first.SaveAsync(Ids(first), default, OneRetry);
         await second.SaveAsync(Ids(second), default, OneRetry);
         Assert.Equal(4, await CountAsync("processed_on_utc IS NOT NULL"));
-        Assert.Equal(3, await CountAsync("processed_on_utc IS NULL"));
+        Assert.Equal(2, await CountAsync("processed_on_utc IS NULL"));
     }
 
     [Fact]
@@ -90,7 +88,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         using var store = new NpgsqlOutboxStore(source);
         var held = await store.ReadBatchAsync(10);
         Assert.Equal(2, held.Messages.Count);
-        Assert.Equal(0, await CountAsync("locked_by IS NOT NULL OR leased_until IS NOT NULL OR processed_on_utc IS NOT NULL"));
+        Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         await using (var other = await store.ReadBatchAsync(10)) Assert.Empty(other.Messages);
 
         await held.DisposeAsync();

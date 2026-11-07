@@ -15,7 +15,7 @@ Local preview only; no package is published by this change. This preview breaks 
 - Metrics: `outbox.read_duration`, `outbox.save_duration`, `outbox.rollback_duration`, `outbox.transaction_duration` and `outbox.messages_acquired` replace the claim, completion, queue-age and lost-claim instruments.
 - The CommandPool adapter cannot hand a transaction from read to save, so it is unsupported for dispatch and builds only against the frozen lease-contract library (`benchmarks/LeasedBaseline.props`), as do the dispatch and streaming comparison benchmarks.
 
-Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. Rows with an unexpired legacy lease are skipped until it expires. The `locked_by` and `leased_until` columns are kept and cleared on save; drop them in a later migration once no old executable can run. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
+Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The `DropLegacyLeaseColumns` migration drops the `locked_by` and `leased_until` columns, so apply it only after every old worker has stopped; rows an old worker was publishing are dispatched again at once. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
 # 1.2.0-preview.1
 

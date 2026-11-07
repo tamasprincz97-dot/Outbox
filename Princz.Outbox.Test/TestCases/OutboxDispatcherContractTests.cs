@@ -114,7 +114,6 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.True(result.PublisherUnavailable);
         await using var db = TestDbContextFactory.CreateDbContext();
         var row = await db.OutboxMessages.SingleAsync();
-        Assert.Null(row.LockedBy);
         Assert.Equal(0, row.RetryCount);
     }
 
@@ -340,9 +339,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.All(rows, m =>
         {
             Assert.Equal(0, m.RetryCount);
-            Assert.Null(m.LockedBy);
             Assert.Null(m.NextRetryAt);
-            Assert.Null(m.LeasedUntil);
         });
     }
 
@@ -365,8 +362,6 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         {
             Assert.Null(m.ProcessedOnUtc);
             Assert.Equal(0, m.RetryCount);
-            Assert.Null(m.LockedBy);
-            Assert.Null(m.LeasedUntil);
         });
     }
 

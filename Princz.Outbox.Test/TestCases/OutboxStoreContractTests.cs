@@ -63,8 +63,6 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         Assert.Equal(ids[0], first.Messages[0].Id);
         Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
 
-        await using var verify = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(0, await verify.OutboxMessages.CountAsync(m => m.LockedBy != null || m.LeasedUntil != null));
         await using var second = await store.ReadBatchAsync(2);
         Assert.Single(second.Messages);
         Assert.Equal(ids[2], second.Messages[0].Id);

@@ -452,9 +452,6 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
 
         await using var rows = source.CreateCommand("SELECT count(*) FROM outbox.outbox_messages");
         Assert.Equal(1L, await rows.ExecuteScalarAsync());
-        // A writer takes no ownership, so the committed row is free for any dispatcher to read.
-        await using var owned = source.CreateCommand("SELECT count(*) FROM outbox.outbox_messages WHERE locked_by IS NOT NULL OR leased_until IS NOT NULL");
-        Assert.Equal(0L, await owned.ExecuteScalarAsync());
     }
 
     [Fact]

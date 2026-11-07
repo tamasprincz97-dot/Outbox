@@ -66,14 +66,6 @@ namespace Princz.Outbox.Migrations
                         .HasColumnType("timestamptz")
                         .HasColumnName("failed_permanently_on_utc");
 
-                    b.Property<DateTimeOffset?>("LeasedUntil")
-                        .HasColumnType("timestamptz")
-                        .HasColumnName("leased_until");
-
-                    b.Property<string>("LockedBy")
-                        .HasColumnType("text")
-                        .HasColumnName("locked_by");
-
                     b.Property<DateTimeOffset?>("NextRetryAt")
                         .HasColumnType("timestamptz")
                         .HasColumnName("next_retry_at");

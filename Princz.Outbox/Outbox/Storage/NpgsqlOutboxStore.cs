@@ -59,7 +59,6 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         SELECT id, type_id, retry_count, octet_length(content), content
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
-          AND (leased_until IS NULL OR leased_until < clock_timestamp())
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
         ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
@@ -174,7 +173,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             await using var command = lease.Connection.CreateCommand();
             command.CommandText = """
                 UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
-                    failed_permanently_on_utc = NULL, locked_by = NULL, leased_until = NULL
+                    failed_permanently_on_utc = NULL
                 WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
                 """;
             command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
