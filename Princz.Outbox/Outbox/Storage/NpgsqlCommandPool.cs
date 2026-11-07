@@ -24,16 +24,8 @@ internal sealed class NpgsqlCommandPool(Func<NpgsqlCommand> factory) : IDisposab
     {
         command.Transaction = null;
         command.Connection = null;
-        var retain = true;
-        foreach (NpgsqlParameter parameter in command.Parameters)
-        {
-            if (parameter is NpgsqlParameter<List<Guid>> ids) retain &= Reset(ids.TypedValue!);
-            else if (parameter is NpgsqlParameter<List<int>> counts) retain &= Reset(counts.TypedValue!);
-            else if (parameter is NpgsqlParameter<List<string>> errors) retain &= Reset(errors.TypedValue!);
-            else if (parameter is NpgsqlParameter<List<TimeSpan>> delays) retain &= Reset(delays.TypedValue!);
-            else if (parameter is NpgsqlParameter<string> text) text.TypedValue = string.Empty;
-        }
-        if (!retain || Volatile.Read(ref _disposed) != 0) { command.Dispose(); return; }
+        // The read command's only parameter is an int overwritten before every use, so nothing else needs resetting.
+        if (Volatile.Read(ref _disposed) != 0) { command.Dispose(); return; }
         if (Interlocked.Increment(ref _retained) > _capacity)
         {
             Interlocked.Decrement(ref _retained);
@@ -43,12 +35,6 @@ internal sealed class NpgsqlCommandPool(Func<NpgsqlCommand> factory) : IDisposab
         _commands.Enqueue(command);
         // Dispose can race a returning operation; it must not leave a late enqueue retained.
         if (Volatile.Read(ref _disposed) != 0) Drain();
-    }
-
-    private static bool Reset<T>(List<T> values)
-    {
-        values.Clear();
-        return values.Capacity <= 4096;
     }
 
     public void Dispose()

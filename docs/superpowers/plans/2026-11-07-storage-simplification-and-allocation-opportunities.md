@@ -1,6 +1,14 @@
 # Storage Simplification and Allocation Reduction Opportunities
 
-**Status:** Proposed on 2026-11-07. Documentation only; no production changes are part of adding this plan.
+**Status:** Implemented on 2026-11-07 on `perf/dispatch-allocations`, except the batch-owner object itself (E), which is still allocated per batch.
+
+- 1 and B: the lease is a value (connection plus the owner to dispose) handed to `NpgsqlOutboxReadBatch`; no release callback or closure.
+- 2: `NpgsqlCommandPool.Return` only detaches the command.
+- A and C: `NpgsqlBatchBuffers` owns the outcome `NpgsqlBatch`, its four fixed statements and the completion and retry value lists. Each store pools them. Lists are cleared only after the round trip, and buffers whose save failed are dropped, not pooled.
+- D: the EF registration's store is a singleton that takes a context from the singleton factory per batch, so its read-command pool is shared.
+- E (partial): descriptors and payloads are pooled per store, and all payloads of a batch share one slab instead of one rented array per message. A disposed batch exposes no messages, so a stale reference cannot read the next batch's buffers.
+
+Measured on the real stack (PostgreSQL 17, RabbitMQ 4.4, 100-message batches): read + save went from ~3 700 to ~2 600 B per batch, and the whole dispatch path from ~346 to ~235 B per message.
 
 ## Scope
 

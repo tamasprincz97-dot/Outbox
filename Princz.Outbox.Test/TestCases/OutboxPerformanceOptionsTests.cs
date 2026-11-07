@@ -146,6 +146,44 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
 
+    /// <summary>
+    /// One store reuses its batch buffers. Growing payloads force the slab to grow mid-read, and the second batch reuses the
+    /// first one's buffers: every payload must still match its row, and a disposed batch must stop exposing the buffers.
+    /// </summary>
+    [Fact]
+    public async Task ReusedBatchBuffers_KeepEveryPayloadIntactAcrossSlabGrowthAndBatches()
+    {
+        await ResetAsync();
+        var random = new Random(23);
+        var rows = Enumerable.Range(0, 6).Select(i =>
+        {
+            var content = new byte[1 << (8 + 2 * i)]; // 256 B .. 256 KB, so the slab grows several times
+            random.NextBytes(content);
+            return new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = content, OccurredOnUtc = DateTime.UtcNow.AddSeconds(i) };
+        }).ToArray();
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            db.OutboxMessages.AddRange(rows);
+            await db.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlOutboxStore(source);
+
+        var first = await store.ReadBatchAsync(3);
+        var stale = first.Messages;
+        Assert.Equal(rows.Take(3).Select(r => r.Content), first.Messages.Select(m => m.Content.ToArray()));
+        await first.SaveAsync(first.Messages.Select(m => m.Id).ToArray(), default, [TimeSpan.FromSeconds(1)]);
+        await first.DisposeAsync();
+        Assert.Empty(first.Messages);
+        await using (var second = await store.ReadBatchAsync(3))
+        {
+            Assert.Equal(rows.Skip(3).Select(r => r.Content), second.Messages.Select(m => m.Content.ToArray()));
+            Assert.Equal(rows.Skip(3).Select(r => r.Id), second.Messages.Select(m => m.Id));
+        }
+        // The first batch's descriptor list now belongs to the pool, so it refuses reads instead of showing the second batch.
+        Assert.Throws<ObjectDisposedException>(() => stale[0]);
+    }
+
     [Fact]
     public async Task Pipeline_OverlapsBatches_RespectsPerBatchConcurrencyAndOwnership()
     {

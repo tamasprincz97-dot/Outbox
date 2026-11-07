@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using DotNext.Threading;
 using RabbitMQ.Client;
@@ -164,6 +165,10 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner) : IValueTaskSource
     {
+        private const int MessageIdLength = 36;
+        /// <summary>Mirrors the client's publisher source: an activity listener for that name also listens to this one.</summary>
+        private static readonly System.Diagnostics.ActivitySource PublisherTracing = new("RabbitMQ.Client.Publisher");
+        private readonly string _messageId = new('\0', MessageIdLength);
         private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
         private CancellationTokenRegistration _cancellation;
         private int _owners;
@@ -185,12 +190,29 @@ internal sealed class RabbitMqConfirmedChannel
             Sequence = sequence;
             Id = id;
             Properties.ContentType = contentType;
-            Properties.MessageId = id.ToString("D");
+            Properties.MessageId = MessageIdText(id);
             Properties.Type = type;
             Properties.Headers?.Clear();
             Returned = null;
             _settled = 0;
             _owners = 2;
+        }
+
+        /// <summary>
+        /// The AMQP client takes the message id only as a string. Ids are unique, so a string pool would never hit; instead each
+        /// waiter rewrites its own 36-character string in place. Only the client's frame writer reads it, before the confirm
+        /// that ends the waiter's use, unless publisher tracing is on: the client then keeps it as an activity tag.
+        /// </summary>
+        /// <remarks>
+        /// ponytail: overwriting a string breaks its immutability contract; safe only while nothing else holds this
+        /// instance. With a listener on the client's publisher source, every message gets a fresh string instead.
+        /// </remarks>
+        private string MessageIdText(Guid id)
+        {
+            if (PublisherTracing.HasListeners()) return id.ToString("D");
+            var text = MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(_messageId.AsSpan()), MessageIdLength);
+            id.TryFormat(text, out _, "D");
+            return _messageId;
         }
 
         internal ValueTask WaitAsync(CancellationToken ct)

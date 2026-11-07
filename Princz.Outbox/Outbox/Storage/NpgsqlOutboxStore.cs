@@ -63,6 +63,8 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
         ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
+    // Batch buffers outlive their batch, so a warm store reuses descriptors, payload slabs and outcome statements.
+    private readonly Microsoft.Extensions.ObjectPool.ObjectPool<NpgsqlBatchBuffers> _buffers = NpgsqlBatchBuffers.CreatePool();
     private readonly NpgsqlCommandPool _read = new(static () => Command(ReadSql, new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer }));
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -73,12 +75,13 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         NpgsqlOutboxReadBatch? owner = null;
         ConnectionLease lease = default;
         NpgsqlTransaction? transaction = null;
-        OutboxMessageBatch? messages = null;
+        NpgsqlBatchBuffers? buffers = null;
         try
         {
             lease = await OpenAsync(ct).ConfigureAwait(false);
             transaction = await lease.Connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct).ConfigureAwait(false);
-            messages = new OutboxMessageBatch(batchSize);
+            buffers = _buffers.Get();
+            buffers.Messages.Lease(batchSize);
             var command = _read.Rent(lease.Connection);
             try
             {
@@ -86,12 +89,12 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 ((NpgsqlParameter<int>)command.Parameters[0]).TypedValue = batchSize;
                 await command.PrepareAsync(ct).ConfigureAwait(false);
                 await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
-                await ReadMessagesAsync(reader, messages, ct).ConfigureAwait(false);
+                await ReadMessagesAsync(reader, buffers.Messages, ct).ConfigureAwait(false);
             }
             finally { _read.Return(command); }
-            owner = new NpgsqlOutboxReadBatch(lease, transaction, messages);
+            owner = new NpgsqlOutboxReadBatch(lease, transaction, buffers, _buffers);
             // With nothing to publish, there is no reason to hold a connection until the caller disposes.
-            if (messages.Count == 0) await owner.DisposeAsync().ConfigureAwait(false);
+            if (buffers.Messages.Count == 0) await owner.DisposeAsync().ConfigureAwait(false);
             return owner;
         }
         catch
@@ -102,7 +105,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 try { if (transaction is not null) await transaction.DisposeAsync().ConfigureAwait(false); }
                 finally
                 {
-                    messages?.Dispose();
+                    if (buffers is not null) _buffers.Return(buffers);
                     await lease.DisposeAsync().ConfigureAwait(false);
                 }
             }
@@ -120,14 +123,10 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             var typeId = reader.GetInt32(1);
             var retryCount = reader.GetInt32(2);
             var size = reader.GetInt32(3);
-            var buffer = ArrayPool<byte>.Shared.Rent(size);
-            try
-            {
-                await using (var stream = reader.GetStream(4))
-                    await stream.ReadExactlyAsync(buffer.AsMemory(0, size), ct).ConfigureAwait(false);
-                batch.Add(id, typeId, buffer, size, retryCount);
-            }
-            catch { ArrayPool<byte>.Shared.Return(buffer); throw; }
+            // Straight into the batch's payload slab: no per-message buffer.
+            await using (var stream = reader.GetStream(4))
+                await stream.ReadExactlyAsync(batch.ReservePayload(size), ct).ConfigureAwait(false);
+            batch.Add(id, typeId, size, retryCount);
         }
     }
 

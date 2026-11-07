@@ -3,15 +3,20 @@ using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
-using NpgsqlTypes;
 
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Holds the row locks of one read. The reading connection and transaction are the only way to save its outcomes.</summary>
-/// <remarks>The lease is held by value, so handing it over allocates no release callback.</remarks>
+/// <remarks>
+/// The lease is held by value, so handing it over allocates no release callback. Descriptors, payloads and outcome statements
+/// live in pooled <see cref="NpgsqlBatchBuffers"/> that go back to the store's pool when this batch is disposed.
+/// </remarks>
 internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease lease, NpgsqlTransaction transaction,
-    OutboxMessageBatch messages) : IOutboxReadBatch
+    NpgsqlBatchBuffers buffers, ObjectPool<NpgsqlBatchBuffers> pool) : IOutboxReadBatch
 {
+    private readonly OutboxMessageBatch messages = buffers.Messages;
+    private bool _saveFailed;
+
     // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same batch never runs.
     internal const string CompleteSql = """
         WITH updated AS (
@@ -36,10 +41,10 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
         """;
 
     private const int Open = 0, Finished = 1, Disposed = 2;
-    private static readonly ObjectPool<List<Guid>> CompletionIds = new DefaultObjectPool<List<Guid>>(new CompletionIdsPolicy());
     private int _state;
 
-    public IReadOnlyList<OutboxStoredMessage> Messages => messages;
+    /// <summary>Empty once disposed: the pooled buffers may already belong to the next batch.</summary>
+    public IReadOnlyList<OutboxStoredMessage> Messages => Volatile.Read(ref _state) == Disposed ? [] : messages;
     /// <summary>For failure tests only: never use it to replace or reconnect the owning session.</summary>
     internal NpgsqlConnection Connection => lease.Connection;
 
@@ -57,74 +62,17 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
         }
         RequireOwned(confirmed.Span, failures.Span);
 
-        List<Guid>? ids = null;
+        _saveFailed = true;
         try
         {
-            await using var batch = new NpgsqlBatch(lease.Connection, transaction);
-            if (!confirmed.IsEmpty)
-            {
-                ids = CompletionIds.Get();
-                ids.AddRange(confirmed.Span);
-                batch.BatchCommands.Add(CompleteCommand(ids));
-            }
-            if (!failures.IsEmpty) batch.BatchCommands.Add(RetryCommand(failures.Span, retryIntervals));
-            // Without an outcome statement, probe first so an aborted transaction cannot silently roll back at COMMIT.
-            if (batch.BatchCommands.Count == 0) batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT 1"));
-            batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
-            await batch.PrepareAsync(ct).ConfigureAwait(false);
-            await batch.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await buffers.SaveAsync(lease.Connection, transaction, confirmed, failures, retryIntervals, ct).ConfigureAwait(false);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DivisionByZero)
         {
             ThrowHelper.ThrowInvalidOperationException("An outbox outcome did not update its row, so the batch was rolled back.", ex);
         }
-        finally
-        {
-            if (ids is not null) CompletionIds.Return(ids);
-        }
+        _saveFailed = false;
         return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
-    }
-
-    private static NpgsqlBatchCommand CompleteCommand(List<Guid> confirmed)
-    {
-        var command = new NpgsqlBatchCommand(CompleteSql);
-        command.Parameters.Add(new NpgsqlParameter<List<Guid>> { DataTypeName = "uuid[]", TypedValue = confirmed });
-        return command;
-    }
-
-    private sealed class CompletionIdsPolicy : PooledObjectPolicy<List<Guid>>
-    {
-        public override List<Guid> Create() => new();
-
-        public override bool Return(List<Guid> ids)
-        {
-            ids.Clear();
-            return ids.Capacity <= 4096;
-        }
-    }
-
-    private static NpgsqlBatchCommand RetryCommand(ReadOnlySpan<OutboxRetry> failures, TimeSpan[] retryIntervals)
-    {
-        var ids = new Guid[failures.Length];
-        var counts = new int[failures.Length];
-        var errors = new string[failures.Length];
-        var delays = new TimeSpan[failures.Length];
-        for (var i = 0; i < failures.Length; i++)
-        {
-            ArgumentOutOfRangeException.ThrowIfNegative(failures[i].RetryCount);
-            ArgumentNullException.ThrowIfNull(failures[i].Error);
-            ids[i] = failures[i].Id;
-            counts[i] = failures[i].RetryCount;
-            errors[i] = OutboxErrorText.ForStorage(failures[i].Error);
-            delays[i] = retryIntervals[Math.Min(failures[i].RetryCount, retryIntervals.Length - 1)];
-        }
-        var command = new NpgsqlBatchCommand(RetrySql);
-        command.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
-        command.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = counts });
-        command.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = errors });
-        command.Parameters.Add(new NpgsqlParameter<TimeSpan[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = delays });
-        command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = retryIntervals.Length });
-        return command;
     }
 
     /// <summary>Sorted comparison, so validating a batch rents scratch space instead of allocating a set.</summary>
@@ -163,6 +111,11 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
             try { await transaction.DisposeAsync().ConfigureAwait(false); }
             finally { await lease.DisposeAsync().ConfigureAwait(false); }
         }
-        finally { messages.Dispose(); }
+        finally
+        {
+            // A failed save may leave its driver objects mid-statement, so they are dropped rather than reused.
+            if (_saveFailed) buffers.Dispose();
+            else pool.Return(buffers);
+        }
     }
 }
