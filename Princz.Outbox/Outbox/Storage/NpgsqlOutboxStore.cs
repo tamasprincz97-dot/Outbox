@@ -1,4 +1,5 @@
 using CommunityToolkit.Diagnostics;
+using Microsoft.EntityFrameworkCore;
 using System.Buffers;
 using System.Data;
 using System.Runtime.CompilerServices;
@@ -11,38 +12,47 @@ namespace Princz.Outbox.Outbox.Storage;
 public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposable
 {
     private readonly NpgsqlDataSource? _dataSource;
-    private readonly NpgsqlConnection? _scopedConnection;
-    private readonly IDisposable? _contextOwner;
-    private int _scopedBatchActive;
+    private readonly Func<DbContext>? _createContext;
     private int _disposed;
 
     public NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
         _dataSource = dataSource ?? ThrowHelper.ThrowArgumentNullException<NpgsqlDataSource>(nameof(dataSource));
 
-    // Factory-created EF contexts retain their provider/data-source configuration. Such a context
-    // belongs to this store alone and holds one batch at a time; business contexts are never enlisted.
-    internal NpgsqlOutboxStore(NpgsqlConnection connection, IDisposable contextOwner)
-    {
-        _scopedConnection = connection;
-        _contextOwner = contextOwner;
-    }
+    /// <summary>
+    /// Every batch and administrative call gets its own context from a singleton factory, so one store serves concurrent
+    /// batches. Factory-created contexts keep their provider configuration; business contexts are never enlisted.
+    /// </summary>
+    internal NpgsqlOutboxStore(Func<DbContext> createContext) => _createContext = createContext;
 
-    private readonly struct ConnectionLease(NpgsqlConnection connection, bool owns, bool opened) : IAsyncDisposable
+    /// <summary>A connection and whatever must be disposed to give it back: the pooled connection itself, or its context.</summary>
+    internal readonly struct ConnectionLease(NpgsqlConnection connection, IAsyncDisposable owner) : IAsyncDisposable
     {
         internal NpgsqlConnection Connection => connection;
-        public ValueTask DisposeAsync() => owns ? connection.DisposeAsync()
-            : opened ? new ValueTask(connection.CloseAsync()) : ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() => owner?.DisposeAsync() ?? ValueTask.CompletedTask;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<ConnectionLease> OpenAsync(CancellationToken ct)
     {
         if (_dataSource is not null)
-            return new ConnectionLease(await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false), owns: true, opened: true);
-        var connection = _scopedConnection!;
-        var opened = connection.State != ConnectionState.Open;
-        if (opened) await connection.OpenAsync(ct).ConfigureAwait(false);
-        return new ConnectionLease(connection, owns: false, opened);
+        {
+            var pooled = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            return new ConnectionLease(pooled, pooled);
+        }
+        var context = _createContext!();
+        try
+        {
+            var connection = context.Database.GetDbConnection() as NpgsqlConnection
+                ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
+            // The context opened it, so disposing the context closes it.
+            await context.Database.OpenConnectionAsync(ct).ConfigureAwait(false);
+            return new ConnectionLease(connection, context);
+        }
+        catch
+        {
+            await context.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     internal const string ReadSql = """
@@ -60,7 +70,6 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-        EnterScopedBatch();
         NpgsqlOutboxReadBatch? owner = null;
         ConnectionLease lease = default;
         NpgsqlTransaction? transaction = null;
@@ -80,8 +89,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 await ReadMessagesAsync(reader, messages, ct).ConfigureAwait(false);
             }
             finally { _read.Return(command); }
-            var held = lease;
-            owner = new NpgsqlOutboxReadBatch(lease.Connection, transaction, messages, () => ReleaseAsync(held));
+            owner = new NpgsqlOutboxReadBatch(lease, transaction, messages);
             // With nothing to publish, there is no reason to hold a connection until the caller disposes.
             if (messages.Count == 0) await owner.DisposeAsync().ConfigureAwait(false);
             return owner;
@@ -95,25 +103,11 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 finally
                 {
                     messages?.Dispose();
-                    await ReleaseAsync(lease).ConfigureAwait(false);
+                    await lease.DisposeAsync().ConfigureAwait(false);
                 }
             }
             throw;
         }
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask ReleaseAsync(ConnectionLease lease)
-    {
-        try { if (lease.Connection is not null) await lease.DisposeAsync().ConfigureAwait(false); }
-        finally { Volatile.Write(ref _scopedBatchActive, 0); }
-    }
-
-    /// <summary>A scoped EF connection can hold only one transaction and one command at a time.</summary>
-    private void EnterScopedBatch()
-    {
-        if (_scopedConnection is not null && Interlocked.CompareExchange(ref _scopedBatchActive, 1, 0) != 0)
-            ThrowHelper.ThrowInvalidOperationException("This scoped outbox store already holds a batch. Use one scope per batch.");
     }
 
     /// <summary>Reads id, type id, retry count, content length and content, in that order.</summary>
@@ -142,7 +136,6 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        EnterScopedBatch();
         ConnectionLease lease = default;
         try
         {
@@ -161,14 +154,13 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                     reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetDateTime(4)));
             return items;
         }
-        finally { await ReleaseAsync(lease).ConfigureAwait(false); }
+        finally { await lease.DisposeAsync().ConfigureAwait(false); }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        EnterScopedBatch();
         ConnectionLease lease = default;
         try
         {
@@ -191,7 +183,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             await transaction.CommitAsync(ct).ConfigureAwait(false);
             return replayed;
         }
-        finally { await ReleaseAsync(lease).ConfigureAwait(false); }
+        finally { await lease.DisposeAsync().ConfigureAwait(false); }
     }
 
     internal static NpgsqlCommand Command(string sql, params NpgsqlParameter[] parameters)
@@ -205,16 +197,12 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _read.Dispose();
-        _contextOwner?.Dispose();
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _read.Dispose();
-        if (_contextOwner is IAsyncDisposable owner) await owner.DisposeAsync().ConfigureAwait(false);
-        else _contextOwner?.Dispose();
+        Dispose();
+        return ValueTask.CompletedTask;
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

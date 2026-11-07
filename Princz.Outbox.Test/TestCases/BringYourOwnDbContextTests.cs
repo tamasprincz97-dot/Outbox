@@ -108,8 +108,8 @@ namespace Princz.Outbox.Test.TestCases
                 Assert.Equal(written.TypeId, read.TypeId);
                 Assert.Equal(written.Content, read.Content.ToArray());
 
-                // One scoped context holds one transaction, so a second batch on it must be refused, not interleaved.
-                await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ReadBatchAsync(10));
+                // Every batch gets its own context and transaction, so a second read runs beside the first and skips its locked row.
+                await using (var second = await store.ReadBatchAsync(10)) Assert.Empty(second.Messages);
 
                 Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default, [TimeSpan.FromMinutes(1)]));
             }

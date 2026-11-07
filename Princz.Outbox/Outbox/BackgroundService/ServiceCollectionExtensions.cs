@@ -43,18 +43,12 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddSingleton<IOutboxDbService<T>, OutboxDbService<T>>();
 
-            // A fresh DbContext per scope gives each batch's transaction a dedicated connection,
-            // independent of any application-layer DbContext registered in the same scope.
-            services.TryAddScoped<IOutboxStore>(sp =>
+            // A fresh DbContext per batch from the singleton factory gives each batch's transaction a dedicated connection,
+            // independent of any application-layer DbContext, and lets one store and dispatcher serve every batch.
+            services.TryAddSingleton<IOutboxStore>(sp =>
             {
-                var context = sp.GetRequiredService<IDbContextFactory<T>>().CreateDbContext();
-                try
-                {
-                    var connection = context.Database.GetDbConnection() as NpgsqlConnection
-                        ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
-                    return new NpgsqlOutboxStore(connection, context);
-                }
-                catch { context.Dispose(); throw; }
+                var factory = sp.GetRequiredService<IDbContextFactory<T>>();
+                return new NpgsqlOutboxStore(factory.CreateDbContext);
             });
             services.AddOutboxDispatcher();
         }
@@ -111,9 +105,28 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
-            services.TryAddScoped<IOutboxPublisher, MassTransitOutboxPublisher>();
-            services.TryAddScoped<OutboxDispatcher>();
+            // IBus is MassTransit's singleton publish endpoint, so the default publisher can serve a singleton dispatcher.
+            // A RabbitMqOutboxPublisher (or any other publisher) registered as a singleton replaces it.
+            services.TryAddSingleton<IOutboxPublisher>(sp => new MassTransitOutboxPublisher(
+                sp.GetRequiredService<MassTransit.IBus>(), sp.GetRequiredService<IOutboxSerializer>()));
+            // One dispatcher serves every batch: it keeps no per-batch state. A registered store and publisher must be singletons.
+            services.TryAddSingleton<OutboxDispatcher>();
+            services.TryAddSingleton(new OutboxDispatchLifetime(PerBatchScope: false));
             services.TryAddSingleton<OutboxPipeline>();
+        }
+
+        /// <summary>
+        /// Publishes through MassTransit's scoped <see cref="MassTransit.IPublishEndpoint"/> instead of the singleton bus, for
+        /// scoped publish filters or scoped dependencies. Each batch then gets its own DI scope and dispatcher, which costs a scope
+        /// per batch. Call before or after the store registration; it replaces the singleton publisher and dispatcher.
+        /// </summary>
+        public static void AddScopedMassTransitOutboxPublisher(this IServiceCollection services)
+        {
+            services.AddOutboxDispatcher();
+            services.Replace(ServiceDescriptor.Scoped<IOutboxPublisher>(sp => new MassTransitOutboxPublisher(
+                sp.GetRequiredService<MassTransit.IPublishEndpoint>(), sp.GetRequiredService<IOutboxSerializer>())));
+            services.Replace(ServiceDescriptor.Scoped<OutboxDispatcher, OutboxDispatcher>());
+            services.Replace(ServiceDescriptor.Singleton(new OutboxDispatchLifetime(PerBatchScope: true)));
         }
 
         /// <summary>

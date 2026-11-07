@@ -334,8 +334,7 @@ namespace Princz.Outbox.Test.TestCases
 
         private NpgsqlOutboxStore CreateStore()
         {
-            var context = TestDbContextFactory.CreateDbContext();
-            return new NpgsqlOutboxStore((NpgsqlConnection)context.Database.GetDbConnection(), context);
+            return new NpgsqlOutboxStore(TestDbContextFactory.CreateDbContext);
         }
 
         private sealed class RecordingPublisher : IOutboxPublisher

@@ -48,12 +48,10 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 ON CONFLICT (message_id, consumer_type) DO NOTHING
                 """, ct).ConfigureAwait(false) > 0;
 
-        public async Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default)
-        {
-            await dbContext.InboxMessages
+        public Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default) =>
+            dbContext.InboxMessages
                 .Where(m => m.MessageId == messageId && m.ConsumerType == consumerType)
                 .ExecuteDeleteAsync(ct);
-        }
 
         public void Dispose()
         {

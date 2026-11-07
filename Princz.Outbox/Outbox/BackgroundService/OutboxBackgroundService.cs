@@ -181,8 +181,7 @@ internal sealed class OutboxBackgroundService(
         }
         else
         {
-            await using var scope = serviceScopeFactory.CreateAsyncScope();
-            result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(cancellationToken).ConfigureAwait(false);
+            result = await _pipeline.RunBatchAsync(cancellationToken).ConfigureAwait(false);
             mayHaveMore = OutboxPipeline.MayHaveMore(result, _options.OutboxProcessorBatchSize);
         }
         _totalProcessedMessages += result.Published;

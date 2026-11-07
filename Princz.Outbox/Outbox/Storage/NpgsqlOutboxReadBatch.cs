@@ -8,8 +8,9 @@ using NpgsqlTypes;
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Holds the row locks of one read. The reading connection and transaction are the only way to save its outcomes.</summary>
-internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxMessageBatch messages,
-    Func<ValueTask> releaseConnection) : IOutboxReadBatch
+/// <remarks>The lease is held by value, so handing it over allocates no release callback.</remarks>
+internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease lease, NpgsqlTransaction transaction,
+    OutboxMessageBatch messages) : IOutboxReadBatch
 {
     // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same batch never runs.
     internal const string CompleteSql = """
@@ -40,7 +41,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
 
     public IReadOnlyList<OutboxStoredMessage> Messages => messages;
     /// <summary>For failure tests only: never use it to replace or reconnect the owning session.</summary>
-    internal NpgsqlConnection Connection => connection;
+    internal NpgsqlConnection Connection => lease.Connection;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
@@ -59,7 +60,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         List<Guid>? ids = null;
         try
         {
-            await using var batch = new NpgsqlBatch(connection, transaction);
+            await using var batch = new NpgsqlBatch(lease.Connection, transaction);
             if (!confirmed.IsEmpty)
             {
                 ids = CompletionIds.Get();
@@ -160,7 +161,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         {
             // Rolls back unless the COMMIT above already ended the transaction.
             try { await transaction.DisposeAsync().ConfigureAwait(false); }
-            finally { await releaseConnection().ConfigureAwait(false); }
+            finally { await lease.DisposeAsync().ConfigureAwait(false); }
         }
         finally { messages.Dispose(); }
     }

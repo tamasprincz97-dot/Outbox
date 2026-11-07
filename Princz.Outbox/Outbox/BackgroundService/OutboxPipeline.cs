@@ -8,7 +8,8 @@ using Princz.Outbox.Outbox.Options;
 namespace Princz.Outbox.Outbox.BackgroundService;
 
 /// <summary>
-/// Overlaps a bounded number of read/publish/save cycles, each with its own DI scope and transaction.
+/// Overlaps a bounded number of read/publish/save cycles, each with its own transaction. A singleton dispatcher serves every
+/// cycle; only a dispatcher registered per batch (scoped MassTransit publishing) gets a DI scope for each cycle.
 /// Each cycle limits only its own publications, so up to ConcurrentBatches × OutboxProcessorMaxParalleism can be in flight.
 /// Payload and row-lock ownership stay with each cycle.
 /// </summary>
@@ -16,6 +17,8 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 {
     // ponytail: bounds one drain so the worker still reports progress under sustained load; each boundary is one short barrier.
     private const int BatchesPerDrain = 64;
+    private OutboxDispatcher? _singleton;
+    private bool? _perBatchScope;
 
     /// <summary>Runs one finite wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles. The background worker uses a drain instead.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -142,11 +145,36 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         a.Acquired + b.Acquired, a.Published + b.Published, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
 
+    /// <summary>Dispatches one batch with the singleton dispatcher, or in a scope of its own when the dispatcher is registered per batch.</summary>
+    internal ValueTask<OutboxDispatchResult> RunBatchAsync(CancellationToken ct)
+    {
+        if (_singleton is { } dispatcher) return dispatcher.DispatchAsync(ct);
+        return _perBatchScope == true ? RunInScopeAsync(ct) : ResolveAndRunAsync(ct);
+    }
+
+    private ValueTask<OutboxDispatchResult> ResolveAndRunAsync(CancellationToken ct)
+    {
+        using var scope = scopeFactory.CreateScope();
+        // Without a dispatch registration, keep the old per-batch scope: the dispatcher's lifetime is unknown.
+        var perBatch = scope.ServiceProvider.GetService<OutboxDispatchLifetime>()?.PerBatchScope ?? true;
+        if (perBatch)
+        {
+            _perBatchScope = true;
+            return RunInScopeAsync(ct);
+        }
+        // The dispatcher is a singleton owned by the root provider, so it outlives this short scope. A race only resolves it twice.
+        _singleton = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        return _singleton.DispatchAsync(ct);
+    }
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxDispatchResult> RunBatchAsync(CancellationToken ct)
+    private async ValueTask<OutboxDispatchResult> RunInScopeAsync(CancellationToken ct)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         return await dispatcher.DispatchAsync(ct).ConfigureAwait(false);
     }
 }
+
+/// <summary>Tells the pipeline whether the registered dispatcher is a singleton or needs a DI scope for every batch.</summary>
+internal sealed record OutboxDispatchLifetime(bool PerBatchScope);
