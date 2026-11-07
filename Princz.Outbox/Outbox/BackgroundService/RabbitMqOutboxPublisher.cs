@@ -28,9 +28,9 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
 {
-    private sealed class ChannelSlot(IChannel channel)
+    private sealed class ChannelSlot(RabbitMqConfirmedChannel channel)
     {
-        internal volatile IChannel? Channel = channel;
+        internal volatile RabbitMqConfirmedChannel? Current = channel;
         internal readonly SemaphoreSlim Replacing = new(1, 1);
     }
     private readonly IConnection _connection;
@@ -46,7 +46,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private bool _disposed;
     private Task? _disposeTask;
 
-    private RabbitMqOutboxPublisher(IConnection connection, IChannel[] channels, RabbitMqOutboxPublisherOptions options)
+    private RabbitMqOutboxPublisher(IConnection connection, RabbitMqConfirmedChannel[] channels, RabbitMqOutboxPublisherOptions options)
     {
         _connection = connection;
         _slots = Array.ConvertAll(channels, static channel => new ChannelSlot(channel));
@@ -67,18 +67,18 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, 64);
-        var channels = new IChannel[options.ChannelCount];
+        var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
         {
             for (; created < channels.Length; created++)
-                channels[created] = await connection.CreateChannelAsync(new CreateChannelOptions(
-                    publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), ct).ConfigureAwait(false);
+                channels[created] = new RabbitMqConfirmedChannel(
+                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct).ConfigureAwait(false));
             return new RabbitMqOutboxPublisher(connection, channels, options);
         }
         catch
         {
-            for (var i = 0; i < created; i++) await channels[i].DisposeAsync().ConfigureAwait(false);
+            for (var i = 0; i < created; i++) await channels[i].Channel.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -96,18 +96,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         try
         {
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
-            var channel = slot.Channel;
-            if (channel is not { IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct).ConfigureAwait(false);
-            var properties = new BasicProperties
-            {
-                Persistent = true,
-                ContentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span),
-                MessageId = message.Id.ToString("D"),
-                Type = message.TypeId.ToString(CultureInfo.InvariantCulture)
-            };
-            // Built-in confirmation tracking faults on broker nacks and mandatory returns.
-            // Memory stays owned by the dispatch batch until this await completes.
-            await channel.BasicPublishAsync(_exchange, _routingKey, mandatory: true, properties, message.Content, ct).ConfigureAwait(false);
+            var channel = slot.Current;
+            if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct).ConfigureAwait(false);
+            var contentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span);
+            // Faults on broker nacks and mandatory returns. Memory stays owned by the dispatch batch until this await completes.
+            await channel.SendAsync(_exchange, _routingKey, contentType, message.TypeId.ToString(CultureInfo.InvariantCulture),
+                message.Id, message.Content, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
@@ -137,26 +131,26 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
 
     /// <summary>A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<IChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
+    private async ValueTask<RabbitMqConfirmedChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
     {
         await slot.Replacing.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var closed = slot.Channel;
-            if (closed is { IsOpen: true }) return closed;
-            slot.Channel = null;
+            var closed = slot.Current;
+            if (closed is { Channel.IsOpen: true }) return closed;
+            slot.Current = null;
             // Other callers may still hold this channel. Aborting leaves them the close reason, unlike
             // disposing, and is what removes a closed channel from the connection's recovery list.
-            if (closed is not null) await closed.AbortAsync(CancellationToken.None).ConfigureAwait(false);
-            var channel = await _connection.CreateChannelAsync(new CreateChannelOptions(
-                publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: true), ct).ConfigureAwait(false);
-            slot.Channel = channel;
+            if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            var channel = new RabbitMqConfirmedChannel(
+                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct).ConfigureAwait(false));
+            slot.Current = channel;
             return channel;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // No message was involved; the slot stays empty and the next attempt tries again.
-            return OutboxThrowHelper.ThrowBrokerOutage<IChannel>("A RabbitMQ channel could not be opened.", ex);
+            return OutboxThrowHelper.ThrowBrokerOutage<RabbitMqConfirmedChannel>("A RabbitMQ channel could not be opened.", ex);
         }
         finally { slot.Replacing.Release(); }
     }
@@ -174,7 +168,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         List<Exception>? errors = null;
         foreach (var slot in _slots)
         {
-            if (slot.Channel is not { } channel) continue;
+            if (slot.Current?.Channel is not { } channel) continue;
             try
             {
                 await channel.AbortAsync(CancellationToken.None).ConfigureAwait(false);

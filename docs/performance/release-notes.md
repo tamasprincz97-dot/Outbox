@@ -2,6 +2,8 @@
 
 Local preview only; no package is published by this change. This preview breaks the dispatch API.
 
+- `RabbitMqOutboxPublisher` correlates publisher confirms itself instead of using the client's per-message tracking: reusable waiters keyed by sequence number, one multiple-ack settling many sends, and reused `BasicProperties`. Failures keep the client's exception types (`PublishException`, `PublishReturnException`, `OperationInterruptedException`). Measured: ~1 436 → ~346 B per message on the real stack.
+- `OutboxProcessorMaxParalleism` now limits each batch on its own. With `ConcurrentBatches` above one, up to `ConcurrentBatches * OutboxProcessorMaxParalleism` publishes can be in flight, and an isolated retry is isolated only from its own batch. The shared cross-batch gate (`OutboxPublishConcurrency`) is removed; under contention it allocated about 170 B per message.
 - Dispatch owns rows with PostgreSQL row locks instead of persisted claims. Each batch reads with `SELECT … FOR UPDATE SKIP LOCKED`, publishes while its transaction stays open, then saves outcomes and commits in one round trip. No claim token, lease, renewal or release write remains in the runtime.
 - `IOutboxStore` is now `ReadBatchAsync` plus dead-letter listing and replay. `IOutboxReadBatch.SaveAsync` validates that every outcome belongs to the batch once, checks each update's row count inside the transaction, and returns counts only after `COMMIT` succeeds. Disposal without a save rolls back. `OutboxLeasedMessage` is renamed `OutboxStoredMessage`.
 - `OutboxDispatcher.DispatchAsync` and `OutboxPipeline.DispatchAsync` no longer take an instance id. `OutboxDispatchResult.LostClaims` is removed. A failed save now throws instead of reporting lost claims.

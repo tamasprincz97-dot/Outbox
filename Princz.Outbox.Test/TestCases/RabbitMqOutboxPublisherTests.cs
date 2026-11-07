@@ -161,8 +161,17 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(counting,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         var ids = Enumerable.Range(0, 256).Select(_ => Guid.NewGuid()).ToArray();
-        await Task.WhenAll(ids.Select(id => publisher.PublishAsync(new OutboxStoredMessage(id, 1, id.ToByteArray(), 0)).AsTask()));
-        Assert.True(CountingConnection.MaxConcurrentPublishes(counting) > 1, "publishes on one channel did not overlap");
+        // When a publish returns, everything written but not yet returned awaits a confirm. One confirm per round trip keeps this at 1.
+        var returned = 0;
+        var maxUnconfirmed = 0;
+        await Task.WhenAll(ids.Select(async id =>
+        {
+            await publisher.PublishAsync(new OutboxStoredMessage(id, 1, id.ToByteArray(), 0));
+            var unconfirmed = CountingConnection.Written(counting) - Interlocked.Increment(ref returned) + 1;
+            for (var max = Volatile.Read(ref maxUnconfirmed); unconfirmed > max; max = Volatile.Read(ref maxUnconfirmed))
+                if (Interlocked.CompareExchange(ref maxUnconfirmed, unconfirmed, max) == max) break;
+        }));
+        Assert.True(maxUnconfirmed > 1, "confirmations on one channel were not in flight together");
         var received = new List<Guid>();
         while (await reader.BasicGetAsync(queue.QueueName, autoAck: true) is { } message)
         {
@@ -170,6 +179,26 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             received.Add(new Guid(message.Body.Span));
         }
         Assert.Equal(ids.Order(), received.Order());
+    }
+
+    [Fact]
+    public async Task BrokerNack_FaultsOnlyTheRejectedPublish_AndTheChannelKeepsConfirming()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        // A full queue that rejects publishes makes the broker nack instead of dropping.
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true,
+            arguments: new Dictionary<string, object?> { ["x-max-length"] = 1, ["x-overflow"] = "reject-publish" });
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+        OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0);
+
+        await publisher.PublishAsync(Message());
+        var rejected = await Assert.ThrowsAsync<RabbitMQ.Client.Exceptions.PublishException>(async () => await publisher.PublishAsync(Message()));
+        Assert.False(rejected.IsReturn);
+
+        Assert.NotNull(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
+        await publisher.PublishAsync(Message());
     }
 
     [Fact]
@@ -263,8 +292,7 @@ public class CountingConnection : DispatchProxy
 {
     private IConnection _inner = null!;
     private int _created;
-    private int _publishing;
-    private int _maxPublishing;
+    private int _written;
     public static IConnection Wrap(IConnection inner)
     {
         var proxy = Create<IConnection, CountingConnection>();
@@ -272,7 +300,8 @@ public class CountingConnection : DispatchProxy
         return proxy;
     }
     public static int Created(IConnection proxy) => Volatile.Read(ref ((CountingConnection)(object)proxy)._created);
-    public static int MaxConcurrentPublishes(IConnection proxy) => Volatile.Read(ref ((CountingConnection)(object)proxy)._maxPublishing);
+    /// <summary>Sends whose frames the channel has accepted, whether or not the broker has confirmed them yet.</summary>
+    public static int Written(IConnection proxy) => Volatile.Read(ref ((CountingConnection)(object)proxy)._written);
     protected override object? Invoke(MethodInfo? method, object?[]? args)
     {
         try
@@ -292,11 +321,8 @@ public class CountingConnection : DispatchProxy
     }
     internal async ValueTask Track(ValueTask publishing)
     {
-        var now = Interlocked.Increment(ref _publishing);
-        for (var max = Volatile.Read(ref _maxPublishing); now > max; max = Volatile.Read(ref _maxPublishing))
-            if (Interlocked.CompareExchange(ref _maxPublishing, now, max) == max) break;
-        try { await publishing; }
-        finally { Interlocked.Decrement(ref _publishing); }
+        await publishing;
+        Interlocked.Increment(ref _written);
     }
 }
 
