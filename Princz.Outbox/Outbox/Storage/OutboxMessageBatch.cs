@@ -49,7 +49,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
 
     public void Dispose()
     {
-        var messages = Interlocked.Exchange(ref _messages, null);
+        var messages = Interlocked.Exchange(ref _messages, value: null);
         if (messages is null) return;
         for (var i = 0; i < Count; i++)
         {

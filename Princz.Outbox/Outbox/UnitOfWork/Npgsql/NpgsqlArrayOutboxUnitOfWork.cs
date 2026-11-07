@@ -33,7 +33,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     public NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider, IOutboxNotifier? notifier = null)
-        : this(connection, transaction, serializer, messageIdGenerator, bufferWriter, timeProvider, notifier, null) { }
+        : this(connection, transaction, serializer, messageIdGenerator, bufferWriter, timeProvider, notifier, pool: null) { }
 
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,

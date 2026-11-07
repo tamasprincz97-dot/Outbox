@@ -26,7 +26,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             IOutboxMessageIdGenerator messageIdGenerator, TimeProvider timeProvider, IOutboxNotifier? notifier,
             bool useArrayInsert, bool useBinaryCopy)
             : this(dataSource, outboxSerializer, messageIdGenerator, timeProvider, notifier, useArrayInsert,
-                useBinaryCopy, OutboxWriterMode.Compatibility, false) { }
+                useBinaryCopy, OutboxWriterMode.Compatibility, commitWithInsert: false) { }
 
         private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = new DefaultObjectPool<NpgsqlArrayWriteBuffer>(new NpgsqlArrayWriteBufferPolicy());
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]

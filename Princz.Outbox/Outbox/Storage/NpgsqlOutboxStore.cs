@@ -38,11 +38,11 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     private async ValueTask<ConnectionLease> OpenAsync(CancellationToken ct)
     {
         if (_dataSource is not null)
-            return new ConnectionLease(await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false), true, true);
+            return new ConnectionLease(await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false), owns: true, opened: true);
         var connection = _scopedConnection!;
         var opened = connection.State != ConnectionState.Open;
         if (opened) await connection.OpenAsync(ct).ConfigureAwait(false);
-        return new ConnectionLease(connection, false, opened);
+        return new ConnectionLease(connection, owns: false, opened);
     }
 
     internal const string ReadSql = """
