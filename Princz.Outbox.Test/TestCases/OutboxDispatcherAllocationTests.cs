@@ -79,7 +79,7 @@ public sealed class OutboxDispatcherAllocationTests
     }
 
     [Fact]
-    public async Task SequentialDispatch_KeepsIsolatedRetriesAndReleasesDeferredMessages()
+    public async Task SequentialDispatch_KeepsIsolatedRetries()
     {
         var store = new MemoryStore(3);
         var normal = new List<byte>();
@@ -88,12 +88,9 @@ public sealed class OutboxDispatcherAllocationTests
         {
             var index = message.Content.Span[0];
             normal.Add(index);
-            return index switch
-            {
-                0 => ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed")),
-                1 => ValueTask.FromException(new OutboxPublishDeferredException(new OperationCanceledException())),
-                _ => ValueTask.CompletedTask
-            };
+            return index == 0
+                ? ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"))
+                : ValueTask.CompletedTask;
         }, (message, _) =>
         {
             isolated.Add(message.Content.Span[0]);
@@ -104,10 +101,40 @@ public sealed class OutboxDispatcherAllocationTests
 
         Assert.Equal(new byte[] { 0, 1, 2 }, normal);
         Assert.Equal(new byte[] { 0 }, isolated);
-        Assert.Equal(2, result.Acknowledged);
-        Assert.Equal(1, result.Released);
+        Assert.Equal(3, result.Acknowledged);
+        Assert.Equal(0, result.Released);
         Assert.Equal(0, result.Retried);
         Assert.False(result.PublisherUnavailable);
+    }
+
+    /// <summary>
+    /// With an allocation-free store and publisher, a warm sequential dispatch allocates only its three time-limit
+    /// sources: outcome arrays and state machines are pooled, so nothing grows with the message count.
+    /// Everything runs synchronously on this thread.
+    /// </summary>
+    [Fact]
+    public async Task WarmSequentialDispatch_AllocatesOnlyItsTimeLimits()
+    {
+        var store = new ReusableStore(100);
+        var dispatcher = Dispatcher(store, new CompletedPublisher(), parallelism: 1);
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+
+        // Asserting inside the window would measure xUnit's comparers, so only sums are taken there.
+        var synchronous = 0;
+        var acknowledged = 0;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++)
+        {
+            var pending = dispatcher.DispatchAsync();
+            if (pending.IsCompletedSuccessfully) synchronous++;
+            acknowledged += pending.Result.Acknowledged;
+        }
+        var perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+
+        Assert.Equal(200, synchronous);
+        Assert.Equal(200 * 100, acknowledged);
+        // Three sources with their timers measure ~448 B. One extra object per message would add at least 2 400 B.
+        Assert.True(perBatch <= 512, $"A warm dispatch of 100 messages allocated {perBatch:F1} bytes.");
     }
 
     [Fact]
@@ -143,6 +170,26 @@ public sealed class OutboxDispatcherAllocationTests
     {
         public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
         public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default) => (isolated ?? publish)(message, ct);
+    }
+
+    private sealed class CompletedPublisher : IOutboxPublisher
+    {
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+    }
+
+    /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
+    private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
+    {
+        private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
+            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
+        public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => new(this);
+        public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+            TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+            new(new OutboxSavedOutcomes(confirmed.Length, failures.Length, _messages.Length - confirmed.Length - failures.Length));
+        public ValueTask DisposeAsync() => default;
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     private sealed class MemoryStore(int count) : IOutboxStore

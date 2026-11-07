@@ -34,13 +34,13 @@ This mode inserted rows with a lease so a local queue could publish them without
 services.Configure<OutboxOptions>(options =>
 {
     options.ConcurrentBatches = 2; // default 1; supported range 1..4
-    options.OutboxProcessorMaxParalleism = 16; // total within a pipeline dispatch
+    options.OutboxProcessorMaxParalleism = 8; // per batch: up to 2 × 8 = 16 publishes in flight
 });
 ```
 
 The worker runs up to `ConcurrentBatches` lanes, each repeating read/publish/save in its own DI scope and transaction. Lanes start after a full batch and stop on a partial one, so sparse traffic costs one read and a slow message delays only its own lane. The public `OutboxPipeline.DispatchAsync` remains a finite wave. This allows the database read for one batch to run while another batch waits for broker confirms. Each cycle keeps its own transaction, row locks, outcome commit and payload ownership, and holds one dispatch connection until it commits, so the dispatch pool needs at least `ConcurrentBatches` connections.
 
-A shared semaphore bounds total publishing within one pipeline call. Interruptions are retried under an exclusive acquisition of that gate, so another batch cannot contaminate a poison-message isolation attempt. Work whose deadline expires while waiting for the gate spends no retry.
+Each batch limits only its own publishing to `OutboxProcessorMaxParalleism`; nothing caps batches together, so up to `ConcurrentBatches * OutboxProcessorMaxParalleism` publishes can be in flight. A broker stall therefore charges a retry to more messages, and a closed shared channel can interrupt messages of several batches. An interrupted message is republished without its own batch's siblings, but other batches keep publishing during that retry, so a failure they cause can be charged to it. Messages not started before the batch's publish deadline spend no retry. The shared gate this replaces allocated about 170 B per message under contention (measured 2026-11-07).
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 

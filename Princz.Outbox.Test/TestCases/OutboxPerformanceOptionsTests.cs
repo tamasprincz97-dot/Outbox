@@ -147,7 +147,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     }
 
     [Fact]
-    public async Task Pipeline_OverlapsBatches_RespectsGlobalConcurrencyAndOwnership()
+    public async Task Pipeline_OverlapsBatches_RespectsPerBatchConcurrencyAndOwnership()
     {
         await ResetAsync();
         await using (var db = TestDbContextFactory.CreateDbContext())
@@ -162,7 +162,8 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(4, result.Acknowledged);
         Assert.Equal(4, publisher.Ids.Distinct().Count());
-        Assert.InRange(publisher.MaxActive, 1, 2);
+        // Two batches of two, each limited to two publishes: nothing caps them together any more.
+        Assert.InRange(publisher.MaxActive, 1, 4);
         Assert.Equal(4, (await provider.GetRequiredService<OutboxPipeline>().DispatchAsync()).Acknowledged);
         Assert.Equal(8, publisher.Ids.Distinct().Count());
     }
@@ -236,7 +237,6 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(3, result.Acknowledged);
         Assert.Equal(1, result.Retried);
-        Assert.False(publisher.ConcurrentRetry);
         Assert.Equal(4, publisher.IsolatedCalls);
     }
 
@@ -266,25 +266,18 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     private sealed class InterruptedPublisher : IOutboxPublisher
     {
         private readonly ConcurrentDictionary<Guid, int> _attempts = new();
-        private int _active;
-        public bool ConcurrentRetry;
         public int IsolatedCalls;
         public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Interlocked.Increment(ref IsolatedCalls);
             return PublishAsync(message, ct);
         }
+        // Isolation now covers only same-batch siblings, so overlapping batches may retry at the same time.
         public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            var active = Interlocked.Increment(ref _active);
             var attempt = _attempts.AddOrUpdate(message.Id, 1, (_, previous) => previous + 1);
-            try
-            {
-                if (attempt > 1 && active != 1) ConcurrentRetry = true;
-                await Task.Delay(10, ct);
-                if (attempt == 1 || message.Content.Span[0] == 0) throw new OutboxPublishInterruptedException("closed channel");
-            }
-            finally { Interlocked.Decrement(ref _active); }
+            await Task.Delay(10, ct);
+            if (attempt == 1 || message.Content.Span[0] == 0) throw new OutboxPublishInterruptedException("closed channel");
         }
     }
 

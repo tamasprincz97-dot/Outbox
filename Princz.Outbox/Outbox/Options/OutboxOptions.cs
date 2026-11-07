@@ -8,7 +8,8 @@ namespace Princz.Outbox.Outbox.Options
         public int OutboxProcessorFrequencySeconds { get; set; } = 5;
 
         /// <summary>
-        /// Maximum number of messages published concurrently per processor instance. Default: 4.
+        /// Maximum number of messages one batch publishes concurrently. Default: 4.
+        /// Overlapping batches do not share this limit; see <see cref="ConcurrentBatches"/>.
         /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
         /// Raising it speeds batches, but a broker stall after a success charges a retry to everything in flight.
         /// A closed channel republishes what was in flight on it.
@@ -20,7 +21,9 @@ namespace Princz.Outbox.Outbox.Options
 
         /// <summary>
         /// Number of overlapping dispatch batches. Each has its own scope and holds one database connection while it publishes,
-        /// so the dispatch connection pool needs at least this many connections. Total in-flight publishes remain bounded by OutboxProcessorMaxParalleism.
+        /// so the dispatch connection pool needs at least this many connections. Each batch applies OutboxProcessorMaxParalleism on its own,
+        /// so up to ConcurrentBatches × OutboxProcessorMaxParalleism publishes can be in flight, and a broker stall charges a retry to all of them.
+        /// An interrupted message is republished without its own batch's siblings, but other batches keep publishing meanwhile.
         /// </summary>
         public int ConcurrentBatches { get; set; } = 1;
 

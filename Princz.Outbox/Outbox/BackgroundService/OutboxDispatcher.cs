@@ -42,11 +42,8 @@ public sealed class OutboxDispatcher(
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once.</summary>
-    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) =>
-        DispatchAsync(null, ct);
-
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxPublishConcurrency? publishConcurrency, CancellationToken ct)
+    public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
     {
         var transactionStarted = Stopwatch.GetTimestamp();
         var owned = await ReadAsync(ct).ConfigureAwait(false);
@@ -67,21 +64,22 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // A host stop abandons outstanding work. The deadline alone is a failed attempt
             // for what is in flight and leaves the rest of the batch unspent.
-            using var publishLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            publishLifetime.CancelAfter(_options.PublishBatchTimeout);
+            // ponytail: three fresh time-limit sources per batch (~450 B). Pooling them with TryReset races the
+            // CancelAfter timer, which could hand a later batch an already-canceled save token; revisit only if this shows up.
+            using var publishDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            publishDeadline.CancelAfter(_options.PublishBatchTimeout);
+            var publishToken = publishDeadline.Token;
             var started = Stopwatch.GetTimestamp();
             try
             {
                 if (count == 1 || _options.OutboxProcessorMaxParalleism == 1)
                 {
                     for (var index = 0; index < count; index++)
-                        await PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false).ConfigureAwait(false);
+                        await PublishAtAsync(index, batch, outcomes, publishToken, ct, alone: false).ConfigureAwait(false);
                 }
                 else
                 {
-                    await Parallel.ForAsync(0, count,
-                        new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
-                        (index, _) => PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false)).ConfigureAwait(false);
+                    await PublishInParallelAsync(batch, outcomes, publishToken, ct).ConfigureAwait(false);
                 }
 
                 // An interrupted message shared a channel with whatever closed it. Republished alone,
@@ -90,8 +88,8 @@ public sealed class OutboxDispatcher(
                 for (var i = 0; i < count; i++)
                 {
                     if (outcomes[i].State != PublishState.Interrupted) continue;
-                    if (publishLifetime.IsCancellationRequested) break;
-                    await RetryInterruptedPublishAsync(i, batch, outcomes, publishConcurrency, publishLifetime.Token, ct)
+                    if (publishDeadline.IsCancellationRequested) break;
+                    await RetryInterruptedPublishAsync(i, batch, outcomes, publishToken, ct)
                         .ConfigureAwait(false);
                     if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
                 }
@@ -124,14 +122,14 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
             // Outcomes must survive a host stop, because an unrecorded publish is sent again.
-            using var saveLifetime = new CancellationTokenSource(SaveTimeout);
-            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), saveLifetime);
+            using var saveDeadline = new CancellationTokenSource(SaveTimeout);
+            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), saveDeadline);
             var saveStarted = Stopwatch.GetTimestamp();
             OutboxSavedOutcomes outcome;
             try
             {
                 outcome = await owned.SaveAsync(successes.AsMemory(0, successful), (failures ?? []).AsMemory(0, failed),
-                    _options.RetryIntervals, saveLifetime.Token).ConfigureAwait(false);
+                    _options.RetryIntervals, saveDeadline.Token).ConfigureAwait(false);
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
             saved = true;
@@ -160,18 +158,25 @@ public sealed class OutboxDispatcher(
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<IOutboxReadBatch> ReadAsync(CancellationToken ct)
     {
-        using var readLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        readLifetime.CancelAfter(_options.BatchReadTimeout);
-        try { return await store.ReadBatchAsync(_options.OutboxProcessorBatchSize, readLifetime.Token).ConfigureAwait(false); }
+        using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readDeadline.CancelAfter(_options.BatchReadTimeout);
+        try { return await store.ReadBatchAsync(_options.OutboxProcessorBatchSize, readDeadline.Token).ConfigureAwait(false); }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             return ThrowHelper.ThrowTimeoutException<IOutboxReadBatch>($"Reading an outbox batch took longer than {nameof(OutboxOptions.BatchReadTimeout)}.", ex);
         }
     }
 
+    /// <summary>A separate method, so the closure that <see cref="Parallel.ForAsync{T}(T, T, ParallelOptions, Func{T, CancellationToken, ValueTask})"/> needs is allocated only on this path.</summary>
+    private Task PublishInParallelAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
+        CancellationToken publishToken, CancellationToken abandonToken) =>
+        Parallel.ForAsync(0, batch.Count,
+            new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
+            (index, _) => PublishAtAsync(index, batch, results, publishToken, abandonToken, alone: false));
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask RetryInterruptedPublishAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        OutboxPublishConcurrency? publishConcurrency, CancellationToken publishToken, CancellationToken abandonToken)
+        CancellationToken publishToken, CancellationToken abandonToken)
     {
         var firstAttempt = true;
         try
@@ -185,7 +190,7 @@ public sealed class OutboxDispatcher(
                     return PublishState.Interrupted;
                 }
 
-                await PublishAtAsync(index, batch, results, publishConcurrency, token, abandonToken, alone: true)
+                await PublishAtAsync(index, batch, results, token, abandonToken, alone: true)
                     .ConfigureAwait(false);
                 return results[index].State;
             }, publishToken).ConfigureAwait(false);
@@ -198,22 +203,20 @@ public sealed class OutboxDispatcher(
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishAtAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        OutboxPublishConcurrency? publishConcurrency, CancellationToken publishToken, CancellationToken abandonToken, bool alone)
+        CancellationToken publishToken, CancellationToken abandonToken, bool alone)
     {
+        // Not started before the deadline: left Unfinished, so it is released without spending a retry.
         if (publishToken.IsCancellationRequested) return;
         try
         {
             var message = batch[index];
-            if (publishConcurrency is not null)
-                await publishConcurrency.PublishAsync(publisher, message, alone, publishToken).ConfigureAwait(false);
-            else if (alone)
+            if (alone)
                 await publisher.PublishIsolatedAsync(message, publishToken).ConfigureAwait(false);
             else
                 await publisher.PublishAsync(message, publishToken).ConfigureAwait(false);
 
             results[index] = new PublishResult(PublishState.Published, null);
         }
-        catch (OutboxPublishDeferredException) { }
         catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
         catch (OutboxPublishInterruptedException) when (!alone)
         {

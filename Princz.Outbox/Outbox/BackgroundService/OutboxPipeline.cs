@@ -9,7 +9,8 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 
 /// <summary>
 /// Overlaps a bounded number of read/publish/save cycles, each with its own DI scope and transaction.
-/// A shared gate caps total broker publications. Payload and row-lock ownership stay with each cycle.
+/// Each cycle limits only its own publications, so up to ConcurrentBatches × OutboxProcessorMaxParalleism can be in flight.
+/// Payload and row-lock ownership stay with each cycle.
 /// </summary>
 public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
 {
@@ -23,16 +24,15 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         var settings = options.Value;
         if (settings.ConcurrentBatches is < 1 or > 4) ThrowHelper.ThrowInvalidOperationException("ConcurrentBatches must be between 1 and 4.");
         if (settings.ConcurrentBatches == 1)
-            return await RunBatchAsync(null, ct).ConfigureAwait(false);
+            return await RunBatchAsync(ct).ConfigureAwait(false);
 
-        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
         var batches = new (OutboxDispatchResult Result, Exception? Error)[settings.ConcurrentBatches];
-        // Capture batch failures inside the loop so the other batches can finish using the shared limiter.
+        // Capture batch failures inside the loop so every batch records its outcome before an error surfaces.
         await Parallel.ForAsync(0, batches.Length, new ParallelOptions { MaxDegreeOfParallelism = batches.Length }, async (index, _) =>
         {
             try
             {
-                batches[index].Result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+                batches[index].Result = await RunBatchAsync(ct).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -63,7 +63,6 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
     {
         var settings = options.Value;
-        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
         var drainLock = new Lock();
         var total = default(OutboxDispatchResult);
         var remainingBatches = BatchesPerDrain;
@@ -84,7 +83,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                     remainingBatches--;
                 }
 
-                var result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+                var result = await RunBatchAsync(ct).ConfigureAwait(false);
                 lock (drainLock)
                 {
                     total = Add(total, result);
@@ -144,10 +143,10 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxPublishConcurrency? publishConcurrency, CancellationToken ct)
+    private async ValueTask<OutboxDispatchResult> RunBatchAsync(CancellationToken ct)
     {
         await using var scope = scopeFactory.CreateAsyncScope();
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        return await dispatcher.DispatchAsync(publishConcurrency, ct).ConfigureAwait(false);
+        return await dispatcher.DispatchAsync(ct).ConfigureAwait(false);
     }
 }

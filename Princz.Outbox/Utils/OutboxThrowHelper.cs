@@ -15,8 +15,6 @@ internal static class OutboxThrowHelper
 
     [DoesNotReturn] internal static void ThrowAggregate(IEnumerable<Exception> errors) => throw new AggregateException(errors);
 
-    [DoesNotReturn] internal static void ThrowPublishDeferred(OperationCanceledException inner) => throw new OutboxPublishDeferredException(inner);
-
     [DoesNotReturn] internal static void ThrowPublishInterrupted(string message, Exception inner) => throw new OutboxPublishInterruptedException(message, inner);
 
     /// <summary>The failure cannot belong to any message, so it spends no retry.</summary>

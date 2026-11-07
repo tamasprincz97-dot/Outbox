@@ -252,9 +252,9 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     }
 
     [Fact]
-    public async Task OverlappingBatches_EachHoldTheirOwnTransaction_WithinThePublishLimit()
+    public async Task OverlappingBatches_EachHoldTheirOwnTransaction_WithinTheirOwnPublishLimit()
     {
-        await SeedAsync(8);
+        await SeedAsync(12);
         const string name = "row-lock-overlap";
         await using var source = Source(maxPool: 4, name: name);
         var publisher = new GatedPublisher();
@@ -262,19 +262,20 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         services.AddLogging();
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
-        services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 2; o.ConcurrentBatches = 4; o.OutboxProcessorMaxParalleism = 3; });
+        services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 3; o.ConcurrentBatches = 4; o.OutboxProcessorMaxParalleism = 2; });
         await using var provider = services.BuildServiceProvider();
         var dispatch = provider.GetRequiredService<OutboxPipeline>().DispatchAsync().AsTask();
 
+        // Four batches of three, each limited to two publishes: 4 × 2 in flight, beyond any single batch's limit.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        while (await CountSessionsAsync(name, "idle in transaction") < 4) await Task.Delay(20, deadline.Token);
-        Assert.Equal(3, publisher.InFlight);
+        while (publisher.InFlight < 8 || await CountSessionsAsync(name, "idle in transaction") < 4) await Task.Delay(20, deadline.Token);
+        Assert.Equal(8, publisher.InFlight);
         publisher.Release();
         var result = await dispatch;
 
-        Assert.Equal(8, result.Acknowledged);
-        Assert.True(publisher.MaxInFlight <= 3);
-        Assert.Equal(8, await CountAsync("processed_on_utc IS NOT NULL"));
+        Assert.Equal(12, result.Acknowledged);
+        Assert.Equal(8, publisher.MaxInFlight);
+        Assert.Equal(12, await CountAsync("processed_on_utc IS NOT NULL"));
         Assert.Equal(0, await CountSessionsAsync(name, "idle in transaction"));
     }
 
