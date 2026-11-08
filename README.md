@@ -22,6 +22,23 @@ dotnet build Princz.Outbox.sln
 dotnet test Princz.Outbox.sln
 ```
 
+## Message ids
+
+Every event carries one id from start to finish: `IOutboxEvent.OutboxMessageId` is the
+outbox row id, the transport message id (AMQP `message_id`, and MassTransit's `MessageId`)
+and the inbox deduplication key. Give each event a new id when you create it, for example
+with `Guid.CreateVersion7()`, which also keeps the primary-key index in time order. Writers
+and `InboxConsumer` reject `Guid.Empty`, because an unset id would make every later message
+look like a duplicate of the first. Adding the same event twice fails the transaction on the
+primary key. `IOutboxMessageIdGenerator` and the ULID generators are no longer used and are
+removed in 2.0.
+
+## Synchronization context
+
+The library does not use `ConfigureAwait(false)`. It assumes it runs without a
+`SynchronizationContext`, as ASP.NET Core, worker services and console hosts do. Don't block
+synchronously (`.Result`, `.Wait()`) on its async APIs under a UI or legacy ASP.NET context.
+
 ## Durable processing
 
 Register an `IDbContextFactory<TContext>` for a PostgreSQL context implementing
@@ -82,8 +99,10 @@ a rolled-back outer transaction must reconstruct its unit of work and events.
 ## Inbox transactions
 
 Use `AddInboxServices<TContext>()` for EF or `AddNpgsqlInboxServices(dataSource)` for
-PostgreSQL without Redis. Existing Redis overloads add a best-effort completed-message
-cache and advisory lock. The durable marker stays uncommitted during processing.
+PostgreSQL without Redis. The Redis overloads, which add a best-effort completed-message
+cache and advisory lock, are obsolete: deduplication lives entirely in the database
+transaction, and the layer is removed in 2.0. Derive consumers from the
+`InboxConsumer<T>(IInboxRepository, ILogger)` constructor. The durable marker stays uncommitted during processing.
 Failure, disposal or connection loss rolls it back so redelivery can retry.
 
 Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
@@ -178,11 +197,9 @@ existing normal MassTransit consumers.
 The compatibility Npgsql producer remains the default. `useArrayInsert: true` selects
 typed-list UNNEST; `useBinaryCopy: true` selects binary COPY. They are mutually
 exclusive and keep business/outbox writes on the same transaction. Reduced allocation
-can come with a throughput cost, so select using workload measurements. V2 reuses
-typed parameter holders without moving connector-specific prepared state to another
-connection; returned holders clear payload references.
-Prepared V2 is available through explicit `NpgsqlOutboxUnitOfWorkV2` construction;
-the provider's current flags select compatibility, UNNEST or COPY.
+can come with a throughput cost, so select using workload measurements. The
+compatibility writer prepares its statements, so `OutboxWriterMode.Prepared`, which
+measured slower, now selects it. `NpgsqlOutboxUnitOfWorkV2` is obsolete and removed in 2.0.
 
 The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
 uses the real source-pinned NuGet dependency. Build and test the local package with:

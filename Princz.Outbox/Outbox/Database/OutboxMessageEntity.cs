@@ -24,16 +24,13 @@ namespace Princz.Outbox.Outbox.Database
         {
             builder.HasKey(e => e.Id);
 
-            builder.Property(e => e.Id)
-                .HasColumnName("id")
-                .ValueGeneratedNever();
-
             builder.ToTable("outbox_messages", "outbox");
 
             builder.Property(e => e.Id)
                 .HasColumnName("id")
                 .HasColumnType("uuid")
-                .HasColumnOrder(0);
+                .HasColumnOrder(0)
+                .ValueGeneratedNever();
 
             builder.Property(e => e.OccurredOnUtc)
                 .HasColumnName("occurred_on_utc")

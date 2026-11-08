@@ -6,6 +6,7 @@ using System.Net.Sockets;
 
 namespace Princz.Outbox.Inbox
 {
+    [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0.")]
     public sealed class InboxRedisClient(IConnectionMultiplexer connectionMultiplexer) : IInboxRedisClient
     {
         private readonly IConnectionMultiplexer _connectionMultiplexer = connectionMultiplexer;
@@ -56,6 +57,7 @@ namespace Princz.Outbox.Inbox
                 ct);
         }
 
+        [Obsolete("Not used by the library. Removed in 2.0.")]
         public static readonly FrozenSet<Type> RedisExceptions = new HashSet<Type>()
         {
             typeof(RedisConnectionException),
@@ -67,17 +69,10 @@ namespace Princz.Outbox.Inbox
             new ResiliencePipelineBuilder()
                 .AddRetry(new RetryStrategyOptions
                 {
-                    ShouldHandle = static args =>
-                    {
-                        if (args.Outcome.Exception is not { } exception)
-                            return PredicateResult.False();
-
-                        var exceptionType = exception.GetType();
-                        return ValueTask.FromResult(
-                            exceptionType == typeof(RedisConnectionException) ||
-                            exceptionType == typeof(SocketException) ||
-                            exceptionType == typeof(RedisTimeoutException));
-                    },
+                    ShouldHandle = new PredicateBuilder()
+                        .Handle<RedisConnectionException>()
+                        .Handle<SocketException>()
+                        .Handle<RedisTimeoutException>(),
                     BackoffType = DelayBackoffType.Exponential,
                     UseJitter = true,
                     Delay = TimeSpan.FromMilliseconds(100),

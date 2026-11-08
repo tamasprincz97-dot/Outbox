@@ -22,6 +22,7 @@ public sealed class OutboxDispatcher(
     ILogger<OutboxDispatcher> logger)
 {
     private readonly OutboxOptions _options = options.Value;
+    private readonly ParallelOptions _parallelOptions = new() { MaxDegreeOfParallelism = options.Value.OutboxProcessorMaxParalleism };
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
     private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
@@ -42,6 +43,7 @@ public sealed class OutboxDispatcher(
             return default;
         }
         var saved = false;
+        var failedCount = 0;
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(count);
         var successes = ArrayPool<Guid>.Shared.Rent(count);
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
@@ -77,7 +79,6 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
 
             var successful = 0;
-            var failed = 0;
             var deadLettered = 0;
             // A success proves the broker is reachable, so timeouts and unavailability in the same
             // batch belong to their messages. Without one, this is an outage and spends no retries.
@@ -96,7 +97,7 @@ public sealed class OutboxDispatcher(
                         break;
                     case PublishState.Failed:
                     case PublishState.Unavailable when brokerReachable:
-                        failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
+                        failures[failedCount++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
                         if (batch[i].RetryCount + 1 >= _options.RetryIntervals.Length) deadLettered++;
                         break;
                     case PublishState.Unavailable:
@@ -116,7 +117,7 @@ public sealed class OutboxDispatcher(
             OutboxSavedOutcomes outcome;
             try
             {
-                outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failed),
+                outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
                     _options.RetryIntervals, saveDeadline.Token);
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
@@ -137,7 +138,9 @@ public sealed class OutboxDispatcher(
                 OutboxInstrumentation.OutboxTransactionDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
                 ArrayPool<PublishResult>.Shared.Return(outcomes, clearArray: true);
                 ArrayPool<Guid>.Shared.Return(successes);
-                ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
+                // Only the written entries hold error text.
+                failures.AsSpan(0, failedCount).Clear();
+                ArrayPool<OutboxRetry>.Shared.Return(failures);
             }
         }
     }
@@ -159,7 +162,7 @@ public sealed class OutboxDispatcher(
     private Task PublishInParallelAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
         CancellationToken publishToken, CancellationToken abandonToken) =>
         Parallel.ForAsync(0, batch.Count,
-            new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
+            _parallelOptions,
             (index, _) => PublishAtAsync(index, batch, results, publishToken, abandonToken, alone: false));
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -170,11 +173,7 @@ public sealed class OutboxDispatcher(
         if (publishToken.IsCancellationRequested) return;
         try
         {
-            var message = batch[index];
-            if (alone)
-                await publisher.PublishIsolatedAsync(message, publishToken);
-            else
-                await publisher.PublishAsync(message, publishToken);
+            await publisher.PublishAsync(batch[index], publishToken);
 
             results[index] = new PublishResult(PublishState.Published, null);
         }

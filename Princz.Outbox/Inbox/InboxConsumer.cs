@@ -7,23 +7,39 @@ using Princz.Outbox.Utils;
 using MassTransit;
 using Microsoft.Extensions.Logging;
 using RedLockNet;
-using LogContext = Serilog.Context.LogContext;
 
 namespace Princz.Outbox.Inbox
 {
-    public abstract class InboxConsumer<T>(
-        IInboxService inboxService,
-        IInboxRepository inboxRepository,
-        ILogger<InboxConsumer<T>> logger)
-        : IConsumer<T> where T : class, IOutboxEvent
+    public abstract class InboxConsumer<T> : IConsumer<T> where T : class, IOutboxEvent
     {
+        private readonly IInboxService _inboxService;
+        private readonly IInboxRepository _inboxRepository;
+        private readonly ILogger<InboxConsumer<T>> _logger;
+
+        /// <summary>Deduplicates through the repository's database transaction alone.</summary>
+        protected InboxConsumer(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger)
+            : this(DatabaseOnlyInboxService.Instance, inboxRepository, logger, unused: false) { }
+
+        /// <summary>Also consults the optional Redis cache and advisory lock, when they are registered.</summary>
+        [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0. Use the constructor without IInboxService.")]
+        public InboxConsumer(IInboxService inboxService, IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger)
+            : this(inboxService, inboxRepository, logger, unused: false) { }
+
+        private InboxConsumer(IInboxService inboxService, IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger, bool unused)
+        {
+            _inboxService = inboxService;
+            _inboxRepository = inboxRepository;
+            _logger = logger;
+        }
+
         public async Task Consume(ConsumeContext<T> context)
         {
             var ct = context.CancellationToken;
-            var messageIdString = context.Message.OutboxMessageId.ToString();
+            // A producer outside this library may leave the id unset; deduplicating on it would drop every later message.
+            var messageIdString = OutboxEventId.Of(context.Message).ToString();
             var consumerTypeName = GetConsumerTypeName();
 
-            using (LogContext.PushProperty(OutboxConstants.OutboxMessageIdName, context.Message.OutboxMessageId))
+            using (OutboxLogger.BeginMessageScope(_logger, context.Message.OutboxMessageId))
             {
                 // Advisory Redis lock — reduces concurrent processing on multiple instances.
                 // The lock is best-effort: if Redis is unavailable or the lock times out we proceed
@@ -31,7 +47,8 @@ namespace Princz.Outbox.Inbox
                 IRedLock? messageLock = null;
                 try
                 {
-                    messageLock = await inboxService.LockMessageForProcessing(messageIdString);
+                    // Keyed like the dedup marker, so different consumers of one message do not wait for each other.
+                    messageLock = await _inboxService.LockMessageForProcessing(consumerTypeName + ":" + messageIdString);
                     if (messageLock?.IsAcquired == false)
                     {
                         // Couldn't acquire — Redis may be unavailable or another instance holds it.
@@ -42,7 +59,7 @@ namespace Princz.Outbox.Inbox
                 }
                 catch (Exception ex)
                 {
-                    OutboxLogger.LogInboxRedisLockUnavailable(logger, messageIdString, ex);
+                    OutboxLogger.LogInboxRedisLockUnavailable(_logger, messageIdString, ex);
                     messageLock?.Dispose();
                     messageLock = null;
                 }
@@ -55,14 +72,14 @@ namespace Princz.Outbox.Inbox
                         bool redisHit = false;
                         {
                             var sw = Stopwatch.GetTimestamp();
-                            redisHit = await inboxService.IsMessageAlreadyProcessed(consumerTypeName, messageIdString, ct);
+                            redisHit = await _inboxService.IsMessageAlreadyProcessed(consumerTypeName, messageIdString, ct);
                             OutboxInstrumentation.InboxRedisCheckDuration.Record(Stopwatch.GetElapsedTime(sw).TotalMilliseconds);
                         }
 
                         if (redisHit)
                         {
                             OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
-                            OutboxLogger.LogInboxDuplicateMessage(logger, messageIdString);
+                            OutboxLogger.LogInboxDuplicateMessage(_logger, messageIdString);
                             return;
                         }
                     }
@@ -74,14 +91,14 @@ namespace Princz.Outbox.Inbox
                     // The marker remains uncommitted until the handler succeeds. PostgreSQL
                     // serializes conflicting inserts; an unfinished delivery is never acked.
                     var processed = false;
-                    await inboxRepository.ExecuteProcessingAsync(async attemptCt =>
+                    await _inboxRepository.ExecuteProcessingAsync(async attemptCt =>
                     {
                         processed = false;
-                        await using var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, attemptCt);
+                        await using var session = await _inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, attemptCt);
                         if (session is null)
                         {
                             OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
-                            OutboxLogger.LogInboxDuplicateMessage(logger, messageIdString);
+                            OutboxLogger.LogInboxDuplicateMessage(_logger, messageIdString);
                             return;
                         }
 
@@ -96,7 +113,7 @@ namespace Princz.Outbox.Inbox
                         catch (Exception ex)
                         {
                             var demistifiedException = ex.Demystify();
-                            OutboxLogger.LogConsumeFailed(logger, demistifiedException);
+                            OutboxLogger.LogConsumeFailed(_logger, demistifiedException);
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
 
                             // Session disposal rolls back the marker and enlisted business writes.
@@ -111,12 +128,12 @@ namespace Princz.Outbox.Inbox
                     try
                     {
                         var markSw = Stopwatch.GetTimestamp();
-                        await inboxService.MarkMessageAsProcessed(consumerTypeName, messageIdString, ct);
+                        await _inboxService.MarkMessageAsProcessed(consumerTypeName, messageIdString, ct);
                         OutboxInstrumentation.InboxRedisMarkDuration.Record(Stopwatch.GetElapsedTime(markSw).TotalMilliseconds);
                     }
                     catch (Exception ex)
                     {
-                        OutboxLogger.LogMarkAsProcessedFailed(logger, messageIdString, ex);
+                        OutboxLogger.LogMarkAsProcessedFailed(_logger, messageIdString, ex);
                     }
                 }
                 finally

@@ -4,7 +4,6 @@ using Princz.Outbox.Inbox;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestContainers;
@@ -255,8 +254,7 @@ namespace Princz.Outbox.Test.TestCases
             // concrete OutboxDbContext, so a BYO context silently wrote ZERO outbox rows on SaveChanges.
             var interceptor = new OutboxSaveChangesInterceptor(
                 TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System,
-                new CysharpUlidMessageIdGenerator());
+                TimeProvider.System);
 
             BringYourOwnDbContext CreateContextWithInterceptor()
             {

@@ -2,6 +2,7 @@
 
 namespace Princz.Outbox.Utils
 {
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public sealed class SlicedMemoryOwner<T> : IDisposable
     {
         public required MemoryOwner<T> MemoryOwner { get; set; }

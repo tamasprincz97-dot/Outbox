@@ -11,6 +11,7 @@ using System.Diagnostics;
 
 namespace Princz.Outbox.Outbox.Database
 {
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public static class OutboxDbMethods
     {
         // The dispatch read itself: id, type_id, retry_count, octet_length(content), content, row-locked, on the pending index.

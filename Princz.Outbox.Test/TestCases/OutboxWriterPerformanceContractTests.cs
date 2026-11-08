@@ -33,40 +33,38 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await context.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
     }
 
-    private async Task<IOutboxUnitOfWork> CreateAsync(string writer, NpgsqlDataSource dataSource,
-        IOutboxMessageIdGenerator? generator = null, IOutboxNotifier? notifier = null)
+    private async Task<IOutboxUnitOfWork> CreateAsync(string writer, NpgsqlDataSource dataSource, IOutboxNotifier? notifier = null)
     {
-        generator ??= new CysharpUlidMessageIdGenerator();
         if (writer.EndsWith("-onetrip", StringComparison.Ordinal))
         {
             var mode = writer[0] == 'a' ? OutboxWriterMode.Array : writer == "v2-onetrip" ? OutboxWriterMode.Prepared : OutboxWriterMode.Compatibility;
-            return await new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer, generator,
+            return await new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
                 TimeProvider.System, notifier, writerMode: mode, commitWithInsert: true).CreateUnitOfWork();
         }
         if (writer == "copy")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                generator, TimeProvider.System, notifier, useBinaryCopy: true);
+                TimeProvider.System, notifier, useBinaryCopy: true);
             return await provider.CreateUnitOfWork();
         }
         if (writer == "array")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                generator, TimeProvider.System, notifier, useArrayInsert: true);
+                TimeProvider.System, notifier, useArrayInsert: true);
             return await provider.CreateUnitOfWork();
         }
         if (writer == "ef")
             return await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
-                TestDataFactory.JsonOutboxSerializer, generator, TimeProvider.System, notifier).CreateUnitOfWork();
+                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier).CreateUnitOfWork();
 
         var connection = await dataSource.OpenConnectionAsync();
         var transaction = await connection.BeginTransactionAsync();
         var buffer = new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared);
         return writer == "v2"
             ? new NpgsqlOutboxUnitOfWorkV2(connection, transaction, TestDataFactory.JsonOutboxSerializer,
-                generator, buffer, TimeProvider.System, notifier)
+                buffer, TimeProvider.System, notifier)
             : new NpgsqlOutboxUnitOfWork(connection, transaction, TestDataFactory.JsonOutboxSerializer,
-                generator, buffer, TimeProvider.System, notifier);
+                buffer, TimeProvider.System, notifier);
     }
 
     [Theory]
@@ -162,8 +160,9 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var notifier = new RecordingNotifier(source);
-        await using var unit = await CreateAsync(writer, source, new FixedIdGenerator(id), notifier);
-        unit.AddOutboxMessage(Message(1));
+        await using var unit = await CreateAsync(writer, source, notifier);
+        // The event's id is its row id, so reusing a saved id makes the insert fail.
+        unit.AddOutboxMessage(Message(1) with { OutboxMessageId = id });
 
         var error = await Record.ExceptionAsync(() => unit.CommitAsync());
         var databaseError = error as PostgresException ?? error?.InnerException as PostgresException;
@@ -198,7 +197,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var notifier = new RecordingNotifier(source);
-        await using var unit = await CreateAsync(writer, source, notifier: notifier);
+        await using var unit = await CreateAsync(writer, source, notifier);
         unit.AddOutboxMessage(Message(1));
         Assert.Equal(0, notifier.Calls);
 
@@ -222,7 +221,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var notifier = new RecordingNotifier(source);
-        await using var unit = await CreateAsync(writer, source, notifier: notifier);
+        await using var unit = await CreateAsync(writer, source, notifier);
         unit.AddOutboxMessage(Message(1));
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
@@ -246,10 +245,10 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
         await using var unit = new NpgsqlOutboxUnitOfWorkV2(connection, transaction, TestDataFactory.JsonOutboxSerializer,
-            fail ? new FixedIdGenerator(Guid.NewGuid()) : new CysharpUlidMessageIdGenerator(),
             new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared),
             TimeProvider.System, commandPool: pool);
-        for (var i = 0; i < 40; i++) unit.AddOutboxMessage(Message(i));
+        var duplicate = Guid.NewGuid();
+        for (var i = 0; i < 40; i++) unit.AddOutboxMessage(fail ? Message(i) with { OutboxMessageId = duplicate } : Message(i));
 
         if (fail)
         {
@@ -268,7 +267,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
-            new CysharpUlidMessageIdGenerator(), TimeProvider.System, useArrayInsert: true);
+            TimeProvider.System, useArrayInsert: true);
         for (var batch = 1; batch <= 8; batch++)
         {
             await using var unit = await provider.CreateUnitOfWork();
@@ -339,7 +338,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var notifier = new RecordingNotifier(source);
-        await using var unit = await CreateAsync(writer, source, notifier: notifier);
+        await using var unit = await CreateAsync(writer, source, notifier);
         var npgsql = (INpgsqlOutboxUnitOfWork)unit;
         await using (var command = new NpgsqlCommand("""
             CREATE TEMP TABLE deferred_parent (id int PRIMARY KEY) ON COMMIT DROP;
@@ -437,16 +436,16 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var id = Guid.NewGuid();
-        NpgsqlOutboxUnitOfWorkProvider Provider() => new(source, TestDataFactory.JsonOutboxSerializer, new FixedIdGenerator(id),
+        NpgsqlOutboxUnitOfWorkProvider Provider() => new(source, TestDataFactory.JsonOutboxSerializer,
             TimeProvider.System, null, writerMode: OutboxWriterMode.Array, commitWithInsert: true);
         await using (var saved = await Provider().CreateUnitOfWork())
         {
-            saved.AddOutboxMessage(Message(1));
+            saved.AddOutboxMessage(Message(1) with { OutboxMessageId = id });
             await saved.CommitAsync();
         }
         await using (var duplicate = await Provider().CreateUnitOfWork())
         {
-            duplicate.AddOutboxMessage(Message(2));
+            duplicate.AddOutboxMessage(Message(2) with { OutboxMessageId = id });
             await Assert.ThrowsAsync<PostgresException>(() => duplicate.CommitAsync());
         }
 
@@ -458,22 +457,19 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
     public async Task PublishAfterCommitProvider_IsRejected()
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        // The provider checks its mode once, when it is built.
 #pragma warning disable CS0618 // The retired mode is what this rejects.
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(),
-            TimeProvider.System, null, writerMode: OutboxWriterMode.PublishAfterCommit);
+        Assert.Throws<InvalidOperationException>(() => new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
+            TimeProvider.System, null, writerMode: OutboxWriterMode.PublishAfterCommit));
 #pragma warning restore CS0618
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWork().AsTask());
     }
 
     [Fact]
     public async Task OneTrip_WithBinaryCopy_IsRejected()
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(),
-            TimeProvider.System, null, writerMode: OutboxWriterMode.Copy, commitWithInsert: true);
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWork().AsTask());
+        Assert.Throws<InvalidOperationException>(() => new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
+            TimeProvider.System, null, writerMode: OutboxWriterMode.Copy, commitWithInsert: true));
     }
 
     [Fact]
@@ -482,7 +478,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         var factory = new FailingTransactionFactory(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
             .UseNpgsql(TestDbContextFactory.ConnectionString).AddInterceptors(new FailTransactionStart()).Options);
         var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
-            TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(), TimeProvider.System);
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWork().AsTask());
 
@@ -499,7 +495,7 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         var factory = new FailingTransactionFactory(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
             .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
         var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
-            TestDataFactory.JsonOutboxSerializer, new CysharpUlidMessageIdGenerator(), TimeProvider.System);
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
         await using var unitOfWork = await provider.CreateUnitOfWork();
         unitOfWork.AddOutboxMessage(new ProductAddedEvent { Id = 1, Name = "retrying", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() });
 
@@ -567,9 +563,4 @@ public sealed class OutboxWriterPerformanceContractTests(TestDbInDockerFixture f
         }
     }
 
-    private sealed class FixedIdGenerator(Guid id) : IOutboxMessageIdGenerator
-    {
-        public Guid GenerateNewMessageId() => id;
-        public Guid GenerateNewMessageId(DateTimeOffset idTimestamp) => id;
-    }
 }

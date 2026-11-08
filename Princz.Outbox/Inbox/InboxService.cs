@@ -2,6 +2,7 @@
 
 namespace Princz.Outbox.Inbox
 {
+    [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0.")]
     public sealed class InboxService : IInboxService
     {
         // All locks have an expiration in case the client crashes while holding it

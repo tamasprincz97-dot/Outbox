@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 namespace Princz.Outbox.Outbox.OutboxMessage
 {
     [StructLayout(LayoutKind.Auto)]
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public readonly ref struct PooledOutboxMessageStructDto : IOutboxMessage
     {
         private readonly Utils.PooledArray<byte> _pooledArray = Utils.PooledArray<byte>.Empty;

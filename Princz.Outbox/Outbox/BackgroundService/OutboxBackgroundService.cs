@@ -18,8 +18,8 @@ internal sealed class OutboxBackgroundService(
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private int _totalIterations;
-    private int _totalProcessedMessages;
+    private long _totalIterations;
+    private long _totalProcessedMessages;
     private int _consecutiveOutages;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

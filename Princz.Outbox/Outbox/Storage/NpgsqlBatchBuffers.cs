@@ -50,7 +50,7 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
     internal OutboxMessageBatch Messages { get; } = new(capacity: 1, reusable: true);
 
     /// <summary>The slot's connection; <see langword="null"/> until <see cref="Attach"/>.</summary>
-    internal NpgsqlConnection? Connection { get; private set; }
+    internal NpgsqlConnection? Connection => _lease.Connection;
 
     /// <summary>False once the connection is closed or broken; such a slot must be dropped.</summary>
     internal bool IsUsable => Connection is { FullState: ConnectionState.Open };
@@ -59,9 +59,8 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
     internal void Attach(NpgsqlOutboxStore.ConnectionLease lease)
     {
         _lease = lease;
-        Connection = lease.Connection;
-        _read.Connection = Connection;
-        _save.Connection = Connection;
+        _read.Connection = lease.Connection;
+        _save.Connection = lease.Connection;
     }
 
     /// <summary>Locks and reads up to <paramref name="batchSize"/> eligible rows into <see cref="Messages"/>.</summary>
@@ -143,7 +142,7 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
         _save.Dispose();
         Messages.ReleaseArrays();
         _lease.Dispose();
-        Connection = null;
+        _lease = default;
     }
 
     /// <summary>

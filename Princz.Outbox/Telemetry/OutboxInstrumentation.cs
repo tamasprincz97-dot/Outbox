@@ -86,6 +86,7 @@ namespace Princz.Outbox.Telemetry
         /// Duration of outbox unprocessed-message query execution in milliseconds.
         /// Instrument name: <c>outbox.query_unprocessed_duration</c>.
         /// </summary>
+        [Obsolete("Recorded only by the legacy readers; dispatch records outbox.read_duration. Removed in 2.0.")]
         public static readonly Histogram<double> OutboxQueryUnprocessedDuration =
             Meter.CreateHistogram<double>(
                 "outbox.query_unprocessed_duration",

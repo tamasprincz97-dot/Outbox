@@ -1,5 +1,6 @@
 ﻿namespace Princz.Outbox.Outbox.OutboxMessage
 {
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public sealed record OutboxMessageDto : IOutboxMessage
     {
         public required Guid Id { get; init; }

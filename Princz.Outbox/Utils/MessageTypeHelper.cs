@@ -18,6 +18,7 @@ namespace Princz.Outbox.Utils
         /// Gets the assembly-qualified name for a type (cached for performance)
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [Obsolete("The library maps messages by integer type id only. Removed in 2.0.")]
         public static string GetNameFromType<T>()
         {
             return _typeToNameCache.GetOrAdd(typeof(T), static type => type.AssemblyQualifiedName!);
@@ -51,6 +52,7 @@ namespace Princz.Outbox.Utils
         /// Gets the assembly-qualified name for a type (non-generic version)
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [Obsolete("The library maps messages by integer type id only. Removed in 2.0.")]
         public static string GetNameFromType(Type type)
         {
             return _typeToNameCache.GetOrAdd(type, static t => t.AssemblyQualifiedName!);
@@ -59,6 +61,7 @@ namespace Princz.Outbox.Utils
         /// <summary>
         /// Resolves a type from its assembly-qualified name (cached for performance)
         /// </summary>
+        [Obsolete("The library maps messages by integer type id only. Removed in 2.0.")]
         public static Type GetTypeFromName(string typeName)
         {
             return _nameToTypeCache.GetOrAdd(typeName, static name =>
@@ -85,6 +88,7 @@ namespace Princz.Outbox.Utils
         /// <summary>
         /// Tries to resolve a type from its name without throwing
         /// </summary>
+        [Obsolete("The library maps messages by integer type id only. Removed in 2.0.")]
         public static bool TryGetTypeFromName(string typeName, [NotNullWhen(true)] out Type? type)
         {
             if (_nameToTypeCache.TryGetValue(typeName, out type))

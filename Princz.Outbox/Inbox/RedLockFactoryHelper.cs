@@ -4,6 +4,7 @@ using StackExchange.Redis;
 
 namespace Princz.Outbox.Inbox
 {
+    [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0.")]
     public static class RedLockFactoryHelper
     {
         /// <summary>

@@ -24,14 +24,17 @@ namespace Princz.Outbox.EFCore
 
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
-        private readonly IOutboxMessageIdGenerator _idGenerator;
 
-        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, IOutboxMessageIdGenerator idGenerator)
+        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider)
         {
             _serializer = serializer;
             _timeProvider = timeProvider;
-            _idGenerator = idGenerator;
         }
+
+        /// <summary>A row's id is its event's <see cref="IOutboxEvent.OutboxMessageId"/>, so the generator is not used.</summary>
+        [Obsolete("Row ids are the event's OutboxMessageId. Use the constructor without a generator; this one is removed in 2.0.")]
+        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, IOutboxMessageIdGenerator idGenerator)
+            : this(serializer, timeProvider) { }
 
         /// <summary>
         /// Buffers a message for the next outbox-enabled context saved in this async flow.
@@ -44,8 +47,8 @@ namespace Princz.Outbox.EFCore
         /// <summary>Buffers a message by runtime type for the next save in this async flow.</summary>
         public static void AddPendingMessage(Type messageType, object message)
         {
-            ValidateMessage(messageType, message);
-            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message)), TrimConsumedHead());
+            var id = ValidateMessage(messageType, message);
+            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message, id)), TrimConsumedHead());
         }
 
         /// <summary>
@@ -61,23 +64,25 @@ namespace Princz.Outbox.EFCore
             ArgumentNullException.ThrowIfNull(dbContext);
             if (dbContext is not IOutboxDbContext)
                 ThrowHelper.ThrowArgumentException(nameof(dbContext), $"The context must implement {nameof(IOutboxDbContext)}.");
-            ValidateMessage(messageType, message);
+            var id = ValidateMessage(messageType, message);
             var state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
             lock (state)
             {
                 state.ResetForLease(dbContext.ContextId);
-                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message)));
+                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message, id)));
             }
         }
 
-        private static void ValidateMessage(Type messageType, object message)
+        /// <summary>Returns the message's id, read once here so a retried save writes the same row id.</summary>
+        private static Guid ValidateMessage(Type messageType, object message)
         {
             ArgumentNullException.ThrowIfNull(messageType);
             ArgumentNullException.ThrowIfNull(message);
-            if (message is not IOutboxEvent)
-                ThrowHelper.ThrowArgumentException(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
+            if (message is not IOutboxEvent outboxEvent)
+                return ThrowHelper.ThrowArgumentException<Guid>(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
             if (!messageType.IsInstanceOfType(message))
                 ThrowHelper.ThrowArgumentException(nameof(message), "The message must be assignable to its declared message type.");
+            return OutboxEventId.Of(outboxEvent);
         }
 
         public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
@@ -171,7 +176,7 @@ namespace Princz.Outbox.EFCore
                 {
                     var entity = new OutboxMessageEntity
                     {
-                        Id = _idGenerator.GenerateNewMessageId(now),
+                        Id = item.Id,
                         OccurredOnUtc = now.UtcDateTime,
                         TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
                         Content = _serializer.Serialize(item.Message, item.MessageType),
@@ -294,5 +299,5 @@ namespace Princz.Outbox.EFCore
         }
     }
 
-    internal sealed record OutboxPendingMessage(Type MessageType, object Message);
+    internal sealed record OutboxPendingMessage(Type MessageType, object Message, Guid Id);
 }

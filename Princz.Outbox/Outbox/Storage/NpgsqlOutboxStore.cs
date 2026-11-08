@@ -24,12 +24,12 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     /// </summary>
     internal NpgsqlOutboxStore(Func<DbContext> createContext) => _createContext = createContext;
 
-    /// <summary>A connection and whatever must be disposed to give it back: the pooled connection itself, or its context.</summary>
+    /// <summary>A connection and whatever must be disposed to give it back.</summary>
     internal readonly struct ConnectionLease(NpgsqlConnection connection, IAsyncDisposable owner) : IAsyncDisposable, IDisposable
     {
         internal NpgsqlConnection Connection => connection;
         public ValueTask DisposeAsync() => owner?.DisposeAsync() ?? ValueTask.CompletedTask;
-        // Both owners (NpgsqlConnection, DbContext) are also IDisposable; a slot drops its lease synchronously.
+        // The owner is also IDisposable; a slot drops its lease synchronously.
         public void Dispose() => (owner as IDisposable)?.Dispose();
     }
 
@@ -41,18 +41,23 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             var pooled = await _dataSource.OpenConnectionAsync(ct);
             return new ConnectionLease(pooled, pooled);
         }
-        var context = _createContext!();
-        try
+        // A clone keeps the context's data source and credentials, so the slot holds only a connection, not a whole context
+        // (or a pooled context's lease) for as long as it stays pooled.
+        NpgsqlConnection clone;
+        await using (var context = _createContext!())
         {
             var connection = context.Database.GetDbConnection() as NpgsqlConnection
                 ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
-            // The context opened it, so disposing the context closes it.
-            await context.Database.OpenConnectionAsync(ct);
-            return new ConnectionLease(connection, context);
+            clone = (NpgsqlConnection)((ICloneable)connection).Clone();
+        }
+        try
+        {
+            await clone.OpenAsync(ct);
+            return new ConnectionLease(clone, clone);
         }
         catch
         {
-            await context.DisposeAsync();
+            await clone.DisposeAsync();
             throw;
         }
     }
@@ -88,7 +93,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             transaction = await slot.Connection!.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             await slot.ReadAsync(transaction, batchSize, ct);
             owner = new NpgsqlOutboxReadBatch(transaction, slot, _buffers);
-            // With nothing to publish, the slot goes straight back to the pool for the next read.
+            // With nothing to publish, the slot goes straight back to the pool for the next read. Disposing twice is safe.
             if (slot.Messages.Count == 0) await owner.DisposeAsync();
             return owner;
         }

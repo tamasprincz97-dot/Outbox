@@ -16,10 +16,10 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly NpgsqlConnection _connection;
     private readonly NpgsqlTransaction _transaction;
     private readonly IOutboxSerializer _serializer;
-    private readonly IOutboxMessageIdGenerator _idGenerator;
     private readonly BufferWriter<byte> _writer;
     private readonly TimeProvider _timeProvider;
     private readonly IOutboxNotifier? _notifier;
+    // Null only for the obsolete public constructor, whose buffer is not pooled.
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
     private readonly OutboxWriterLifetime _lifetime = new();
@@ -30,19 +30,19 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return _connection; } }
     public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return _transaction; } }
 
+    [Obsolete("Create writers through NpgsqlOutboxUnitOfWorkProvider. Row ids are the event's OutboxMessageId, so the generator is ignored. Removed in 2.0.")]
     public NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider, IOutboxNotifier? notifier = null)
-        : this(connection, transaction, serializer, messageIdGenerator, bufferWriter, timeProvider, notifier, pool: null) { }
+        : this(connection, transaction, serializer, bufferWriter, timeProvider, notifier, pool: null) { }
 
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        IOutboxSerializer serializer, IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter,
+        IOutboxSerializer serializer, BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool)
     {
         _connection = connection;
         _transaction = transaction;
         _serializer = serializer;
-        _idGenerator = messageIdGenerator;
         _writer = bufferWriter;
         _timeProvider = timeProvider;
         _notifier = notifier;
@@ -53,10 +53,11 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
+        var id = OutboxEventId.Of(message);
         var now = _timeProvider.GetUtcNow();
         var offset = _writer.WrittenCount;
         _serializer.Serialize(message, _writer);
-        _buffer.Add(_idGenerator.GenerateNewMessageId(now), now, MessageTypeHelper.GetIdFromType<T>(),
+        _buffer.Add(id, now, MessageTypeHelper.GetIdFromType<T>(),
             offset, _writer.WrittenCount - offset);
     }
 

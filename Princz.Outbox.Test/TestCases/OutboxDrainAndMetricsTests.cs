@@ -140,7 +140,8 @@ public sealed class OutboxDrainAndMetricsTests
     [InlineData(99, 0, 0, false, false)]
     [InlineData(1, 1, 0, false, true)]
     [InlineData(1, 0, 1, false, true)]
-    [InlineData(1, 0, 0, true, true)]
+    // An outage is the worker's to wait out, so it does not ask for another read.
+    [InlineData(1, 0, 0, true, false)]
     public void MayHaveMore_StopsOnlyOnAPartialCleanBatch(int acquired, int released, int retried, bool unavailable, bool expected)
     {
         var result = new OutboxDispatchResult(acquired, 0, retried, released, unavailable);

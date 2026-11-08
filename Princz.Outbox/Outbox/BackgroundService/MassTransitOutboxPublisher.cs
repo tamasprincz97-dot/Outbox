@@ -14,7 +14,19 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
         var type = MessageTypeHelper.GetTypeFromId(message.TypeId);
         var payload = serializer.DeserializeMemory(message.Content, type)
             ?? ThrowHelper.ThrowInvalidOperationException<object>($"Outbox message {message.Id} deserialized to null.");
-        return new ValueTask(endpoint.Publish(payload, type, ct));
+        return new ValueTask(endpoint.Publish(payload, type, new MessageIdPipe(message.Id), ct));
+    }
+
+    /// <summary>Sends the row id as MassTransit's message id, so the transport carries the same id as the outbox and the inbox.</summary>
+    private sealed class MessageIdPipe(Guid id) : IPipe<PublishContext>
+    {
+        public Task Send(PublishContext context)
+        {
+            context.MessageId = id;
+            return Task.CompletedTask;
+        }
+
+        public void Probe(ProbeContext context) { }
     }
 }
 

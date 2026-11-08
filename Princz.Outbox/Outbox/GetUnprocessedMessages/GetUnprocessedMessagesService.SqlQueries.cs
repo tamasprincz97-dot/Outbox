@@ -1,5 +1,6 @@
 ﻿namespace Princz.Outbox.Outbox.GetUnprocessedMessages
 {
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public static partial class GetUnprocessedMessagesService
     {
         // Same eligibility, order and pending index as the dispatch read (NpgsqlOutboxStore.ReadSql), so only materialization differs.

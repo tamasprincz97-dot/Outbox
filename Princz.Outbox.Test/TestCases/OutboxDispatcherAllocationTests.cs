@@ -82,25 +82,21 @@ public sealed class OutboxDispatcherAllocationTests
     public async Task SequentialDispatch_KeepsIsolatedRetries()
     {
         var store = new MemoryStore(3);
-        var normal = new List<byte>();
-        var isolated = new List<byte>();
+        var attempts = new List<byte>();
         var publisher = new DelegatePublisher((message, _) =>
         {
             var index = message.Content.Span[0];
-            normal.Add(index);
-            return index == 0
+            attempts.Add(index);
+            // Only the first attempt, which shared the channel with its siblings, is interrupted.
+            return index == 0 && attempts.Count(a => a == 0) == 1
                 ? ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"))
                 : ValueTask.CompletedTask;
-        }, (message, _) =>
-        {
-            isolated.Add(message.Content.Span[0]);
-            return ValueTask.CompletedTask;
         });
 
         var result = await Dispatcher(store, publisher, parallelism: 1).DispatchAsync();
 
-        Assert.Equal(new byte[] { 0, 1, 2 }, normal);
-        Assert.Equal(new byte[] { 0 }, isolated);
+        // The interrupted message is republished alone after its siblings.
+        Assert.Equal(new byte[] { 0, 1, 2, 0 }, attempts);
         Assert.Equal(3, result.Acknowledged);
         Assert.Equal(0, result.Released);
         Assert.Equal(0, result.Retried);
@@ -142,14 +138,18 @@ public sealed class OutboxDispatcherAllocationTests
     {
         using var stopping = new CancellationTokenSource();
         var store = new MemoryStore(2);
+        var interrupted = 0;
         var publisher = new DelegatePublisher((message, _) =>
         {
             if (message.Content.Span[0] == 0)
+            {
+                if (++interrupted > 1) throw new InvalidOperationException("An isolated publish started during shutdown.");
                 return ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"));
+            }
 
             stopping.Cancel();
             return ValueTask.CompletedTask;
-        }, (_, _) => throw new InvalidOperationException("An isolated publish started during shutdown."));
+        });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => Dispatcher(store, publisher, parallelism: 1).DispatchAsync(stopping.Token).AsTask());
@@ -165,11 +165,9 @@ public sealed class OutboxDispatcherAllocationTests
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism = 4) =>
         new(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
 
-    private sealed class DelegatePublisher(Func<OutboxStoredMessage, CancellationToken, ValueTask> publish,
-        Func<OutboxStoredMessage, CancellationToken, ValueTask>? isolated = null) : IOutboxPublisher
+    private sealed class DelegatePublisher(Func<OutboxStoredMessage, CancellationToken, ValueTask> publish) : IOutboxPublisher
     {
         public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
-        public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default) => (isolated ?? publish)(message, ct);
     }
 
     private sealed class CompletedPublisher : IOutboxPublisher

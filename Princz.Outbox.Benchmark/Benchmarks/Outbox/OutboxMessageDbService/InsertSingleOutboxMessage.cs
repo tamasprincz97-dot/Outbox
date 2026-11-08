@@ -16,6 +16,8 @@ using System.Buffers;
 namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 {
     [MemoryDiagnoser]
+    // One invocation per iteration, so IterationSetup can empty the table between writes of the same events.
+    [InvocationCount(1)]
     [GcServer(true)]
     public class InsertSingleOutboxMessage
     {
@@ -141,6 +143,14 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
             _insertCommandMultiplex.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer });
             _insertCommandMultiplex.Parameters.Add(new NpgsqlParameter<byte[]> { NpgsqlDbType = NpgsqlDbType.Bytea });
             _insertCommandMultiplex.Prepare();
+        }
+
+        // Every invocation writes the same events, and an event's id is its row id.
+        [IterationSetup]
+        public void ClearMessages()
+        {
+            using var command = _dataSource.CreateCommand("TRUNCATE outbox.outbox_messages");
+            command.ExecuteNonQuery();
         }
 
         [GlobalCleanup]

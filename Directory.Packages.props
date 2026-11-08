@@ -34,13 +34,11 @@
     <PackageVersion Include="CommunityToolkit.Diagnostics" Version="8.4.0" />
     <PackageVersion Include="CommunityToolkit.HighPerformance" Version="8.4.0" />
     <PackageVersion Include="DotNext" Version="5.26.2" />
-    <PackageVersion Include="DotNext.IO" Version="5.26.2" />
     <PackageVersion Include="DotNext.Threading" Version="5.26.2" />
     <PackageVersion Include="DotNext.Unsafe" Version="5.26.2" />
     <PackageVersion Include="EFCore.BulkExtensions.PostgreSql" Version="10.0.1" />
     <PackageVersion Include="FastGuid" Version="1.4.1" />
     <PackageVersion Include="FluentAssertions" Version="7.0.0" />
-    <PackageVersion Include="KZDev.PerfUtils" Version="2.0.1" />
     <PackageVersion Include="MassTransit.RabbitMQ" Version="8.5.7" />
     <PackageVersion Include="RabbitMQ.Client" Version="7.2.2" />
     <PackageVersion Include="MemoryPack" Version="1.21.4" />
@@ -56,18 +54,14 @@
     <PackageVersion Include="Polly.Core" Version="8.6.5" />
     <PackageVersion Include="RedLock.net" Version="2.3.2" />
     <PackageVersion Include="Pandatech.EFCore.PostgresExtensions" Version="6.0.0" />
-    <PackageVersion Include="ReflectionIT.HighPerformance" Version="1.2.0" />
     <PackageVersion Include="Serilog.Extensions.Logging" Version="10.0.0" />
-    <PackageVersion Include="SerilogTimings" Version="3.1.0" />
     <PackageVersion Include="StackExchange.Redis" Version="2.10.1" />
-    <PackageVersion Include="StringPool" Version="1.0.4" />
     <PackageVersion Include="Testcontainers.PostgreSql" Version="4.9.0" />
     <PackageVersion Include="Testcontainers.RabbitMq" Version="4.8.1" />
     <PackageVersion Include="Testcontainers.Redis" Version="4.9.0" />
     <PackageVersion Include="Ulid" Version="1.4.1" />
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
-    <PackageVersion Include="ZLinq" Version="1.5.4" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.1" />
     <PackageVersion Include="Swashbuckle.AspNetCore" Version="10.1.0" />
   </ItemGroup>

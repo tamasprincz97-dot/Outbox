@@ -18,6 +18,21 @@ namespace Princz.Outbox.Test.TestCases;
 
 public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
+    [Fact]
+    public async Task EmptyMessageId_FailsTheDelivery_InsteadOfDeduplicatingOnIt()
+    {
+        var message = CreateMessage() with { OutboxMessageId = Guid.Empty };
+        await using var repository = await CreateRepositoryAsync(directNpgsql: true);
+        var handled = false;
+        var consumer = new TestConsumer(repository.Repository, _ => { handled = true; return Task.CompletedTask; });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => consumer.Consume(CreateContext(message)));
+
+        Assert.False(handled);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty.ToString()));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -377,16 +392,15 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         }
     }
 
-    private async Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)
+    private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)
     {
         if (!directNpgsql)
-            return new(new EFCoreInboxRepository<FirstMicroserviceDbContext>(TestDbContextFactory.CreateDbContext()));
-        var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
-        await connection.OpenAsync();
-        return new(new NpgsqlInboxRepository(connection, null), connection);
+            return Task.FromResult(new RepositoryLease(new EFCoreInboxRepository<FirstMicroserviceDbContext>(TestDbContextFactory.CreateDbContext())));
+        var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        return Task.FromResult(new RepositoryLease(new NpgsqlInboxRepository(dataSource), dataSource));
     }
 
-    private sealed class RepositoryLease(IInboxRepository repository, NpgsqlConnection? connection = null) : IAsyncDisposable
+    private sealed class RepositoryLease(IInboxRepository repository, NpgsqlDataSource? dataSource = null) : IAsyncDisposable
     {
         public IInboxRepository Repository => repository;
         public async ValueTask DisposeAsync()
@@ -395,8 +409,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
                 await asyncDisposable.DisposeAsync();
             else if (repository is IDisposable disposable)
                 disposable.Dispose();
-            if (connection is not null)
-                await connection.DisposeAsync();
+            if (dataSource is not null)
+                await dataSource.DisposeAsync();
         }
     }
 

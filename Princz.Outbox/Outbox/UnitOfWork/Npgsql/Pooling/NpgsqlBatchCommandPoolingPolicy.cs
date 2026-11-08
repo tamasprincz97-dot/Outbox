@@ -4,6 +4,7 @@ using NpgsqlTypes;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql.Pooling
 {
+    [Obsolete("Used only by NpgsqlOutboxUnitOfWorkV2. Removed in 2.0.")]
     public sealed class NpgsqlBatchCommandPoolingPolicy : IPooledObjectPolicy<NpgsqlBatchCommand>
     {
         private const string _insertSql = "INSERT INTO outbox.outbox_messages " +

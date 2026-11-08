@@ -13,17 +13,23 @@ using Princz.Outbox.Outbox.BackgroundService;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
+    [Obsolete("Measured slower than NpgsqlOutboxUnitOfWork, which also prepares its statements and writes COPY. Removed in 2.0.")]
     public sealed class NpgsqlOutboxUnitOfWorkV2(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         IOutboxSerializer serializer,
-        IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider,
         IOutboxNotifier? notifier = null,
         ObjectPool<NpgsqlBatchCommand>? commandPool = null,
         bool useBinaryCopy = false) : INpgsqlOutboxUnitOfWork
     {
+        [Obsolete("Row ids are the event's OutboxMessageId. Use the constructor without a generator; this one is removed in 2.0.")]
+        public NpgsqlOutboxUnitOfWorkV2(NpgsqlConnection connection, NpgsqlTransaction transaction, IOutboxSerializer serializer,
+            IOutboxMessageIdGenerator messageIdGenerator, BufferWriter<byte> bufferWriter, TimeProvider timeProvider,
+            IOutboxNotifier? notifier = null, ObjectPool<NpgsqlBatchCommand>? commandPool = null, bool useBinaryCopy = false)
+            : this(connection, transaction, serializer, bufferWriter, timeProvider, notifier, commandPool, useBinaryCopy) { }
+
         private OutboxContentMetadata[] _outboxMessages = ArrayPool<OutboxContentMetadata>.Shared.Rent(_messageBufferSize);
 
         // Retain typed parameter sets for ordinary producer batches, with a fixed upper bound.
@@ -43,6 +49,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
+            var id = OutboxEventId.Of(message);
             EnsureMetadataCapacity();
 
             var timestamp = timeProvider.GetUtcNow();
@@ -53,7 +60,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             var size = bufferWriter.WrittenCount - offset;
 
             _outboxMessages[_outboxMessagesCount++] = new OutboxContentMetadata(
-                messageId: messageIdGenerator.GenerateNewMessageId(timestamp),
+                messageId: id,
                 timeStamp: timestamp,
                 typeId: MessageTypeHelper.GetIdFromType<T>(),
                 offset: offset,

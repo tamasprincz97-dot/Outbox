@@ -1,3 +1,4 @@
+using DotNext.Buffers;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
@@ -83,9 +84,8 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
         var total = confirmed.Length + failures.Length;
         if (total == 0) return;
         var size = total + messages.Count;
-        Guid[]? rented = null;
-        var scratch = size <= StackScratchGuids ? stackalloc Guid[StackScratchGuids] : (rented = ArrayPool<Guid>.Shared.Rent(size));
-        try
+        using var rental = size <= StackScratchGuids ? new SpanOwner<Guid>(stackalloc Guid[size]) : new SpanOwner<Guid>(size);
+        var scratch = rental.Span;
         {
             var outcomes = scratch[..total];
             confirmed.CopyTo(outcomes);
@@ -102,7 +102,6 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
                 if (position == owned.Length || owned[position] != outcomes[i]) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
             }
         }
-        finally { if (rented is not null) ArrayPool<Guid>.Shared.Return(rented); }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

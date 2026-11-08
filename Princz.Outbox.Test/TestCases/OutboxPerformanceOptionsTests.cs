@@ -274,7 +274,8 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(3, result.Acknowledged);
         Assert.Equal(1, result.Retried);
-        Assert.Equal(4, publisher.IsolatedCalls);
+        // Each message is interrupted once with its siblings, then republished alone.
+        Assert.Equal(8, publisher.Calls);
     }
 
     [Theory]
@@ -303,15 +304,11 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     private sealed class InterruptedPublisher : IOutboxPublisher
     {
         private readonly ConcurrentDictionary<Guid, int> _attempts = new();
-        public int IsolatedCalls;
-        public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            Interlocked.Increment(ref IsolatedCalls);
-            return PublishAsync(message, ct);
-        }
+        public int Calls;
         // Isolation now covers only same-batch siblings, so overlapping batches may retry at the same time.
         public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
+            Interlocked.Increment(ref Calls);
             var attempt = _attempts.AddOrUpdate(message.Id, 1, (_, previous) => previous + 1);
             await Task.Delay(10, ct);
             if (attempt == 1 || message.Content.Span[0] == 0) throw new OutboxPublishInterruptedException("closed channel");

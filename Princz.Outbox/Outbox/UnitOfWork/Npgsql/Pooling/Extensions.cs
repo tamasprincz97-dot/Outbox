@@ -2,6 +2,7 @@
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql.Pooling
 {
+    [Obsolete("Used only by NpgsqlOutboxUnitOfWorkV2. Removed in 2.0.")]
     public static class Extensions
     {
         public static void SetValues(this NpgsqlBatchCommand command, in OutboxContentMetadata outboxMessage, in ReadOnlyMemory<byte> content)

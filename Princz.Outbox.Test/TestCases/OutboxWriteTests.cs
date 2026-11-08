@@ -1,7 +1,6 @@
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -29,8 +28,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             var interceptor = new OutboxSaveChangesInterceptor(
                 TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System,
-                new CysharpUlidMessageIdGenerator());
+                TimeProvider.System);
 
             var options = new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
                 .UseNpgsql($"{TestDbContextFactory.ConnectionString};Application Name=UnitTest.OutboxSaveChangesInterceptor")

@@ -16,7 +16,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IDbContextTransaction _dbTransaction;
         private readonly T _context;
         private readonly IOutboxSerializer _outboxSerializer;
-        private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
         private readonly TimeProvider _timeProvider;
 
         // State tracking
@@ -24,18 +23,21 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IOutboxNotifier? _notifier;
         private bool _hasMessages;
 
+        [Obsolete("Row ids are the event's OutboxMessageId. Use the constructor without a generator; this one is removed in 2.0.")]
+        public EFCoreOutboxUnitOfWork(T dbContext, IDbContextTransaction dbTransaction, IOutboxSerializer serializer,
+            IOutboxMessageIdGenerator idGenerator, TimeProvider timeProvider, IOutboxNotifier? notifier = null)
+            : this(dbContext, dbTransaction, serializer, timeProvider, notifier) { }
+
         public EFCoreOutboxUnitOfWork(
             T dbContext,
             IDbContextTransaction dbTransaction,
             IOutboxSerializer serializer,
-            IOutboxMessageIdGenerator idGenerator,
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null)
         {
             _context = dbContext;
             _dbTransaction = dbTransaction;
             _outboxSerializer = serializer;
-            _outboxMessageIdGenerator = idGenerator;
             _timeProvider = timeProvider;
             _notifier = notifier;
         }
@@ -52,7 +54,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         {
             return new OutboxMessageEntity()
             {
-                Id = _outboxMessageIdGenerator.GenerateNewMessageId(),
+                Id = OutboxEventId.Of(message),
                 OccurredOnUtc = _timeProvider.GetUtcNow().UtcDateTime,
                 TypeId = MessageTypeHelper.GetIdFromType<TK>(),
                 Content = _outboxSerializer.Serialize(message)

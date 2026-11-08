@@ -5,14 +5,14 @@ These options are explicit choices. They preserve durable initial saves, persist
 ## Producer selection
 
 ```csharp
-services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Prepared);
+services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array);
 ```
 
 Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
 
-Modes are `Compatibility` (existing default), `Prepared` (V2 with pooled metadata/parameter holders), `Array` (typed UNNEST), and `Copy` (binary COPY). `PublishAfterCommit` was removed with persisted leases and now throws at registration. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
+Modes are `Compatibility` (existing default, prepared statements), `Array` (typed UNNEST), and `Copy` (binary COPY). `Prepared` is obsolete: it measured slower than `Compatibility` and now selects it. `PublishAfterCommit` was removed with persisted leases and now throws at registration. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
 
-Prepared statements remain attached to their owning connector; only reusable typed parameter holders are pooled. The optional CommandPool adapter is separate from this producer selection and still cannot join a business transaction.
+Prepared statements remain attached to their owning connector. The optional CommandPool adapter is separate from this producer selection and still cannot join a business transaction.
 
 ## Committing in the insert's round trip
 
@@ -20,7 +20,7 @@ Prepared statements remain attached to their owning connector; only reusable typ
 services.Configure<OutboxOptions>(options => options.CommitWithInsert = true);
 ```
 
-Off by default. The `Compatibility`, `Prepared` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
+Off by default. The `Compatibility` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
 
 Use it when you accept this cost: the ambiguous window now covers the insert as well as the commit. If the client process dies, loses its connection, or gives up without a successful cancel while the insert waits on a lock, such as behind a migration's table lock, the transaction can still commit after the caller stopped waiting. The server has already received `COMMIT`. The save stays atomic and nothing is lost, but a caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
 

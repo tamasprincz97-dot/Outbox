@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections;
+using DotNext.Buffers;
 
 namespace Princz.Outbox.Outbox.Storage;
 
@@ -17,8 +18,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int RetryCount);
 
     private Descriptor[] _messages;
-    private byte[] _payload = [];
-    private int _payloadUsed;
+    private PoolingArrayBufferWriter<byte> _payload = new();
     private readonly bool _reusable;
     private int _released;
 
@@ -53,23 +53,18 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != 0, this);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
             var message = _messages[index];
-            return new OutboxStoredMessage(message.Id, message.TypeId, _payload.AsMemory(message.Offset, message.Length), message.RetryCount);
+            return new OutboxStoredMessage(message.Id, message.TypeId, _payload.WrittenMemory.Slice(message.Offset, message.Length), message.RetryCount);
         }
     }
 
     /// <summary>The space for the next payload, at the end of the slab. <see cref="Add"/> commits it.</summary>
-    internal Memory<byte> ReservePayload(int length)
-    {
-        var needed = _payloadUsed + length;
-        if (needed > _payload.Length) GrowPayload(needed);
-        return _payload.AsMemory(_payloadUsed, length);
-    }
+    internal Memory<byte> ReservePayload(int length) => _payload.GetMemory(length)[..length];
 
     /// <summary>Count moves only after the payload is in place, so a failed read never exposes a partial message.</summary>
     internal void Add(Guid id, int typeId, int length, int retryCount)
     {
-        _messages[Count] = new Descriptor(id, typeId, _payloadUsed, length, retryCount);
-        _payloadUsed += length;
+        _messages[Count] = new Descriptor(id, typeId, _payload.WrittenCount, length, retryCount);
+        _payload.Advance(length);
         Count++;
     }
 
@@ -89,8 +84,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     {
         Volatile.Write(ref _released, 1);
         Count = 0;
-        _payloadUsed = 0;
-        if (_payload.Length > RetainedPayloadBytes) ReturnPayload();
+        if (_payload.Capacity > RetainedPayloadBytes) ReturnPayload();
+        else _payload.Clear(reuseBuffer: true);
     }
 
     /// <summary>
@@ -115,20 +110,10 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
         _messages = [];
     }
 
-    private void GrowPayload(int needed)
-    {
-        var grown = ArrayPool<byte>.Shared.Rent(Math.Max(needed, _payload.Length * 2));
-        _payload.AsSpan(0, _payloadUsed).CopyTo(grown);
-        // Cleared, so payload bytes do not linger in the shared pool.
-        _payload.AsSpan(0, _payloadUsed).Clear();
-        ReturnPayload();
-        _payload = grown;
-    }
-
     private void ReturnPayload()
     {
-        if (_payload.Length > 0) ArrayPool<byte>.Shared.Return(_payload);
-        _payload = [];
+        _payload.Dispose();
+        _payload = new();
     }
 
     public IEnumerator<OutboxStoredMessage> GetEnumerator()

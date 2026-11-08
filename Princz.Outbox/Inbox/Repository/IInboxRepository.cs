@@ -7,6 +7,7 @@ namespace Princz.Outbox.Inbox.Repository
         /// Explicitly records a completed delivery. Returns false if already recorded.
         /// This compatibility API must not be used to claim work before running a handler.
         /// </summary>
+        [Obsolete("Replay needs the marker and any cache entry removed together, which these members do not do. Removed in 2.0.")]
         Task<bool> TryAddAsync(string messageId, string consumerType, CancellationToken ct = default);
 
         /// <summary>
@@ -14,6 +15,7 @@ namespace Princz.Outbox.Inbox.Repository
         /// No-op if the marker is absent. Callers must also invalidate any completion cache
         /// entry before replaying the delivery.
         /// </summary>
+        [Obsolete("Replay needs the marker and any cache entry removed together, which these members do not do. Removed in 2.0.")]
         Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default);
 
         /// <summary>

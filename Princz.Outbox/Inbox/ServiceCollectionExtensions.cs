@@ -40,7 +40,7 @@ namespace Princz.Outbox.Inbox
         /// <summary>
         /// Registers direct Npgsql inbox processing. Connections are held only for an operation
         /// or active processing session. The caller retains ownership of the data source.
-        /// An optional Redis connection enables completed-delivery caching and advisory locks.
+        /// An optional Redis connection enables completed-delivery caching and advisory locks; that layer is obsolete and removed in 2.0.
         /// </summary>
         public static void AddNpgsqlInboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             IConnectionMultiplexer? connectionMultiplexer = null)
@@ -66,6 +66,7 @@ namespace Princz.Outbox.Inbox
         /// This non-generic overload hard-wires the durable dedup repository to <see cref="OutboxDbContext"/>.
         /// </para>
         /// </summary>
+        [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0.")]
         public static void AddInboxServices(this IServiceCollection services, IConnectionMultiplexer connectionMultiplexer)
         {
             AddRedisServices(services, connectionMultiplexer);
@@ -77,6 +78,7 @@ namespace Princz.Outbox.Inbox
         /// Preferred over the non-generic overload when a DbContext factory is available.
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
         /// </summary>
+        [Obsolete("The Redis inbox layer adds no guarantee over the database transaction and is removed in 2.0.")]
         public static void AddInboxServices<TDbContext>(
             this IServiceCollection services,
             IConnectionMultiplexer connectionMultiplexer)
@@ -86,6 +88,7 @@ namespace Princz.Outbox.Inbox
             services.AddInboxServices<TDbContext>();
         }
 
+#pragma warning disable CS0618 // Registers the obsolete Redis layer for its remaining 1.x callers.
         private static void AddRedisServices(IServiceCollection services, IConnectionMultiplexer connectionMultiplexer)
         {
             // When a multiplexer already exists, both the cache and advisory lock use it.
@@ -95,5 +98,6 @@ namespace Princz.Outbox.Inbox
             services.TryAddSingleton<IInboxRedisClient, InboxRedisClient>();
             services.TryAddSingleton<IInboxService, InboxService>();
         }
+#pragma warning restore CS0618
     }
 }

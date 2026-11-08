@@ -17,6 +17,8 @@ using NpgsqlTypes;
 namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 {
     [MemoryDiagnoser]
+    // One invocation per iteration, so IterationSetup can empty the table between writes of the same events.
+    [InvocationCount(1)]
     [GcServer(true)]
     public class InsertOutboxMessageBatch
     {
@@ -83,7 +85,6 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
             _npgsqlOutboxUnitOfWorkProvider = new NpgsqlOutboxUnitOfWorkProvider(
                 _dataSource,
                 TestDataFactory.MemoryPackOutboxSerializer,
-                _byteAetherGenerator,
                 TimeProvider.System);
 
             var optionsBuilder = new DbContextOptionsBuilder<FirstMicroserviceDbContext>();
@@ -95,7 +96,6 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
             _eFCoreOutboxUnitOfWorkProvider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(
                 _contextFactory,
                 TestDataFactory.MemoryPackOutboxSerializer,
-                _byteAetherGenerator,
                 TimeProvider.System);
 
             // Setup schema and seed data
@@ -130,6 +130,14 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
             _insertCommand.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer });
             _insertCommand.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea });
             _insertCommand.Prepare();
+        }
+
+        // Every invocation writes the same events, and an event's id is its row id.
+        [IterationSetup]
+        public void ClearMessages()
+        {
+            using var command = _dataSource.CreateCommand("TRUNCATE outbox.outbox_messages");
+            command.ExecuteNonQuery();
         }
 
         [GlobalCleanup]

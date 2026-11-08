@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 namespace Princz.Outbox.Utils
 {
     [StructLayout(LayoutKind.Auto)]
+    [Obsolete("Legacy reader: dispatch reads through IOutboxStore, and this query releases its row locks when the statement ends. Removed in 2.0.")]
     public readonly struct PooledArray<T> : IDisposable
     {
         private readonly T[] _array;

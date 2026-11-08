@@ -12,7 +12,6 @@ using Npgsql;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 
 namespace Princz.Outbox.Outbox.BackgroundService
 {
@@ -40,9 +39,9 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// </summary>
         public static void AddOutboxServices<T>(this IServiceCollection services) where T : DbContext, IOutboxDbContext
         {
-            services.TryAddSingleton<OutboxNotifier>();
-            services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
+#pragma warning disable CS0618 // Still registered in 1.x for existing callers.
             services.TryAddSingleton<IOutboxDbService<T>, OutboxDbService<T>>();
+#pragma warning restore CS0618
 
             // A fresh DbContext per batch from the singleton factory gives each batch's transaction a dedicated connection,
             // independent of any application-layer DbContext, and lets one store and dispatcher serve every batch.
@@ -90,10 +89,9 @@ namespace Princz.Outbox.Outbox.BackgroundService
             if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
                 ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
-            services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
             services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
-                sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
+                sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
                 writerMode, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.CommitWithInsert));
             services.AddOutboxDispatcher();

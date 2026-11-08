@@ -11,8 +11,6 @@ internal static class OutboxThrowHelper
 {
     [DoesNotReturn] internal static T ThrowNotImplemented<T>(string message) => throw new NotImplementedException(message);
 
-    [DoesNotReturn] internal static void ThrowAggregate(params Exception[] errors) => throw new AggregateException(errors);
-
     [DoesNotReturn] internal static void ThrowAggregate(IEnumerable<Exception> errors) => throw new AggregateException(errors);
 
     [DoesNotReturn] internal static void ThrowPublishInterrupted(string message, Exception inner) => throw new OutboxPublishInterruptedException(message, inner);

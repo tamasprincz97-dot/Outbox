@@ -4,6 +4,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 public enum OutboxWriterMode
 {
     Compatibility,
+    /// <summary>Retired: it was slower than <see cref="Compatibility"/>, which already prepares its statements. It now selects that writer.</summary>
+    [Obsolete("Prepared measured slower than Compatibility, which also prepares its statements, so it now selects Compatibility. Removed in 2.0.")]
     Prepared,
     Array,
     Copy,

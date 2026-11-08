@@ -13,19 +13,21 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IDbContextFactory<T> _dbFactory;
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
-        private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
         private readonly IOutboxNotifier? _notifier;
+
+        [Obsolete("Row ids are the event's OutboxMessageId. Use the constructor without a generator; this one is removed in 2.0.")]
+        public EFCoreOutboxUnitOfWorkProvider(IDbContextFactory<T> dbFactory, IOutboxSerializer serializer,
+            IOutboxMessageIdGenerator outboxMessageIdGenerator, TimeProvider timeProvider, IOutboxNotifier? notifier = null)
+            : this(dbFactory, serializer, timeProvider, notifier) { }
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
             IOutboxSerializer serializer,
-            IOutboxMessageIdGenerator outboxMessageIdGenerator,
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null)
         {
             _dbFactory = dbFactory;
             _serializer = serializer;
-            _outboxMessageIdGenerator = outboxMessageIdGenerator;
             _timeProvider = timeProvider;
             _notifier = notifier;
         }
@@ -38,7 +40,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             {
                 var transaction = await context.Database.BeginTransactionAsync();
                 return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
-                    _outboxMessageIdGenerator, _timeProvider, _notifier);
+                    _timeProvider, _notifier);
             }
             catch
             {
