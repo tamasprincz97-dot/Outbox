@@ -220,7 +220,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool a
         if (dispatcher is not null)
         {
             var result = await dispatcher(_store, batchSize).DispatchAsync(ct);
-            Program.Assert(result.Acquired == batchSize && result.Published == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
+            Program.Assert(result.Acquired == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
             return;
         }
         await using var batch = await _store.ReadBatchAsync(batchSize, ct); var messages = batch.Messages;

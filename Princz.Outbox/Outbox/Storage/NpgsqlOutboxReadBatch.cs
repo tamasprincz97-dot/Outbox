@@ -8,10 +8,10 @@ namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Holds the row locks of one read. The reading connection and transaction are the only way to save its outcomes.</summary>
 /// <remarks>
-/// The lease is held by value, so handing it over allocates no release callback. Descriptors, payloads and outcome statements
-/// live in pooled <see cref="NpgsqlBatchBuffers"/> that go back to the store's pool when this batch is disposed.
+/// The connection, prepared statements, descriptors, payloads and outcome statements belong to a pooled dispatch slot
+/// (<see cref="NpgsqlBatchBuffers"/>) that goes back to the store's pool, connection still open, when this batch is disposed.
 /// </remarks>
-internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease lease, NpgsqlTransaction transaction,
+internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
     NpgsqlBatchBuffers buffers, ObjectPool<NpgsqlBatchBuffers> pool) : IOutboxReadBatch
 {
     private readonly OutboxMessageBatch messages = buffers.Messages;
@@ -45,7 +45,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
     /// <summary>Empty once disposed: the pooled buffers may already belong to the next batch.</summary>
     public IReadOnlyList<OutboxStoredMessage> Messages => Volatile.Read(ref _state) == Disposed ? [] : messages;
     /// <summary>For failure tests only: never use it to replace or reconnect the owning session.</summary>
-    internal NpgsqlConnection Connection => lease.Connection;
+    internal NpgsqlConnection Connection => buffers.Connection!;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
@@ -64,7 +64,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
         _saveFailed = true;
         try
         {
-            await buffers.SaveAsync(lease.Connection, transaction, confirmed, failures, retryIntervals, ct).ConfigureAwait(false);
+            await buffers.SaveAsync(transaction, confirmed, failures, retryIntervals, ct);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DivisionByZero)
         {
@@ -74,19 +74,24 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
         return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
     }
 
-    /// <summary>Sorted comparison, so validating a batch rents scratch space instead of allocating a set.</summary>
+    // 4 KB of stack: a 100-message batch with an outcome per message needs 200 slots.
+    private const int StackScratchGuids = 256;
+
+    /// <summary>Sorted comparison, so validating a batch uses scratch space instead of allocating a set.</summary>
     private void RequireOwned(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
     {
         var total = confirmed.Length + failures.Length;
         if (total == 0) return;
-        var rented = ArrayPool<Guid>.Shared.Rent(total + messages.Count);
+        var size = total + messages.Count;
+        Guid[]? rented = null;
+        var scratch = size <= StackScratchGuids ? stackalloc Guid[StackScratchGuids] : (rented = ArrayPool<Guid>.Shared.Rent(size));
         try
         {
-            var outcomes = rented.AsSpan(0, total);
+            var outcomes = scratch[..total];
             confirmed.CopyTo(outcomes);
             for (var i = 0; i < failures.Length; i++) outcomes[confirmed.Length + i] = failures[i].Id;
             outcomes.Sort();
-            var owned = rented.AsSpan(total, messages.Count);
+            var owned = scratch.Slice(total, messages.Count);
             for (var i = 0; i < owned.Length; i++) owned[i] = messages[i].Id;
             owned.Sort();
             var position = 0;
@@ -97,7 +102,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
                 if (position == owned.Length || owned[position] != outcomes[i]) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
             }
         }
-        finally { ArrayPool<Guid>.Shared.Return(rented); }
+        finally { if (rented is not null) ArrayPool<Guid>.Shared.Return(rented); }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -107,12 +112,12 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore.ConnectionLease le
         try
         {
             // Rolls back unless the COMMIT above already ended the transaction.
-            try { await transaction.DisposeAsync().ConfigureAwait(false); }
-            finally { await lease.DisposeAsync().ConfigureAwait(false); }
+            await transaction.DisposeAsync();
         }
         finally
         {
-            // A failed save may leave its driver objects mid-statement, so they are dropped rather than reused.
+            // A failed save may leave the connection mid-statement, so the slot is dropped (connection closed), not reused.
+            // The pool also drops a slot whose connection broke.
             if (_saveFailed) buffers.Dispose();
             else pool.Return(buffers);
         }

@@ -92,9 +92,9 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         for (var i = 0; i < 3; i++) await SaveAsync(provider);
 
         // One startup signal covers all three batches: each full batch keeps the worker reading.
-        using var worker = new OutboxBackgroundService(provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<IOptions<OutboxOptions>>(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxBackgroundService>.Instance);
+        using var worker = new OutboxBackgroundService(provider.GetRequiredService<IOptions<OutboxOptions>>(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<OutboxBackgroundService>.Instance,
+            provider.GetRequiredService<OutboxNotifier>(), provider.GetRequiredService<OutboxPipeline>());
         await worker.StartAsync(default);
         await using var db = TestDbContextFactory.CreateDbContext();
         var deadline = DateTime.UtcNow.AddSeconds(5);

@@ -64,7 +64,7 @@ namespace Princz.Outbox.Test.TestCases
                 var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
                 var publishedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-                Assert.Equal(3, publishedCount.Published);
+                Assert.Equal(3, publishedCount.Acknowledged);
 
                 // Wait for all consumers to finish processing
                 await harness.InactivityTask;

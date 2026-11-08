@@ -70,13 +70,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             {
                 if (_buffer.Count > 0)
                 {
-                    _buffer.Bind(_connection, _transaction, _writer.WrittenMemory);
-                    if (CommitWithInsert)
-                    {
-                        await using var batch = _buffer.CreateCommitBatch(_connection, _transaction);
-                        await batch.ExecuteNonQueryAsync(ct);
-                    }
-                    else await _buffer.Command.ExecuteNonQueryAsync(ct);
+                    await _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, CommitWithInsert).ExecuteNonQueryAsync(ct);
                 }
                 if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
                 _lifetime.Committed(_notifier, _buffer.Count > 0);

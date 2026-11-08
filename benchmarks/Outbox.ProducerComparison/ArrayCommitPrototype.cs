@@ -74,40 +74,16 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                     }
                     else
                     {
-                        _buffer.Bind(connection, transaction, writer.WrittenMemory);
-                        await using var batch = new NpgsqlBatch(connection, transaction) { EnableErrorBarriers = false };
-                        var insert = new NpgsqlBatchCommand(_buffer.Command.CommandText);
-                        MoveParameters(_buffer.Command.Parameters, insert.Parameters);
-                        try
-                        {
-                            batch.BatchCommands.Add(insert);
-                            if (oneTrip) batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
-                            await batch.ExecuteNonQueryAsync(ct);
-                            if (insert.RecordsAffected != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
-                            if (!oneTrip) await transaction.CommitAsync(ct);
-                        }
-                        finally
-                        {
-                            // No command or parameter is still executing when ownership returns.
-                            batch.BatchCommands.Clear();
-                            MoveParameters(insert.Parameters, _buffer.Command.Parameters);
-                        }
+                        // The core buffer now owns this reusable batch itself, so the prototype only checks the count.
+                        await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
+                        if (_buffer.Insert.RecordsAffected != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
+                        if (!oneTrip) await transaction.CommitAsync(ct);
                     }
                     _lifetime.Committed(null, _buffer.Count > 0);
                 }
                 catch { _lifetime.CommitFailed(); throw; }
             }
             finally { _lifetime.Operation.Release(); }
-        }
-
-        private static void MoveParameters(NpgsqlParameterCollection from, NpgsqlParameterCollection to)
-        {
-            while (from.Count > 0)
-            {
-                var parameter = from[0];
-                from.RemoveAt(0);
-                to.Add(parameter);
-            }
         }
 
         public async ValueTask DisposeAsync()

@@ -143,7 +143,7 @@ public sealed class OutboxDrainAndMetricsTests
     [InlineData(1, 0, 0, true, true)]
     public void MayHaveMore_StopsOnlyOnAPartialCleanBatch(int acquired, int released, int retried, bool unavailable, bool expected)
     {
-        var result = new OutboxDispatchResult(acquired, 0, 0, retried, released, unavailable);
+        var result = new OutboxDispatchResult(acquired, 0, retried, released, unavailable);
         Assert.Equal(expected, OutboxPipeline.MayHaveMore(result, 100));
     }
 

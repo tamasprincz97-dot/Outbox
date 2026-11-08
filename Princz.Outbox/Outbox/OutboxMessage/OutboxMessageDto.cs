@@ -4,6 +4,7 @@
     {
         public required Guid Id { get; init; }
         public required int TypeId { get; init; }
+        public int RetryCount { get; init; }
         public required byte[] ByteArrayContent { get; init; } = [];
         Span<byte> IOutboxMessage.Content => ByteArrayContent.AsSpan();
 

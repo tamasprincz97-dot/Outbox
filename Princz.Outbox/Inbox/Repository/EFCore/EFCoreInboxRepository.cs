@@ -12,20 +12,20 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
     {
         public async Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
         {
-            var transaction = await dbContext.Database.BeginTransactionAsync(ct).ConfigureAwait(false);
+            var transaction = await dbContext.Database.BeginTransactionAsync(ct);
             try
             {
                 // A conflicting unfinished insert waits. Rollback lets this insert succeed;
                 // commit makes it return zero, which is a completed duplicate.
-                if (await InsertAsync(messageId, consumerType, ct).ConfigureAwait(false))
+                if (await InsertAsync(messageId, consumerType, ct))
                     return new ProcessingSession(dbContext, transaction);
 
-                await transaction.DisposeAsync().ConfigureAwait(false);
+                await transaction.DisposeAsync();
                 return null;
             }
             catch
             {
-                await transaction.DisposeAsync().ConfigureAwait(false);
+                await transaction.DisposeAsync();
                 throw;
             }
         }
@@ -46,7 +46,7 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
                 VALUES ({messageId}, {consumerType}, {DateTime.UtcNow})
                 ON CONFLICT (message_id, consumer_type) DO NOTHING
-                """, ct).ConfigureAwait(false) > 0;
+                """, ct) > 0;
 
         public Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default) =>
             dbContext.InboxMessages
@@ -73,8 +73,8 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_committed)
                     ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
-                await context.SaveChangesAsync(ct).ConfigureAwait(false);
-                await transaction.CommitAsync(ct).ConfigureAwait(false);
+                await context.SaveChangesAsync(ct);
+                await transaction.CommitAsync(ct);
                 _committed = true;
             }
             [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -86,7 +86,7 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 _disposed = true;
                 try
                 {
-                    await transaction.DisposeAsync().ConfigureAwait(false);
+                    await transaction.DisposeAsync();
                 }
                 finally
                 {

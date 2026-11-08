@@ -31,7 +31,7 @@ namespace Princz.Outbox.Inbox
                 IRedLock? messageLock = null;
                 try
                 {
-                    messageLock = await inboxService.LockMessageForProcessing(messageIdString).ConfigureAwait(false);
+                    messageLock = await inboxService.LockMessageForProcessing(messageIdString);
                     if (messageLock?.IsAcquired == false)
                     {
                         // Couldn't acquire — Redis may be unavailable or another instance holds it.
@@ -55,7 +55,7 @@ namespace Princz.Outbox.Inbox
                         bool redisHit = false;
                         {
                             var sw = Stopwatch.GetTimestamp();
-                            redisHit = await inboxService.IsMessageAlreadyProcessed(consumerTypeName, messageIdString, ct).ConfigureAwait(false);
+                            redisHit = await inboxService.IsMessageAlreadyProcessed(consumerTypeName, messageIdString, ct);
                             OutboxInstrumentation.InboxRedisCheckDuration.Record(Stopwatch.GetElapsedTime(sw).TotalMilliseconds);
                         }
 
@@ -77,7 +77,7 @@ namespace Princz.Outbox.Inbox
                     await inboxRepository.ExecuteProcessingAsync(async attemptCt =>
                     {
                         processed = false;
-                        await using var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, attemptCt).ConfigureAwait(false);
+                        await using var session = await inboxRepository.BeginProcessingAsync(messageIdString, consumerTypeName, attemptCt);
                         if (session is null)
                         {
                             OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
@@ -88,8 +88,8 @@ namespace Princz.Outbox.Inbox
                         var handlerSw = Stopwatch.GetTimestamp();
                         try
                         {
-                            await ConsumeMessage(context.Message, session, attemptCt).ConfigureAwait(false);
-                            await session.CommitAsync(attemptCt).ConfigureAwait(false);
+                            await ConsumeMessage(context.Message, session, attemptCt);
+                            await session.CommitAsync(attemptCt);
                             OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
                             processed = true;
                         }
@@ -103,7 +103,7 @@ namespace Princz.Outbox.Inbox
                             // A crash has the same database outcome when the connection closes.
                             throw;
                         }
-                    }, ct).ConfigureAwait(false);
+                    }, ct);
                     if (!processed) return;
 
                     // Best-effort Redis cache update; failure is non-fatal since the DB dedup
@@ -111,7 +111,7 @@ namespace Princz.Outbox.Inbox
                     try
                     {
                         var markSw = Stopwatch.GetTimestamp();
-                        await inboxService.MarkMessageAsProcessed(consumerTypeName, messageIdString, ct).ConfigureAwait(false);
+                        await inboxService.MarkMessageAsProcessed(consumerTypeName, messageIdString, ct);
                         OutboxInstrumentation.InboxRedisMarkDuration.Record(Stopwatch.GetElapsedTime(markSw).TotalMilliseconds);
                     }
                     catch (Exception ex)

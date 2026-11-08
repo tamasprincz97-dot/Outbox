@@ -13,14 +13,8 @@ namespace Princz.Outbox.Outbox.Database
 {
     public static class OutboxDbMethods
     {
-        private const string NpgsqlQuerySql = """
-            SELECT id AS "Id", type_id AS "TypeId", length(content) AS "ContentLength", content AS "Content"
-            FROM outbox.outbox_messages
-            WHERE processed_on_utc IS NULL
-            ORDER BY occurred_on_utc
-            LIMIT $1
-            FOR UPDATE SKIP LOCKED
-            """;
+        // The dispatch read itself: id, type_id, retry_count, octet_length(content), content, row-locked, on the pending index.
+        private const string NpgsqlQuerySql = Storage.NpgsqlOutboxStore.ReadSql;
 
         public static async Task<SlicedMemoryOwner<OutboxMessageDto>> QueryUnprocessedOutboxMessages(
             OutboxDbContext dbContext,
@@ -78,11 +72,21 @@ namespace Princz.Outbox.Outbox.Database
             CancellationToken cancellationToken)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await using var command = connection.CreateCommand();
-            command.CommandText = NpgsqlQuerySql;
+            await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+            return await QueryUnprocessedOutboxMessages(connection, null, batchSize, cancellationToken);
+        }
+
+        /// <summary>Reads on the caller's connection and transaction, so the row locks last as long as the transaction.</summary>
+        public static async Task<SlicedMemoryOwner<PooledOutboxMessageDto>> QueryUnprocessedOutboxMessages(
+            NpgsqlConnection connection,
+            NpgsqlTransaction? transaction,
+            int batchSize,
+            CancellationToken cancellationToken)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+            await using var command = new NpgsqlCommand(NpgsqlQuerySql, connection, transaction);
             command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize });
-            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+            await command.PrepareAsync(cancellationToken);
 
             var sw = Stopwatch.GetTimestamp();
             {
@@ -97,17 +101,19 @@ namespace Princz.Outbox.Outbox.Database
                         {
                             var guid = reader.GetGuid(0);
                             var typeId = reader.GetInt32(1);
-                            var contentLength = reader.GetInt32(2);
+                            var retryCount = reader.GetInt32(2);
+                            var contentLength = reader.GetInt32(3);
 
                             var contentBuffer = new PooledArray<byte>(contentLength);
 
-                            try { reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength); }
+                            try { reader.GetBytes(4, 0, contentBuffer.Array, 0, contentLength); }
                             catch { contentBuffer.Dispose(); throw; }
 
                             buffer.Span[actualCount] = new PooledOutboxMessageDto
                             {
                                 Id = guid,
                                 TypeId = typeId,
+                                RetryCount = retryCount,
                                 PooledArrayContent = contentBuffer
                             };
                             actualCount++;

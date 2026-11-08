@@ -63,8 +63,9 @@ namespace Princz.Outbox.Outbox.Options
             if (options.OutboxProcessorBatchSize <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be greater than 0.");
 
-            if (options.ConcurrentBatches is < 1 or > 4)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and 4.");
+            // No upper bound: each batch needs one dispatch connection, which pool sizing already governs.
+            if (options.ConcurrentBatches < 1)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ConcurrentBatches)} must be at least 1.");
 
             if (options.OutboxProcessorFrequencySeconds <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");

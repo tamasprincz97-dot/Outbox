@@ -1,3 +1,4 @@
+using System.Data;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
@@ -6,14 +7,23 @@ using NpgsqlTypes;
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>
-/// Everything one batch needs that can be reused by the next: message descriptors and the payload slab, plus the outcome
-/// statements with their parameter lists. A store pools these, so a warm store reads and saves without allocating them.
+/// One dispatch slot: a dedicated open connection with its prepared read command and save batch, plus the message
+/// descriptors, the payload slab and the outcome parameter lists. A store pools slots, so a warm batch opens no connection,
+/// prepares nothing and allocates none of these.
 /// </summary>
-/// <remarks>Owned by exactly one batch at a time. After a failed save its driver objects are dropped, never pooled.</remarks>
+/// <remarks>
+/// The commands are bound to the slot's one connection for the slot's whole life and only the transaction changes per batch.
+/// Npgsql tracks a prepared statement by name per physical connection and does not re-check it when a command moves, so
+/// prepared objects must never move to another connection. A slot whose connection breaks, or whose save failed, is dropped
+/// (its connection closed), never pooled; the next batch gets a fresh slot. Owned by exactly one batch at a time.
+/// </remarks>
 internal sealed class NpgsqlBatchBuffers : IDisposable
 {
     private const int RetainedListCapacity = 4096;
 
+    private NpgsqlOutboxStore.ConnectionLease _lease;
+    private readonly NpgsqlCommand _read = new(NpgsqlOutboxStore.ReadSql);
+    private readonly NpgsqlParameter<int> _readLimit = new() { NpgsqlDbType = NpgsqlDbType.Integer };
     private readonly NpgsqlBatch _save = new();
     private readonly NpgsqlBatchCommand _complete = new(NpgsqlOutboxReadBatch.CompleteSql);
     private readonly NpgsqlBatchCommand _retry = new(NpgsqlOutboxReadBatch.RetrySql);
@@ -28,6 +38,7 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
 
     internal NpgsqlBatchBuffers()
     {
+        _read.Parameters.Add(_readLimit);
         _complete.Parameters.Add(new NpgsqlParameter<List<Guid>> { DataTypeName = "uuid[]", TypedValue = _completed });
         _retry.Parameters.Add(new NpgsqlParameter<List<Guid>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = _retryIds });
         _retry.Parameters.Add(new NpgsqlParameter<List<int>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = _retryCounts });
@@ -38,23 +49,53 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
 
     internal OutboxMessageBatch Messages { get; } = new(capacity: 1, reusable: true);
 
+    /// <summary>The slot's connection; <see langword="null"/> until <see cref="Attach"/>.</summary>
+    internal NpgsqlConnection? Connection { get; private set; }
+
+    /// <summary>False once the connection is closed or broken; such a slot must be dropped.</summary>
+    internal bool IsUsable => Connection is { FullState: ConnectionState.Open };
+
+    /// <summary>Gives a new slot its connection, once. The commands stay bound to it until the slot is dropped.</summary>
+    internal void Attach(NpgsqlOutboxStore.ConnectionLease lease)
+    {
+        _lease = lease;
+        Connection = lease.Connection;
+        _read.Connection = Connection;
+        _save.Connection = Connection;
+    }
+
+    /// <summary>Locks and reads up to <paramref name="batchSize"/> eligible rows into <see cref="Messages"/>.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ReadAsync(NpgsqlTransaction transaction, int batchSize, CancellationToken ct)
+    {
+        Messages.Lease(batchSize);
+        _read.Transaction = transaction;
+        _readLimit.TypedValue = batchSize;
+        try
+        {
+            // Prepared on this slot's connection by its first batch; later calls find it and send nothing.
+            await _read.PrepareAsync(ct);
+            await using var reader = await _read.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            await NpgsqlOutboxStore.ReadMessagesAsync(reader, Messages, ct);
+        }
+        finally { _read.Transaction = null; }
+    }
+
     /// <summary>Saves the outcomes and commits in one round trip on the batch's own connection and transaction.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask SaveAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlyMemory<Guid> confirmed,
+    internal async ValueTask SaveAsync(NpgsqlTransaction transaction, ReadOnlyMemory<Guid> confirmed,
         ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct)
     {
         Stage(confirmed.Span, failures.Span, retryIntervals);
-        _save.Connection = connection;
         _save.Transaction = transaction;
         try
         {
-            await _save.PrepareAsync(ct).ConfigureAwait(false);
-            await _save.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            await _save.PrepareAsync(ct);
+            await _save.ExecuteNonQueryAsync(ct);
         }
         finally
         {
             // Runs only after the round trip finished, so no value is cleared while Npgsql still writes it.
-            _save.Connection = null;
             _save.Transaction = null;
             _completed.Clear();
             _retryIds.Clear();
@@ -92,15 +133,25 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
         commands.Add(_commit);
     }
 
+    private bool _disposed;
+
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _read.Dispose();
         _save.Dispose();
         Messages.ReleaseArrays();
+        _lease.Dispose();
+        Connection = null;
     }
 
-    /// <summary>Bounded per store: at most this many batches are in flight in one process anyway.</summary>
+    /// <summary>
+    /// Retains at most as many slots as batches ran at once (the pool never creates more than are rented), bounded per store.
+    /// Disposing the pool closes the retained slots' connections, and slots returned after that.
+    /// </summary>
     internal static ObjectPool<NpgsqlBatchBuffers> CreatePool() =>
-        new DefaultObjectPool<NpgsqlBatchBuffers>(new Policy(), maximumRetained: Math.Max(4, Environment.ProcessorCount));
+        new DefaultObjectPoolProvider { MaximumRetained = Math.Max(4, Environment.ProcessorCount) }.Create(new Policy());
 
     private sealed class Policy : PooledObjectPolicy<NpgsqlBatchBuffers>
     {
@@ -109,9 +160,8 @@ internal sealed class NpgsqlBatchBuffers : IDisposable
         public override bool Return(NpgsqlBatchBuffers buffers)
         {
             buffers.Messages.Recycle();
-            if (buffers._completed.Capacity <= RetainedListCapacity && buffers._retryIds.Capacity <= RetainedListCapacity) return true;
-            buffers.Dispose();
-            return false;
+            // false: the disposable pool disposes the slot, closing its connection.
+            return buffers.IsUsable && buffers._completed.Capacity <= RetainedListCapacity && buffers._retryIds.Capacity <= RetainedListCapacity;
         }
     }
 }

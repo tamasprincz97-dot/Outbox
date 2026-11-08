@@ -1,4 +1,4 @@
-using Princz.Outbox.Outbox.BackgroundService;
+﻿using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -135,13 +135,13 @@ namespace Princz.Outbox.Test.TestCases
             await harness.Start();
             var consumerHarness = harness.GetConsumerHarness<LogProductAddedEventConsumer>();
 
-            // Act — Execute drives the full lease-based dispatch cycle
+            // Act â€” Execute drives the full lease-based dispatch cycle
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
             var processedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Assert
-            Assert.Equal(eventCount, processedCount.Published);
+            Assert.Equal(eventCount, processedCount.Acknowledged);
 
             var sentEvents = new List<ProductAddedEvent>();
             await foreach (var item in harness.Published.SelectAsync<ProductAddedEvent>())
@@ -186,12 +186,12 @@ namespace Princz.Outbox.Test.TestCases
             var harness = services.GetRequiredService<ITestHarness>();
             await harness.Start();
 
-            // Act — Execute drives acquire → publish → mark-processed in one call
+            // Act â€” Execute drives acquire â†’ publish â†’ mark-processed in one call
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
             await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-            // Assert — all messages must have ProcessedOnUtc set
+            // Assert â€” all messages must have ProcessedOnUtc set
             using var testDbContext = dbService.CreateDbContext();
             var messagesInDb = await testDbContext.OutboxMessages.ToListAsync();
             Assert.Equal(eventCount, messagesInDb.Count);

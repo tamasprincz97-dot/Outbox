@@ -1,200 +1,96 @@
-using System.Runtime.CompilerServices;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Polly;
-using Polly.Retry;
 using Princz.Outbox.Logging;
 using Princz.Outbox.Outbox.Options;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
+/// <summary>
+/// Waits for a signal (a commit, the poll timer or startup), then drains until nothing is left. A broker outage and a
+/// worker error each pause with a growing delay on the registered clock before the next attempt.
+/// </summary>
 internal sealed class OutboxBackgroundService(
-    IServiceScopeFactory serviceScopeFactory,
     IOptions<OutboxOptions> outboxOptions,
     ILogger<OutboxBackgroundService> logger,
-    OutboxNotifier? notifier = null,
-    OutboxPipeline? pipeline = null,
+    OutboxNotifier notifier,
+    OutboxPipeline pipeline,
     TimeProvider? timeProvider = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
-    private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
-    private readonly OutboxPipeline _pipeline = pipeline ?? new OutboxPipeline(serviceScopeFactory, outboxOptions);
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private readonly ResiliencePipeline _workerRetry = CreateWorkerRetry(timeProvider, logger);
-    private readonly ResiliencePipeline<BatchProgress> _publisherRetry = CreatePublisherRetry(timeProvider);
     private int _totalIterations;
     private int _totalProcessedMessages;
     private int _consecutiveOutages;
 
-    private readonly record struct BatchProgress(bool MayHaveMore, int ConsecutiveOutages);
-
-    public void SignalNewMessages() => _notifier.SignalNewMessages();
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var poller = PollAsync(lifetime.Token);
-        _notifier.SignalNewMessages();
+        _ = PollAsync(stoppingToken); // ends only when the host stops
+        notifier.SignalNewMessages(); // drain any backlog left from before startup
+        var consecutiveErrors = 0;
         try
         {
-            while (!stoppingToken.IsCancellationRequested)
+            while (true)
             {
-                await _notifier.WaitAsync(stoppingToken).ConfigureAwait(false);
+                await notifier.WaitAsync(stoppingToken);
                 try
                 {
-                    await DrainUntilIdleAsync(stoppingToken).ConfigureAwait(false);
+                    await DrainUntilIdleAsync(stoppingToken);
+                    consecutiveErrors = 0;
                 }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                 {
-                    await RetryFailedDrainAsync(ex, stoppingToken).ConfigureAwait(false);
+                    OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
+                    // Linear backoff: 2 s, 4 s ... 30 s. A stop cancels the delay, which ends the loop below.
+                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(2 * consecutiveErrors, 30)), _timeProvider, stoppingToken);
+                    notifier.SignalNewMessages(); // drain again without waiting for the poll
                 }
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            OutboxLogger.LogOperationCancelled(logger);
-        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
-            await lifetime.CancelAsync().ConfigureAwait(false);
-            try { await poller.ConfigureAwait(false); }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask DrainUntilIdleAsync(CancellationToken ct)
+    private async Task DrainUntilIdleAsync(CancellationToken ct)
     {
-        BatchProgress progress;
+        bool mayHaveMore;
         do
         {
-            progress = await ProcessBatchAsync(ct).ConfigureAwait(false);
-            if (progress.ConsecutiveOutages > 0)
-                progress = await RetryPublisherOutageAsync(progress, ct).ConfigureAwait(false);
-        } while (progress.MayHaveMore && !ct.IsCancellationRequested);
+            mayHaveMore = await DrainOnceAsync(ct);
+            // A drain stops at an outage without spending retries; wait before reading the same rows again.
+            if (_consecutiveOutages > 0)
+                await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, ct);
+        } while ((mayHaveMore || _consecutiveOutages > 0) && !ct.IsCancellationRequested);
     }
 
-    private ValueTask RetryFailedDrainAsync(Exception firstError, CancellationToken ct)
+    private async Task<bool> DrainOnceAsync(CancellationToken ct)
     {
-        // Give Polly the failure we already observed. Only a retry runs another drain.
-        Exception? pendingError = firstError;
-        return _workerRetry.ExecuteAsync(token =>
-        {
-            if (pendingError is { } error)
-            {
-                pendingError = null;
-                return ValueTask.FromException(error);
-            }
-
-            return RunSignaledDrainAsync(token);
-        }, ct);
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask RunSignaledDrainAsync(CancellationToken ct)
-    {
-        _notifier.SignalNewMessages();
-        await _notifier.WaitAsync(ct).ConfigureAwait(false);
-        await DrainUntilIdleAsync(ct).ConfigureAwait(false);
-    }
-
-    private ValueTask<BatchProgress> RetryPublisherOutageAsync(BatchProgress firstOutage, CancellationToken ct)
-    {
-        // Reuse the first outage result so the first retry still waits before reading more rows.
-        BatchProgress? pendingOutage = firstOutage;
-        return _publisherRetry.ExecuteAsync(token =>
-        {
-            if (pendingOutage is { } outage)
-            {
-                pendingOutage = null;
-                return ValueTask.FromResult(outage);
-            }
-
-            return ProcessBatchAsync(token);
-        }, ct);
-    }
-
-    private static ResiliencePipeline CreateWorkerRetry(TimeProvider? timeProvider, ILogger logger) =>
-        new ResiliencePipelineBuilder { TimeProvider = timeProvider }
-            .AddRetry(new RetryStrategyOptions
-            {
-                Name = "outbox-worker-error",
-                MaxRetryAttempts = int.MaxValue,
-                BackoffType = DelayBackoffType.Linear,
-                Delay = TimeSpan.FromSeconds(2),
-                MaxDelay = TimeSpan.FromSeconds(30),
-                ShouldHandle = static args => ValueTask.FromResult(
-                    args.Outcome.Exception is not null && !args.Context.CancellationToken.IsCancellationRequested),
-                OnRetry = args =>
-                {
-                    OutboxLogger.LogProcessorTickFailed(logger, args.Outcome.Exception!, args.AttemptNumber + 1);
-                    return default;
-                }
-            })
-            .Build();
-
-    private static ResiliencePipeline<BatchProgress> CreatePublisherRetry(TimeProvider? timeProvider) =>
-        new ResiliencePipelineBuilder<BatchProgress> { TimeProvider = timeProvider }
-            .AddRetry(new RetryStrategyOptions<BatchProgress>
-            {
-                Name = "outbox-publisher-outage",
-                MaxRetryAttempts = int.MaxValue,
-                ShouldHandle = static args => ValueTask.FromResult(
-                    args.Outcome.Exception is null && args.Outcome.Result.ConsecutiveOutages > 0),
-                // Worker errors can interrupt this pipeline while the broker is still unavailable.
-                DelayGenerator = static args => ValueTask.FromResult<TimeSpan?>(
-                    GetPublisherOutageDelay(args.Outcome.Result.ConsecutiveOutages))
-            })
-            .Build();
-
-    private static TimeSpan GetPublisherOutageDelay(int consecutiveOutages)
-    {
-        const int maxDelaySeconds = 30;
-        return consecutiveOutages >= 6
-            ? TimeSpan.FromSeconds(maxDelaySeconds)
-            : TimeSpan.FromSeconds(1 << (consecutiveOutages - 1));
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-
-    private async ValueTask PollAsync(CancellationToken cancellationToken)
-    {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds), _timeProvider);
-        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            _notifier.SignalNewMessages();
-    }
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-
-    private async ValueTask<BatchProgress> ProcessBatchAsync(CancellationToken cancellationToken)
-    {
-        OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
-        OutboxDispatchResult result;
-        bool mayHaveMore;
-        Exception? error = null;
-        if (_options.ConcurrentBatches > 1)
-        {
-            (result, mayHaveMore, error) = await _pipeline.DrainAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            result = await _pipeline.RunBatchAsync(cancellationToken).ConfigureAwait(false);
-            mayHaveMore = OutboxPipeline.MayHaveMore(result, _options.OutboxProcessorBatchSize);
-        }
-        _totalProcessedMessages += result.Published;
-        OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);
+        var (result, mayHaveMore, error) = await pipeline.DrainAsync(ct);
+        _totalProcessedMessages += result.Acknowledged;
+        OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
         if (result.PublisherUnavailable)
             OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
-        else if (_consecutiveOutages > 0)
+        // A failed read says nothing about the broker, so only a clean drain ends an outage.
+        else if (_consecutiveOutages > 0 && error is null)
         {
             OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
             _consecutiveOutages = 0;
         }
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
-        return new BatchProgress(mayHaveMore, _consecutiveOutages);
+        return mayHaveMore;
+    }
+
+    /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
+    private static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
+        TimeSpan.FromSeconds(consecutiveOutages >= 6 ? 30 : 1 << (consecutiveOutages - 1));
+
+    private async Task PollAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds), _timeProvider);
+        while (await timer.WaitForNextTickAsync(ct))
+            notifier.SignalNewMessages();
     }
 }
-

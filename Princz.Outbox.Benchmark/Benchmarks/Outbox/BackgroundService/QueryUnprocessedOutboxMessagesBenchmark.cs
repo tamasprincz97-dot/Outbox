@@ -2,6 +2,7 @@
 using EFCore.PostgresExtensions.Extensions;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.GetUnprocessedMessages;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -17,6 +18,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
     public class QueryUnprocessedOutboxMessagesBenchmark
     {
         private NpgsqlDataSource _dataSource;
+        private NpgsqlOutboxStore _store;
         private IDbContextFactory<FirstMicroserviceDbContext> _contextFactory;
         private IOutboxDbService<FirstMicroserviceDbContext> _outboxDbService;
         private string _connectionString;
@@ -52,6 +54,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
 
             var dataSourceBuilder = new NpgsqlDataSourceBuilder(_connectionString);
             _dataSource = dataSourceBuilder.Build();
+            _store = new NpgsqlOutboxStore(_dataSource);
 
             var optionsBuilder = new DbContextOptionsBuilder<FirstMicroserviceDbContext>();
 
@@ -74,6 +77,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
         [GlobalCleanup]
         public async Task Cleanup()
         {
+            await _store.DisposeAsync();
             await _dataSource.DisposeAsync();
         }
 
@@ -81,6 +85,17 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
         public void IterationSetup()
         {
             _benchmarkReturn = new Guid[BatchSize];
+        }
+
+        /// <summary>The production read: row locks in a transaction, pooled command, descriptors and payload slab.</summary>
+        [Benchmark(Baseline = true)]
+        public async Task<Guid[]> CurrentStoreReadBatch()
+        {
+            await using var batch = await _store.ReadBatchAsync(BatchSize);
+            var messages = batch.Messages;
+            for (var i = 0; i < messages.Count; i++)
+                _benchmarkReturn[i] = messages[i].Id;
+            return _benchmarkReturn;
         }
 
         [Benchmark]

@@ -33,7 +33,7 @@ This mode inserted rows with a lease so a local queue could publish them without
 ```csharp
 services.Configure<OutboxOptions>(options =>
 {
-    options.ConcurrentBatches = 2; // default 1; supported range 1..4
+    options.ConcurrentBatches = 2; // default 1; at least 1; size the dispatch pool for it
     options.OutboxProcessorMaxParalleism = 8; // per batch: up to 2 × 8 = 16 publishes in flight
 });
 ```

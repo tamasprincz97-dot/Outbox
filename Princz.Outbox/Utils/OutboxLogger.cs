@@ -12,14 +12,9 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService starting...")]
         internal static partial void LogStarting(ILogger logger);
 
-        [LoggerMessage(Level = LogLevel.Information, Message = "Starting iteration {IterationCount}")]
-        internal static partial void LogStartingIteration(ILogger logger, int iterationCount);
-
-        [LoggerMessage(Level = LogLevel.Information, Message = "Iteration {IterationCount} completed. Processed {ProcessedMessages} messages. Total processed: {TotalProcessedMessages}")]
+        // Debug: one line per drain is noise at Information; the metrics carry throughput.
+        [LoggerMessage(Level = LogLevel.Debug, Message = "Drain {IterationCount} completed. Processed {ProcessedMessages} messages. Total processed: {TotalProcessedMessages}")]
         internal static partial void LogIterationCompleted(ILogger logger, int iterationCount, int processedMessages, int totalProcessedMessages);
-
-        [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService operation cancelled.")]
-        internal static partial void LogOperationCancelled(ILogger logger);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "An error occurred in OutboxBackgroundService")]
         internal static partial void LogError(ILogger logger, Exception exception);

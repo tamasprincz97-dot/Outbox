@@ -122,7 +122,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await using var scope = provider.CreateAsyncScope();
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         var result = await dispatcher.DispatchAsync();
-        Assert.Equal(new OutboxDispatchResult(5, 5, 5, 0, 0), result);
+        Assert.Equal(new OutboxDispatchResult(5, 5, 0, 0), result);
         Assert.Equal(default, await dispatcher.DispatchAsync());
 
         Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(5, $"UPDATE {Dispatch} off")], await WritesAsync());

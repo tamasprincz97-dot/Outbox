@@ -160,7 +160,7 @@ internal static class ProcessComparison
     {
         var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
         var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
-        return async () => Program.Assert((await dispatcher.DispatchAsync()).Published == BatchSize, "Princz: published count");
+        return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }
 
     private static Func<Task> Erickson(byte[][] bodies)

@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Collections;
-using System.Runtime.InteropServices;
 
 namespace Princz.Outbox.Outbox.Storage;
 
@@ -13,7 +12,11 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
 
-    private OutboxStoredMessage[] _messages;
+    // Offsets instead of Memory: no references, so storing one needs no GC write barrier, the GC never scans the
+    // array, and growing the slab leaves every descriptor valid.
+    private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int RetryCount);
+
+    private Descriptor[] _messages;
     private byte[] _payload = [];
     private int _payloadUsed;
     private readonly bool _reusable;
@@ -21,7 +24,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
 
     internal OutboxMessageBatch(int capacity, bool reusable = false)
     {
-        _messages = ArrayPool<OutboxStoredMessage>.Shared.Rent(Math.Max(1, capacity));
+        _messages = ArrayPool<Descriptor>.Shared.Rent(Math.Max(1, capacity));
         _reusable = reusable;
     }
 
@@ -49,7 +52,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != 0, this);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
-            return _messages[index];
+            var message = _messages[index];
+            return new OutboxStoredMessage(message.Id, message.TypeId, _payload.AsMemory(message.Offset, message.Length), message.RetryCount);
         }
     }
 
@@ -64,7 +68,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     /// <summary>Count moves only after the payload is in place, so a failed read never exposes a partial message.</summary>
     internal void Add(Guid id, int typeId, int length, int retryCount)
     {
-        _messages[Count] = new OutboxStoredMessage(id, typeId, _payload.AsMemory(_payloadUsed, length), retryCount);
+        _messages[Count] = new Descriptor(id, typeId, _payloadUsed, length, retryCount);
         _payloadUsed += length;
         Count++;
     }
@@ -74,8 +78,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     {
         if (_messages.Length < capacity)
         {
-            ArrayPool<OutboxStoredMessage>.Shared.Return(_messages, clearArray: true);
-            _messages = ArrayPool<OutboxStoredMessage>.Shared.Rent(capacity);
+            ArrayPool<Descriptor>.Shared.Return(_messages);
+            _messages = ArrayPool<Descriptor>.Shared.Rent(capacity);
         }
         Volatile.Write(ref _released, 0);
     }
@@ -107,7 +111,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     internal void ReleaseArrays()
     {
         ReturnPayload();
-        ArrayPool<OutboxStoredMessage>.Shared.Return(_messages, clearArray: true);
+        ArrayPool<Descriptor>.Shared.Return(_messages);
         _messages = [];
     }
 
@@ -115,13 +119,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     {
         var grown = ArrayPool<byte>.Shared.Rent(Math.Max(needed, _payload.Length * 2));
         _payload.AsSpan(0, _payloadUsed).CopyTo(grown);
-        // Rebase what was already read onto the new slab before the old one goes back.
-        for (var i = 0; i < Count; i++)
-        {
-            MemoryMarshal.TryGetArray(_messages[i].Content, out var segment);
-            _messages[i] = _messages[i] with { Content = grown.AsMemory(segment.Offset, segment.Count) };
-        }
-        // Cleared, so a descriptor left on the old slab reads zeros at once instead of bytes the pool may still hold.
+        // Cleared, so payload bytes do not linger in the shared pool.
         _payload.AsSpan(0, _payloadUsed).Clear();
         ReturnPayload();
         _payload = grown;

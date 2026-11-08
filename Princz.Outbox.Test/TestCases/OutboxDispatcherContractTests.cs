@@ -71,7 +71,6 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         using var store = new NpgsqlOutboxStore(source);
         var result = await Dispatcher(store, new SelectivelyFailingPublisher()).DispatchAsync();
         Assert.Equal(3, result.Acquired);
-        Assert.Equal(2, result.Published);
         Assert.Equal(2, result.Acknowledged);
         Assert.Equal(1, result.Retried);
         await using var db = TestDbContextFactory.CreateDbContext();
@@ -108,7 +107,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlOutboxStore(source);
         var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100)).DispatchAsync();
-        Assert.Equal(0, result.Published);
+        Assert.Equal(0, result.Acknowledged);
         Assert.Equal(0, result.Retried);
         Assert.Equal(1, result.Released);
         Assert.True(result.PublisherUnavailable);
@@ -271,7 +270,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         }
         finally { publisher.Release.TrySetResult(); }
         var result = await dispatch.WaitAsync(TimeSpan.FromSeconds(15));
-        Assert.Equal(100, result.Published);
+        Assert.Equal(100, result.Acknowledged);
         Assert.Equal(100, result.Acknowledged);
     }
 

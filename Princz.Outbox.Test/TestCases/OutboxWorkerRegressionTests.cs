@@ -248,16 +248,17 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
             await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
-        using var worker = new OutboxBackgroundService(services.GetRequiredService<IServiceScopeFactory>(),
-            services.GetRequiredService<IOptions<OutboxOptions>>(), services.GetRequiredService<ILogger<OutboxBackgroundService>>());
+        var notifier = services.GetRequiredService<OutboxNotifier>();
+        using var worker = new OutboxBackgroundService(services.GetRequiredService<IOptions<OutboxOptions>>(),
+            services.GetRequiredService<ILogger<OutboxBackgroundService>>(), notifier, services.GetRequiredService<OutboxPipeline>());
         await worker.StartAsync(CancellationToken.None);
         try
         {
             await AddMessagesAsync(1);
-            worker.SignalNewMessages();
+            notifier.SignalNewMessages();
             await WaitForProcessedAsync(1, worker);
             await AddMessagesAsync(1);
-            worker.SignalNewMessages();
+            notifier.SignalNewMessages();
             await WaitForProcessedAsync(2, worker);
         }
         finally { await worker.StopAsync(CancellationToken.None); await harness.Stop(); }
@@ -272,10 +273,11 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await AddMessagesAsync(3);
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
-        using var worker = new OutboxBackgroundService(services.GetRequiredService<IServiceScopeFactory>(),
-            services.GetRequiredService<IOptions<OutboxOptions>>(), services.GetRequiredService<ILogger<OutboxBackgroundService>>());
+        var notifier = services.GetRequiredService<OutboxNotifier>();
+        using var worker = new OutboxBackgroundService(services.GetRequiredService<IOptions<OutboxOptions>>(),
+            services.GetRequiredService<ILogger<OutboxBackgroundService>>(), notifier, services.GetRequiredService<OutboxPipeline>());
         await worker.StartAsync(CancellationToken.None);
-        try { worker.SignalNewMessages(); await WaitForProcessedAsync(3, worker); }
+        try { notifier.SignalNewMessages(); await WaitForProcessedAsync(3, worker); }
         finally { await worker.StopAsync(CancellationToken.None); await harness.Stop(); }
     }
 }

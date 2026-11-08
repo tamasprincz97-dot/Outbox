@@ -26,6 +26,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
         {
             services.TryAddSingleton<OutboxNotifier>();
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
+            services.TryAddSingleton<OutboxPipeline>();
             services.AddHostedService<OutboxBackgroundService>();
             services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         }

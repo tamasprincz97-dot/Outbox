@@ -26,12 +26,14 @@ namespace Princz.Outbox.Outbox.GetUnprocessedMessages
             = EF.CompileAsyncQuery(
                 static (OutboxDbContext context, int batchSize)
                     => context.OutboxMessages
-                        .Where(x => x.ProcessedOnUtc == null)
-                        .OrderBy(x => x.OccurredOnUtc)
+                        .Where(x => x.ProcessedOnUtc == null && x.FailedPermanentlyOnUtc == null
+                            && (x.NextRetryAt == null || x.NextRetryAt <= DateTimeOffset.UtcNow))
+                        .OrderBy(x => x.OccurredOnUtc).ThenBy(x => x.Id)
                         .Select(x => new OutboxMessageDto()
                         {
                             Id = x.Id,
                             TypeId = x.TypeId,
+                            RetryCount = x.RetryCount,
                             ByteArrayContent = x.Content
                         })
                         .Take(batchSize));
@@ -41,12 +43,14 @@ namespace Princz.Outbox.Outbox.GetUnprocessedMessages
             static (OutboxDbContext context, int batchSize)
                 => context.OutboxMessages
                     .ForUpdate(LockBehavior.SkipLocked)
-                    .Where(x => x.ProcessedOnUtc == null)
-                    .OrderBy(x => x.OccurredOnUtc)
+                    .Where(x => x.ProcessedOnUtc == null && x.FailedPermanentlyOnUtc == null
+                        && (x.NextRetryAt == null || x.NextRetryAt <= DateTimeOffset.UtcNow))
+                    .OrderBy(x => x.OccurredOnUtc).ThenBy(x => x.Id)
                     .Select(x => new OutboxMessageDto()
                     {
                         Id = x.Id,
                         TypeId = x.TypeId,
+                        RetryCount = x.RetryCount,
                         ByteArrayContent = x.Content
                     })
                     .Take(batchSize));
@@ -57,12 +61,14 @@ namespace Princz.Outbox.Outbox.GetUnprocessedMessages
         {
             return dbContext.OutboxMessages
                     .ForUpdate(LockBehavior.SkipLocked)
-                    .Where(x => x.ProcessedOnUtc == null)
-                    .OrderBy(x => x.OccurredOnUtc)
+                    .Where(x => x.ProcessedOnUtc == null && x.FailedPermanentlyOnUtc == null
+                        && (x.NextRetryAt == null || x.NextRetryAt <= DateTimeOffset.UtcNow))
+                    .OrderBy(x => x.OccurredOnUtc).ThenBy(x => x.Id)
                     .Select(static x => new OutboxMessageDto()
                     {
                         Id = x.Id,
                         TypeId = x.TypeId,
+                        RetryCount = x.RetryCount,
                         ByteArrayContent = x.Content
                     })
                     .Take(batchSize)

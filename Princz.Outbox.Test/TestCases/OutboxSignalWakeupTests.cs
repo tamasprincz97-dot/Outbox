@@ -58,10 +58,11 @@ namespace Princz.Outbox.Test.TestCases
             await harness2.Start();
 
             // Create and start the background service directly
+            var notifier = sp2.GetRequiredService<OutboxNotifier>();
             var backgroundService = new OutboxBackgroundService(
-                sp2.GetRequiredService<IServiceScopeFactory>(),
                 sp2.GetRequiredService<IOptions<OutboxOptions>>(),
-                sp2.GetRequiredService<ILogger<OutboxBackgroundService>>());
+                sp2.GetRequiredService<ILogger<OutboxBackgroundService>>(),
+                notifier, sp2.GetRequiredService<OutboxPipeline>());
 
             using var cts = new CancellationTokenSource();
             _ = backgroundService.StartAsync(cts.Token);
@@ -70,7 +71,7 @@ namespace Princz.Outbox.Test.TestCases
             await Task.Delay(50);
 
             // Act — signal that new messages are available
-            backgroundService.SignalNewMessages();
+            notifier.SignalNewMessages();
 
             // Wait up to 2 seconds for the message to be processed
             var deadline = DateTimeOffset.UtcNow.AddSeconds(2);

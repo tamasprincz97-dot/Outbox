@@ -1,6 +1,8 @@
 ﻿using BenchmarkDotNet.Attributes;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.OutboxMessage;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Utils;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -18,6 +20,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
     public class DataAccessModesBenchmark
     {
         private NpgsqlDataSource _dataSource;
+        private NpgsqlOutboxStore _store;
         private NpgsqlConnection _connection;
         private IDbContextFactory<FirstMicroserviceDbContext> _contextFactory;
         private IOutboxDbService<FirstMicroserviceDbContext> _outboxDbService;
@@ -28,10 +31,12 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
 
         private Guid[] _benchmarkReturn;
 
-        [Params(500_000)]
+        // 100 000 rows / 50 000 per batch reproduces Results/DataAccessModesBenchmark.md (the pooling entry);
+        // 100 is the production default (OutboxProcessorBatchSize).
+        [Params(100_000)]
         public int TotalItems { get; set; }
 
-        [Params(200_000)]
+        [Params(100, 50_000)]
         public int BatchSize { get; set; }
 
         public List<Product> EntitiesList { get; set; }
@@ -62,6 +67,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
 
             var dataSourceBuilder = new NpgsqlDataSourceBuilder(_connectionString);
             _dataSource = dataSourceBuilder.Build();
+            _store = new NpgsqlOutboxStore(_dataSource);
 
             var optionsBuilder = new DbContextOptionsBuilder<FirstMicroserviceDbContext>();
 
@@ -90,6 +96,7 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
         {
             _connection.Close();
             _connection.Dispose();
+            _store.Dispose();
             _dataSource.Dispose();
         }
 
@@ -107,50 +114,61 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
             _connection.Dispose();
         }
 
-        //[Benchmark]
-        //public async Task<Guid[]> EfCoreRawSqlAsyncEnumerable()
-        //{
-        //    await using var dbContext = _outboxDbService.CreateDbContext();
-        //    var index = 0;
+        [Benchmark]
+        public async Task<Guid[]> EfCoreRawSqlAsyncEnumerable()
+        {
+            await using var dbContext = _outboxDbService.CreateDbContext();
+            var index = 0;
 
-        //    var asyncEnumerable = dbContext.Database.SqlQuery<OutboxMessageByteArrayContent>(
-        //            $"SELECT id AS Id, type AS Type, content AS ByteArrayContent FROM outbox.outbox_messages WHERE processed_on_utc IS NULL ORDER BY occurred_on_utc LIMIT {BatchSize}")
-        //            .AsAsyncEnumerable();
+            var asyncEnumerable = dbContext.Database.SqlQuery<OutboxMessageRow>(
+                    $"SELECT id AS \"Id\", type_id AS \"TypeId\", content AS \"Content\" FROM outbox.outbox_messages WHERE processed_on_utc IS NULL ORDER BY occurred_on_utc LIMIT {BatchSize}")
+                    .AsAsyncEnumerable();
 
-        //    await foreach (var item in asyncEnumerable)
-        //    {
-        //        _benchmarkReturn[index++] = item.Id;
-        //    }
+            await foreach (var item in asyncEnumerable)
+            {
+                _benchmarkReturn[index++] = item.Id;
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
-        //[Benchmark]
-        //public async Task<Guid[]> EfCoreLinqAsyncEnumerable()
-        //{
-        //    await using var dbContext = _outboxDbService.CreateDbContext();
-        //    var index = 0;
+        [Benchmark]
+        public async Task<Guid[]> EfCoreLinqAsyncEnumerable()
+        {
+            await using var dbContext = _outboxDbService.CreateDbContext();
+            var index = 0;
 
-        //    var asyncEnumerable = dbContext.OutboxMessages
-        //            .Where(x => x.ProcessedOnUtc == null)
-        //            .OrderBy(x => x.OccurredOnUtc)
-        //            .Select(static x => new OutboxMessageByteArrayContent()
-        //            {
-        //                Id = x.Id,
-        //                Type = x.Type,
-        //                ByteArrayContent = x.Content
-        //            })
-        //            .Take(BatchSize)
-        //            .AsAsyncEnumerable();
+            var asyncEnumerable = dbContext.OutboxMessages
+                    .Where(x => x.ProcessedOnUtc == null)
+                    .OrderBy(x => x.OccurredOnUtc)
+                    .Select(static x => new OutboxMessageDto
+                    {
+                        Id = x.Id,
+                        TypeId = x.TypeId,
+                        ByteArrayContent = x.Content
+                    })
+                    .Take(BatchSize)
+                    .AsAsyncEnumerable();
 
-        //    await foreach (var item in asyncEnumerable)
-        //    {
-        //        _benchmarkReturn[index++] = item.Id;
-        //    }
+            await foreach (var item in asyncEnumerable)
+            {
+                _benchmarkReturn[index++] = item.Id;
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
+
+        /// <summary>The production read path: row locks, pooled prepared command, pooled descriptors and payload slab.</summary>
+        [Benchmark(Baseline = true)]
+        public async Task<Guid[]> CurrentStoreReadBatch()
+        {
+            await using var batch = await _store.ReadBatchAsync(BatchSize);
+            var messages = batch.Messages;
+            for (var i = 0; i < messages.Count; i++)
+                _benchmarkReturn[i] = messages[i].Id;
+            return _benchmarkReturn;
+        }
 
         [Benchmark]
         public async Task<Guid[]> NpgSqlCommand()
@@ -212,211 +230,211 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
             return _benchmarkReturn;
         }
 
-        //[Benchmark]
-        //public async Task<Guid[]> NpgSqlCommandPreparePooling()
-        //{
-        //    await using var command = new NpgsqlCommand(SqlQueryPooling, _connection)
-        //    {
-        //        Parameters =
-        //            {
-        //                new() { Value = BatchSize }
-        //            }
-        //    };
+        [Benchmark]
+        public async Task<Guid[]> NpgSqlCommandPreparePooling()
+        {
+            await using var command = new NpgsqlCommand(SqlQueryPooling, _connection)
+            {
+                Parameters =
+                    {
+                        new() { Value = BatchSize }
+                    }
+            };
 
-        //    await command.PrepareAsync();
+            await command.PrepareAsync();
 
-        //    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
-        //    {
-        //        int index = 0;
+            await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
+            {
+                int index = 0;
 
-        //        while (await reader.ReadAsync())
-        //        {
-        //            var guid = reader.GetGuid(0);
-        //            var typeId = reader.GetInt32(1);
-        //            var contentLength = reader.GetInt32(2);
-        //            using var contentBuffer = new PooledArray<byte>(contentLength);
-        //            reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
+                while (await reader.ReadAsync())
+                {
+                    var guid = reader.GetGuid(0);
+                    var typeId = reader.GetInt32(1);
+                    var contentLength = reader.GetInt32(2);
+                    using var contentBuffer = new PooledArray<byte>(contentLength);
+                    reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
 
-        //            var message = new PooledOutboxMessageDto
-        //            {
-        //                Id = guid,
-        //                TypeId = typeId,
-        //                PooledArrayContent = contentBuffer
-        //            };
+                    var message = new PooledOutboxMessageDto
+                    {
+                        Id = guid,
+                        TypeId = typeId,
+                        PooledArrayContent = contentBuffer
+                    };
 
-        //            _benchmarkReturn[index++] = message.Id;
-        //        }
-        //    }
+                    _benchmarkReturn[index++] = message.Id;
+                }
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
-        //[Benchmark]
-        //public async Task<Guid[]> NpgSqlCommandPreparePoolingV2()
-        //{
-        //    await using var command = new NpgsqlCommand(
-        //        SqlQueryPooling,
-        //        _connection)
-        //    {
-        //        Parameters =
-        //            {
-        //                new() { Value = BatchSize }
-        //            },
-        //    };
+        [Benchmark]
+        public async Task<Guid[]> NpgSqlCommandPreparePoolingV2()
+        {
+            await using var command = new NpgsqlCommand(
+                SqlQueryPooling,
+                _connection)
+            {
+                Parameters =
+                    {
+                        new() { Value = BatchSize }
+                    },
+            };
 
-        //    await command.PrepareAsync();
+            await command.PrepareAsync();
 
-        //    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
-        //    {
-        //        int index = 0;
+            await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
+            {
+                int index = 0;
 
-        //        while (await reader.ReadAsync())
-        //        {
-        //            // Index: 0
-        //            // Column: Id
-        //            // Type: Guid
-        //            var guid = reader.GetGuid(0);
+                while (await reader.ReadAsync())
+                {
+                    // Index: 0
+                    // Column: Id
+                    // Type: Guid
+                    var guid = reader.GetGuid(0);
 
-        //            // Index: 1
-        //            // Column: TypeId
-        //            // Type: int
-        //            var typeId = reader.GetInt32(1);
+                    // Index: 1
+                    // Column: TypeId
+                    // Type: int
+                    var typeId = reader.GetInt32(1);
 
-        //            // Index: 2
-        //            // Column: ContentLength
-        //            // Type: int
-        //            var contentLength = reader.GetInt32(2);
+                    // Index: 2
+                    // Column: ContentLength
+                    // Type: int
+                    var contentLength = reader.GetInt32(2);
 
-        //            // Index: 3
-        //            // Column: Content
-        //            // Type: byte[]
-        //            using var contentBuffer = new PooledArray<byte>(contentLength);
-        //            reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
+                    // Index: 3
+                    // Column: Content
+                    // Type: byte[]
+                    using var contentBuffer = new PooledArray<byte>(contentLength);
+                    reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
 
-        //            var message = new PooledOutboxMessageDto
-        //            {
-        //                Id = guid,
-        //                TypeId = typeId,
-        //                PooledArrayContent = contentBuffer
-        //            };
+                    var message = new PooledOutboxMessageDto
+                    {
+                        Id = guid,
+                        TypeId = typeId,
+                        PooledArrayContent = contentBuffer
+                    };
 
-        //            _benchmarkReturn[index++] = message.Id;
-        //        }
-        //    }
+                    _benchmarkReturn[index++] = message.Id;
+                }
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
-        //[Benchmark]
-        //public async Task<Guid[]> NpgSqlCommandPreparePoolingV3()
-        //{
-        //    await using var command = new NpgsqlCommand(
-        //        SqlQueryPooling,
-        //        _connection)
-        //    {
-        //        Parameters =
-        //            {
-        //                new() { Value = BatchSize }
-        //            },
-        //    };
+        [Benchmark]
+        public async Task<Guid[]> NpgSqlCommandPreparePoolingV3()
+        {
+            await using var command = new NpgsqlCommand(
+                SqlQueryPooling,
+                _connection)
+            {
+                Parameters =
+                    {
+                        new() { Value = BatchSize }
+                    },
+            };
 
-        //    await command.PrepareAsync();
+            await command.PrepareAsync();
 
-        //    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
-        //    {
-        //        int index = 0;
+            await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
+            {
+                int index = 0;
 
-        //        while (await reader.ReadAsync())
-        //        {
-        //            // Index: 0
-        //            // Column: Id
-        //            // Type: Guid
-        //            var guid = reader.GetGuid(0);
+                while (await reader.ReadAsync())
+                {
+                    // Index: 0
+                    // Column: Id
+                    // Type: Guid
+                    var guid = reader.GetGuid(0);
 
-        //            // Index: 1
-        //            // Column: TypeId
-        //            // Type: int
-        //            var typeId = reader.GetInt32(1);
+                    // Index: 1
+                    // Column: TypeId
+                    // Type: int
+                    var typeId = reader.GetInt32(1);
 
-        //            // Index: 2
-        //            // Column: ContentLength
-        //            // Type: int
-        //            var contentLength = reader.GetInt32(2);
+                    // Index: 2
+                    // Column: ContentLength
+                    // Type: int
+                    var contentLength = reader.GetInt32(2);
 
-        //            // Index: 3
-        //            // Column: Content
-        //            // Type: byte[]
-        //            using var contentBuffer = new PooledArray<byte>(contentLength);
-        //            reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
+                    // Index: 3
+                    // Column: Content
+                    // Type: byte[]
+                    using var contentBuffer = new PooledArray<byte>(contentLength);
+                    reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
 
-        //            var message = new PooledOutboxMessageDto
-        //            {
-        //                Id = guid,
-        //                TypeId = typeId,
-        //                PooledArrayContent = contentBuffer
-        //            };
+                    var message = new PooledOutboxMessageDto
+                    {
+                        Id = guid,
+                        TypeId = typeId,
+                        PooledArrayContent = contentBuffer
+                    };
 
-        //            _benchmarkReturn[index++] = message.Id;
-        //        }
-        //    }
+                    _benchmarkReturn[index++] = message.Id;
+                }
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
-        //[Benchmark]
-        //public async Task<Guid[]> NpgSqlCommandPreparePoolingV4()
-        //{
-        //    await using var command = new NpgsqlCommand(
-        //        SqlQueryPooling,
-        //        _connection)
-        //    {
-        //        Parameters =
-        //            {
-        //                new() { Value = BatchSize }
-        //            },
-        //    };
+        [Benchmark]
+        public async Task<Guid[]> NpgSqlCommandPreparePoolingV4()
+        {
+            await using var command = new NpgsqlCommand(
+                SqlQueryPooling,
+                _connection)
+            {
+                Parameters =
+                    {
+                        new() { Value = BatchSize }
+                    },
+            };
 
-        //    await command.PrepareAsync();
+            await command.PrepareAsync();
 
-        //    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
-        //    {
-        //        int index = 0;
+            await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
+            {
+                int index = 0;
 
-        //        while (await reader.ReadAsync())
-        //        {
-        //            // Index: 0
-        //            // Column: Id
-        //            // Type: Guid
-        //            var guid = reader.GetGuid(0);
+                while (await reader.ReadAsync())
+                {
+                    // Index: 0
+                    // Column: Id
+                    // Type: Guid
+                    var guid = reader.GetGuid(0);
 
-        //            // Index: 1
-        //            // Column: TypeId
-        //            // Type: int
-        //            var typeId = reader.GetInt32(1);
+                    // Index: 1
+                    // Column: TypeId
+                    // Type: int
+                    var typeId = reader.GetInt32(1);
 
-        //            // Index: 2
-        //            // Column: ContentLength
-        //            // Type: int
-        //            var contentLength = reader.GetInt32(2);
+                    // Index: 2
+                    // Column: ContentLength
+                    // Type: int
+                    var contentLength = reader.GetInt32(2);
 
-        //            // Index: 4
-        //            // Column: Content
-        //            // Type: byte[]
-        //            using var contentBuffer = new PooledArray<byte>(contentLength);
-        //            reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
+                    // Index: 4
+                    // Column: Content
+                    // Type: byte[]
+                    using var contentBuffer = new PooledArray<byte>(contentLength);
+                    reader.GetBytes(3, 0, contentBuffer.Array, 0, contentLength);
 
-        //            Process();
+                    Process();
 
-        //            void Process()
-        //            {
-        //                using var message = new PooledOutboxMessageStructDto(guid, typeId, contentBuffer);
-        //                _benchmarkReturn[index++] = message.Id;
-        //            }
-        //        }
-        //    }
+                    void Process()
+                    {
+                        using var message = new PooledOutboxMessageStructDto(guid, typeId, contentBuffer);
+                        _benchmarkReturn[index++] = message.Id;
+                    }
+                }
+            }
 
-        //    return _benchmarkReturn;
-        //}
+            return _benchmarkReturn;
+        }
 
         [Benchmark]
         [SkipLocalsInit]
@@ -540,5 +558,13 @@ namespace Princz.Outbox.Benchmark.Outbox.BackgroundService
             // Writing to the passed array
             returnArray[index++] = message.Id;
         }
+    }
+
+    /// <summary>Row type for the EF raw-SQL variant; SqlQuery maps columns by alias.</summary>
+    public sealed class OutboxMessageRow
+    {
+        public Guid Id { get; set; }
+        public int TypeId { get; set; }
+        public byte[] Content { get; set; } = [];
     }
 }

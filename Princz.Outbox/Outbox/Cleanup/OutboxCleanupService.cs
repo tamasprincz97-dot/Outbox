@@ -60,7 +60,7 @@ namespace Princz.Outbox.Outbox.Cleanup
 
         internal async ValueTask CleanupAsync(CancellationToken ct = default)
         {
-            await using var db = await dbContextFactory.CreateDbContextAsync(ct).ConfigureAwait(false);
+            await using var db = await dbContextFactory.CreateDbContextAsync(ct);
 
             var now = timeProvider.GetUtcNow().UtcDateTime;
             var processedCutoff = now - _options.ProcessedRetentionDuration;

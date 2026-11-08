@@ -73,12 +73,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         {
             for (; created < channels.Length; created++)
                 channels[created] = new RabbitMqConfirmedChannel(
-                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct).ConfigureAwait(false));
+                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
             return new RabbitMqOutboxPublisher(connection, channels, options);
         }
         catch
         {
-            for (var i = 0; i < created; i++) await channels[i].Channel.DisposeAsync().ConfigureAwait(false);
+            for (var i = 0; i < created; i++) await channels[i].Channel.DisposeAsync();
             throw;
         }
     }
@@ -97,11 +97,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         {
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
-            if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct).ConfigureAwait(false);
+            if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct);
             var contentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span);
             // Faults on broker nacks and mandatory returns. Memory stays owned by the dispatch batch until this await completes.
             await channel.SendAsync(_exchange, _routingKey, contentType, message.TypeId.ToString(CultureInfo.InvariantCulture),
-                message.Id, message.Content, ct).ConfigureAwait(false);
+                message.Id, message.Content, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
@@ -133,7 +133,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<RabbitMqConfirmedChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
     {
-        await slot.Replacing.WaitAsync(ct).ConfigureAwait(false);
+        await slot.Replacing.WaitAsync(ct);
         try
         {
             var closed = slot.Current;
@@ -141,9 +141,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             slot.Current = null;
             // Other callers may still hold this channel. Aborting leaves them the close reason, unlike
             // disposing, and is what removes a closed channel from the connection's recovery list.
-            if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None).ConfigureAwait(false);
+            if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None);
             var channel = new RabbitMqConfirmedChannel(
-                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct).ConfigureAwait(false));
+                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
             slot.Current = channel;
             return channel;
         }
@@ -164,15 +164,15 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     {
         _disposed = true;
         if (_active == 0) _drained.TrySetResult();
-        await _drained.Task.ConfigureAwait(false);
+        await _drained.Task;
         List<Exception>? errors = null;
         foreach (var slot in _slots)
         {
             if (slot.Current?.Channel is not { } channel) continue;
             try
             {
-                await channel.AbortAsync(CancellationToken.None).ConfigureAwait(false);
-                await channel.DisposeAsync().ConfigureAwait(false);
+                await channel.AbortAsync(CancellationToken.None);
+                await channel.DisposeAsync();
             }
             catch (Exception ex) { (errors ??= []).Add(ex); }
         }

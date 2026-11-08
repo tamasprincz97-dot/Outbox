@@ -46,12 +46,12 @@ internal sealed class RabbitMqConfirmedChannel
         ReadOnlyMemory<byte> body, CancellationToken ct)
     {
         ConfirmWaiter waiter;
-        await _send.AcquireAsync(ct).ConfigureAwait(false);
+        await _send.AcquireAsync(ct);
         try
         {
-            var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct).ConfigureAwait(false);
+            var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
             waiter = Arm(sequence, id, contentType, type);
-            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, body, ct).ConfigureAwait(false); }
+            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, body, ct); }
             catch
             {
                 Disarm(waiter);
@@ -60,7 +60,7 @@ internal sealed class RabbitMqConfirmedChannel
         }
         finally { _send.Release(); }
 
-        await waiter.WaitAsync(ct).ConfigureAwait(false);
+        await waiter.WaitAsync(ct);
     }
 
     private ConfirmWaiter Arm(ulong sequence, Guid id, string contentType, string type)
