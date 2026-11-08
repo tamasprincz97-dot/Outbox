@@ -1,0 +1,385 @@
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "finalize",
+  "status": "skipped",
+  "type": "architecture",
+  "quality": "showcase",
+  "startedAt": "2026-11-08T09:03:21.195Z",
+  "specification": {
+    "path": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+    "sha256": "d3ea6779157e9c109c5d33d6a8e2afc2e4657c627104ae111e20b50bbed5e0e5",
+    "bytes": 7426
+  },
+  "artifact": {
+    "path": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+    "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+    "bytes": 835704
+  },
+  "stages": {
+    "validate": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": null,
+      "execution": "embedded-in-deliver",
+      "command": [
+        "/usr/bin/node",
+        "/root/.claude/skills/archify/bin/archify.mjs",
+        "deliver",
+        "architecture",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "--quality",
+        "showcase",
+        "--repo-root",
+        "/root/Outbox",
+        "--json"
+      ],
+      "receipt": {
+        "schemaVersion": 1,
+        "ok": true,
+        "command": "validate",
+        "specification": {
+          "sha256": "d3ea6779157e9c109c5d33d6a8e2afc2e4657c627104ae111e20b50bbed5e0e5",
+          "bytes": 7426
+        },
+        "validation": {
+          "checksPassed": 9,
+          "checkCount": 9,
+          "compositionProfile": "showcase",
+          "compositionStatus": "pass",
+          "errors": 0,
+          "warnings": 0
+        }
+      }
+    },
+    "deliver": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": 1614,
+      "command": [
+        "/usr/bin/node",
+        "/root/.claude/skills/archify/bin/archify.mjs",
+        "deliver",
+        "architecture",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "--quality",
+        "showcase",
+        "--repo-root",
+        "/root/Outbox",
+        "--json"
+      ],
+      "receipt": {
+        "schemaVersion": 1,
+        "receiptId": "f512bfae-5f87-4166-95ba-a6fd97549dcf",
+        "ok": true,
+        "command": "deliver",
+        "type": "architecture",
+        "input": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+        "output": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "specification": {
+          "sha256": "d3ea6779157e9c109c5d33d6a8e2afc2e4657c627104ae111e20b50bbed5e0e5",
+          "bytes": 7426
+        },
+        "artifact": {
+          "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+          "bytes": 835704
+        },
+        "validation": {
+          "checksPassed": 9,
+          "checkCount": 9,
+          "compositionProfile": "showcase",
+          "compositionStatus": "pass",
+          "errors": 0,
+          "warnings": 0
+        },
+        "evidence": {
+          "verified": true,
+          "repository": "git@github.com:tamasprincz97-dot/Outbox",
+          "revision": "c7d4ab70dc38964ea8015c12d2da7b35f80c6cd6",
+          "references": 17,
+          "linkMode": "local-only"
+        },
+        "update": {
+          "status": "unavailable",
+          "installedVersion": null,
+          "availableVersion": null,
+          "releaseNotes": null,
+          "checkedAt": null,
+          "source": null,
+          "noticeRequired": false,
+          "noticeText": null,
+          "reason": "disabled"
+        }
+      }
+    },
+    "check": {
+      "status": "pass",
+      "exitCode": 0,
+      "durationMs": 1010,
+      "command": [
+        "/usr/bin/node",
+        "/root/.claude/skills/archify/bin/archify.mjs",
+        "check",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "--require-provenance"
+      ],
+      "receipt": {
+        "ok": true,
+        "file": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "artifact": {
+          "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+          "bytes": 835704
+        },
+        "checks": [
+          {
+            "name": "single_svg",
+            "ok": true,
+            "details": [
+              "found 1 <svg> block(s)"
+            ]
+          },
+          {
+            "name": "finite_svg",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "orthogonal_arrows",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "label_route_clearance",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "relationship_crossings",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "relationship_corridors",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "container_border_runs",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "route_rhythm",
+            "ok": true,
+            "details": []
+          },
+          {
+            "name": "legend_clearance",
+            "ok": true,
+            "details": []
+          }
+        ],
+        "composition": {
+          "schemaVersion": 1,
+          "profile": "showcase",
+          "status": "pass",
+          "summary": {
+            "errors": 0,
+            "warnings": 0
+          },
+          "metrics": {
+            "properCrossings": 0,
+            "resolvedCrossovers": 0,
+            "ambiguousCorridors": 0,
+            "arrowheadCollisions": 0,
+            "containerBorderRuns": 0,
+            "labelRouteClearanceIssues": 0,
+            "labelCanvasOverflowIssues": 0,
+            "minLabelRouteClearance": 61,
+            "desktopReadabilityIssues": 0,
+            "viewportHeightIssues": 0,
+            "minProjectedNodeTextPx": 7.5,
+            "maxBends": 0,
+            "routesOverSuggestedBends": 0,
+            "maxStretch": 1,
+            "routesOverSuggestedStretch": 0,
+            "minSegmentPx": 76,
+            "minInteriorSegmentPx": null,
+            "shortSegmentCount": 0,
+            "shortEndpointSegmentCount": 0,
+            "shortInteriorSegmentCount": 0,
+            "microSegmentCount": 0
+          },
+          "suggestedLimits": {
+            "bendsPerRelationship": 2,
+            "stretch": 1.35,
+            "segmentPx": 16,
+            "microSegmentPx": 8
+          },
+          "routeReview": {
+            "crossings": [],
+            "detours": []
+          },
+          "leadingSpace": {
+            "measured": true,
+            "emptyTopPx": 40,
+            "emptyTopRatio": 0.068,
+            "occupiedTop": 40,
+            "viewBoxTop": 0,
+            "canvasHeight": 592,
+            "typicalNodeHeight": 60,
+            "reviewSuggested": false
+          },
+          "desktopReadability": {
+            "budgetBasis": "recognized-declared-wide",
+            "readerContract": "declared-wide-v1",
+            "availableDiagramWidth": 1155.9375,
+            "actualBudgetPx": 1155.9375,
+            "actualReaderWidth": 1185.9375,
+            "desiredReaderWidth": 1185.9375,
+            "viewportCap": 1376,
+            "limit": "source-size",
+            "requestedTargetPx": 7.5,
+            "requestedTargetMet": true,
+            "hardFloorPx": 6,
+            "hardFloorMet": true,
+            "minimumOwner": {
+              "kind": "edge",
+              "id": "app-writers",
+              "from": "app",
+              "to": "writers"
+            },
+            "minimumSourceTextPx": 8,
+            "minimumProjectedTextPx": 7.5,
+            "semanticTextCount": 38
+          },
+          "issues": []
+        },
+        "provenance": "current",
+        "deliveryReceiptId": "f512bfae-5f87-4166-95ba-a6fd97549dcf"
+      }
+    },
+    "browser-check": {
+      "status": "skipped",
+      "exitCode": 2,
+      "durationMs": 104,
+      "command": [
+        "/usr/bin/node",
+        "/root/.claude/skills/archify/bin/archify.mjs",
+        "browser-check",
+        "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+        "--json",
+        "--require-provenance"
+      ],
+      "execution": "in-process",
+      "receipt": {
+        "schemaVersion": 1,
+        "ok": false,
+        "command": "browser-check",
+        "evidenceKind": "automated-browser",
+        "status": "skipped",
+        "visualReview": "not-requested",
+        "provenance": "current",
+        "deliveryReceiptId": "f512bfae-5f87-4166-95ba-a6fd97549dcf",
+        "artifact": {
+          "path": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+          "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+          "bytes": 835704
+        },
+        "state": {
+          "detail": "read",
+          "motion": "still"
+        },
+        "chrome": {
+          "status": "unavailable",
+          "executable": null
+        },
+        "diagnostics": [
+          {
+            "code": "viewer/chrome-unavailable",
+            "severity": "warning",
+            "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+            "subject": {
+              "artifact": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html"
+            },
+            "evidence": {
+              "executable": null
+            },
+            "supportedFixes": [
+              "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+            ]
+          }
+        ],
+        "containment": {
+          "status": "skipped",
+          "policy": "fit-or-reader-declared-readable-vertical-scroll",
+          "viewports": []
+        },
+        "themeStates": {
+          "status": "skipped",
+          "viewports": []
+        },
+        "readability": {
+          "status": "skipped",
+          "minimumProjectedNodeTextPx": 6,
+          "viewports": []
+        },
+        "viewerChrome": {
+          "status": "skipped",
+          "viewports": []
+        },
+        "captures": {
+          "status": "not-requested",
+          "screenshots": [],
+          "contactSheet": null
+        },
+        "sidecars": {
+          "receipt": "outbox-simplify.browser-check.json",
+          "files": []
+        },
+        "error": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path."
+      }
+    }
+  },
+  "browserCheck": {
+    "requested": true,
+    "ran": false
+  },
+  "diagnostics": [
+    {
+      "code": "viewer/chrome-unavailable",
+      "severity": "warning",
+      "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+      "subject": {
+        "artifact": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html"
+      },
+      "evidence": {
+        "executable": null
+      },
+      "supportedFixes": [
+        "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+      ]
+    }
+  ],
+  "evidence": {
+    "receipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.finalize.json",
+    "summaryReceipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.finalize-summary.json",
+    "browserCheckReceipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.browser-check.json"
+  },
+  "visualReview": "not-requested",
+  "failedStage": "browser-check",
+  "finishedAt": "2026-11-08T09:03:24.204Z",
+  "durationMs": 3009,
+  "update": {
+    "status": "current",
+    "installedVersion": "3.2.0",
+    "availableVersion": "3.2.0",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-08T09:03:13.887Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f512bfae-5f87-4166-95ba-a6fd97549dcf",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+  "output": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+  "specification": {
+    "sha256": "d3ea6779157e9c109c5d33d6a8e2afc2e4657c627104ae111e20b50bbed5e0e5",
+    "bytes": 7426
+  },
+  "artifact": {
+    "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+    "bytes": 835704
+  }
+}

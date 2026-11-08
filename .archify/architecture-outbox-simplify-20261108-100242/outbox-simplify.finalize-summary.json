@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "finalize",
+  "status": "skipped",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/candidate.json",
+    "sha256": "d3ea6779157e9c109c5d33d6a8e2afc2e4657c627104ae111e20b50bbed5e0e5",
+    "bytes": 7426
+  },
+  "artifact": {
+    "path": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html",
+    "sha256": "b6ef6b7f77eacb99b9eb534b0625bae748c07b9f472a1237021f8beb525f2cfa",
+    "bytes": 835704
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "skipped"
+  },
+  "failedStage": "browser-check",
+  "diagnostics": [
+    {
+      "code": "viewer/chrome-unavailable",
+      "severity": "warning",
+      "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+      "subject": {
+        "artifact": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html"
+      },
+      "evidence": {
+        "executable": null
+      },
+      "supportedFixes": [
+        "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+      ]
+    }
+  ],
+  "diagnosticSummary": {
+    "total": 1,
+    "shown": 1,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.finalize.json",
+    "summaryReceipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.finalize-summary.json",
+    "browserCheckReceipt": "/root/Outbox/.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.browser-check.json"
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.2.0",
+    "availableVersion": "3.2.0",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-08T09:03:13.887Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 3009,
+  "browserCheck": {
+    "requested": true,
+    "ran": false
+  }
+}
