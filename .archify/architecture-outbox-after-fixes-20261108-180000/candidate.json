@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Princz.Outbox delivery path after the simplification fixes",
+    "output": ".archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.html",
+    "quality_profile": "showcase",
+    "locale": "en",
+    "repository": {
+      "url": "git@github.com:tamasprincz97-dot/Outbox.git",
+      "link_mode": "local-only",
+      "revision": "953ba3aef05e9777368d18d855f2e4d265a7c44f"
+    }
+  },
+  "components": [
+    { "id": "v2-writer", "type": "backend", "label": "Prepared writer V2", "sublabel": "+ IOutboxDbService", "tag": "obsolete, 2.0", "pos": [245, 40], "size": [128, 64],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWorkV2.cs", "line": 16, "end_line": 17, "label": "obsolete V2" },
+        { "path": "Princz.Outbox/Outbox/Database/OutboxDbService.cs", "line": 1, "end_line": 32, "label": "obsolete second write path" }
+      ] },
+    { "id": "legacy-readers", "type": "backend", "label": "Legacy readers", "sublabel": "OutboxDbMethods", "tag": "obsolete, 2.0", "pos": [450, 40], "size": [128, 64],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/Database/OutboxDbMethods.cs", "line": 14, "end_line": 15, "label": "obsolete readers" }
+      ] },
+    { "id": "scoped-mode", "type": "backend", "label": "Scoped dispatch", "sublabel": "PublicationOnly", "tag": "H1 fixed", "pos": [655, 40], "size": [128, 64],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/BackgroundService/OutboxPipeline.cs", "line": 27, "end_line": 35, "label": "failed resolve not cached" }
+      ] },
+    { "id": "confirm-pool", "type": "backend", "label": "Confirm waiters", "sublabel": "fresh id, range ack", "tag": "H2, F14 fixed", "pos": [860, 40], "size": [128, 64],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs", "line": 105, "end_line": 122, "label": "multiple-ack settles a range" },
+        { "path": "Princz.Outbox/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs", "line": 190, "end_line": 191, "label": "id string per message" }
+      ] },
+
+    { "id": "app", "type": "external", "label": "Application", "sublabel": "IOutboxEvent", "pos": [40, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/Interface/IOutboxEvent.cs", "line": 1, "end_line": 11, "label": "one id end to end" }
+      ] },
+    { "id": "writers", "type": "backend", "label": "Writers", "sublabel": "Npgsql / EF interceptor", "pos": [245, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Utils/OutboxEventId.cs", "line": 10, "end_line": 20, "label": "rejects Guid.Empty" },
+        { "path": "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWork.cs", "line": 43, "end_line": 50, "label": "row id = event id" },
+        { "path": "Princz.Outbox/EFCore/OutboxSaveChangesInterceptor.cs", "line": 77, "end_line": 86, "label": "id read once" }
+      ] },
+    { "id": "outbox-table", "type": "database", "label": "outbox_messages", "sublabel": "PostgreSQL", "pos": [450, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/Database/OutboxMessageEntity.cs", "line": 21, "end_line": 33, "label": "table mapping" }
+      ] },
+    { "id": "dispatcher", "type": "backend", "label": "Dispatcher", "sublabel": "store + worker", "pos": [655, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/Storage/NpgsqlOutboxStore.cs", "line": 65, "end_line": 76, "label": "SKIP LOCKED claim" },
+        { "path": "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs", "line": 33, "end_line": 60, "label": "dispatch loop" }
+      ] },
+    { "id": "publisher", "type": "backend", "label": "Publisher", "sublabel": "RabbitMQ / MassTransit", "pos": [860, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs", "line": 100, "end_line": 106, "label": "AMQP id = row id" },
+        { "path": "Princz.Outbox/Outbox/BackgroundService/MassTransitOutboxPublisher.cs", "line": 17, "end_line": 31, "label": "MessageId = row id" }
+      ] },
+    { "id": "broker", "type": "messagebus", "label": "RabbitMQ", "sublabel": "exchange / queue", "pos": [1065, 180], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs", "line": 11, "end_line": 28, "label": "exchange options" }
+      ] },
+
+    { "id": "inbox-table", "type": "database", "label": "inbox_messages", "sublabel": "PostgreSQL", "pos": [860, 320], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs", "line": 19, "end_line": 23, "label": "ON CONFLICT DO NOTHING" }
+      ] },
+    { "id": "consumer", "type": "backend", "label": "InboxConsumer", "sublabel": "dedup on event id", "pos": [1065, 320], "size": [128, 60],
+      "sources": [
+        { "path": "Princz.Outbox/Inbox/InboxConsumer.cs", "line": 20, "end_line": 21, "label": "constructor without Redis" },
+        { "path": "Princz.Outbox/Inbox/InboxConsumer.cs", "line": 37, "end_line": 39, "label": "empty id fails delivery" }
+      ] },
+    { "id": "redis-layer", "type": "database", "label": "Redis lock + cache", "sublabel": "per-consumer lock key", "tag": "obsolete, 2.0", "pos": [1065, 460], "size": [128, 64],
+      "sources": [
+        { "path": "Princz.Outbox/Inbox/InboxService.cs", "line": 5, "end_line": 37, "label": "obsolete service" },
+        { "path": "Princz.Outbox/Inbox/InboxConsumer.cs", "line": 50, "end_line": 51, "label": "H5 lock key" }
+      ] }
+  ],
+  "connections": [
+    { "id": "app-writers", "from": "app", "to": "writers", "label": "event + id", "variant": "emphasis" },
+    { "id": "writers-table", "from": "writers", "to": "outbox-table", "label": "same tx", "variant": "emphasis" },
+    { "id": "table-dispatcher", "from": "outbox-table", "to": "dispatcher", "label": "claim", "variant": "emphasis" },
+    { "id": "dispatcher-publisher", "from": "dispatcher", "to": "publisher", "label": "batch", "variant": "emphasis" },
+    { "id": "publisher-broker", "from": "publisher", "to": "broker", "label": "same id", "variant": "emphasis" },
+    { "id": "broker-consumer", "from": "broker", "to": "consumer", "label": "deliver", "variant": "emphasis" },
+    { "id": "consumer-inbox", "from": "consumer", "to": "inbox-table", "label": "marker" },
+    { "id": "consumer-redis", "from": "consumer", "to": "redis-layer", "label": "lock", "variant": "dashed" },
+    { "id": "v2-dup", "from": "v2-writer", "to": "writers", "label": "obsolete", "variant": "dashed" },
+    { "id": "legacy-read", "from": "legacy-readers", "to": "outbox-table", "label": "obsolete", "variant": "dashed" },
+    { "id": "scoped-resolve", "from": "scoped-mode", "to": "dispatcher", "label": "resolves", "variant": "dashed" },
+    { "id": "confirm-ids", "from": "confirm-pool", "to": "publisher", "label": "confirms", "variant": "dashed" }
+  ],
+  "cards": [
+    { "dot": "emerald", "title": "Fixed", "items": [
+      "Identity: the event id is the row id, the transport id and the inbox key; Guid.Empty is rejected",
+      "H1: a failed dispatcher resolve is retried, not cached",
+      "H2, F14: a fresh id string per send, and multiple-acks settle a range"
+    ] },
+    { "dot": "amber", "title": "Dashed = obsolete, removed in 2.0", "items": [
+      "Legacy readers, Prepared V2, IOutboxDbService",
+      "Redis inbox layer, now locked per consumer",
+      "Scoped dispatch stays, with H1 fixed"
+    ] },
+    { "dot": "rose", "title": "Still open", "items": [
+      "F8, F11: need the confirm-safety review and benchmarks",
+      "CommandPool and two comparison harnesses use the removed lease API"
+    ] }
+  ]
+}

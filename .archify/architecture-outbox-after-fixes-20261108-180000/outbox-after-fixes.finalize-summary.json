@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "ok": false,
+  "command": "finalize",
+  "status": "skipped",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/candidate.json",
+    "sha256": "68eea9341f980d6a5a1d3e65d3fb5a7787561eb0781d2ccc0db6832c4eb10dd9",
+    "bytes": 7830
+  },
+  "artifact": {
+    "path": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.html",
+    "sha256": "476220c8f19973fdd13326f9e0ff06f32d719d2421c0aa79cb79dbdb3e8ffd70",
+    "bytes": 836063
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "skipped"
+  },
+  "failedStage": "browser-check",
+  "diagnostics": [
+    {
+      "code": "viewer/chrome-unavailable",
+      "severity": "warning",
+      "message": "No supported browser found. Install Chrome/Chromium (or Microsoft Edge), or set ARCHIFY_CHROME to its executable path.",
+      "subject": {
+        "artifact": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.html"
+      },
+      "evidence": {
+        "executable": null
+      },
+      "supportedFixes": [
+        "set ARCHIFY_CHROME to a Chrome/Chromium executable (or Microsoft Edge) and rerun browser-check"
+      ]
+    }
+  ],
+  "diagnosticSummary": {
+    "total": 1,
+    "shown": 1,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.finalize.json",
+    "summaryReceipt": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.finalize-summary.json",
+    "browserCheckReceipt": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.browser-check.json"
+  },
+  "update": {
+    "status": "current",
+    "installedVersion": "3.2.0",
+    "availableVersion": "3.2.0",
+    "releaseNotes": null,
+    "checkedAt": "2026-11-08T09:03:13.887Z",
+    "source": "cache",
+    "noticeRequired": false,
+    "noticeText": null
+  },
+  "visualReview": "not-requested",
+  "durationMs": 1529,
+  "browserCheck": {
+    "requested": true,
+    "ran": false
+  }
+}

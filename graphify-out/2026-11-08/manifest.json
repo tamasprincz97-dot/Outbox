@@ -1,0 +1,1964 @@
+{
+  ".github/workflows/benchmarks.yml": {
+    "mtime": 1793716695.1873949,
+    "seen": 1794127864.1278331,
+    "ast_hash": "857a57745a06a05fc3d314f314d0928c",
+    "semantic_hash": ""
+  },
+  ".github/workflows/tests.yml": {
+    "mtime": 1794127786.3465059,
+    "seen": 1794127864.1278427,
+    "ast_hash": "3050215b31e288d032bad49888ab1c78",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Outbox/BackgroundService/DataAccessModesBenchmark.cs": {
+    "mtime": 1794127786.348506,
+    "seen": 1794127864.1278462,
+    "ast_hash": "afea1e138fe9f9c8382b370309b01a87",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Outbox/BackgroundService/QueryUnprocessedOutboxMessagesBenchmark.cs": {
+    "mtime": 1794127786.348506,
+    "seen": 1794127864.1278486,
+    "ast_hash": "d0caa3cdb7d111e8a9601b60a69fba0b",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxMessageDbService/InsertOutboxMessageBatch.cs": {
+    "mtime": 1793626135.4911113,
+    "seen": 1794127864.1278515,
+    "ast_hash": "c98c06b9c4f5699056db20e37aec23f8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxMessageDbService/InsertSingleOutboxMessage.cs": {
+    "mtime": 1793626135.4911113,
+    "seen": 1794127864.1278539,
+    "ast_hash": "e08434878e3a5e7be7bbbb9600688fb5",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Outbox/Serializer/SerailizeOutboxMessageBenchmark.cs": {
+    "mtime": 1793626135.4911113,
+    "seen": 1794127864.127856,
+    "ast_hash": "75ccaaea829afdac157e802c8d8650e7",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Utils/GuidBenchmark.cs": {
+    "mtime": 1793626135.4911113,
+    "seen": 1794127864.1278582,
+    "ast_hash": "d7eef0028594ed8413b3ddb0f139a8c7",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Utils/MessageIdGeneratorBenchmark.cs": {
+    "mtime": 1794127786.348506,
+    "seen": 1794127864.12786,
+    "ast_hash": "ec0d94510ce35f5e510339682fdbdea3",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Benchmarks/Utils/StringPoolBenchmark.cs": {
+    "mtime": 1793626135.4911113,
+    "seen": 1794127864.1278617,
+    "ast_hash": "e5b6a268325b54c823afcbea8416820c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Princz.Outbox.Benchmark.csproj": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278634,
+    "ast_hash": "3aaa0aa862255079faf906212eb48f13",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Program.cs": {
+    "mtime": 1794127786.349506,
+    "seen": 1794127864.1278656,
+    "ast_hash": "09d9e0b7467b93ec0d11814d19e88870",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.SampleApplication/Princz.Outbox.SampleApplication.csproj": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278675,
+    "ast_hash": "609a97376505a5048738cbd8e63f4f13",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.SampleApplication/Program.cs": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278691,
+    "ast_hash": "e0c4d91a3aaee7010883913bb43af5e8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.SampleApplication/Properties/launchSettings.json": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.127871,
+    "ast_hash": "7b5bcdbb766667e3ea8ad3c5398cd023",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.SampleApplication/appsettings.Development.json": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.127873,
+    "ast_hash": "477a525a47fc9bdbbf94690e6633d843",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.SampleApplication/appsettings.json": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278749,
+    "ast_hash": "732f4d75514e890746f0170256ed9654",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/FirstMicroservice/Entities/FirstMicroserviceDbContext.cs": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278765,
+    "ast_hash": "30a7369cb62e4532cccc14f7d2eb8c77",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/FirstMicroservice/Entities/Product.cs": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278782,
+    "ast_hash": "2cde59dababf0434701312a6eafc6bb0",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/IntegrationEvents/ProductAddedEvent.cs": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.1278794,
+    "ast_hash": "00d36edb73dfea6eb761fa606cdd934c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/SecondMicroservice/Consumers/LogProductAddedEventConsumer.cs": {
+    "mtime": 1793626135.4921112,
+    "seen": 1794127864.127881,
+    "ast_hash": "ee798e060c102ae44a965419abe5d36f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/SecondMicroservice/Consumers/SyncProductConsumer.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1278827,
+    "ast_hash": "77a9631eb95ec64fb02d61fc6d6b1bea",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/SecondMicroservice/Consumers/TestEntityCreatedEventInboxConsumer.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1278849,
+    "ast_hash": "575a1f0f41f354f8830fcb7a76bf396c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/SecondMicroservice/Entities/ProductReplica.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1278863,
+    "ast_hash": "2e70aac475b0874409c47cacacdb45ba",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/ExampleServices/SecondMicroservice/Entities/SecondMicroserviceDbContext.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1278877,
+    "ast_hash": "fb6653c6d2d4bfa7372063f0eb0e211c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/Princz.Outbox.Test.csproj": {
+    "mtime": 1794127786.349506,
+    "seen": 1794127864.1278892,
+    "ast_hash": "cba0116252262ba3d6c43fba5fa25c7f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/BringYourOwnDbContextTests.cs": {
+    "mtime": 1794127786.349506,
+    "seen": 1794127864.1278906,
+    "ast_hash": "713c3be62628d38b91c9a9add470b54d",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/InboxEndToEndTests.cs": {
+    "mtime": 1794127786.350506,
+    "seen": 1794127864.1278927,
+    "ast_hash": "48ad6745ba8f8b4c1aa1bd7ac68df635",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/InboxIdempotencyTests.cs": {
+    "mtime": 1793626135.591112,
+    "seen": 1794127864.1278946,
+    "ast_hash": "b51fd115e62c49d4eb5cf8c1d7dbf8d8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/InboxProcessingTests.cs": {
+    "mtime": 1794127786.350506,
+    "seen": 1794127864.1278963,
+    "ast_hash": "f3cc668eedda5a7ee0ae52388754d28a",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/InboxServiceTests.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1278982,
+    "ast_hash": "e922e1629735369e1dab4f7ad56336be",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/MessagePackOutboxTests.cs": {
+    "mtime": 1794127786.350506,
+    "seen": 1794127864.1279001,
+    "ast_hash": "eacf425449eb52d7992533a4d0ba88c1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDbServiceTests.cs": {
+    "mtime": 1793626135.4931111,
+    "seen": 1794127864.1279018,
+    "ast_hash": "97cbc5786bc012e7c60139ba034e85eb",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDispatchContractTests.cs": {
+    "mtime": 1794127786.350506,
+    "seen": 1794127864.1279032,
+    "ast_hash": "f68715c1177a4dde4599a8d603875b30",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDispatchDataSourceTests.cs": {
+    "mtime": 1794127786.352506,
+    "seen": 1794127864.1279058,
+    "ast_hash": "78584dd844cab28950204b117cff934c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDispatcherAllocationTests.cs": {
+    "mtime": 1794127786.352506,
+    "seen": 1794127864.1279073,
+    "ast_hash": "a3eb3db93bcd3a115bcdfc2c789cad56",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDispatcherContractTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.1279087,
+    "ast_hash": "9d7852b029a62477c142c03e5e1ebc38",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxDrainAndMetricsTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.1279101,
+    "ast_hash": "7cea89a723827e5b0fa66741e0332537",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxInterceptorLifecycleTests.cs": {
+    "mtime": 1793626135.592112,
+    "seen": 1794127864.1279116,
+    "ast_hash": "0d0c616c56f4bde6bc6e214fcf0fc9c3",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxPerformanceOptionsTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.1279132,
+    "ast_hash": "c3ea631d62740c5d3c4372999e35a6cb",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxProcessorTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.1279154,
+    "ast_hash": "cdb016866e5f038020ee5b75dfc7fdb6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxRegistrationCompatibilityTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.1279168,
+    "ast_hash": "501f63f295d1621f0aa9cdf85edda488",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxRowLockOwnershipTests.cs": {
+    "mtime": 1794127786.355506,
+    "seen": 1794127864.127918,
+    "ast_hash": "1b477e95e52a015c4bc76114b2744dc8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxSignalWakeupTests.cs": {
+    "mtime": 1794127786.356506,
+    "seen": 1794127864.1279345,
+    "ast_hash": "edce05bdcd8f0f3ff1f2654c7b86c529",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxStorageRegressionTests.cs": {
+    "mtime": 1793627351.59335,
+    "seen": 1794127864.127936,
+    "ast_hash": "9ef80b180113acd82b480916fd9733c3",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxStoreContractTests.cs": {
+    "mtime": 1794127786.356506,
+    "seen": 1794127864.1279378,
+    "ast_hash": "c81bde1c5debd142faedc37ad2805142",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxWorkerRegressionTests.cs": {
+    "mtime": 1794127786.357506,
+    "seen": 1794127864.1279392,
+    "ast_hash": "9c64267fbd11f6154d413cebc7772bae",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxWriteTests.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1279411,
+    "ast_hash": "4501c355cf9ddce119b25bc24b75100d",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/OutboxWriterPerformanceContractTests.cs": {
+    "mtime": 1794127786.360506,
+    "seen": 1794127864.1279423,
+    "ast_hash": "bcd6ba123d724499a22b94acfdc6e487",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/RabbitMqOutboxPublisherTests.cs": {
+    "mtime": 1794127786.3655062,
+    "seen": 1794127864.127944,
+    "ast_hash": "5d5a843f3ddfeea1dfdaa0c3cd06da26",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/RetentionTests.cs": {
+    "mtime": 1794127786.3655062,
+    "seen": 1794127864.1279454,
+    "ast_hash": "31ffeea27c57f837aa1f94bb23c8365f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/SerializationTests.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280057,
+    "ast_hash": "e328edc99d68e992c934a19ffcb64a50",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/SystemTextJsonWriterReuseTests.cs": {
+    "mtime": 1794127786.3655062,
+    "seen": 1794127864.1280081,
+    "ast_hash": "6f44affc55bb18cb36101dc8efd1ff4c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestCases/UtilitiesTests.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280098,
+    "ast_hash": "12c1b5b8b13827ed09c0d5830a66debf",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/FakeOutboxReadBatch.cs": {
+    "mtime": 1794127786.3695061,
+    "seen": 1794127864.1280112,
+    "ast_hash": "883122b410528e2e293aefb8783d2a10",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/InboxDurableTestBase.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280127,
+    "ast_hash": "e19d87b6843119917086b061293511ca",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/ParallelTestHelper.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280138,
+    "ast_hash": "c56935d043611e9a5790ae89c4977317",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/PostgreSql/CombinedDbRedisFixture.cs": {
+    "mtime": 1794127786.3695061,
+    "seen": 1794127864.1280153,
+    "ast_hash": "5cc6dd3645302fe6bc4f94feb92f8f6b",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/PostgreSql/DbInDocker.cs": {
+    "mtime": 1794127786.3695061,
+    "seen": 1794127864.128017,
+    "ast_hash": "756d2973ce926042c7bcda13101a40be",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/PostgreSql/TestDbInDocker.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280184,
+    "ast_hash": "8a5e9910cd0baa67e0b1df1832fc3519",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/PostgreSql/TestDbInDockerFixture.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280198,
+    "ast_hash": "44314f100e58b227162f3e906a5d073f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/PostgreSql/TestDbTestBase.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280212,
+    "ast_hash": "0f4b34a8746d15b1bf05a115a6f5762f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/Redis/InboxTestBase.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280227,
+    "ast_hash": "fcf8eb7be911d452cc34a74d1772be3e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/Redis/RedisInDocker.cs": {
+    "mtime": 1794127786.3695061,
+    "seen": 1794127864.128024,
+    "ast_hash": "64d6b650fec2fc2743e5ffb5ff54b768",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/Redis/RedisInDockerFixture.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280258,
+    "ast_hash": "3a3f60cb3b321c32128a6fefe50fdd38",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/TestDataFactory.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280272,
+    "ast_hash": "ac4d97c24d0c285863e56526e6bbe64f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/TestUtils/TestDbContextFactory.cs": {
+    "mtime": 1793626135.4991112,
+    "seen": 1794127864.1280286,
+    "ast_hash": "a0cc53cb53c9d415f30f9c7664b49d13",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Test/xunit.runner.json": {
+    "mtime": 1794127786.3695061,
+    "seen": 1794127864.12803,
+    "ast_hash": "520aed04e9d78b9f016856a0797dba7a",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.sln": {
+    "mtime": 1794127786.3715062,
+    "seen": 1794127864.1280315,
+    "ast_hash": "5cf4e598977ad8a35128582d7e6f0011",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/EFCore/OutboxSaveChangesInterceptor.cs": {
+    "mtime": 1794127786.3725061,
+    "seen": 1794127864.1280327,
+    "ast_hash": "71c92b5939c7cb1b364d44724408bf9b",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Global.cs": {
+    "mtime": 1794127786.3755062,
+    "seen": 1794127864.1280344,
+    "ast_hash": "9062d11520b0e48a897727cffe26c150",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/DatabaseOnlyInboxService.cs": {
+    "mtime": 1793626135.592112,
+    "seen": 1794127864.128036,
+    "ast_hash": "c7501fdb081b247e34bfc014136deeba",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/IInboxRedisClient.cs": {
+    "mtime": 1793626135.5001113,
+    "seen": 1794127864.1280377,
+    "ast_hash": "d86795b5b0fd28e1aa79937702a2298e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/IInboxService.cs": {
+    "mtime": 1793626135.5001113,
+    "seen": 1794127864.128039,
+    "ast_hash": "fce8a9edd30e5f3294e07cf23a186604",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/InboxConsumer.cs": {
+    "mtime": 1794127786.376506,
+    "seen": 1794127864.12804,
+    "ast_hash": "293c8941c7ab14775909e406efbd7600",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/InboxMessageEntity.cs": {
+    "mtime": 1794127786.376506,
+    "seen": 1794127864.1280417,
+    "ast_hash": "f2acd423dc00ccaee829806879e078f1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/InboxRedisClient.cs": {
+    "mtime": 1794127786.376506,
+    "seen": 1794127864.1280432,
+    "ast_hash": "42429f0a352c52e872483732d3b1142c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/InboxService.cs": {
+    "mtime": 1794127786.376506,
+    "seen": 1794127864.1280446,
+    "ast_hash": "1ac0ef5e66d2fef5c57fd32b2d879dd4",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/RedLockFactoryHelper.cs": {
+    "mtime": 1793626135.5131114,
+    "seen": 1794127864.128046,
+    "ast_hash": "4b8634bed696c3a5f7c0cb75471af6ae",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/Repository/EFCore/EFCoreInboxRepository.cs": {
+    "mtime": 1794127786.3775063,
+    "seen": 1794127864.1280477,
+    "ast_hash": "27b5281b85a4e8a8d6308491f0a9b9e7",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/Repository/IInboxProcessingSession.cs": {
+    "mtime": 1793626135.595112,
+    "seen": 1794127864.1280615,
+    "ast_hash": "733a5eccfa8cb31b9de80de42e8d1587",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/Repository/IInboxRepository.cs": {
+    "mtime": 1794127786.3775063,
+    "seen": 1794127864.1280632,
+    "ast_hash": "ebeda59c787c6ed1d518b6fc75d840e1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs": {
+    "mtime": 1794127786.3775063,
+    "seen": 1794127864.1280656,
+    "ast_hash": "35128a4f4b85b0e0350635c476072424",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Inbox/ServiceCollectionExtensions.cs": {
+    "mtime": 1793626135.595112,
+    "seen": 1794127864.1280675,
+    "ast_hash": "7491fb793f4100a60c52134faf69018f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20260101151551_OutboxInitialSchema.Designer.cs": {
+    "mtime": 1793626135.5161114,
+    "seen": 1794127864.1280696,
+    "ast_hash": "5b958ddfeaa74d639baac52ab2386839",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20260101151551_OutboxInitialSchema.cs": {
+    "mtime": 1793626135.5161114,
+    "seen": 1794127864.1280718,
+    "ast_hash": "ea6789595389d293bc86c845f81bcc41",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20260603000000_AddLeaseColumnsAndInboxTable.Designer.cs": {
+    "mtime": 1793626135.5161114,
+    "seen": 1794127864.1280756,
+    "ast_hash": "6de0dcbb548b9d25e83d93db403d6984",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20260603000000_AddLeaseColumnsAndInboxTable.cs": {
+    "mtime": 1793626135.5161114,
+    "seen": 1794127864.1280775,
+    "ast_hash": "f2f13d0190b224ab30fb1ad18bf198a4",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261031040721_ReliabilityAndPendingIndex.Designer.cs": {
+    "mtime": 1793626135.595112,
+    "seen": 1794127864.1280794,
+    "ast_hash": "9653a5f28cee19bbae8d219d31d8ed64",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261031040721_ReliabilityAndPendingIndex.cs": {
+    "mtime": 1793626135.595112,
+    "seen": 1794127864.1280813,
+    "ast_hash": "58a76f439c5f89ed4fa4c7f37ea14ad1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261102135200_RetentionIndexes.Designer.cs": {
+    "mtime": 1793627520.1746292,
+    "seen": 1794127864.1280832,
+    "ast_hash": "ca96ffd4e6b080c942b61860b422ffe5",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261102135200_RetentionIndexes.cs": {
+    "mtime": 1793627520.1746292,
+    "seen": 1794127864.1280847,
+    "ast_hash": "3edb6e4a8310ba0958194cdff11e522f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261107195246_DropLegacyLeaseColumns.Designer.cs": {
+    "mtime": 1794127786.3775063,
+    "seen": 1794127864.1280863,
+    "ast_hash": "7c3f19b7b31973f464c3ea3a3bc1002f",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/20261107195246_DropLegacyLeaseColumns.cs": {
+    "mtime": 1794127786.3775063,
+    "seen": 1794127864.1280875,
+    "ast_hash": "d463643ce47bf1fee6e853eaae767a7c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/DesignTimeOutboxDbContextFactory.cs": {
+    "mtime": 1793626135.5161114,
+    "seen": 1794127864.128089,
+    "ast_hash": "ad4b01d189423bc45159289ab14bc8e5",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Migrations/OutboxDbContextModelSnapshot.cs": {
+    "mtime": 1794127786.3785062,
+    "seen": 1794127864.1280901,
+    "ast_hash": "8af6ce65c65c7e1a4ef2ccfe9dd02591",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/IOutboxNotifier.cs": {
+    "mtime": 1793626135.595112,
+    "seen": 1794127864.1280916,
+    "ast_hash": "fcad15244aa1ab46372ace77db93e414",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/IOutboxPublisher.cs": {
+    "mtime": 1794127786.3785062,
+    "seen": 1794127864.128093,
+    "ast_hash": "315031e791ae7a555b30e7703f15a9f8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/MassTransitOutboxPublisher.cs": {
+    "mtime": 1794127786.3785062,
+    "seen": 1794127864.1280944,
+    "ast_hash": "856e02c546f3eb21e38419272d5de26a",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxBackgroundService.cs": {
+    "mtime": 1794127786.3785062,
+    "seen": 1794127864.1280956,
+    "ast_hash": "da2c1bf4321b729e9460c9436701b497",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxDispatchResult.cs": {
+    "mtime": 1794127786.379506,
+    "seen": 1794127864.128097,
+    "ast_hash": "922817dc2b7c715b9be4ac0c323231c0",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs": {
+    "mtime": 1794127786.3805063,
+    "seen": 1794127864.1280982,
+    "ast_hash": "9f353fd6645189bbaa35cf7e5c649bcb",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxDrainResult.cs": {
+    "mtime": 1794127786.3805063,
+    "seen": 1794127864.1281,
+    "ast_hash": "b2c3d29b719c457aebc131a935f38343",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxNotifier.cs": {
+    "mtime": 1794127786.3805063,
+    "seen": 1794127864.1281009,
+    "ast_hash": "1961766e4ab081f3fd6a640c4c5371ae",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxPipeline.cs": {
+    "mtime": 1794127786.3805063,
+    "seen": 1794127864.1281025,
+    "ast_hash": "5d35747af37cc992cb70ba842c76a0e1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxPublishInterruptedException.cs": {
+    "mtime": 1794127786.3805063,
+    "seen": 1794127864.1281042,
+    "ast_hash": "083fe34bd5169cfb887d07a1be43cfc6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/OutboxPublisherUnavailableException.cs": {
+    "mtime": 1794127786.3825061,
+    "seen": 1794127864.1281059,
+    "ast_hash": "59a0c4a05cad24eb3afae8a684cd5013",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs": {
+    "mtime": 1794127786.3825061,
+    "seen": 1794127864.1281075,
+    "ast_hash": "44cc8c5abe5cd1345e0f46c3db243202",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs": {
+    "mtime": 1794127786.3825061,
+    "seen": 1794127864.1281092,
+    "ast_hash": "a9cb57cabfa1235d6df30d6dca74a046",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/BackgroundService/ServiceCollectionExtensions.cs": {
+    "mtime": 1794127786.3835063,
+    "seen": 1794127864.1281106,
+    "ast_hash": "da60aba83b5e306cc1b63c5cdd8461de",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Cleanup/OutboxCleanupService.cs": {
+    "mtime": 1794127786.3865063,
+    "seen": 1794127864.1281123,
+    "ast_hash": "2fcbac156f85374144a5c5679b07299e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/IOutboxDbService.cs": {
+    "mtime": 1793626135.5171113,
+    "seen": 1794127864.128114,
+    "ast_hash": "c9e223147daab5a185293336634ad7f8",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/ModelBuilderExtensions.cs": {
+    "mtime": 1793626135.5171113,
+    "seen": 1794127864.128116,
+    "ast_hash": "916183636c68fc372030e3f765d20459",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxDbContext.cs": {
+    "mtime": 1793626135.5171113,
+    "seen": 1794127864.1281176,
+    "ast_hash": "8995eb2b88fba762987450e4e758c3f1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxDbMethods.cs": {
+    "mtime": 1794127786.3865063,
+    "seen": 1794127864.128119,
+    "ast_hash": "5f3ad2eef7b30ab170be86cf8e3cb5e7",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxDbService.cs": {
+    "mtime": 1794127786.3875062,
+    "seen": 1794127864.1281207,
+    "ast_hash": "810994c7b14e51ea6eadca2e774866ba",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxMessageEntity.cs": {
+    "mtime": 1794127786.3875062,
+    "seen": 1794127864.1281223,
+    "ast_hash": "c671e3360f909c2e44f43224cf6079a6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxMessageEntityType.cs": {
+    "mtime": 1794127786.3875062,
+    "seen": 1794127864.128124,
+    "ast_hash": "6a1bc03578fc815a55b591ceb50d5eb3",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Database/OutboxModelConventions.cs": {
+    "mtime": 1793626135.5171113,
+    "seen": 1794127864.1281254,
+    "ast_hash": "93aa1932047223ebf231bf5f792b20d2",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/GetUnprocessedMessages/GetUnprocessedMessagesService.AsyncEnumerable.cs": {
+    "mtime": 1794127786.3875062,
+    "seen": 1794127864.1281269,
+    "ast_hash": "ab940ca8ac070e1a780bd1663b0a851a",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/GetUnprocessedMessages/GetUnprocessedMessagesService.SqlQueries.cs": {
+    "mtime": 1794127786.3875062,
+    "seen": 1794127864.1281288,
+    "ast_hash": "4698dc02e9b4e5eb9ba8166a031ee304",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Interface/IOutboxEvent.cs": {
+    "mtime": 1793626135.5191114,
+    "seen": 1794127864.1281302,
+    "ast_hash": "8c4d06210fd27d7ecad8583ff6223b08",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Options/OutboxOptions.cs": {
+    "mtime": 1794127786.3895063,
+    "seen": 1794127864.128132,
+    "ast_hash": "8ad6907ed4d732033a7b5f3573d0c519",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/GenerateOutboxMessageId/ByteAetherUlidMessageIdGenerator.cs": {
+    "mtime": 1793626135.5311115,
+    "seen": 1794127864.1281335,
+    "ast_hash": "8932bea00d69a8d5c4438f62eb4c51e6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/GenerateOutboxMessageId/CysharpUlidMessageIdGenerator.cs": {
+    "mtime": 1793626135.5311115,
+    "seen": 1794127864.1281352,
+    "ast_hash": "f7b39b06db183e0b2f44a1e38df95f3e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/GenerateOutboxMessageId/IOutboxMessageIdGenerator.cs": {
+    "mtime": 1793626135.5311115,
+    "seen": 1794127864.1281369,
+    "ast_hash": "88554f887ca50912ae7f2dddaa1ee280",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/IOutboxMessage.cs": {
+    "mtime": 1793626135.5311115,
+    "seen": 1794127864.1281383,
+    "ast_hash": "b431047d433b1b5cac0900597de29ae9",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/OutboxMessageDto.cs": {
+    "mtime": 1794127786.3895063,
+    "seen": 1794127864.1281397,
+    "ast_hash": "0590c1ff6ea41422231fcde7e8965882",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/PooledOutboxMessageDto.cs": {
+    "mtime": 1794127786.3895063,
+    "seen": 1794127864.1281416,
+    "ast_hash": "24503d23f63ceca9016312547401864c",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/OutboxMessage/PooledOutboxMessageStructDto.cs": {
+    "mtime": 1793626135.5311115,
+    "seen": 1794127864.1281428,
+    "ast_hash": "2b1766d52c1345a39500f34c69093a8d",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/IOutboxStore.cs": {
+    "mtime": 1794127786.3915062,
+    "seen": 1794127864.1281445,
+    "ast_hash": "2e18e2f325eb4521bb473c972adc1086",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/NpgsqlBatchBuffers.cs": {
+    "mtime": 1794127786.3945062,
+    "seen": 1794127864.1281457,
+    "ast_hash": "287fd2f9e07ae3b7e729bdd42369eb12",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/NpgsqlOutboxReadBatch.cs": {
+    "mtime": 1794127786.3955064,
+    "seen": 1794127864.128147,
+    "ast_hash": "aa5f64df96b2f119537e139e9af1f8b3",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/NpgsqlOutboxStore.cs": {
+    "mtime": 1794127786.3995063,
+    "seen": 1794127864.1281486,
+    "ast_hash": "5171c0d07d857243b5f1a24042985774",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/OutboxErrorText.cs": {
+    "mtime": 1793627470.5882525,
+    "seen": 1794127864.1281502,
+    "ast_hash": "2e5066a88d977580954cae7f2a5e50fc",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/Storage/OutboxMessageBatch.cs": {
+    "mtime": 1794127786.4005063,
+    "seen": 1794127864.128152,
+    "ast_hash": "e5ee03cf24840c27cffca7ca82f68e65",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/EFCore/EFCoreOutboxUnitOfWork.cs": {
+    "mtime": 1794127786.4005063,
+    "seen": 1794127864.1281533,
+    "ast_hash": "fe7fa0ced5c56104358aa759fc522e64",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/EFCore/EFCoreOutboxUnitOfWorkProvider.cs": {
+    "mtime": 1794127786.4005063,
+    "seen": 1794127864.128155,
+    "ast_hash": "42b34a3af0b8da9e471d99fdfdb0ab17",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/IOutboxUnitOfWork.cs": {
+    "mtime": 1793626135.5331116,
+    "seen": 1794127864.1281564,
+    "ast_hash": "8f25644072a729c2aec45b947fc2d5f9",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/IOutboxUnitOfWorkProvider.cs": {
+    "mtime": 1793626135.5331116,
+    "seen": 1794127864.1281586,
+    "ast_hash": "88d5aa807723217dd7c2a039f19b5d39",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/INpgsqlOutboxUnitOfWork.cs": {
+    "mtime": 1794127786.4005063,
+    "seen": 1794127864.12816,
+    "ast_hash": "3f679636915312be0231e4975bd1d2dd",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlArrayOutboxUnitOfWork.cs": {
+    "mtime": 1794127786.4005063,
+    "seen": 1794127864.1281612,
+    "ast_hash": "38fe99fd07fe17474a74155f56d7b7c6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWork.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.1281629,
+    "ast_hash": "2f899704a0d745f0dec0421aab0776b0",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWorkProvider.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.1281643,
+    "ast_hash": "80dda241667120015b0f05a23db96738",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWorkV2.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.1281662,
+    "ast_hash": "fcab40315d5d42536f9205e8804fa135",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/OutboxContentMetadata.cs": {
+    "mtime": 1793626135.5331116,
+    "seen": 1794127864.1281676,
+    "ast_hash": "c76ce30616881b6b6b986c95b70f11c4",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/OutboxWriterLifetime.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.128169,
+    "ast_hash": "86036e9e717464cd3283a6a6135861e1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/OutboxWriterMode.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.1281703,
+    "ast_hash": "79f639371c1e7caea7eeb0c3965d0822",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/Pooling/Extensions.cs": {
+    "mtime": 1794127786.4015064,
+    "seen": 1794127864.1281717,
+    "ast_hash": "130424e91678bfe9492e4c3a52f0a819",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/Pooling/NpgsqlArrayWriteBuffer.cs": {
+    "mtime": 1794127786.4035063,
+    "seen": 1794127864.1281736,
+    "ast_hash": "e63e75f0fdc704c2f15115f4e4d2c673",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Outbox/UnitOfWork/Npgsql/Pooling/NpgsqlBatchCommandPoolingPolicy.cs": {
+    "mtime": 1793626135.598112,
+    "seen": 1794127864.128175,
+    "ast_hash": "06caab73dcd7e832f88f2693bc7ebe32",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Princz.Outbox.csproj": {
+    "mtime": 1794127786.4035063,
+    "seen": 1794127864.1281767,
+    "ast_hash": "82101b4935281dfbf116aeb75426e0b1",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Serialization/IOutboxSerializer.cs": {
+    "mtime": 1794127786.4045064,
+    "seen": 1794127864.1281781,
+    "ast_hash": "9ea9110d3699f76ee09cdf9e626e79e6",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Serialization/MemoryPackOutboxSerializer.cs": {
+    "mtime": 1794127786.4045064,
+    "seen": 1794127864.1281798,
+    "ast_hash": "20446a9ef0ab6b2671dd30779c10cd1e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Serialization/SystemTextJsonOutboxSerializer.cs": {
+    "mtime": 1794127786.4045064,
+    "seen": 1794127864.128181,
+    "ast_hash": "023daf62fc5d90d539b3f6222bb1b135",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Telemetry/OutboxInstrumentation.cs": {
+    "mtime": 1794127786.4045064,
+    "seen": 1794127864.1281822,
+    "ast_hash": "b2393fe3cd28ab890d67cbfd898eb74e",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/MessageTypeHelper.cs": {
+    "mtime": 1793626135.5431116,
+    "seen": 1794127864.1281838,
+    "ast_hash": "d2ca24990dee66b097de89d3cffa0168",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/OutboxConstants.cs": {
+    "mtime": 1793626135.5431116,
+    "seen": 1794127864.1281853,
+    "ast_hash": "c31aebfc39ddbd22db27b1c63485285a",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/OutboxLogger.cs": {
+    "mtime": 1794127786.4055064,
+    "seen": 1794127864.1281867,
+    "ast_hash": "46e46211ab2b1fb95b03a67349eb3794",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/OutboxThrowHelper.cs": {
+    "mtime": 1794127786.4065063,
+    "seen": 1794127864.1281881,
+    "ast_hash": "35879f816b10dc00b837e3fc6150bd46",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/PooledArray.cs": {
+    "mtime": 1793626135.5431116,
+    "seen": 1794127864.12819,
+    "ast_hash": "02b8b3153d5f62b10b50314dd1fda837",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox/Utils/SlicedMemoryOwner.cs": {
+    "mtime": 1793626135.5431116,
+    "seen": 1794127864.1281915,
+    "ast_hash": "2504caca2f86a378cd348925c081a4fe",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/Outbox.Buffers.csproj": {
+    "mtime": 1793626135.599112,
+    "seen": 1794127864.1281931,
+    "ast_hash": "abf6660de5bee21df5deebb2ed9296b5",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/Program.cs": {
+    "mtime": 1793626135.599112,
+    "seen": 1794127864.1281943,
+    "ast_hash": "85eeed43dcca6375a085a8c41c645783",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/results/ContentBufferBenchmarks-report-full-compressed.json": {
+    "mtime": 1793626135.600112,
+    "seen": 1794127864.1281958,
+    "ast_hash": "1c56e69a4d8cdba95992aacc5034167c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/results/source-hashes.json": {
+    "mtime": 1793626135.600112,
+    "seen": 1794127864.1281972,
+    "ast_hash": "911f1d9487c98f49efca37e904063e52",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.CodecComparison/Outbox.CodecComparison.csproj": {
+    "mtime": 1794127786.4205065,
+    "seen": 1794127864.1281986,
+    "ast_hash": "cc262baa8c2508b2660aaf76bb74e8a4",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.CodecComparison/Program.cs": {
+    "mtime": 1794127786.4215064,
+    "seen": 1794127864.1282,
+    "ast_hash": "925db76d1d5630e448901f26c6564eb2",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.CodecComparison/run-comparison.py": {
+    "mtime": 1794127786.4215064,
+    "seen": 1794127864.1282012,
+    "ast_hash": "154ad8abff0b9503330e033f86390369",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/BrokerComparison.cs": {
+    "mtime": 1794127786.4225066,
+    "seen": 1794127864.1282022,
+    "ast_hash": "7a4e859a97398255c3068707d8d66ad6",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/CommandPoolAdapter.cs": {
+    "mtime": 1793626135.602112,
+    "seen": 1794127864.1282036,
+    "ast_hash": "ab31e8d3624422ce4a60ff7207711358",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/ComparisonHarness.cs": {
+    "mtime": 1794127786.4245064,
+    "seen": 1794127864.1282067,
+    "ast_hash": "b03be6b117f511a4ead6741f0ce6d493",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/CrashComparison.cs": {
+    "mtime": 1794127786.4245064,
+    "seen": 1794127864.1282084,
+    "ast_hash": "3a323e260d66ec9390f583c076726ad7",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/OperationComparisons.cs": {
+    "mtime": 1794127786.4255066,
+    "seen": 1794127864.12821,
+    "ast_hash": "85db3bc19e44090b92468e5e23cc9630",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/Outbox.Comparisons.csproj": {
+    "mtime": 1794127786.4255066,
+    "seen": 1794127864.1282117,
+    "ast_hash": "6d10f536bbc1b45b6847482185791c7c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/PublisherComparison.cs": {
+    "mtime": 1794127786.4265065,
+    "seen": 1794127864.128213,
+    "ast_hash": "1cc9037986a3562bf138735a810c890f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/RetainedMemoryComparison.cs": {
+    "mtime": 1793626135.602112,
+    "seen": 1794127864.1282146,
+    "ast_hash": "cb9f45bbd315904147ebc0b65b876d9c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/SerializationComparison.cs": {
+    "mtime": 1794127786.4275064,
+    "seen": 1794127864.128216,
+    "ast_hash": "478fd68941540f90483bbb25227f80a0",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/WolverineNativeAdapter.cs": {
+    "mtime": 1794127786.4285066,
+    "seen": 1794127864.1282175,
+    "ast_hash": "1992f832f9dc73cb3fc1366256043b14",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/compare_results.py": {
+    "mtime": 1794127786.4295065,
+    "seen": 1794127864.1282187,
+    "ast_hash": "a2b387e2f4b8ced2125e6a59857fa42e",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/reset-ci.sh": {
+    "mtime": 1793713738.1272597,
+    "seen": 1794127864.1282198,
+    "ast_hash": "160032ddbdb9a5bedb976a60828a60fd",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/array-candidate/environment.json": {
+    "mtime": 1793626135.6071122,
+    "seen": 1794127864.1282215,
+    "ast_hash": "68e059a19316786b36f0b78f8c72fe94",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/array-candidate/samples.json": {
+    "mtime": 1793626135.608112,
+    "seen": 1794127864.1282227,
+    "ast_hash": "2681c59199143a03d78009e031e9f6b7",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/array-candidate/source-hashes.json": {
+    "mtime": 1793626135.608112,
+    "seen": 1794127864.128224,
+    "ast_hash": "1e687f730decdc4385017f41cacebf75",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/array-candidate/summary.json": {
+    "mtime": 1793626135.608112,
+    "seen": 1794127864.1282253,
+    "ast_hash": "0d4e229b44f30eea304df47fba5b3505",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/baseline-v1/environment.json": {
+    "mtime": 1793626135.608112,
+    "seen": 1794127864.1282265,
+    "ast_hash": "87df884baa32df8cca2e7e808d9f8dbc",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/baseline-v1/samples.json": {
+    "mtime": 1793626135.609112,
+    "seen": 1794127864.128228,
+    "ast_hash": "7258f758e97e0089262bf2ae99d93a79",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/baseline-v1/source-hashes.json": {
+    "mtime": 1793626135.609112,
+    "seen": 1794127864.1282291,
+    "ast_hash": "089c0c84b744dfca374d263828c6b901",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/baseline-v1/summary.json": {
+    "mtime": 1793626135.609112,
+    "seen": 1794127864.1282306,
+    "ast_hash": "6dda0a94aa86a89a104868faf65d1f0f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-confirmed/samples.json": {
+    "mtime": 1793626135.611112,
+    "seen": 1794127864.128232,
+    "ast_hash": "0f97205e4cb95d70481997aa72354a9c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-final/environment.json": {
+    "mtime": 1793626135.611112,
+    "seen": 1794127864.1282332,
+    "ast_hash": "5121c39cd3d5ec695cc035e6c21c6795",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-final/samples.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.1282344,
+    "ast_hash": "e8270e71abd3772d5a965a666e73210b",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-final/summary.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.1282363,
+    "ast_hash": "b947746e02a348da61ff0bd97faa6106",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-isolated/assembly-hashes.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.1282377,
+    "ast_hash": "95c141c87de56205973f03572f7c4551",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-isolated/environment.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.1282396,
+    "ast_hash": "5ead64138714c14626d0aa70292304ca",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-isolated/samples.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.128241,
+    "ast_hash": "16d32f5cacb0cad71450550dcb87f573",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-isolated/summary.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.128243,
+    "ast_hash": "a9e3d54d6599ef80b2ff28417722b97b",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/commandpool-candidate/environment.json": {
+    "mtime": 1793626135.6131122,
+    "seen": 1794127864.1282442,
+    "ast_hash": "59b774e9185d13c3f68cc3b2640bc086",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/commandpool-candidate/samples.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.1282458,
+    "ast_hash": "b80f6295ba0a22b6cf3a7c98a85bc4a1",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/commandpool-candidate/summary.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.1282473,
+    "ast_hash": "cb36a92296413f1e98413bf095a61ae7",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/container-images.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.128249,
+    "ast_hash": "ab429b18525514875eaa0d000fdc88c2",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/copy-candidate/environment.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.1282506,
+    "ast_hash": "6c90fe097b300ffdfe6f371f803502fe",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/copy-candidate/samples.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.1282523,
+    "ast_hash": "ed14a04d057a90553eea55c9b7802540",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/copy-candidate/summary.json": {
+    "mtime": 1793626135.6141121,
+    "seen": 1794127864.1282537,
+    "ast_hash": "ba6c0438013bcc974ab28ff678d7550f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/pooled-v2/environment.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.128255,
+    "ast_hash": "660f935a94c288acfec93192810c197c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/pooled-v2/samples.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1282563,
+    "ast_hash": "5d531ccf2549d8ba679ef68c4f568dcc",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/pooled-v2/source-hashes.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1282578,
+    "ast_hash": "b30cb582e84e28dcb9009383c0bc4492",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/pooled-v2/summary.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1282587,
+    "ast_hash": "4fe5f6b0b6bf8a295eea8e1bec9c64f6",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/assembly-hashes.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.128265,
+    "ast_hash": "485182bd5bf00023022b0c323f4005ec",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/environment.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1282663,
+    "ast_hash": "d2121775adeeaaf5460ae573c0b88c68",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/optional-assembly-hashes.json": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1282678,
+    "ast_hash": "8633318a3fa0547875e5950292a09514",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/samples.json": {
+    "mtime": 1793626135.6191123,
+    "seen": 1794127864.128269,
+    "ast_hash": "40ff67443f8753f6850ff30382480e31",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/source-hashes.json": {
+    "mtime": 1793626135.6191123,
+    "seen": 1794127864.1282706,
+    "ast_hash": "77ef5c8a9f16fb22b0b5d23203992636",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/summary.json": {
+    "mtime": 1793626135.6191123,
+    "seen": 1794127864.1282716,
+    "ast_hash": "e1dbcf131b7bdf24b809ee8a976cab43",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/publishers-final/assembly-hashes.json": {
+    "mtime": 1793626135.6191123,
+    "seen": 1794127864.128273,
+    "ast_hash": "f3354c45fa64a296d6c5b211924348bb",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/publishers-final/environment.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.128274,
+    "ast_hash": "4e0323b9020f374503681cd5962e3da5",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/publishers-final/samples.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282752,
+    "ast_hash": "331cd56a76f02bee189ef4105955e3fc",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/publishers-final/source-hashes.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282766,
+    "ast_hash": "00df2d7e2c75e7f581de7b7958e3876c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/publishers-final/summary.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282778,
+    "ast_hash": "bb7a10f5733806dc7ec42ee2a1744f9c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/resolved-packages.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282792,
+    "ast_hash": "e8e0fbd11abb1f398d3d38a99fb283dc",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/CommandPool-1/retained-memory.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282804,
+    "ast_hash": "c305f7344913227589262c3ee2b665e6",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/CommandPool-2/retained-memory.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282816,
+    "ast_hash": "1a6dd70f7031019d0bcff68315086918",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/CommandPool-3/retained-memory.json": {
+    "mtime": 1793626135.6201122,
+    "seen": 1794127864.1282825,
+    "ast_hash": "525ae61d933bff4263cb6924b96ba7fc",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/EricksonLopez-1/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.128284,
+    "ast_hash": "ee7632743379d92e9d72c14296f49a3f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/EricksonLopez-2/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.1282852,
+    "ast_hash": "98ccb1f0e551c836a405d14d002af17e",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/EricksonLopez-3/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.1282864,
+    "ast_hash": "9f4e1bb4b85b00454d21ad51b8794109",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/MassTransit-1/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.1282878,
+    "ast_hash": "cb76e47f5880089495f2b2d329c37da5",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/MassTransit-2/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.128289,
+    "ast_hash": "7778573a0ce96f11d16a3d82109f86ee",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/MassTransit-3/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.12829,
+    "ast_hash": "c490f72d75a972c167da80b8e5ebfe44",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Princz-1/retained-memory.json": {
+    "mtime": 1793626135.621112,
+    "seen": 1794127864.1282916,
+    "ast_hash": "2719e34544c4155853a2d9b0dc55b573",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Princz-2/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1282928,
+    "ast_hash": "8c33eef89569b064c59b6f273336e9d0",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Princz-3/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1282945,
+    "ast_hash": "61db5a1cd4a813303cff27916c7cff47",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczArray-1/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1282957,
+    "ast_hash": "d06a1e4c6ef4b40657f2126e04179e41",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczArray-2/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1282973,
+    "ast_hash": "3bf5ab6e91c56b31125b8399222e9e24",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczArray-3/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1282985,
+    "ast_hash": "61f85d0733352630fc296416d5f58222",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczCopy-1/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1283002,
+    "ast_hash": "e1ec51d49b9d65eb644add2e9481de93",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczCopy-2/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1283019,
+    "ast_hash": "5bf0b80028ba1784137acd982eb2c428",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczCopy-3/retained-memory.json": {
+    "mtime": 1793626135.6231122,
+    "seen": 1794127864.1283033,
+    "ast_hash": "521ed6435fbb4ab24e76178f4fd430b9",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczV2-1/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.128305,
+    "ast_hash": "9e7752fe227d8816eb8cc20671c5ac21",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczV2-2/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.1283062,
+    "ast_hash": "4032706226ea2d48a96fa14e92c05f86",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/PrinczV2-3/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.128308,
+    "ast_hash": "4d09475e6b41dbba483e0eb364b29820",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/SlimMessageBus-1/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.1283092,
+    "ast_hash": "444721b1a6a3edd04b26aeaaadc2d3c8",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/SlimMessageBus-2/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.1283104,
+    "ast_hash": "bd4b3a026ff7d736fdf55de1b059d5e9",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/SlimMessageBus-3/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.1283119,
+    "ast_hash": "7a0dea47cc2c42d2901ceeedd733d215",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Wolverine-1/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.128313,
+    "ast_hash": "595eda6f5aa89ba3d274805d151b9507",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Wolverine-2/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.1283143,
+    "ast_hash": "db3b59794f357a0be8a49b0ad23b0cf6",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/retained/Wolverine-3/retained-memory.json": {
+    "mtime": 1793626135.6241121,
+    "seen": 1794127864.128316,
+    "ast_hash": "1013503231d8f151bee589121e53cb3b",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/run-ci.sh": {
+    "mtime": 1793712566.2199337,
+    "seen": 1794127864.1283174,
+    "ast_hash": "69c4337d42c9e974ea29db22490b23fe",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/run-final-comparisons.ps1": {
+    "mtime": 1794127786.4305065,
+    "seen": 1794127864.128319,
+    "ast_hash": "02d0cb45290355d465ee6cc442a25d01",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/run-publisher-comparison.ps1": {
+    "mtime": 1793626135.6251123,
+    "seen": 1794127864.1283205,
+    "ast_hash": "a7b7da6267c0f48aba4f3d09f3b00c80",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/summarize-results.ps1": {
+    "mtime": 1793626135.6251123,
+    "seen": 1794127864.1283221,
+    "ast_hash": "b7ebcd45ba0c81e582dd3998a21c07c4",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/test_compare_results.py": {
+    "mtime": 1794127786.4305065,
+    "seen": 1794127864.1283233,
+    "ast_hash": "f6a23ab44c4bd718167b7a34374e7c6d",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.DispatchComparison/DatabaseBridge.cs": {
+    "mtime": 1794127786.4395065,
+    "seen": 1794127864.1283245,
+    "ast_hash": "05a3a7a6cbf21a2cd09334fa7a2efd3c",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.DispatchComparison/NativePrepareStore.cs": {
+    "mtime": 1794127786.4395065,
+    "seen": 1794127864.1283262,
+    "ast_hash": "63d61785ad3a0feb6a4155b67a988d2f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.DispatchComparison/Outbox.DispatchComparison.csproj": {
+    "mtime": 1794127786.4395065,
+    "seen": 1794127864.1283276,
+    "ast_hash": "7f81b09453f3892cfbe653cf6c36ca3f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.DispatchComparison/Program.cs": {
+    "mtime": 1794127786.4405067,
+    "seen": 1794127864.1283293,
+    "ast_hash": "8dc08a79132efa37b35132c7235fac13",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.ProducerComparison/ArrayCommitPrototype.cs": {
+    "mtime": 1794127786.4405067,
+    "seen": 1794127864.1283307,
+    "ast_hash": "4e78f796952ef75dc3df69c987254445",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.ProducerComparison/Outbox.ProducerComparison.csproj": {
+    "mtime": 1794127786.4405067,
+    "seen": 1794127864.1283324,
+    "ast_hash": "b2b0d99341e7564f25b976d51b318a91",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.ProducerComparison/Program.cs": {
+    "mtime": 1794127786.4405067,
+    "seen": 1794127864.1283336,
+    "ast_hash": "472bf22fc6fea08ca0151e04ce63f254",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Serialization.WriterReuse/Outbox.Serialization.WriterReuse.csproj": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.128335,
+    "ast_hash": "3094bb32d465f25b8ba1dc7abecc6917",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Serialization.WriterReuse/Program.cs": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.1283367,
+    "ast_hash": "b73e79845d5c8b585278ad0d88e97327",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.StreamingComparison/IncrementalClaimReader.cs": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.128338,
+    "ast_hash": "6fc8a77f7194d3caee9f0a42e2f3c80a",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.StreamingComparison/Outbox.StreamingComparison.csproj": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.1283398,
+    "ast_hash": "5d90b634bbdd8e9129b6bad690044e10",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.StreamingComparison/Program.cs": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.1283414,
+    "ast_hash": "171e2b7be2d713a682912e78e325c782",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.StreamingComparison/run-comparison.py": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.128343,
+    "ast_hash": "e0a9bb37f977ac32447fa1ee90648c4a",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/Outbox.Tuning.csproj": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.1283443,
+    "ast_hash": "355d21cfd31f3d48b5e1539174181f3f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/Program.cs": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.128346,
+    "ast_hash": "177d79bb2aca0b92e8cf9fdd273b1fa3",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/TuningDatabase.cs": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.1283474,
+    "ast_hash": "53c881d1489bc33cae836eefe4d6ee78",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/run-confirmed-database-comparison.py": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.1283486,
+    "ast_hash": "bc499d1709c53bf57a6415e132de139f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/run-database-comparison.py": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.1283503,
+    "ast_hash": "2754f463e03b4b6b01f00df6500a0b6f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/run-validation.sh": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.1283517,
+    "ast_hash": "bb1d5d2024d7f7d97d832d2e37e4f956",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/summarize.py": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.128353,
+    "ast_hash": "e7dac90527c7e87eb6f2797d2352f3d1",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-validation.json": {
+    "mtime": 1794127786.4485066,
+    "seen": 1794127864.1283548,
+    "ast_hash": "b8ca510a52083f277a22c591511e3156",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/CommandPoolOutboxStore.cs": {
+    "mtime": 1794127786.496507,
+    "seen": 1794127864.1283567,
+    "ast_hash": "6a501f6f81c70ed627dbf101e57db724",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/CommandPoolOutboxStoreOptions.cs": {
+    "mtime": 1793626135.6341124,
+    "seen": 1794127864.128358,
+    "ast_hash": "51b412c94b2203d7c97611fd6d866ca8",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/Princz.Outbox.CommandPool.csproj": {
+    "mtime": 1794127786.496507,
+    "seen": 1794127864.1283598,
+    "ast_hash": "2a7539d17066f73d77ff7ef46ecaea96",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/tests/CommandPoolOutboxStoreTests.cs": {
+    "mtime": 1794127786.4975069,
+    "seen": 1794127864.128361,
+    "ast_hash": "cd9294d179ea0cc338c54f8c20ec6a2a",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/tests/ExternalBatchContractTests.cs": {
+    "mtime": 1793626135.6341124,
+    "seen": 1794127864.1283622,
+    "ast_hash": "c656073db7fc814e74999eefffd315c0",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/tests/Princz.Outbox.CommandPool.Tests.csproj": {
+    "mtime": 1793626135.6341124,
+    "seen": 1794127864.1283638,
+    "ast_hash": "4b2d87cb7abaa54118ff55e6f1814a59",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.MessagePack/MessagePackOutboxSerializer.cs": {
+    "mtime": 1794127786.499507,
+    "seen": 1794127864.1283653,
+    "ast_hash": "72d024bb2ff6d7a408b4d25ebc0a7a30",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj": {
+    "mtime": 1794127786.499507,
+    "seen": 1794127864.1283667,
+    "ast_hash": "3e9b6328ea9c04a5ccebcc93e9c4807d",
+    "semantic_hash": ""
+  },
+  "scripts/Build-CommandPoolPackage.ps1": {
+    "mtime": 1794127786.5005069,
+    "seen": 1794127864.1283681,
+    "ast_hash": "c0a92bb7b1019446a21c40797652639d",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Results/DataAccessModesBenchmark.md": {
+    "mtime": 1794127786.349506,
+    "seen": 1794127864.1283696,
+    "ast_hash": "e4dab18af9ed5118e6668815ffd10b19",
+    "semantic_hash": ""
+  },
+  "Princz.Outbox.Benchmark/Results/QueryUnprocessedOutboxMessagesBenchmark.md": {
+    "mtime": 1794127786.349506,
+    "seen": 1794127864.1283712,
+    "ast_hash": "98d7317b527bf4c1d7576199dc758dab",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1794127786.4145064,
+    "seen": 1794127864.1283724,
+    "ast_hash": "e332f9849edc8560cb08da210dfc741a",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/README.md": {
+    "mtime": 1793626135.599112,
+    "seen": 1794127864.1283746,
+    "ast_hash": "d75f101b8373ce49020a4e3de2e2ca80",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Buffers/results/ContentBufferBenchmarks-report-github.md": {
+    "mtime": 1793626135.600112,
+    "seen": 1794127864.128376,
+    "ast_hash": "aa3b3d3b4e92ca636fcfdaafa8103248",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.CodecComparison/README.md": {
+    "mtime": 1794127786.4215064,
+    "seen": 1794127864.128378,
+    "ast_hash": "428dac85dbb038ff07d9b57e2bc6d76d",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/README.md": {
+    "mtime": 1794127786.4265065,
+    "seen": 1794127864.1283796,
+    "ast_hash": "fff0a7fedbf51a488ed7e20539402031",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/broker-confirmed/INVALIDATED.txt": {
+    "mtime": 1793626135.609112,
+    "seen": 1794127864.1283813,
+    "ast_hash": "672633b9e23a5d67d97dd3190cf3830e",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Comparisons/results/producer-final/container-images.txt": {
+    "mtime": 1793626135.6161122,
+    "seen": 1794127864.1283832,
+    "ast_hash": "f7d8e63377e1a79edec89e0ada816581",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.DispatchComparison/README.md": {
+    "mtime": 1794127786.4405067,
+    "seen": 1794127864.128385,
+    "ast_hash": "3de6ee59d6e8fea41afb8243f08b8481",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.ProducerComparison/README.md": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.1283863,
+    "ast_hash": "896aaa6fe2b6c184fb9714cdf6c5a853",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Serialization.WriterReuse/README.md": {
+    "mtime": 1794127786.4415066,
+    "seen": 1794127864.1283877,
+    "ast_hash": "0a5b53540f53d5376be21225d78d7f6f",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.StreamingComparison/README.md": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.1283891,
+    "ast_hash": "e46011b9e2ef42d6d9f1b92583d5ac8e",
+    "semantic_hash": ""
+  },
+  "benchmarks/Outbox.Tuning/README.md": {
+    "mtime": 1794127786.4425066,
+    "seen": 1794127864.1283903,
+    "ast_hash": "e1ebf0518076a3836849c6d79d50a307",
+    "semantic_hash": ""
+  },
+  "docs/performance/article-review-2026-11-04.md": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.1283917,
+    "ast_hash": "9d8ccf1c586babd6a00e62c70102a4eb",
+    "semantic_hash": ""
+  },
+  "docs/performance/claim-free-dispatch-implementation-handoff-2026-11-05.md": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.128393,
+    "ast_hash": "1c5ac1236961083066ed572f97750d68",
+    "semantic_hash": ""
+  },
+  "docs/performance/competition-rows-2026-11-04.md": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.1283946,
+    "ast_hash": "ec89a883f01724d7953b57b301e23b8d",
+    "semantic_hash": ""
+  },
+  "docs/performance/copy-commandpool-comparison-2026-11-04.md": {
+    "mtime": 1794127786.4435067,
+    "seen": 1794127864.1283956,
+    "ast_hash": "9b24b6e41cec4b7d3247c13f3b3e23f3",
+    "semantic_hash": ""
+  },
+  "docs/performance/json-writer-reuse-2026-11-04.md": {
+    "mtime": 1794127786.4445066,
+    "seen": 1794127864.128397,
+    "ast_hash": "d8fc456cbe7cc6452cf3c61c3c78fdc2",
+    "semantic_hash": ""
+  },
+  "docs/performance/next-ideas-2026-11-04.md": {
+    "mtime": 1794127786.4445066,
+    "seen": 1794127864.1283987,
+    "ast_hash": "088b079da30afde6523a4b7e3d722695",
+    "semantic_hash": ""
+  },
+  "docs/performance/options.md": {
+    "mtime": 1794127786.4455066,
+    "seen": 1794127864.1283998,
+    "ast_hash": "99af625ef7bab60ff5be13adae6e2e07",
+    "semantic_hash": ""
+  },
+  "docs/performance/rabbitmq-codecs-streaming-2026-11-05.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.1284015,
+    "ast_hash": "0d6616f71f1ba0ac0b08bacf362c57c8",
+    "semantic_hash": ""
+  },
+  "docs/performance/release-notes.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.1284032,
+    "ast_hash": "03c126044c21276f1009edc036af55fb",
+    "semantic_hash": ""
+  },
+  "docs/performance/remaining-ideas.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.1284044,
+    "ast_hash": "d9ff980aea323682adcd136517ee3ca7",
+    "semantic_hash": ""
+  },
+  "docs/performance/results-2026-11-04.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.128406,
+    "ast_hash": "0fc26e8c92f2c857e75afdc1c7b92608",
+    "semantic_hash": ""
+  },
+  "docs/performance/row-lock-dispatch-results-2026-11-05.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.1284072,
+    "ast_hash": "da73d0d9bc6ee621738a548d1534eef5",
+    "semantic_hash": ""
+  },
+  "docs/performance/simplification-results-2026-11-04.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.128409,
+    "ast_hash": "1b161b7009bdc68ad0a9fb8a69c14b2f",
+    "semantic_hash": ""
+  },
+  "docs/performance/stack-native-codec-evaluation-2026-11-04.md": {
+    "mtime": 1794127786.4475067,
+    "seen": 1794127864.12841,
+    "ast_hash": "10b6581b6601a848ed59aad822264e47",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-agent-review-handoff.md": {
+    "mtime": 1794127786.4485066,
+    "seen": 1794127864.1284115,
+    "ast_hash": "eed1474b1a7a57becd083097977dc36a",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-implementation.md": {
+    "mtime": 1794127786.4485066,
+    "seen": 1794127864.128413,
+    "ast_hash": "ec9401ef2d0f3ccb597819d2f90a3779",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-library-comparison-results.md": {
+    "mtime": 1793626135.6331122,
+    "seen": 1794127864.1284149,
+    "ast_hash": "66b701912ab1ee30b7380b4cfbac9047",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-library-comparison.md": {
+    "mtime": 1793701359.2741926,
+    "seen": 1794127864.1284163,
+    "ast_hash": "7b5541514c4cf1735de843ad3d908723",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-10-31-outbox-review.md": {
+    "mtime": 1793626135.6331122,
+    "seen": 1794127864.1284177,
+    "ast_hash": "6cef01e1f6b019bff4a875da0b78cdd0",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-11-03-serialization-and-read-options.md": {
+    "mtime": 1794127786.4495068,
+    "seen": 1794127864.1284194,
+    "ast_hash": "98d14daf7b5b8d2acbaf92aab1997c40",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-11-03-wolverine-performance-options.md": {
+    "mtime": 1794127786.4495068,
+    "seen": 1794127864.1284206,
+    "ast_hash": "c0bc08ce89bcd2ccc3f7e2041a7ddddb",
+    "semantic_hash": ""
+  },
+  "docs/reviews/2026-11-03-wolverine-work-handoff.md": {
+    "mtime": 1794127786.4505067,
+    "seen": 1794127864.1284223,
+    "ast_hash": "103ccce1d340dc1f76bdd0767b3a3168",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-10-31-reliability-performance.md": {
+    "mtime": 1793626135.6331122,
+    "seen": 1794127864.128424,
+    "ast_hash": "c08b0a479bac1365b1b55cfab0b40a47",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-11-05-pr4-review-and-fixes.md": {
+    "mtime": 1794127786.4505067,
+    "seen": 1794127864.1284251,
+    "ast_hash": "84a8210231875c6ec616ab9a58e3a133",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-11-07-remove-cross-batch-publish-limiter.md": {
+    "mtime": 1794127786.4505067,
+    "seen": 1794127864.1284268,
+    "ast_hash": "1498c64ab730f2711724179fa42376d4",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/plans/2026-11-07-storage-simplification-and-allocation-opportunities.md": {
+    "mtime": 1794127786.4505067,
+    "seen": 1794127864.1284285,
+    "ast_hash": "f835ad97e3517ddbab8128c92b9f68a7",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/specs/2026-06-13-outbox-phase-b-write-path-design.md": {
+    "mtime": 1793626135.5431116,
+    "seen": 1794127864.12843,
+    "ast_hash": "302c529c616333bd958d9cf964e5b60d",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/specs/2026-10-31-reliability-performance-design.md": {
+    "mtime": 1793626135.6331122,
+    "seen": 1794127864.1284316,
+    "ast_hash": "dc5bb8e660cfd1e45340dc32549bdefa",
+    "semantic_hash": ""
+  },
+  "docs/superpowers/specs/2026-11-07-rabbitmq-caller-correlated-confirms-design.md": {
+    "mtime": 1794127786.4505067,
+    "seen": 1794127864.1284332,
+    "ast_hash": "bd2302783a1088d084d71c6450ceb8cd",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.CommandPool/README.md": {
+    "mtime": 1794127786.4975069,
+    "seen": 1794127864.1284347,
+    "ast_hash": "2eb753669880150eddf1873d90d264ea",
+    "semantic_hash": ""
+  },
+  "integrations/Princz.Outbox.MessagePack/README.md": {
+    "mtime": 1794127786.499507,
+    "seen": 1794127864.1284363,
+    "ast_hash": "d97cc26024c7b737a11703840d2f43bb",
+    "semantic_hash": ""
+  }
+}

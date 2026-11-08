@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "00df8062-a64e-4511-989e-90362e307ebd",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/candidate.json",
+  "output": "/root/Outbox/.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.html",
+  "specification": {
+    "sha256": "68eea9341f980d6a5a1d3e65d3fb5a7787561eb0781d2ccc0db6832c4eb10dd9",
+    "bytes": 7830
+  },
+  "artifact": {
+    "sha256": "476220c8f19973fdd13326f9e0ff06f32d719d2421c0aa79cb79dbdb3e8ffd70",
+    "bytes": 836063
+  }
+}

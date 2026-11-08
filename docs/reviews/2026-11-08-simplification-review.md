@@ -341,4 +341,7 @@ Each step is one commit, and each has a check that must pass.
 
 ## Architecture diagram
 
-`.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html` shows the delivery path, with the removable branches drawn dashed. Every node cites source at `c7d4ab7`. It passed schema, delivery and provenance checks. The browser check didn't run, because no Chrome is installed on the host.
+- After the fixes: `.archify/architecture-outbox-after-fixes-20261108-180000/outbox-after-fixes.html`, cited at `953ba3a`. Obsolete branches are dashed.
+- Before the fixes: `.archify/architecture-outbox-simplify-20261108-100242/outbox-simplify.html`, cited at `c7d4ab7`.
+
+Both passed schema, delivery and provenance checks. The browser check didn't run, because no Chrome is installed on the host.
