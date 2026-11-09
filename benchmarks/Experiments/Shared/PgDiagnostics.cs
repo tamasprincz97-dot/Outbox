@@ -16,6 +16,7 @@ public static class PgDiagnostics
     /// </summary>
     public static async Task<bool> ResetStatementsAsync(NpgsqlDataSource admin)
     {
+        await ResetMonitorAsync(admin);
         try
         {
             await using (var create = admin.CreateCommand("CREATE EXTENSION IF NOT EXISTS pg_stat_statements")) await create.ExecuteNonQueryAsync();
@@ -33,6 +34,7 @@ public static class PgDiagnostics
     /// <summary>Appends this database's statement counters since the last reset to <paramref name="csvPath"/>, one row per statement, tagged with <paramref name="run"/>.</summary>
     public static async Task DumpStatementsAsync(NpgsqlDataSource admin, bool enabled, string csvPath, string run)
     {
+        await DumpMonitorAsync(admin, Path.Combine(Path.GetDirectoryName(Path.GetFullPath(csvPath))!, "monitor.csv"), run);
         if (!enabled) return;
         const string sql = """
             SELECT calls, total_exec_time, mean_exec_time, rows,
@@ -109,6 +111,58 @@ public static class PgDiagnostics
                 csv.AppendLine();
             }
         }
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(csvPath))!);
+        await File.AppendAllTextAsync(csvPath, csv.ToString());
+    }
+
+    // pg_stat_monitor (Percona) runs only on the diagnostics image (Shared/pg-diagnostics); on the timed containers its
+    // library is missing, CREATE EXTENSION fails and both methods below do nothing.
+    private static async Task ResetMonitorAsync(NpgsqlDataSource admin)
+    {
+        try
+        {
+            await using (var create = admin.CreateCommand("CREATE EXTENSION IF NOT EXISTS pg_stat_monitor")) await create.ExecuteNonQueryAsync();
+            await using var reset = admin.CreateCommand("SELECT pg_stat_monitor_reset()");
+            await reset.ExecuteNonQueryAsync();
+        }
+        catch (PostgresException) { /* not on this server: monitor.csv is not written */ }
+    }
+
+    /// <summary>
+    /// Appends pg_stat_monitor's rows for this database to <paramref name="csvPath"/>: one row per statement per time bucket
+    /// (pgsm_bucket_time), with CPU time, the latency histogram (resp_calls) and, for plain SELECTs, the plan. No-op on a
+    /// server without pg_stat_monitor.
+    /// </summary>
+    public static async Task DumpMonitorAsync(NpgsqlDataSource admin, string csvPath, string run)
+    {
+        const string sql = """
+            SELECT bucket_start_time::text, coalesce(application_name, ''), coalesce(cmd_type_text, ''),
+                   calls, total_exec_time, min_exec_time, max_exec_time, mean_exec_time, stddev_exec_time, rows,
+                   shared_blks_hit, shared_blks_read, shared_blks_dirtied, shared_blks_written,
+                   cpu_user_time, cpu_sys_time, wal_records, wal_fpi, wal_bytes::float8,
+                   array_to_string(resp_calls, ' '), coalesce(query, ''), coalesce(query_plan, '')
+            FROM pg_stat_monitor
+            WHERE datname = current_database() AND query NOT ILIKE '%pg_stat_monitor%' AND query NOT ILIKE '%pg_stat_statements%'
+            ORDER BY bucket_start_time, total_exec_time DESC
+            """;
+        var csv = new StringBuilder();
+        try
+        {
+            await using var command = admin.CreateCommand(sql);
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+            {
+                csv.Append(Quote(run)).Append(',').Append(Quote(reader.GetString(0))).Append(',').Append(Quote(reader.GetString(1)))
+                   .Append(',').Append(reader.GetString(2));
+                for (var i = 3; i < 19; i++)
+                    csv.Append(',').Append(Convert.ToDouble(reader.GetValue(i), CultureInfo.InvariantCulture).ToString("0.###", CultureInfo.InvariantCulture));
+                csv.Append(',').Append(reader.GetString(19)).Append(',').Append(Quote(reader.GetString(20))).Append(',').AppendLine(Quote(reader.GetString(21)));
+            }
+        }
+        catch (PostgresException) { return; } // 42P01: pg_stat_monitor is not installed here
+        if (csv.Length == 0) return;
+        if (!File.Exists(csvPath))
+            csv.Insert(0, "run,bucket_start,application_name,cmd,calls,total_ms,min_ms,max_ms,mean_ms,stddev_ms,rows,blks_hit,blks_read,blks_dirtied,blks_written,cpu_user_ms,cpu_sys_ms,wal_records,wal_fpi,wal_bytes,resp_calls,query,plan" + Environment.NewLine);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(csvPath))!);
         await File.AppendAllTextAsync(csvPath, csv.ToString());
     }

@@ -266,7 +266,7 @@ internal static class Program
     private static async Task<int> Orchestrate(string[] args, Options o, string results)
     {
         var started = Stopwatch.StartNew();
-        foreach (var file in new[] { "trials-a.csv", "trials-b.csv", "plans-a.csv", "probe-a.csv", "part-c.csv", "statements.csv", "relations.csv" })
+        foreach (var file in new[] { "trials-a.csv", "trials-b.csv", "plans-a.csv", "probe-a.csv", "part-c.csv", "statements.csv", "relations.csv", "monitor.csv" })
             File.Delete(Path.Combine(results, file));
         foreach (var file in Directory.EnumerateFiles(Path.Combine(results, "plans"), "*.json")) File.Delete(file);
         await File.WriteAllTextAsync(Path.Combine(results, "plans-a.csv"),

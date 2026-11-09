@@ -242,6 +242,7 @@ internal static class Program
         File.Delete(Path.Combine(results, "trials.csv"));
         File.Delete(Path.Combine(results, "statements.csv"));
         File.Delete(Path.Combine(results, "relations.csv"));
+        File.Delete(Path.Combine(results, "monitor.csv"));
         Dictionary<string, object?> environment;
         await using (var admin = await PrepareDatabase())
             environment = await CollectEnvironment(admin, o);

@@ -113,7 +113,7 @@ internal static class Program
     private static async Task<List<ChildResult>> Orchestrate(Settings s, string[] args)
     {
         Directory.CreateDirectory(s.Output);
-        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "environment.json", "statements.csv", "relations.csv" })
+        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "environment.json", "statements.csv", "relations.csv", "monitor.csv" })
             File.Delete(Path.Combine(s.Output, stale));
         if (Directory.Exists(Path.Combine(s.Output, "raw"))) Directory.Delete(Path.Combine(s.Output, "raw"), recursive: true);
         Directory.CreateDirectory(Path.Combine(s.Output, "raw"));

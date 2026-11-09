@@ -165,6 +165,7 @@ internal static class Program
         // PgDiagnostics appends; start fresh so `order` labels match this invocation's e7-runs.csv.
         File.Delete(Path.Combine(output, "statements.csv"));
         File.Delete(Path.Combine(output, "relations.csv"));
+        File.Delete(Path.Combine(output, "monitor.csv"));
         var wall = Stopwatch.StartNew();
         await using var admin = DataSource("e7-orchestrator");
         await Prepare(admin);
