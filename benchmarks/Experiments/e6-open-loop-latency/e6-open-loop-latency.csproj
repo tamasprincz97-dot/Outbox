@@ -8,4 +8,5 @@
     <ProjectReference Include="../../../Princz.Outbox/Princz.Outbox.csproj" />
     <PackageReference Include="Npgsql" />
   </ItemGroup>
+  <ItemGroup><Compile Include="../Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" /></ItemGroup>
 </Project>

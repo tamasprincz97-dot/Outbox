@@ -27,7 +27,7 @@ Each child runs these steps:
 Every 5 s the harness samples:
 - read p50/p99/max from the `outbox.read_duration` meter
 - pending row count
-- table, `IX_outbox_messages_pending` and total index sizes
+- table, `IX_outbox_messages_fresh` plus `IX_outbox_messages_due` and total index sizes
 - `n_dead_tup`, autovacuum count and the current vacuum phase
 - `pgstattuple_approx` dead and free %, and `pgstatindex` leaf density of the pending index
 

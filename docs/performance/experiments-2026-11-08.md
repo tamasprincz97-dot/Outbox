@@ -192,7 +192,7 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 | Experiment | Verdict | Library change |
 |---|---|---|
 | E1 retry index | Scan of waiting rows confirmed (about 7x throughput loss at 200k waiting rows); coalesce key fixes it but starves due retries; two-stream smoke looks good, confirmatory run did not complete | Not yet. Re-run the two-stream arm with 5 reps including 200k |
-| E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Yes.** Commit the claim before publishing, or as a stopgap use a 5 s PublishBatchTimeout plus `idle_in_transaction_session_timeout` |
+| E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Bounded, not urgent.** The 300 s rerun (2026-11-09) shows PublishBatchTimeout caps the pin at one timeout (about 6,000 xids) and dead tuples stay bounded. Commit-before-publish (E10 lease claim) stays the structural fix |
 | E3 parallelism | p16 doubles throughput over p4 with about the same p99; above 32 the gains get small and the tail grows | **Yes, done** (uncommitted). Default parallelism 16 |
 | E4 delete on complete | 512 B: 35 to 47% less WAL and no cleanup cost; 8 KiB: removes cleanup stalls, but the drain is 12% slower | **Opt-in** when ProcessedRetention = 0; not the default |
 | E5 autovacuum | Full run did not complete; autovacuum never fired in the smoke run | None. Re-run |
@@ -238,11 +238,18 @@ Files: smoke summary in the session scratchpad (`e1smoke/summary.md`), not in th
 
 **Question.** With a 300 s stall, do dead tuples stay bounded once `PublishBatchTimeout` (30 s) ends the first stuck transaction, or does the horizon stay pinned?
 
-**Setup (as launched).** `-- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300`, about 66 min. The harness gained `--post` and records `dead_*_early` (30 s after the first timeout) against `dead_*_late` (last 30 s of the stall) and `xmin_age_late`.
+**Setup.** `-- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300` on a fresh database (`outbox_e2_v2`, squashed schema). Arms: ConcurrentBatches 1 or 4, with and without a 300 s `docker pause` of a private RabbitMQ. 5 processes per arm, 20 in total, arm order shuffled (seed 42), 65 min. Built from `c71dfec` plus uncommitted harness edits. An earlier launch at 08:35 produced no data and was discarded.
 
-**Status.** **No data.** `results/stall300/timeseries.csv` holds only its header (08:35), `raw/` is empty, and no E2 process was alive at 08:40. The full test suite was started at about 08:36 against the same Docker host and may have disrupted it; this was not confirmed.
+| arm | xmin age max | idle in tx max s | dead business early -> late | dead outbox early -> late | commit p99 stall ms (limit) | recovery s | duplicates |
+|---|---|---|---|---|---|---|---|
+| cb1 stall 300 s | 5,995 [5,993-5,997] | 29.95 | 5,991 -> 696 [600-879] | 21 -> 0 | 23.79 [23.76-55.49] (69.8) | 22.84 [21.83-23.83] | 21 [21-22] |
+| cb4 stall 300 s | 5,994 [5,991-5,997] | 29.95 | 5,990 -> 763 [398-823] | 16 -> 0 | 54.81 [23.77-56.61] (106) | 6.84 [6.83-7.83] | 21 [21-23] |
 
-**Verdict.** Nothing new to claim; the 11-08 E2 verdict stands. Relaunch on an idle host with output captured.
+Baselines: xmin age max 5 to 6, no idle-in-transaction time, commit p99 23 to 35 ms. Every arm passed every budget line in 5 of 5 runs (horizon <= 7,500 xids, dead tuples bounded, producer p99 <= 3x baseline). No producer failures, nothing shed, no retries charged; 8 outages logged per stalled run.
+
+**Reading.** The horizon is pinned for at most one `PublishBatchTimeout` at a time, never for the whole stall. Each stuck claim transaction rolls back after 30 s, and the next one stays open for 30 s again, so the xmin age saw-tooths up to about 6,000 xids (30 s x 200 xid/s) and VACUUM keeps up between the teeth. Late-stall dead tuples are about an eighth of the early peak. Each timeout republishes its in-flight batch, which gives the 21 duplicates per run. ConcurrentBatches 4 recovers about 3x faster (6.8 s vs 22.8 s) at the cost of roughly double the producer commit p99 during the stall (still within budget).
+
+**Verdict.** **No stopgap needed for the vacuum horizon at default settings.** `PublishBatchTimeout` already bounds the damage to one timeout's worth of xids, and a lower timeout shrinks it in proportion. Committing the claim before publishing (a lease claim, E10) is still the structural fix: it removes the 30 s idle-in-transaction window and the duplicates' cause, but it is no longer urgent. This supersedes the stopgap line for E2 in the summary below. Files: `benchmarks/Experiments/e2-broker-stall/results/stall300/` (`results.md`, `runs.csv`, `timeseries.csv`).
 
 ## E9: INCLUDE payload, split payload/state, stored payload sizes (2026-11-09)
 

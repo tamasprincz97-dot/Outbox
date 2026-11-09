@@ -27,6 +27,7 @@ using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
+using Experiments.Shared;
 
 namespace E9.IncludeSplitSize;
 
@@ -155,11 +156,11 @@ internal static class Program
     private const string Predicate = "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL";
     private const string LockClause = " FOR UPDATE SKIP LOCKED";
     private const string PendingIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_pending" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
 
     private static readonly IndexArm[] IndexArms =
     [
-        new("current", """outbox."IX_outbox_messages_pending" """, PendingIndexSql),
+        new("current", """outbox."IX_outbox_messages_fresh" """, PendingIndexSql),
         new("include", """outbox."IX_e9_pending_include" """,
             $"""CREATE INDEX "IX_e9_pending_include" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count, content) WHERE {Predicate}"""),
         new("include-small", """outbox."IX_e9_pending_include_small" """,
@@ -263,7 +264,7 @@ internal static class Program
     private static async Task<int> Orchestrate(string[] args, Options o, string results)
     {
         var started = Stopwatch.StartNew();
-        foreach (var file in new[] { "trials-a.csv", "trials-b.csv", "plans-a.csv", "probe-a.csv", "part-c.csv" })
+        foreach (var file in new[] { "trials-a.csv", "trials-b.csv", "plans-a.csv", "probe-a.csv", "part-c.csv", "statements.csv", "relations.csv" })
             File.Delete(Path.Combine(results, file));
         foreach (var file in Directory.EnumerateFiles(Path.Combine(results, "plans"), "*.json")) File.Delete(file);
         await File.WriteAllTextAsync(Path.Combine(results, "plans-a.csv"),
@@ -726,6 +727,7 @@ internal static class Program
         // 4. Steady drain like E1, from a stale state: claim (library ReadSql) + library CompleteSql + COMMIT, then refill.
         await Seed(stale: true);
         await Exec(admin, $"VACUUM (ANALYZE) {Table}");
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
         await Checkpoint(admin);
         var walBefore = await WalStart(admin);
         var clock = Stopwatch.StartNew();
@@ -784,6 +786,9 @@ internal static class Program
         r.IndexBytesEnd = await RelationBytes(admin, arm.QualifiedName);
         var (heap, toast, _) = await TableBytes(admin, Table);
         (r.HeapBytesEnd, r.ToastBytesEnd) = (heap, toast);
+        var run = string.Join('|', spec);
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(results, "statements.csv"), run);
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(results, "relations.csv"), run);
         await Exec(admin, $"ALTER TABLE {Table} RESET (autovacuum_enabled, toast.autovacuum_enabled)");
 
         r.TotalSeconds = total.Elapsed.TotalSeconds;
@@ -814,6 +819,7 @@ internal static class Program
 
         await using var producers = NpgsqlDataSource.Create(Connection(o.Producers));
         await using var workers = NpgsqlDataSource.Create(Connection(o.Workers));
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
 
         // 1. Producers insert o.Rows messages, one transaction each.
         await Checkpoint(admin);
@@ -898,6 +904,10 @@ internal static class Program
             detail.Add($"{table}: heap {heap / 1048576.0:F1} MiB; toast {toast / 1048576.0:F1} MiB; indexes {indexes / 1048576.0:F1} MiB; dead {dead:F0} ({deadBytes / 1048576.0:F1} MiB)");
         }
         r.Detail = string.Join(" | ", detail);
+        var run = string.Join('|', spec);
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(results, "statements.csv"), run);
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(results, "relations.csv"), run);
+        if (split) await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(results, "relations.csv"), run, "e9");
         if (!split) await Exec(admin, "ALTER TABLE outbox.outbox_messages RESET (autovacuum_enabled, toast.autovacuum_enabled)");
 
         r.TotalSeconds = total.Elapsed.TotalSeconds;
@@ -1239,6 +1249,7 @@ internal static class Program
         Line("- pg_test_fsync, every SQL statement and the split DDL: `environment.json`.");
         Line();
         Line("Timed cells are min / median / max across processes (one process per arm, size and repetition, interleaved).");
+        Line("Per trial (run = the trial spec, e.g. `A|current|json|1000|0|7`): `statements.csv` (pg_stat_statements, reset before A's drain and B's insert phase) and `relations.csv` (pgstatindex / TOAST pgstattuple at trial end).");
         Line();
 
         if (probe.Count > 0)

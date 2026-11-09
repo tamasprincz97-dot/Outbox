@@ -24,6 +24,7 @@ using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
+using Experiments.Shared;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Testcontainers.RabbitMq;
@@ -53,7 +54,7 @@ internal static class Program
             int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")));
         if (Arg("--child", "") is { Length: > 0 } arm)
         {
-            var result = await Child(int.Parse(arm), settings, Arg("--amqp", ""), Arg("--container", ""));
+            var result = await Child(int.Parse(arm), settings, Arg("--amqp", ""), Arg("--container", ""), Arg("--child-output", ""), Arg("--run", ""));
             Console.WriteLine("E3RESULT " + JsonSerializer.Serialize(result));
             return 0;
         }
@@ -99,7 +100,7 @@ internal static class Program
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(environment, Json));
 
         Console.WriteLine("Discarded warm-up process (p" + arms[0] + ")...");
-        await RunChild(args, arms[0], amqp, rabbit.Id);
+        await RunChild(args, arms[0], amqp, rabbit.Id, output, $"warmup-p{arms[0]}");
 
         var rows = new List<Row>();
         var order = new Random(20261108);
@@ -112,7 +113,7 @@ internal static class Program
             foreach (var p in arms.OrderBy(_ => order.Next()))
             {
                 var at = DateTimeOffset.UtcNow;
-                var (result, error) = await RunChild(args, p, amqp, rabbit.Id);
+                var (result, error) = await RunChild(args, p, amqp, rabbit.Id, output, $"rep{rep}-p{p}");
                 rows.Add(new Row(rep, ++position, at, p, result, error));
                 Console.WriteLine(result is null ? $"rep {rep} p{p}: FAILED {error}"
                     : $"rep {rep} p{p}: {result.MessagesPerSecond:F0} msg/s, confirm p99 {result.ConfirmP99:F2} ms, stall retries {result.StallRetriesCharged}, duplicates {result.StallDuplicates}");
@@ -148,12 +149,12 @@ internal static class Program
         };
     }
 
-    private static async Task<(ChildResult?, string?)> RunChild(string[] args, int parallelism, string amqp, string container)
+    private static async Task<(ChildResult?, string?)> RunChild(string[] args, int parallelism, string amqp, string container, string output, string run)
     {
         var start = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (Path.GetFileNameWithoutExtension(Environment.ProcessPath) == "dotnet") start.ArgumentList.Add(typeof(Program).Assembly.Location);
         foreach (var a in args) start.ArgumentList.Add(a);
-        foreach (var a in new[] { "--child", parallelism.ToString(CultureInfo.InvariantCulture), "--amqp", amqp, "--container", container })
+        foreach (var a in new[] { "--child", parallelism.ToString(CultureInfo.InvariantCulture), "--amqp", amqp, "--container", container, "--child-output", output, "--run", run })
             start.ArgumentList.Add(a);
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -175,7 +176,7 @@ internal static class Program
 
     // ---------------------------------------------------------------- child process (one arm)
 
-    private static async Task<ChildResult> Child(int parallelism, Settings s, string amqp, string container)
+    private static async Task<ChildResult> Child(int parallelism, Settings s, string amqp, string container, string output, string run)
     {
         var adminBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
         adminBuilder.ConnectionStringBuilder.ApplicationName = "e3-observer";
@@ -226,6 +227,8 @@ internal static class Program
         await Seed(admin, WarmupType, WarmupMessages, s.Payload);
         foreach (var worker in workers) await worker.StartAsync(CancellationToken.None);
         await receipts["9300"].WaitFor(WarmupMessages, TimeSpan.FromSeconds(60));
+        // Children run one at a time, so the reset never overlaps another run on this database.
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
 
         // Throughput: seed commit -> last distinct receipt at the consumer.
         await Seed(admin, ThroughputType, s.Messages, s.Payload);
@@ -266,6 +269,8 @@ internal static class Program
         await Task.Delay(TimeSpan.FromSeconds(2)); // late duplicates
         foreach (var worker in workers) await worker.StopAsync(CancellationToken.None);
         await consumeChannel.QueueDeleteAsync(queue);
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(output, "statements.csv"), run);
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(output, "relations.csv"), run, "outbox");
 
         return new ChildResult(parallelism, s.Messages / seconds, seconds, cpuMs / s.Messages,
             throughputRetries, Volatile.Read(ref throughput.Duplicates), latencies.Length,
@@ -434,6 +439,7 @@ internal static class Program
         md.AppendLine("- stall: `docker pause` of the broker for the stall seconds once 20% of the stall rows were received, with PublishBatchTimeout shortened so the stall exceeds it " +
             "(the scaled-down form of a 30 s timeout under a longer stall). Retries charged = sum(retry_count) on stall rows; duplicates = deliveries minus distinct ids. " +
             "Duplicates include uncharged ones (an outage batch whose sends reached the broker before the deadline).");
+        md.AppendLine("- statements.csv and relations.csv are written per process, run = rep{n}-p{p} (warmup-p{p} for the discarded process): pg_stat_statements is reset after the in-process warm-up, relations are sampled at the end of the stall phase.");
         md.AppendLine().AppendLine("## Environment").AppendLine().AppendLine("```json").AppendLine(JsonSerializer.Serialize(environment, Json)).AppendLine("```");
         await File.WriteAllTextAsync(Path.Combine(output, "results.md"), md.ToString());
     }

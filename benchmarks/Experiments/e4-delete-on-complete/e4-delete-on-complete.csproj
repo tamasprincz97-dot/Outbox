@@ -9,5 +9,6 @@
     <ProjectReference Include="../../../Princz.Outbox/Princz.Outbox.csproj" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="RabbitMQ.Client" />
+    <Compile Include="../Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" />
   </ItemGroup>
 </Project>

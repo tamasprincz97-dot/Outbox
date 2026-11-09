@@ -57,7 +57,8 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
 
     private readonly string _completeSql = deleteOnComplete ? DeleteCompleteSql : UpdateCompleteSql;
 
-    public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
+    // ReadSql predates the two claim lanes and claims fresh and due rows alike, so both lanes run it (SKIP LOCKED keeps them apart).
+    public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
     {
         var connection = await dataSource.OpenConnectionAsync(ct);
         NpgsqlTransaction? transaction = null;

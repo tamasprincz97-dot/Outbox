@@ -31,6 +31,7 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Experiments.Shared;
 using Npgsql;
 using NpgsqlTypes;
 using Princz.Outbox.Outbox.BackgroundService;
@@ -123,7 +124,7 @@ internal static class Program
             for (var i = 0; i < order.Length; i++)
             {
                 Console.WriteLine($"[{clock.Elapsed:mm\\:ss}] round {round}/{s.Rounds} arm {order[i]}");
-                try { processes.Add(new Process_(round, i, await RunChildAsync(args, order[i], round))); }
+                try { processes.Add(new Process_(round, i, await RunChildAsync(args, order[i], round, output))); }
                 catch (Exception ex) { failures.Add($"round {round} {order[i]}: {ex.Message}"); Console.Error.WriteLine(ex); }
             }
         }
@@ -132,13 +133,13 @@ internal static class Program
         return failures.Count == 0 ? 0 : 1;
     }
 
-    private static async Task<ChildResult> RunChildAsync(string[] args, string arm, int run)
+    private static async Task<ChildResult> RunChildAsync(string[] args, string arm, int run, string output)
     {
         var psi = new ProcessStartInfo(Environment.ProcessPath!) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         if (Path.GetFileNameWithoutExtension(psi.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             psi.ArgumentList.Add(typeof(Program).Assembly.Location);
         foreach (var a in args) psi.ArgumentList.Add(a);
-        foreach (var a in new[] { "--child", arm, "--run", run.ToString(Inv) }) psi.ArgumentList.Add(a);
+        foreach (var a in new[] { "--child", arm, "--run", run.ToString(Inv), "--output", output }) psi.ArgumentList.Add(a);
         using var process = Process.Start(psi)!;
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
@@ -272,6 +273,7 @@ internal static class Child
         }
 
         for (var i = 0; i < s.Warmup; i++) { await ResetAsync(); await WaveAsync(); }
+        var statements = await PgDiagnostics.ResetStatementsAsync(adminSource);
 
         // Window A: clean. No listener, no induced GC (a gen2 GC would also trim ArrayPool.Shared).
         var waves = new List<WaveRow>();
@@ -312,6 +314,10 @@ internal static class Child
             .Select(g => new TickRow(g.Key.Name, g.Key.Detail, g.Key.Bucket, g.Sum(e => e.Amount), g.LongCount())).ToList();
         var pool = events.Where(e => !e.Tick).GroupBy(e => (e.Name, e.Size, e.Detail))
             .Select(g => new PoolRow(g.Key.Name, g.Key.Size, g.Key.Detail, g.LongCount())).ToList();
+
+        var label = $"round {s.Run} {arm}";
+        await PgDiagnostics.DumpStatementsAsync(adminSource, statements, Path.Combine(s.Output, "statements.csv"), label);
+        await PgDiagnostics.DumpRelationsAsync(adminSource, Path.Combine(s.Output, "relations.csv"), label, "outbox");
 
         if (rabbit is not null) await rabbit.DisposeAsync();
         if (topology is not null)
@@ -613,6 +619,7 @@ internal static class Report
         md.AppendLine("- Clean window: GC.GetTotalAllocatedBytes(precise) around the dispatch calls only, all managed threads (includes the RabbitMQ and Npgsql background loops). No GC is induced, because a gen2 GC trims ArrayPool.Shared and would change what is measured.");
         md.AppendLine("- read-proto-retained uses one reused unprepared command; the library prepares pooled commands per connection. Its slab is allocated once before the windows.");
         md.AppendLine("- One host runs client, PostgreSQL and RabbitMQ; the queue keeps 200 messages (drop-head) because nothing consumes it.");
+        md.AppendLine("- statements.csv and relations.csv in the output directory are appended per process, run label \"round <n> <arm>\" (pg_stat_statements reset after warm-up; relations at run end). Rows from earlier invocations stay in the same files.");
         md.AppendLine(Inv, $"- Raw data: e8-{stamp}-waves.csv, e8-{stamp}-ticks.csv, e8-{stamp}-arraypool.csv, environment-{stamp}.json.");
         File.WriteAllText(Path.Combine(output, $"e8-{stamp}.md"), md.ToString());
     }

@@ -12,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Experiments.Shared;
 using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
@@ -161,6 +162,9 @@ internal static class Program
     private static async Task<int> Orchestrate(int runs, int trickleSeconds, int idleSeconds, int warmup, string output)
     {
         Directory.CreateDirectory(output);
+        // PgDiagnostics appends; start fresh so `order` labels match this invocation's e7-runs.csv.
+        File.Delete(Path.Combine(output, "statements.csv"));
+        File.Delete(Path.Combine(output, "relations.csv"));
         var wall = Stopwatch.StartNew();
         await using var admin = DataSource("e7-orchestrator");
         await Prepare(admin);
@@ -177,7 +181,7 @@ internal static class Program
             for (var round = 0; round < runs; round++)
                 foreach (var arm in order.Next(2) == 0 ? new[] { "poll", "notify" } : new[] { "notify", "poll" })
                 {
-                    var (result, latencies) = await RunOnce(admin, channel, arm, round, position++, trickleSeconds, idleSeconds, warmup);
+                    var (result, latencies) = await RunOnce(admin, channel, arm, round, position++, trickleSeconds, idleSeconds, warmup, output);
                     results.Add(result);
                     raw.AddRange(latencies.Select(l => (arm, round, result.Order, l.Key, l.Value)));
                     Console.WriteLine(JsonSerializer.Serialize(result));
@@ -202,7 +206,7 @@ internal static class Program
     }
 
     private static async Task<(RunResult, Dictionary<int, double>)> RunOnce(NpgsqlDataSource admin, IChannel channel, string arm,
-        int round, int position, int trickleSeconds, int idleSeconds, int warmup)
+        int round, int position, int trickleSeconds, int idleSeconds, int warmup, string output)
     {
         var wall = Stopwatch.StartNew();
         var runId = Guid.NewGuid().ToString("N");
@@ -233,6 +237,7 @@ internal static class Program
             producer = Spawn("--role", "producer", "--run", runId, "--warmup", warmup.ToString(Inv),
                 "--count", trickleSeconds.ToString(Inv), "--seed", (1000 + position).ToString(Inv));
             await ExpectLine(producer, "MEASURE", TimeSpan.FromSeconds(60 + warmup * 2));
+            var statements = await PgDiagnostics.ResetStatementsAsync(admin);
             var trickleCpu = Cpu(dispatcher);
             var trickleStart = Stopwatch.GetTimestamp();
             await ExpectLine(producer, "DONE", TimeSpan.FromSeconds(trickleSeconds * 2 + 30));
@@ -251,6 +256,10 @@ internal static class Program
             dispatcher.StandardInput.Close();
             using (var exit = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
                 await dispatcher.WaitForExitAsync(exit.Token);
+            // Label = the run's order, the key column of e7-runs.csv.
+            var label = position.ToString(Inv);
+            await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(output, "statements.csv"), label);
+            await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(output, "relations.csv"), label, "outbox");
 
             var measured = latencies.Where(l => l.Key >= 0).Select(l => l.Value).Order().ToArray();
             var result = new RunResult(arm, round, position, trickleSeconds, measured.Length, duplicates, foreign,
@@ -371,6 +380,7 @@ internal static class Program
         Line("- e2e = consumer receipt minus a `Stopwatch` timestamp taken in the producer before `CommitAsync` (QPC/monotonic clock, consistent across processes on one host). Covers commit, wake-up, read, publish with confirm, delivery.");
         Line($"- Dispatcher CPU from the orchestrator via `Process.TotalProcessorTime` of the child: under trickle (MEASURE line to last receipt) and idle ({idleSeconds} s, no producer, starting 2 s after the last receipt).");
         Line($"- {runs} fresh process pairs per arm, arms interleaved in a seeded random order per round, same database, table truncated before every run.");
+        Line("- `statements.csv` and `relations.csv` are written per run, keyed by `order` (pg_stat_statements reset at the producer's MEASURE line, after warm-up; relations at run end, after the dispatcher exits).");
         Line($"- Durations shortened to fit a ~15 minute budget (the spec gives no duration): per-run p99 of {trickleSeconds} samples is the nearest-rank maximum, so the pooled distribution below is the better tail estimate.");
         Line();
         Line("## Environment");

@@ -9,6 +9,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Experiments.Shared;
 using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
@@ -227,8 +228,8 @@ internal static class Program
         var arm = Arg("--arm", mode);
         var cap = mode == "open" ? (int)Math.Ceiling(rate * (warmup + duration)) + 1 : maxMessages;
 
-        await using (var admin = NpgsqlDataSource.Create(ConnectionString))
-            await Sql(admin, "TRUNCATE outbox.outbox_messages");
+        await using var admin = NpgsqlDataSource.Create(ConnectionString);
+        await Sql(admin, "TRUNCATE outbox.outbox_messages");
 
         var producerBuilder = new NpgsqlDataSourceBuilder(ConnectionString);
         producerBuilder.ConnectionStringBuilder.ApplicationName = "e6-producer";
@@ -310,6 +311,8 @@ internal static class Program
             finally { gate.Release(); }
         }
 
+        // Warm-up is part of the same continuous load, so the counters cover warm-up plus the measured window.
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
         var t0 = Stopwatch.GetTimestamp() + (long)(Freq / 10);
         var measureStart = t0 + (long)(warmup * Freq);
         var measureEnd = measureStart + (long)(duration * Freq);
@@ -396,6 +399,10 @@ internal static class Program
         using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
             foreach (var service in hosted) { try { await service.StopAsync(stop.Token); } catch (OperationCanceledException) { } }
         await receiver.QueueDeleteAsync(queue);
+        var rawPath = Path.GetFullPath(Arg("--raw", "raw"));
+        var diagnosticsDir = Path.GetDirectoryName(rawPath)!;
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(diagnosticsDir, "statements.csv"), Path.GetFileName(rawPath));
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(diagnosticsDir, "relations.csv"), Path.GetFileName(rawPath), "outbox");
 
         // ------------------------------------------------ statistics over the measurement window
         double Ms(long ticks) => ticks * 1000 / Freq;
@@ -503,6 +510,7 @@ internal static class Program
         foreach (var s in all.OrderBy(s => s.Order))
             md.AppendLine($"| {s.Order} | {s.Arm} | {s.Round} | {s.TargetRate:F0} | {s.OfferedRate:F0} | {s.ReceivedRate:F0} | {s.E2e?.P50:F2} | {s.E2e?.P99:F2} | {s.E2e?.P999:F2} | {s.E2e?.Max:F2} | {s.Measured} | {s.Missing} | {s.Duplicates} | {s.Failures} |");
         md.AppendLine().AppendLine("Raw per-message CSVs (`raw/*.csv`: seq, created/started/committed/received in µs from the measurement start, e2e ms) and per-process summaries (`raw/*.json`) sit next to this file.");
+        md.AppendLine().AppendLine("`raw/statements.csv` and `raw/relations.csv` are written per process, `run` = the raw file name (pg_stat_statements reset at load start, so warm-up is included; relations at run end).");
         await File.WriteAllTextAsync(Path.Combine(runDir, "results.md"), md.ToString());
 
         var summary = new StringBuilder("order,arm,mode,round,target_rate,offered_rate,received_rate,commit_rate,measured,missing,duplicates,corrupted,failures,e2e_p50,e2e_p99,e2e_p999,e2e_max,start_p99,start_p999,commit_p99,dispatch_p50,dispatch_p99,group_p50,group_p99,scheduler_max_lag_ms,drain_s,hit_cap\n");

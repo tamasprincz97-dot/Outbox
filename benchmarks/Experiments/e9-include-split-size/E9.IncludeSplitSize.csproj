@@ -10,5 +10,6 @@
     <ProjectReference Include="../../../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="MemoryPack" />
+    <Compile Include="../Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" />
   </ItemGroup>
 </Project>

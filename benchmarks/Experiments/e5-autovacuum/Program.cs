@@ -22,6 +22,7 @@ using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
+using Experiments.Shared;
 using Testcontainers.PostgreSql;
 
 namespace E5.Autovacuum;
@@ -193,7 +194,8 @@ internal static class Program
         // The Testcontainers module defaults to fsync/synchronous_commit/full_page_writes off; later -c flags win, and SHOW checks it.
         var container = new PostgreSqlBuilder().WithImage(s.Image)
             .WithCommand("-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on",
-                "-c", $"autovacuum_naptime={s.NaptimeSeconds}s")
+                "-c", $"autovacuum_naptime={s.NaptimeSeconds}s",
+                "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=all")
             .Build();
         await container.StartAsync();
         try { await RunArm(s, arm, index, order, output, container.GetConnectionString()); }
@@ -276,6 +278,8 @@ internal static class Program
         listener.SetMeasurementEventCallback<double>((_, v, _, _) => window.Enqueue(v));
         listener.Start();
 
+        var run = $"{order:D2}-{arm}-p{index}";
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
         long produced = 0, dispatched = 0, deleted = 0;
         var text = string.Concat(Enumerable.Repeat("order-product-customer-", s.Payload / 23 + 1))[..s.Payload];
         using var stop = new CancellationTokenSource();
@@ -360,6 +364,8 @@ internal static class Program
             (exactDead, exactFree) = (r.GetDouble(0), r.GetDouble(1));
         }
         var endPlan = await Explain(admin);
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(output, "statements.csv"), run);
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(output, "relations.csv"), run, "outbox");
 
         all.Sort();
         var p99s = windows.Where(w => w.T >= 10 && w.Reads > 0).Select(w => w.P99).ToArray();
@@ -373,7 +379,7 @@ internal static class Program
             lastWindow.DeadTup, lastWindow.Autovacuums - avBase, exactDead, exactFree, startPlan, endPlan, pgstattuple,
             windows.Select(w => w.P99).ToArray());
 
-        var name = Path.Combine(output, "runs", $"{order:D2}-{arm}-p{index}");
+        var name = Path.Combine(output, "runs", run);
         await File.WriteAllTextAsync(name + ".json", JsonSerializer.Serialize(summary, Json));
         var csv = new StringBuilder("order,arm,process,t_s,reads,read_p50_ms,read_p99_ms,read_max_ms,pending_rows,table_bytes,pending_index_bytes,indexes_bytes,n_live_tup,n_dead_tup,autovacuum_count,autoanalyze_count,vacuum_phase,approx_dead_pct,approx_free_pct,pending_leaf_density,pending_leaf_pages,produced,dispatched,deleted\n");
         foreach (var w in windows)
@@ -386,7 +392,7 @@ internal static class Program
     {
         await using var cmd = admin.CreateCommand("""
             SELECT (SELECT count(*) FROM outbox.outbox_messages WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL),
-                   pg_relation_size('outbox.outbox_messages'), pg_relation_size('outbox."IX_outbox_messages_pending"'),
+                   pg_relation_size('outbox.outbox_messages'), pg_relation_size('outbox."IX_outbox_messages_fresh"') + pg_relation_size('outbox."IX_outbox_messages_due"'),
                    pg_indexes_size('outbox.outbox_messages'), s.n_live_tup, s.n_dead_tup, s.autovacuum_count, s.autoanalyze_count,
                    coalesce((SELECT phase FROM pg_stat_progress_vacuum WHERE relid = s.relid LIMIT 1), '')
             FROM pg_stat_user_tables s WHERE s.relid = 'outbox.outbox_messages'::regclass
@@ -400,7 +406,7 @@ internal static class Program
         if (!pgstattuple) return w;
         await using var stat = admin.CreateCommand("""
             SELECT a.dead_tuple_percent, a.approx_free_percent, i.avg_leaf_density, i.leaf_pages
-            FROM pgstattuple_approx('outbox.outbox_messages') a, pgstatindex('outbox."IX_outbox_messages_pending"') i
+            FROM pgstattuple_approx('outbox.outbox_messages') a, pgstatindex('outbox."IX_outbox_messages_fresh"') i
             """);
         await using var sr = await stat.ExecuteReaderAsync();
         await sr.ReadAsync();
@@ -481,6 +487,8 @@ internal static class Program
             md.AppendLine($"- tuned run {r.Order} never autovacuumed: lower --threshold or --naptime, or run longer.");
         foreach (var r in runs.Where(r => r.ProduceLag > s.Rate * 2 || r.Backlog > s.Rate * 2))
             md.AppendLine($"- run {r.Order}: producers lagged {r.ProduceLag} msgs or backlog {r.Backlog}; the rate was not fixed.");
+        md.AppendLine().AppendLine("Pending index = IX_outbox_messages_fresh + IX_outbox_messages_due bytes; leaf density/pages are of the fresh index. " +
+            "statements.csv and relations.csv are written per run (pg_stat_statements reset at run start; relations at run end).");
         md.AppendLine().AppendLine("Window p99 sparkline is per run on its own scale (min to max). Raw per-window rows: raw.csv.");
         return md.ToString();
     }

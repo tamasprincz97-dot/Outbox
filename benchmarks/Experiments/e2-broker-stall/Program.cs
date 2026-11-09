@@ -28,6 +28,7 @@ using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Testcontainers.RabbitMq;
+using Experiments.Shared;
 
 namespace E2BrokerStall;
 
@@ -98,7 +99,7 @@ internal static class Program
     private static async Task Parent(Settings s, string[] args)
     {
         Directory.CreateDirectory(s.Output);
-        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "environment.json", "pg_test_fsync.txt" })
+        foreach (var stale in new[] { "results.md", "runs.csv", "timeseries.csv", "environment.json", "pg_test_fsync.txt", "statements.csv", "relations.csv" })
             File.Delete(Path.Combine(s.Output, stale));
         if (Directory.Exists(Path.Combine(s.Output, "raw"))) Directory.Delete(Path.Combine(s.Output, "raw"), recursive: true);
         Directory.CreateDirectory(Path.Combine(s.Output, "raw"));
@@ -419,6 +420,7 @@ internal static class Program
             finally { await Exec("docker", "unpause", container); unpausedAt = T(); }
         }
 
+        var statements = await PgDiagnostics.ResetStatementsAsync(observer); // includes the warm-up: it shares the run's clock
         string? error = null;
         try
         {
@@ -443,6 +445,9 @@ internal static class Program
             if (stall > 0 && double.IsNaN(unpausedAt)) try { await Exec("docker", "unpause", container); } catch (InvalidOperationException) { }
             try { await consumerChannel.QueueDeleteAsync(queue); } catch (Exception) { }
         }
+
+        await PgDiagnostics.DumpStatementsAsync(observer, statements, Path.Combine(s.Output, "statements.csv"), $"{run}");
+        await PgDiagnostics.DumpRelationsAsync(observer, Path.Combine(s.Output, "relations.csv"), $"{run}", "outbox");
 
         // ---- summary
         var pendingEnd = long.Parse((await Scalar(observer, "SELECT count(*) FROM outbox.outbox_messages WHERE processed_on_utc IS NULL"))!, CultureInfo.InvariantCulture);
@@ -565,6 +570,7 @@ internal static class Program
         md.AppendLine($"- Timeline per run: {s.Warmup} s warm-up (discarded), {s.Pre} s pre, then `docker pause` of a private RabbitMQ container for the stall (baseline: a {s.BaselineWindow} s window with no pause), then 10 s + window/3 recovery.");
         md.AppendLine("- 1 Hz samples of pg_stat_activity and pg_stat_user_tables. Every 5 s the harness deletes inbox rows older than 5 s and VACUUMs the three tables (stand-in for autovacuum, whose default naptime outlasts a run), so n_dead_tup shows what VACUUM could not remove.");
         md.AppendLine($"- {s.Reps} fresh processes per arm, arm order shuffled per repetition (seed {s.Seed}). Cells: median [min-max] over runs; every run is in `runs.csv`, the 1 Hz shape in `timeseries.csv`.");
+        md.AppendLine("- Per run (`run` column joins `runs.csv`): `statements.csv` from pg_stat_statements, reset after setup and before warm-up, and `relations.csv` (pgstatindex of the outbox btree indexes, pgstattuple of their TOAST) at run end.");
         md.AppendLine("- Commit latency counts from the intended start (no coordinated omission); Windows timer granularity (~15.6 ms) adds up to that much to it. Service latency counts from the actual start. Pool wait is the unit-of-work checkout (Npgsql defers BEGIN).");
         md.AppendLine();
         var arms = runs.GroupBy(r => (r.Cb, r.Stall)).OrderBy(g => g.Key.Cb).ThenBy(g => g.Key.Stall).ToArray();

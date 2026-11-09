@@ -19,6 +19,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
+using Experiments.Shared;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
@@ -342,6 +343,7 @@ internal static class Program
             // Sustained window.
             await DelayUntil(measureStart, CancellationToken.None);
             phase = "measure";
+            var statements = await PgDiagnostics.ResetStatementsAsync(admin);
             var walStart = await Lsn(admin);
             var producedStart = Volatile.Read(ref produced);
             await DelayUntil(measureEnd, CancellationToken.None);
@@ -371,6 +373,10 @@ internal static class Program
             await Task.WhenAll(cleaner, sampler);
             await TakeSample();
             foreach (var service in Enumerable.Reverse(hosted)) await service.StopAsync(CancellationToken.None);
+            var outDir = Path.GetDirectoryName(Path.GetFullPath(Arg("--out", "run.json")))!;
+            var run = $"{order:D2}-{arm}-{payloadBytes}";
+            await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(outDir, "statements.csv"), run);
+            await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(outDir, "relations.csv"), run, "outbox");
 
             double[] sorted;
             lock (gate) sorted = [.. latencies.Order()];
@@ -639,6 +645,7 @@ internal static class Program
             - Payload text is seeded random base64 (incompressible), so 8 KiB values are TOASTed out of line rather than pglz-compressed.
             - The store is a harness prototype for both arms (no command pooling, payloads copied to byte[]), so absolute msg/s is below the library store; the comparison is between arms.
             - One host shared by client, PostgreSQL and RabbitMQ.
+            - statements.csv and relations.csv are written per run (run = order-arm-payload): pg_stat_statements is reset at the start of the window (covers window, tail and drain); pgstatindex/pgstattuple relations are read at run end.
             """);
         await File.WriteAllTextAsync(Path.Combine(output, "report.md"), md.ToString());
     }

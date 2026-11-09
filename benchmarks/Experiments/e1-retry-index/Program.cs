@@ -14,6 +14,7 @@ using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
+using Experiments.Shared;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Storage;
 
@@ -110,7 +111,7 @@ internal static class Program
     private const string Predicate = "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL";
     private const string Key = "coalesce(next_retry_at, '-infinity'::timestamptz)";
     private const string PendingIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_pending" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_pending" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
     private const string CoalesceIndexSql =
         $"""CREATE INDEX IF NOT EXISTS "IX_e1_retry_key" ON outbox.outbox_messages (({Key}), occurred_on_utc, id) WHERE {Predicate}""";
 
@@ -222,6 +223,8 @@ internal static class Program
         var readsPath = Path.Combine(results, "reads.csv");
         await File.WriteAllTextAsync(readsPath, "trial,arm,waiting,rep,worker,t_s,read_ms,rows\n");
         File.Delete(Path.Combine(results, "trials.csv"));
+        File.Delete(Path.Combine(results, "statements.csv"));
+        File.Delete(Path.Combine(results, "relations.csv"));
         Dictionary<string, object?> environment;
         await using (var admin = await PrepareDatabase())
             environment = await CollectEnvironment(admin, o);
@@ -441,6 +444,7 @@ internal static class Program
             FROM generate_series(1, $3) g
             """, ProbeTypeId, payload, o.Probes, o.Seconds / 2.0 - 2);
         await Checkpoint(admin);
+        var statements = await PgDiagnostics.ResetStatementsAsync(admin);
         var (updatesBefore, hotBefore) = await TableUpdates(admin);
         var walBefore = await Lsn(admin);
         var clock = Stopwatch.StartNew();
@@ -515,6 +519,8 @@ internal static class Program
             foreach (var (t, ms, rows) in stats[w].Reads)
                 csv.Append(Inv, $"{r.Trial},{r.Arm},{r.Waiting},{r.Rep},{w},{t:F3},{ms:F4},{rows}\n");
         await File.AppendAllTextAsync(Path.Combine(results, "reads.csv"), csv.ToString());
+        await PgDiagnostics.DumpStatementsAsync(admin, statements, Path.Combine(results, "statements.csv"), spec);
+        await PgDiagnostics.DumpRelationsAsync(admin, Path.Combine(results, "relations.csv"), spec, "outbox");
 
         r.TotalSeconds = total.Elapsed.TotalSeconds;
         Console.WriteLine("E1RESULT " + JsonSerializer.Serialize(r, Json));
@@ -714,7 +720,7 @@ internal static class Program
 
     private static async Task SetIndexes(NpgsqlDataSource source, Arm arm)
     {
-        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_outbox_messages_pending" """);
+        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_pending" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_retry_key" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_fresh" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_due" """);
@@ -866,7 +872,7 @@ internal static class Program
         Line();
         Line("## Method");
         Line();
-        Line($"- Arms: `current` = library `IX_outbox_messages_pending (occurred_on_utc, id)` + the library's `ReadSql` (read by reflection). " +
+        Line($"- Arms: `current` = the former library pending index, recreated as `IX_e1_pending (occurred_on_utc, id)`, + the library's `ReadSql` (read by reflection). " +
              "`coalesce` = the pending index replaced by `IX_e1_retry_key ((coalesce(next_retry_at,'-infinity')), occurred_on_utc, id)` with the same partial predicate, " +
              "filter `coalesce(...) <= statement_timestamp()` and `ORDER BY coalesce(...), occurred_on_utc, id`. " +
              "`coalesce+clock_timestamp` (EXPLAIN only, same index and data as `coalesce`) keeps the library's volatile `clock_timestamp()`, which cannot be an index condition. " +
@@ -887,6 +893,7 @@ internal static class Program
         Line("- Retry write: the library's RetrySql on 2,000 ready rows in transactions of 100, alone on the server. Pass 1 right after CHECKPOINT on densely seeded pages; pass 2 on the same rows after VACUUM, which gives HOT room. HOT % from pg_stat_get_xact_tuples_hot_updated.");
         Line($"- Retry storm (after the retry-write step, same process; skip with `--due 0`): {o.Due:N0} due retries (occurred 90 min ago, due 1 min ago) and {o.Probes} fresh probe rows " +
              $"(occurred 30 min ago, so ahead of the backlog), then a {o.Seconds / 2.0:F0} s drain as above. Fresh wait = processed_on_utc - drain start; due served shows how many retries got through meanwhile.");
+        Line("- Per trial, `statements.csv` (pg_stat_statements, reset just before the steady drain, so it covers drain, retry write and storm) and `relations.csv` (pgstatindex/TOAST pgstattuple at trial end) are written; `run` = `arm:waiting:rep:trial`.");
         Line($"- Interleaving: per repetition, levels in shuffled order and arms shuffled within a level (seed 20261108). {o.Reps} processes per arm and level.");
         Line("- Deviation from the spec (docs/reviews/2026-11-08-research-corpus-vs-code.md section 3): 3 processes per arm instead of 5, and a 20 s drain, to fit the ~15 minute budget. Raise with `--reps 5 --seconds 40` for a confirmatory run.");
         Line();

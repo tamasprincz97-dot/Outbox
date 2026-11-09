@@ -9,5 +9,6 @@
     <PackageReference Include="Npgsql" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="Testcontainers.RabbitMq" />
+    <Compile Include="../Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" />
   </ItemGroup>
 </Project>

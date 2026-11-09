@@ -1,0 +1,40 @@
+{
+  "utc": "2026-11-09T10:12:11.3184974+00:00",
+  "cpu": "AMD Ryzen 9 9900X 12-Core Processor",
+  "logicalCores": 24,
+  "os": "Microsoft Windows 10.0.26200",
+  "runtime": "10.0.10",
+  "npgsql": "10.0.3.0",
+  "rabbitMqClient": "7.0.0.0",
+  "gitHead": "c71dfec0f607ee79469213512cdc304182689749",
+  "gitDirtyFiles": "14",
+  "docker": "20 CPUs, 33653682176 bytes, Docker Desktop, server 29.5.3",
+  "postgresContainer": "/outbox-comparisons-pg postgres:17-alpine NanoCpus=0 Memory=0 ShmSize=67108864",
+  "rabbitContainer": "/eloquent_murdock rabbitmq:4-alpine NanoCpus=0 Memory=0",
+  "rabbitClient": "ConnectionFactory defaults: RequestedHeartbeat 60 s, AutomaticRecoveryEnabled true, NetworkRecoveryInterval 5 s",
+  "settings": {
+    "Reps": 5,
+    "Stalls": [
+      300
+    ],
+    "Cbs": [
+      1,
+      4
+    ],
+    "Rate": 200,
+    "Pool": 10,
+    "Accounts": 200,
+    "Warmup": 3,
+    "Pre": 7,
+    "BaselineWindow": 10,
+    "Seed": 42,
+    "Output": "C:\\Users\\tamas\\source\\repos\\Outbox-alloc\\benchmarks\\Experiments\\e2-broker-stall\\results\\stall300",
+    "Connection": "Host=127.0.0.1;Port=55432;Database=outbox_e2_v2;Username=postgres",
+    "SkipFsync": false,
+    "StallPost": 45
+  },
+  "outboxOptions": "OutboxProcessorBatchSize 100, OutboxProcessorMaxParalleism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, other defaults; dispatch shares the producer data source (library default registration)",
+  "postgresVersion": "PostgreSQL 17.11 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "postgresSettings": "{ \u0022autovacuum\u0022 : \u0022on\u0022, \u0022autovacuum_naptime\u0022 : \u002260s\u0022, \u0022autovacuum_vacuum_scale_factor\u0022 : \u00220.2\u0022, \u0022autovacuum_vacuum_threshold\u0022 : \u002250\u0022, \u0022default_transaction_isolation\u0022 : \u0022read committed\u0022, \u0022fsync\u0022 : \u0022on\u0022, \u0022full_page_writes\u0022 : \u0022on\u0022, \u0022hot_standby_feedback\u0022 : \u0022off\u0022, \u0022idle_in_transaction_session_timeout\u0022 : \u00220ms\u0022, \u0022max_connections\u0022 : \u0022100\u0022, \u0022shared_buffers\u0022 : \u0022163848kB\u0022, \u0022synchronous_commit\u0022 : \u0022on\u0022, \u0022wal_level\u0022 : \u0022replica\u0022 }",
+  "pgTestFsync": "pg_test_fsync.txt (2 s per test, inside the PostgreSQL container)"
+}
