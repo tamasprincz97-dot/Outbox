@@ -1,5 +1,6 @@
 // E1: index key for retry-waiting rows. Compares the library's pending index + ReadSql ("current") with an index on
-// (coalesce(next_retry_at, '-infinity'), occurred_on_utc, id) and a matching ORDER BY/filter ("coalesce").
+// (coalesce(next_retry_at, '-infinity'), occurred_on_utc, id) and a matching ORDER BY/filter ("coalesce"), and with two
+// ordered streams, fresh rows and due retries, claimed in one statement with a fixed share for retries ("twostream").
 // The orchestrator runs every (arm, waiting level, repetition) in its own fresh child process, interleaved, against a
 // freshly truncated and reseeded table, then writes results/summary.md plus raw CSV. See the header of summary.md.
 using System.Data;
@@ -18,9 +19,13 @@ using Princz.Outbox.Outbox.Storage;
 
 namespace E1.RetryIndex;
 
-internal sealed record Options(int[] Levels, int Backlog, int Seconds, int Workers, int Reps, double RetryRate, int Probes, bool FsyncTest);
+internal sealed record Options(int[] Levels, int Backlog, int Seconds, int Workers, int Reps, double RetryRate, int Probes, int Due, bool FsyncTest, int RetryPollMs);
 
-internal sealed record Arm(string Name, string IndexSql, string ReadSql, string? AltName, string? AltReadSql);
+/// <summary>ExtraWorkerSql, when set, runs on one more worker (own connection) that sleeps RetryPollMs after an empty claim.</summary>
+internal sealed record Arm(string Name, string IndexSql, string ReadSql, string? AltName, string? AltReadSql, string? ExtraWorkerSql = null)
+{
+    public int ExtraWorkers => ExtraWorkerSql is null ? 0 : 1;
+}
 
 internal sealed record Plan(double ExecMs, double Buffers, string Index, double RemovedByFilter, string Json);
 
@@ -41,6 +46,12 @@ internal sealed class TrialResult
     public double ClaimBuffers { get; set; }
     public double ClaimRemoved { get; set; }
     public string ClaimIndex { get; set; } = "";
+    public string AltIndex { get; set; } = "";
+    public int Connections { get; set; }
+    public long ExtraReads { get; set; }
+    public long ExtraEmptyReads { get; set; }
+    public long ExtraRows { get; set; }
+    public double ExtraReadP50Ms { get; set; } = double.NaN;
     public double AltEmptyExecMs { get; set; } = double.NaN;
     public double AltEmptyBuffers { get; set; } = double.NaN;
     public double AltEmptyRemoved { get; set; } = double.NaN;
@@ -65,12 +76,18 @@ internal sealed class TrialResult
     public double RetryHotPctPass1 { get; set; } = double.NaN;
     public double RetryWalPass2 { get; set; }
     public double RetryHotPctPass2 { get; set; } = double.NaN;
+    public long StormFreshServed { get; set; }
+    public long StormFreshUnserved { get; set; }
+    public double StormFreshWaitP50Ms { get; set; } = double.NaN;
+    public double StormFreshWaitMaxMs { get; set; } = double.NaN;
+    public long StormDueServed { get; set; }
+    public double StormMsgPerSec { get; set; } = double.NaN;
     public double TotalSeconds { get; set; }
 }
 
 internal static class Program
 {
-    private const int TypeId = 9201, ProbeTypeId = 9202, Batch = 100, MaxRetries = 10, PayloadBytes = 512, ExplainRepeats = 5;
+    private const int TypeId = 9201, ProbeTypeId = 9202, DueTypeId = 9203, FreshProbeTypeId = 9204, Batch = 100, MaxRetries = 10, PayloadBytes = 512, ExplainRepeats = 5;
     private const string DatabaseName = "outbox_e1_retry_index";
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -107,10 +124,71 @@ internal static class Program
         ORDER BY {Key}, occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
 
+    // Two ordered streams, each with its own partial index: fresh rows by age, due retries by due time.
+    private const string FreshIndexSql =
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NULL""";
+    private const string DueIndexSql =
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_due" ON outbox.outbox_messages (next_retry_at, occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
+
+    // One round trip. Due retries take up to a quarter of the batch (rounded up), fresh rows fill the rest, and when fresh rows
+    // run short the third branch gives the free slots to further due retries. Append runs the branches in order and the outer
+    // LIMIT stops pulling, so each branch locks only the rows it returns. The third branch excludes the first branch's rows
+    // because SKIP LOCKED does not skip rows this transaction already locked. statement_timestamp() is stable, so it bounds
+    // the due index scan; clock_timestamp() could not. With a batch of 1 the share rounds up to the whole batch.
+    // PostgreSQL rejects FOR UPDATE directly in a UNION branch, so each locked branch sits in its own FROM subquery.
+    private const string TwoStreamReadSql = $"""
+        WITH due AS MATERIALIZED (
+            SELECT id, type_id, retry_count, content
+            FROM outbox.outbox_messages
+            WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+            ORDER BY next_retry_at, occurred_on_utc, id
+            LIMIT ceil($1 * 0.25)::int FOR UPDATE SKIP LOCKED
+        )
+        SELECT id, type_id, retry_count, octet_length(content), content
+        FROM (
+            SELECT id, type_id, retry_count, content FROM due
+            UNION ALL
+            SELECT * FROM (
+                SELECT id, type_id, retry_count, content
+                FROM outbox.outbox_messages
+                WHERE {Predicate} AND next_retry_at IS NULL
+                ORDER BY occurred_on_utc, id
+                LIMIT $1 FOR UPDATE SKIP LOCKED) fresh
+            UNION ALL
+            SELECT * FROM (
+                SELECT id, type_id, retry_count, content
+                FROM outbox.outbox_messages
+                WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+                  AND id NOT IN (SELECT id FROM due)
+                ORDER BY next_retry_at, occurred_on_utc, id
+                LIMIT $1 FOR UPDATE SKIP LOCKED) more_due
+        ) claimed
+        LIMIT $1
+        """;
+
+    // "separate": the twostream indexes, but each stream has its own workers. The regular workers claim only fresh rows; one
+    // extra worker, like a background retry loop, claims only due retries and sleeps --retry-poll-ms when it finds none.
+    private const string FreshOnlyReadSql = $"""
+        SELECT id, type_id, retry_count, octet_length(content), content
+        FROM outbox.outbox_messages
+        WHERE {Predicate} AND next_retry_at IS NULL
+        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        """;
+    private const string DueOnlyReadSql = $"""
+        SELECT id, type_id, retry_count, octet_length(content), content
+        FROM outbox.outbox_messages
+        WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+        ORDER BY next_retry_at, occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        """;
+
     private static readonly Arm[] Arms =
     [
         new("current", PendingIndexSql, CurrentReadSql, null, null),
         new("coalesce", CoalesceIndexSql, CoalesceReadSql("statement_timestamp()"), "coalesce+clock_timestamp", CoalesceReadSql("clock_timestamp()")),
+        new("twostream", FreshIndexSql + ";\n" + DueIndexSql, TwoStreamReadSql, null, null),
+        new("separate", FreshIndexSql + ";\n" + DueIndexSql, FreshOnlyReadSql, "separate:due-worker", DueOnlyReadSql, DueOnlyReadSql),
+        // Like for like with "separate": the same connection count, every worker running the twostream claim.
+        new("twostream+1", FreshIndexSql + ";\n" + DueIndexSql, TwoStreamReadSql, null, null, TwoStreamReadSql),
     ];
 
     private static string ProjectDir([CallerFilePath] string path = "") => Path.GetDirectoryName(path)!;
@@ -123,18 +201,22 @@ internal static class Program
             Arg("--levels", "0,1000,50000,200000").Split(',').Select(int.Parse).ToArray(),
             int.Parse(Arg("--backlog", "20000"), Inv), int.Parse(Arg("--seconds", "20"), Inv), int.Parse(Arg("--workers", "2"), Inv),
             int.Parse(Arg("--reps", "3"), Inv), double.Parse(Arg("--retry-rate", "0.01"), Inv), int.Parse(Arg("--probes", "200"), Inv),
-            !args.Contains("--no-fsync-test"));
+            int.Parse(Arg("--due", "100000"), Inv), !args.Contains("--no-fsync-test"), int.Parse(Arg("--retry-poll-ms", "50"), Inv));
         if (options.Seconds < 6 || options.Workers < 1 || options.Reps < 1 || options.Backlog < Batch)
             throw new ArgumentOutOfRangeException(nameof(args), "Need --seconds >= 6, --workers >= 1, --reps >= 1, --backlog >= 100.");
         var results = Path.GetFullPath(Arg("--results", Path.Combine(ProjectDir(), "results")));
         Directory.CreateDirectory(Path.Combine(results, "plans"));
         var trial = Arg("--trial", "");
-        return trial.Length > 0 ? await RunTrial(options, trial, results) : await Orchestrate(args, options, results);
+        var armNames = Arg("--arms", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (armNames.Except(Arms.Select(a => a.Name)).FirstOrDefault() is { } unknown)
+            throw new ArgumentException($"Unknown arm '{unknown}'. Arms: {string.Join(", ", Arms.Select(a => a.Name))}.");
+        var selected = armNames.Length == 0 ? Arms : Arms.Where(a => armNames.Contains(a.Name)).ToArray();
+        return trial.Length > 0 ? await RunTrial(options, trial, results) : await Orchestrate(args, options, results, selected);
     }
 
     // ---------------------------------------------------------------- orchestrator
 
-    private static async Task<int> Orchestrate(string[] args, Options o, string results)
+    private static async Task<int> Orchestrate(string[] args, Options o, string results, Arm[] selected)
     {
         var started = Stopwatch.StartNew();
         var readsPath = Path.Combine(results, "reads.csv");
@@ -151,7 +233,7 @@ internal static class Program
         var plan = new List<(Arm Arm, int Level, int Rep)>();
         for (var rep = 0; rep < o.Reps; rep++)
             foreach (var level in o.Levels.OrderBy(_ => order.Next()))
-                foreach (var arm in Arms.OrderBy(_ => order.Next()))
+                foreach (var arm in selected.OrderBy(_ => order.Next()))
                     plan.Add((arm, level, rep));
 
         var all = new List<TrialResult>();
@@ -216,8 +298,9 @@ internal static class Program
             await context.Database.MigrateAsync();
         await Exec(source, """
             INSERT INTO outbox.outbox_message_types(id, assembly_qualified_type_name)
-            VALUES ($1, 'E1.RetryIndex.Event'), ($2, 'E1.RetryIndex.Probe') ON CONFLICT DO NOTHING
-            """, TypeId, ProbeTypeId);
+            VALUES ($1, 'E1.RetryIndex.Event'), ($2, 'E1.RetryIndex.Probe'), ($3, 'E1.RetryIndex.Due'), ($4, 'E1.RetryIndex.FreshProbe')
+            ON CONFLICT DO NOTHING
+            """, TypeId, ProbeTypeId, DueTypeId, FreshProbeTypeId);
         return source;
     }
 
@@ -262,6 +345,7 @@ internal static class Program
             ["options"] = o,
             ["readSql"] = Arms.ToDictionary(a => a.Name, a => a.ReadSql),
             ["indexSql"] = Arms.ToDictionary(a => a.Name, a => a.IndexSql),
+            ["extraWorkerSql"] = Arms.Where(a => a.ExtraWorkerSql is not null).ToDictionary(a => a.Name, a => a.ExtraWorkerSql),
         };
     }
 
@@ -343,7 +427,7 @@ internal static class Program
         if (arm.AltReadSql is not null)
         {
             var alt = await Explain(admin, arm.AltReadSql);
-            (r.AltClaimExecMs, r.AltClaimBuffers) = (alt.ExecMs, alt.Buffers);
+            (r.AltClaimExecMs, r.AltClaimBuffers, r.AltIndex) = (alt.ExecMs, alt.Buffers, alt.Index);
             if (r.Rep == 0) await SavePlan(results, arm.AltName!, r.Waiting, "claim", alt);
         }
         if (r.Rep == 0) await SavePlan(results, arm.Name, r.Waiting, "claim", claim);
@@ -360,9 +444,8 @@ internal static class Program
         var (updatesBefore, hotBefore) = await TableUpdates(admin);
         var walBefore = await Lsn(admin);
         var clock = Stopwatch.StartNew();
-        var stats = Enumerable.Range(0, o.Workers).Select(_ => new WorkerStats()).ToArray();
-        await using (var workers = NpgsqlDataSource.Create(Connection(o.Workers)))
-            await Task.WhenAll(stats.Select((s, w) => Worker(workers, arm, w, o, s, clock, payload)));
+        r.Connections = o.Workers + arm.ExtraWorkers;
+        var stats = await RunWorkers(arm, o, clock, TimeSpan.FromSeconds(o.Seconds), payload);
         var drainSeconds = clock.Elapsed.TotalSeconds;
         var walAfter = await Lsn(admin);
         await Task.Delay(1500); // worker backends flush their table statistics on exit
@@ -378,6 +461,12 @@ internal static class Program
         r.ReadMaxMs = reads.Length == 0 ? double.NaN : reads[^1];
         r.SampledClaimBuffers = Median(stats[0].Samples.Select(x => x.Buffers).ToArray());
         r.SampledClaimExecMs = Median(stats[0].Samples.Select(x => x.Ms).ToArray());
+        if (arm.ExtraWorkers > 0)
+        {
+            var extra = stats[o.Workers].Reads;
+            (r.ExtraReads, r.ExtraEmptyReads, r.ExtraRows) = (extra.Count, extra.Count(x => x.Rows == 0), extra.Sum(x => (long)x.Rows));
+            r.ExtraReadP50Ms = Quantile(extra.Select(x => x.Ms).Order().ToArray(), 0.5);
+        }
         r.WalBytesPerMsg = (walAfter - walBefore) / Math.Max(1.0, r.Completed + r.Retried);
         if (updatesAfter > updatesBefore) r.DrainHotPct = 100.0 * (hotAfter - hotBefore) / (updatesAfter - updatesBefore);
 
@@ -417,6 +506,10 @@ internal static class Program
         await Exec(admin, "VACUUM outbox.outbox_messages");
         (r.RetryWalPass2, r.RetryHotPctPass2) = await RetryPass(admin, ids, counts.Select(c => c + 1).ToList());
 
+        // 6. Retry storm: many due retries and a set of fresh probe rows, both older than the backlog, so only the claim
+        //    order decides who goes first.
+        if (o.Due > 0) await RetryStorm(admin, arm, o, r, payload);
+
         var csv = new StringBuilder();
         for (var w = 0; w < stats.Length; w++)
             foreach (var (t, ms, rows) in stats[w].Reads)
@@ -428,6 +521,47 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>Fresh wait = processed_on_utc - drain start, for fresh probes queued behind due retries. Half as long as step 4.</summary>
+    private static async Task RetryStorm(NpgsqlDataSource admin, Arm arm, Options o, TrialResult r, byte[] payload)
+    {
+        await Exec(admin, """
+            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content, retry_count, next_retry_at, error)
+            SELECT gen_random_uuid(), now() - interval '90 minutes' + g * interval '1 ms', $1, $2, 1,
+                   now() - interval '1 minute' + g * interval '1 microsecond', 'e1 due storm'
+            FROM generate_series(1, $3) g
+            """, DueTypeId, payload, o.Due);
+        await Exec(admin, """
+            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
+            SELECT gen_random_uuid(), now() - interval '30 minutes' + g * interval '1 ms', $1, $2
+            FROM generate_series(1, $3) g
+            """, FreshProbeTypeId, payload, o.Probes);
+        await Exec(admin, "VACUUM (ANALYZE) outbox.outbox_messages");
+        var start = (DateTime)(await Scalar(admin, "SELECT clock_timestamp()"))!;
+        var clock = Stopwatch.StartNew();
+        var stats = await RunWorkers(arm, o, clock, TimeSpan.FromSeconds(o.Seconds / 2.0), payload);
+        r.StormMsgPerSec = stats.Sum(s => s.Completed + s.Retried) / clock.Elapsed.TotalSeconds;
+
+        await using var command = admin.CreateCommand("""
+            SELECT count(*) FILTER (WHERE type_id = $1 AND processed_on_utc IS NOT NULL),
+                   count(*) FILTER (WHERE type_id = $1 AND processed_on_utc IS NULL),
+                   percentile_cont(0.5) WITHIN GROUP (ORDER BY (extract(epoch FROM processed_on_utc - $3) * 1000)::float8)
+                       FILTER (WHERE type_id = $1 AND processed_on_utc IS NOT NULL),
+                   (max(extract(epoch FROM processed_on_utc - $3) * 1000) FILTER (WHERE type_id = $1))::float8,
+                   count(*) FILTER (WHERE type_id = $2 AND processed_on_utc IS NOT NULL)
+            FROM outbox.outbox_messages WHERE type_id IN ($1, $2)
+            """);
+        command.Parameters.AddWithValue(FreshProbeTypeId);
+        command.Parameters.AddWithValue(DueTypeId);
+        command.Parameters.AddWithValue(start);
+        await using var reader = await command.ExecuteReaderAsync();
+        await reader.ReadAsync();
+        r.StormFreshServed = reader.GetInt64(0);
+        r.StormFreshUnserved = reader.GetInt64(1);
+        r.StormFreshWaitP50Ms = reader.IsDBNull(2) ? double.NaN : reader.GetDouble(2);
+        r.StormFreshWaitMaxMs = reader.IsDBNull(3) ? double.NaN : reader.GetDouble(3);
+        r.StormDueServed = reader.GetInt64(4);
+    }
+
     private sealed class WorkerStats
     {
         public readonly List<(double T, double Ms, int Rows)> Reads = [];
@@ -435,17 +569,29 @@ internal static class Program
         public long Completed, Retried;
     }
 
-    /// <summary>A dispatcher batch loop without the broker: claim, save outcomes with the library's SQL, commit, refill.</summary>
-    private static async Task Worker(NpgsqlDataSource source, Arm arm, int worker, Options o, WorkerStats s, Stopwatch clock, byte[] payload)
+    /// <summary>The arm's regular workers, plus its extra worker (index o.Workers) if it has one; one connection each.</summary>
+    private static async Task<WorkerStats[]> RunWorkers(Arm arm, Options o, Stopwatch clock, TimeSpan duration, byte[] payload)
     {
-        var duration = TimeSpan.FromSeconds(o.Seconds);
+        var count = o.Workers + arm.ExtraWorkers;
+        var stats = Enumerable.Range(0, count).Select(_ => new WorkerStats()).ToArray();
+        await using var workers = NpgsqlDataSource.Create(Connection(count));
+        await Task.WhenAll(stats.Select((s, w) => w < o.Workers
+            ? Worker(workers, arm.ReadSql, w, o, s, clock, duration, payload, 50)
+            : Worker(workers, arm.ExtraWorkerSql!, w, o, s, clock, duration, payload, o.RetryPollMs)));
+        return stats;
+    }
+
+    /// <summary>A dispatcher batch loop without the broker: claim, save outcomes with the library's SQL, commit, refill.</summary>
+    private static async Task Worker(NpgsqlDataSource source, string readSql, int worker, Options o, WorkerStats s, Stopwatch clock, TimeSpan duration,
+        byte[] payload, int idleMs)
+    {
         var random = new Random(1000 + worker);
         var buffer = new byte[PayloadBytes];
         await using var connection = await source.OpenConnectionAsync();
-        await using var read = new NpgsqlCommand(arm.ReadSql, connection);
+        await using var read = new NpgsqlCommand(readSql, connection);
         read.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = Batch });
         await read.PrepareAsync();
-        await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + arm.ReadSql, connection);
+        await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + readSql, connection);
         explain.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = Batch });
         var completedIds = new NpgsqlParameter<Guid[]>("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid);
         await using var complete = new NpgsqlCommand(CompleteSql, connection) { Parameters = { completedIds } };
@@ -502,7 +648,7 @@ internal static class Program
             if (rows == 0)
             {
                 await transaction.CommitAsync();
-                await Task.Delay(50); // ponytail: fixed idle poll; the backlog is refilled, so this path is rare
+                await Task.Delay(idleMs); // regular workers 50 ms (rare: the backlog is refilled); the extra worker --retry-poll-ms
                 continue;
             }
             if (completed.Count > 0)
@@ -570,6 +716,8 @@ internal static class Program
     {
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_outbox_messages_pending" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_retry_key" """);
+        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_fresh" """);
+        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_due" """);
         await Exec(source, arm.IndexSql);
     }
 
@@ -721,7 +869,15 @@ internal static class Program
         Line($"- Arms: `current` = library `IX_outbox_messages_pending (occurred_on_utc, id)` + the library's `ReadSql` (read by reflection). " +
              "`coalesce` = the pending index replaced by `IX_e1_retry_key ((coalesce(next_retry_at,'-infinity')), occurred_on_utc, id)` with the same partial predicate, " +
              "filter `coalesce(...) <= statement_timestamp()` and `ORDER BY coalesce(...), occurred_on_utc, id`. " +
-             "`coalesce+clock_timestamp` (EXPLAIN only, same index and data as `coalesce`) keeps the library's volatile `clock_timestamp()`, which cannot be an index condition.");
+             "`coalesce+clock_timestamp` (EXPLAIN only, same index and data as `coalesce`) keeps the library's volatile `clock_timestamp()`, which cannot be an index condition. " +
+             "`twostream` = `IX_e1_fresh (occurred_on_utc, id) WHERE ... AND next_retry_at IS NULL` plus `IX_e1_due (next_retry_at, occurred_on_utc, id) WHERE ... AND next_retry_at IS NOT NULL`; " +
+             "one statement claims up to ceil(25 %) of the batch from due retries (by next_retry_at, due <= statement_timestamp()), fills with fresh rows (by occurred_on_utc), then gives any free slots to further due retries. " +
+             $"`separate` = the twostream indexes, but the {o.Workers} regular workers claim only fresh rows (`... AND next_retry_at IS NULL ORDER BY occurred_on_utc, id LIMIT n FOR UPDATE SKIP LOCKED`) " +
+             $"and one extra worker on its own connection, a background retry loop, claims only due retries (`next_retry_at <= statement_timestamp() ORDER BY next_retry_at, occurred_on_utc, id`), sleeping {o.RetryPollMs} ms after an empty claim; " +
+             "its plan rows are `separate` (fresh claim) and `separate:due-worker` (due claim). `twostream+1` = twostream with the same extra worker, every worker running the twostream claim.");
+        Line($"- Fairness: `separate` and `twostream+1` use {o.Workers + 1} connections, the other arms {o.Workers} (column Conns). Compare `separate` with `twostream+1` for like for like; " +
+             "against plain `twostream` it has one more connection's worth of claim capacity. Extra-worker columns: its claims, the share that came back empty (idle polling), rows it dispatched, and its claim p50. " +
+             "Read p50/p99 pool every worker's claims, including the extra worker's (cheap) empty polls.");
         Line($"- Each trial is a fresh process on a truncated table: seed W waiting rows (occurred 2 h ago, next_retry_at +1 day), VACUUM ANALYZE, EXPLAIN (ANALYZE, BUFFERS) the empty claim; " +
              $"add a ready backlog of {o.Backlog:N0} rows, VACUUM ANALYZE, EXPLAIN the claim (LIMIT {Batch}); each EXPLAIN is the median of {ExplainRepeats} rolled-back runs.");
         Line($"- Steady drain for {o.Seconds} s with {o.Workers} workers (one connection each, prepared statements, batch {Batch}): claim, then the library's CompleteSql/RetrySql, COMMIT, then insert as many fresh rows, so the backlog never drains. " +
@@ -729,6 +885,8 @@ internal static class Program
         Line($"- Starvation: {o.Probes} probe rows whose next_retry_at falls 2..{o.Seconds / 2} s into the drain and whose occurred_on_utc lies inside the backlog's span. Latency = processed_on_utc - next_retry_at; unserved = still pending at the end.");
         Line("- WAL B/msg = WAL insert LSN delta over the drain / dispatched messages; it includes the refill INSERTs, which are identical across arms. CHECKPOINT precedes the drain. Drain HOT % is from pg_stat_user_tables (completions are never HOT: processed_on_utc is in the partial predicate).");
         Line("- Retry write: the library's RetrySql on 2,000 ready rows in transactions of 100, alone on the server. Pass 1 right after CHECKPOINT on densely seeded pages; pass 2 on the same rows after VACUUM, which gives HOT room. HOT % from pg_stat_get_xact_tuples_hot_updated.");
+        Line($"- Retry storm (after the retry-write step, same process; skip with `--due 0`): {o.Due:N0} due retries (occurred 90 min ago, due 1 min ago) and {o.Probes} fresh probe rows " +
+             $"(occurred 30 min ago, so ahead of the backlog), then a {o.Seconds / 2.0:F0} s drain as above. Fresh wait = processed_on_utc - drain start; due served shows how many retries got through meanwhile.");
         Line($"- Interleaving: per repetition, levels in shuffled order and arms shuffled within a level (seed 20261108). {o.Reps} processes per arm and level.");
         Line("- Deviation from the spec (docs/reviews/2026-11-08-research-corpus-vs-code.md section 3): 3 processes per arm instead of 5, and a 20 s drain, to fit the ~15 minute budget. Raise with `--reps 5 --seconds 40` for a confirmatory run.");
         Line();
@@ -744,20 +902,31 @@ internal static class Program
             Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {g.Count()} | {Mmm(g.Select(t => t.EmptyExecMs), "F3")} | {Mmm(g.Select(t => t.EmptyBuffers), "F0")} | " +
                  $"{Mmm(g.Select(t => t.EmptyRemoved), "F0")} | {Mmm(g.Select(t => t.ClaimExecMs), "F3")} | {Mmm(g.Select(t => t.ClaimBuffers), "F0")} | {g.First().ClaimIndex} |");
             if (g.Any(t => !double.IsNaN(t.AltEmptyExecMs)))
-                Line($"| {g.Key.Waiting:N0} | {g.Key.Arm}+clock_timestamp | {g.Count()} | {Mmm(g.Select(t => t.AltEmptyExecMs), "F3")} | {Mmm(g.Select(t => t.AltEmptyBuffers), "F0")} | " +
-                     $"{Mmm(g.Select(t => t.AltEmptyRemoved), "F0")} | {Mmm(g.Select(t => t.AltClaimExecMs), "F3")} | {Mmm(g.Select(t => t.AltClaimBuffers), "F0")} | same |");
+                Line($"| {g.Key.Waiting:N0} | {Arms.Single(a => a.Name == g.Key.Arm).AltName} | {g.Count()} | {Mmm(g.Select(t => t.AltEmptyExecMs), "F3")} | {Mmm(g.Select(t => t.AltEmptyBuffers), "F0")} | " +
+                     $"{Mmm(g.Select(t => t.AltEmptyRemoved), "F0")} | {Mmm(g.Select(t => t.AltClaimExecMs), "F3")} | {Mmm(g.Select(t => t.AltClaimBuffers), "F0")} | {(g.First().AltIndex is { Length: > 0 } i ? i : "same")} |");
         }
         Line();
 
         Line("## Steady drain with waiting rows present");
         Line();
-        Line("| Waiting | Arm | msg/s | Read p50 ms | Read p99 ms | Sampled claim buffers | WAL B/msg | Drain HOT % | Probes unserved | Probe latency p50 ms | Probe latency max ms |");
-        Line("|---:|---|---|---|---|---|---|---|---|---|---|");
+        Line("| Waiting | Arm | Conns | msg/s | Read p50 ms | Read p99 ms | Sampled claim buffers | WAL B/msg | Drain HOT % | Probes unserved | Probe latency p50 ms | Probe latency max ms |");
+        Line("|---:|---|---:|---|---|---|---|---|---|---|---|---|");
         foreach (var g in groups)
-            Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {Mmm(g.Select(t => t.MsgPerSec), "F0")} | {Mmm(g.Select(t => t.ReadP50Ms), "F3")} | {Mmm(g.Select(t => t.ReadP99Ms), "F3")} | " +
+            Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {g.First().Connections} | {Mmm(g.Select(t => t.MsgPerSec), "F0")} | {Mmm(g.Select(t => t.ReadP50Ms), "F3")} | {Mmm(g.Select(t => t.ReadP99Ms), "F3")} | " +
                  $"{Mmm(g.Select(t => t.SampledClaimBuffers), "F0")} | {Mmm(g.Select(t => t.WalBytesPerMsg), "F0")} | {Mmm(g.Select(t => t.DrainHotPct), "F1")} | " +
                  $"{Mmm(g.Select(t => (double)t.ProbesUnserved), "F0")} of {o.Probes} | {Mmm(g.Select(t => t.ProbeLatencyP50Ms), "F0")} | {Mmm(g.Select(t => t.ProbeLatencyMaxMs), "F0")} |");
         Line();
+        if (all.Any(t => t.ExtraReads > 0))
+        {
+            Line("### Extra worker during the steady drain (idle cost)");
+            Line();
+            Line("| Waiting | Arm | Claims/s | Empty claims % | Rows dispatched | Claim p50 ms |");
+            Line("|---:|---|---|---|---|---|");
+            foreach (var g in groups.Where(g => g.Any(t => t.ExtraReads > 0)))
+                Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {Mmm(g.Select(t => t.ExtraReads / (double)o.Seconds), "F1")} | " +
+                     $"{Mmm(g.Select(t => 100.0 * t.ExtraEmptyReads / Math.Max(1, t.ExtraReads)), "F1")} | {Mmm(g.Select(t => (double)t.ExtraRows), "F0")} | {Mmm(g.Select(t => t.ExtraReadP50Ms), "F3")} |");
+            Line();
+        }
 
         Line("## Retry UPDATE alone");
         Line();
@@ -766,6 +935,15 @@ internal static class Program
         foreach (var g in groups)
             Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {Mmm(g.Select(t => t.RetryWalPass1), "F0")} | {Mmm(g.Select(t => t.RetryHotPctPass1), "F1")} | " +
                  $"{Mmm(g.Select(t => t.RetryWalPass2), "F0")} | {Mmm(g.Select(t => t.RetryHotPctPass2), "F1")} |");
+        Line();
+
+        Line("## Retry storm: fresh starvation");
+        Line();
+        Line("| Waiting | Arm | Conns | msg/s | Fresh probes unserved | Fresh wait p50 ms | Fresh wait max ms | Due retries served |");
+        Line("|---:|---|---:|---|---|---|---|---|");
+        foreach (var g in groups)
+            Line($"| {g.Key.Waiting:N0} | {g.Key.Arm} | {g.First().Connections} | {Mmm(g.Select(t => t.StormMsgPerSec), "F0")} | {Mmm(g.Select(t => (double)t.StormFreshUnserved), "F0")} of {o.Probes} | " +
+                 $"{Mmm(g.Select(t => t.StormFreshWaitP50Ms), "F0")} | {Mmm(g.Select(t => t.StormFreshWaitMaxMs), "F0")} | {Mmm(g.Select(t => (double)t.StormDueServed), "F0")} of {o.Due:N0} |");
         Line();
 
         Line("## Read latency distribution (all reads of all processes pooled)");

@@ -8,8 +8,8 @@
       "Total Cost": 0.03,
       "Plan Rows": 1,
       "Plan Width": 558,
-      "Actual Startup Time": 0.011,
-      "Actual Total Time": 0.012,
+      "Actual Startup Time": 0.017,
+      "Actual Total Time": 0.018,
       "Actual Rows": 0,
       "Actual Loops": 1,
       "Shared Hit Blocks": 0,
@@ -32,8 +32,8 @@
           "Total Cost": 0.03,
           "Plan Rows": 1,
           "Plan Width": 558,
-          "Actual Startup Time": 0.011,
-          "Actual Total Time": 0.011,
+          "Actual Startup Time": 0.017,
+          "Actual Total Time": 0.017,
           "Actual Rows": 0,
           "Actual Loops": 1,
           "Shared Hit Blocks": 0,
@@ -56,8 +56,8 @@
               "Total Cost": 0.02,
               "Plan Rows": 1,
               "Plan Width": 558,
-              "Actual Startup Time": 0.011,
-              "Actual Total Time": 0.011,
+              "Actual Startup Time": 0.017,
+              "Actual Total Time": 0.017,
               "Actual Rows": 0,
               "Actual Loops": 1,
               "Sort Key": ["occurred_on_utc", "id"],
@@ -121,9 +121,9 @@
       "Temp Read Blocks": 0,
       "Temp Written Blocks": 0
     },
-    "Planning Time": 0.039,
+    "Planning Time": 0.037,
     "Triggers": [
     ],
-    "Execution Time": 0.030
+    "Execution Time": 0.038
   }
 ]

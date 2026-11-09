@@ -5,7 +5,7 @@
       "Parallel Aware": false,
       "Async Capable": false,
       "Startup Cost": 0.42,
-      "Total Cost": 97.70,
+      "Total Cost": 98.04,
       "Plan Rows": 100,
       "Plan Width": 566,
       "Actual Startup Time": 0.014,
@@ -29,7 +29,7 @@
           "Parallel Aware": false,
           "Async Capable": false,
           "Startup Cost": 0.42,
-          "Total Cost": 71339.68,
+          "Total Cost": 71589.79,
           "Plan Rows": 73333,
           "Plan Width": 566,
           "Actual Startup Time": 0.014,
@@ -57,7 +57,7 @@
               "Relation Name": "outbox_messages",
               "Alias": "outbox_messages",
               "Startup Cost": 0.42,
-              "Total Cost": 70606.35,
+              "Total Cost": 70856.46,
               "Plan Rows": 73333,
               "Plan Width": 566,
               "Actual Startup Time": 0.010,
@@ -93,9 +93,9 @@
       "Temp Read Blocks": 0,
       "Temp Written Blocks": 0
     },
-    "Planning Time": 0.043,
+    "Planning Time": 0.035,
     "Triggers": [
     ],
-    "Execution Time": 0.096
+    "Execution Time": 0.071
   }
 ]

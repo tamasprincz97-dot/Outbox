@@ -8,8 +8,8 @@
       "Total Cost": 50.57,
       "Plan Rows": 100,
       "Plan Width": 566,
-      "Actual Startup Time": 0.011,
-      "Actual Total Time": 0.011,
+      "Actual Startup Time": 0.008,
+      "Actual Total Time": 0.008,
       "Actual Rows": 0,
       "Actual Loops": 1,
       "Shared Hit Blocks": 3,
@@ -32,8 +32,8 @@
           "Total Cost": 33430.93,
           "Plan Rows": 66667,
           "Plan Width": 566,
-          "Actual Startup Time": 0.010,
-          "Actual Total Time": 0.010,
+          "Actual Startup Time": 0.008,
+          "Actual Total Time": 0.008,
           "Actual Rows": 0,
           "Actual Loops": 1,
           "Shared Hit Blocks": 3,
@@ -60,8 +60,8 @@
               "Total Cost": 32764.26,
               "Plan Rows": 66667,
               "Plan Width": 566,
-              "Actual Startup Time": 0.009,
-              "Actual Total Time": 0.010,
+              "Actual Startup Time": 0.007,
+              "Actual Total Time": 0.008,
               "Actual Rows": 0,
               "Actual Loops": 1,
               "Index Cond": "(COALESCE(next_retry_at, '-infinity'::timestamp with time zone) <= statement_timestamp())",
@@ -95,9 +95,9 @@
       "Temp Read Blocks": 0,
       "Temp Written Blocks": 0
     },
-    "Planning Time": 0.058,
+    "Planning Time": 0.040,
     "Triggers": [
     ],
-    "Execution Time": 0.040
+    "Execution Time": 0.034
   }
 ]

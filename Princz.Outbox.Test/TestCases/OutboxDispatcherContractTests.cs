@@ -249,8 +249,8 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     }
 
     [Fact]
-    public void DefaultOptions_KeepInFlightLow_BecauseAStallChargesAllOfIt()
-        => Assert.Equal(4, new OutboxOptions().OutboxProcessorMaxParalleism);
+    public void DefaultOptions_PublishSixteenPerBatch_AsMeasuredInE3()
+        => Assert.Equal(16, new OutboxOptions().OutboxProcessorMaxParalleism);
 
     [Fact]
     public async Task SixtyFourAtOnce_PublishOnASingleConnection()

@@ -1,0 +1,59 @@
+{
+  "utc": "2026-11-09T07:50:18.6487843+00:00",
+  "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+  "logicalCores": 24,
+  "os": "Microsoft Windows 10.0.26200",
+  "runtime": "10.0.10",
+  "hostMemoryBytes": 50640039936,
+  "npgsql": "10.0.3.0",
+  "library": "1.2.0-preview.1\u002B1189479e2655a2b7bb312239bc1c72e161dcdb70",
+  "gitHead": "1189479e2655a2b7bb312239bc1c72e161dcdb70",
+  "gitDirty": true,
+  "postgres": "PostgreSQL 17.11 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "pgSettings": {
+    "autovacuum": "on",
+    "checkpoint_timeout": "300 s",
+    "effective_cache_size": "524288 8kB",
+    "fsync": "on",
+    "full_page_writes": "on",
+    "huge_pages": "try",
+    "jit": "on",
+    "max_connections": "100",
+    "max_wal_size": "1024 MB",
+    "random_page_cost": "4",
+    "shared_buffers": "16384 8kB",
+    "synchronous_commit": "on",
+    "wal_compression": "off",
+    "wal_level": "replica",
+    "work_mem": "4096 kB"
+  },
+  "dockerContainer": "outbox-comparisons-pg",
+  "dockerContainerLimits": "image=postgres:17-alpine nanoCpus=0 memory=0 cpuset=",
+  "dockerEngine": "ncpu=20 memTotal=33653682176 os=Docker Desktop server=29.5.3",
+  "pgTestFsync": "1 second per test\nO_DIRECT supported on this platform for open_datasync and open_sync.\n\nCompare file sync methods using one 8kB write:\n(in \u0022wal_sync_method\u0022 preference order, except fdatasync is Linux\u0027s default)\n        open_datasync                      1457.964 ops/sec     686 usecs/op\n        fdatasync                          1500.139 ops/sec     667 usecs/op\n        fsync                              1256.844 ops/sec     796 usecs/op\n        fsync_writethrough                              n/a\n        open_sync                          1217.169 ops/sec     822 usecs/op\n\nCompare file sync methods using two 8kB writes:\n(in \u0022wal_sync_method\u0022 preference order, except fdatasync is Linux\u0027s default)\n        open_datasync                       812.526 ops/sec    1231 usecs/op\n        fdatasync                          1568.857 ops/sec     637 usecs/op\n        fsync                              1220.363 ops/sec     819 usecs/op\n        fsync_writethrough                              n/a\n        open_sync                           616.786 ops/sec    1621 usecs/op\n\nCompare open_sync with different write sizes:\n(This is designed to compare the cost of writing 16kB in different write\nopen_sync sizes.)\n         1 * 16kB open_sync write          1158.396 ops/sec     863 usecs/op\n         2 *  8kB open_sync writes          595.219 ops/sec    1680 usecs/op\n         4 *  4kB open_sync writes          308.434 ops/sec    3242 usecs/op\n         8 *  2kB open_sync writes          144.419 ops/sec    6924 usecs/op\n        16 *  1kB open_sync writes           72.872 ops/sec   13723 usecs/op\n\nTest if fsync on non-write file descriptor is honored:\n(If the times are similar, fsync() can sync data written on a different\ndescriptor.)\n        write, fsync, close                1167.701 ops/sec     856 usecs/op\n        write, close, fsync                1179.371 ops/sec     848 usecs/op\n\nNon-sync\u0027ed 8kB writes:\n        write                           1095906.759 ops/sec       1 usecs/op\n",
+  "options": {
+    "levels": [
+      0,
+      50000,
+      200000
+    ],
+    "backlog": 20000,
+    "seconds": 15,
+    "workers": 2,
+    "reps": 3,
+    "retryRate": 0.01,
+    "probes": 200,
+    "due": 50000,
+    "fsyncTest": true
+  },
+  "readSql": {
+    "current": "SELECT id, type_id, retry_count, octet_length(content), content\r\nFROM outbox.outbox_messages\r\nWHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL\r\n  AND (next_retry_at IS NULL OR next_retry_at \u003C= clock_timestamp())\r\nORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+    "coalesce": "SELECT id, type_id, retry_count, octet_length(content), content\nFROM outbox.outbox_messages\nWHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL\n  AND coalesce(next_retry_at, \u0027-infinity\u0027::timestamptz) \u003C= statement_timestamp()\nORDER BY coalesce(next_retry_at, \u0027-infinity\u0027::timestamptz), occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED",
+    "twostream": "WITH due AS MATERIALIZED (\n    SELECT id, type_id, retry_count, content\n    FROM outbox.outbox_messages\n    WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL AND next_retry_at \u003C= statement_timestamp()\n    ORDER BY next_retry_at, occurred_on_utc, id\n    LIMIT ceil($1 * 0.25)::int FOR UPDATE SKIP LOCKED\n)\nSELECT id, type_id, retry_count, octet_length(content), content\nFROM (\n    SELECT id, type_id, retry_count, content FROM due\n    UNION ALL\n    SELECT * FROM (\n        SELECT id, type_id, retry_count, content\n        FROM outbox.outbox_messages\n        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL\n        ORDER BY occurred_on_utc, id\n        LIMIT $1 FOR UPDATE SKIP LOCKED) fresh\n    UNION ALL\n    SELECT * FROM (\n        SELECT id, type_id, retry_count, content\n        FROM outbox.outbox_messages\n        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL AND next_retry_at \u003C= statement_timestamp()\n          AND id NOT IN (SELECT id FROM due)\n        ORDER BY next_retry_at, occurred_on_utc, id\n        LIMIT $1 FOR UPDATE SKIP LOCKED) more_due\n) claimed\nLIMIT $1"
+  },
+  "indexSql": {
+    "current": "CREATE INDEX IF NOT EXISTS \u0022IX_outbox_messages_pending\u0022 ON outbox.outbox_messages (occurred_on_utc, id) WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL",
+    "coalesce": "CREATE INDEX IF NOT EXISTS \u0022IX_e1_retry_key\u0022 ON outbox.outbox_messages ((coalesce(next_retry_at, \u0027-infinity\u0027::timestamptz)), occurred_on_utc, id) WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL",
+    "twostream": "CREATE INDEX IF NOT EXISTS \u0022IX_e1_fresh\u0022 ON outbox.outbox_messages (occurred_on_utc, id) WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL;\nCREATE INDEX IF NOT EXISTS \u0022IX_e1_due\u0022 ON outbox.outbox_messages (next_retry_at, occurred_on_utc, id) WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL"
+  }
+}

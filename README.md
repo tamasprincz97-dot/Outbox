@@ -236,10 +236,10 @@ dispose the publisher before the connection.
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
-tracking. `OutboxProcessorMaxParalleism` (default 4), not `ChannelCount`, sets how many
-publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 64 is about 2x faster for small messages in batches, but a broker
+tracking. `OutboxProcessorMaxParalleism` (default 16), not `ChannelCount`, sets how many
+publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 at about the same confirm p99, but a broker
 stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
-so up to 64 messages per stalled batch rather than 4. See [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md). Mandatory returns and nacks fail only
+so up to 16 messages per stalled batch rather than 4. See [the measurements](docs/performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
 their own publish, except that a batch where nothing was confirmed and messages came back returned
 (a missing binding) counts as an outage and spends no retries. A closed channel fails everything in flight on it: those messages
 are republished one at a time, which can produce duplicates, and only a message that

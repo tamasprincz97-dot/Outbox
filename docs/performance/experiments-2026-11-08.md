@@ -191,9 +191,9 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 
 | Experiment | Verdict | Library change |
 |---|---|---|
-| E1 retry index | Scan of waiting rows confirmed (about 7x throughput loss at 200k waiting rows); coalesce key fixes it but starves due retries | Not yet. Prototype a separate retry-index pass with a stable time function, then re-run with 5 reps |
+| E1 retry index | Scan of waiting rows confirmed (about 7x throughput loss at 200k waiting rows); coalesce key fixes it but starves due retries; two-stream smoke looks good, confirmatory run did not complete | Not yet. Re-run the two-stream arm with 5 reps including 200k |
 | E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Yes.** Commit the claim before publishing, or as a stopgap use a 5 s PublishBatchTimeout plus `idle_in_transaction_session_timeout` |
-| E3 parallelism | p16 doubles throughput over p4 with about the same p99; above 32 the gains get small and the tail grows | **Yes.** Default parallelism 16 |
+| E3 parallelism | p16 doubles throughput over p4 with about the same p99; above 32 the gains get small and the tail grows | **Yes, done** (uncommitted). Default parallelism 16 |
 | E4 delete on complete | 512 B: 35 to 47% less WAL and no cleanup cost; 8 KiB: removes cleanup stalls, but the drain is 12% slower | **Opt-in** when ProcessedRetention = 0; not the default |
 | E5 autovacuum | Full run did not complete; autovacuum never fired in the smoke run | None. Re-run |
 | E6 open-loop latency | Bimodal tail of 0.25 to 2 s, likely WAL or checkpoint I/O (not tested); closed-loop measurement hides it | None. Measure more |
@@ -209,3 +209,74 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 - **The code under test was a dirty tree** (about 150 uncommitted files on top of c7d4ab70). The numbers belong to that tree, not to any tagged release.
 - **Prototypes, not library code:** E1's alternative index, E4's delete store and E7's trigger exist only in the harnesses. E4's absolute msg/s is below the real library store.
 - **Harness defects:** E2 under-counts received messages in its first two runs, because the queue is deleted before the consumer catches up; no headline metric depends on this. E6's `environment.json` does not record Docker limits, because it inspects containers with the wrong name. E6's capacity probe never reached steady state.
+
+---
+
+## E1 confirmatory (2026-11-09)
+
+**Question.** Does a two-stream claim (fresh rows and due retries claimed in one statement from two partial indexes) keep the claim flat as waiting rows grow, without starving either stream?
+
+**Status.** **No confirmatory data.** The planned run (`--reps 5 --seconds 40`, W up to 200k) did not complete. At 08:27 no E1 process was running, `results/reads.csv` held only its header, there was no new `trials.csv` or `summary.md`, and the run log was empty. The old `trials.csv` from 11-08 is deleted in the working tree; recover it from git if needed. The library is unchanged.
+
+**Smoke run only** (1 process per arm, so no spread; 6 s drain; W = 0 and 50k, 200k not run):
+
+| Measure | W = 0 | W = 50k | Current claim at 50k |
+|---|---|---|---|
+| Claim with backlog (EXPLAIN) | 0.160 ms | 0.184 ms | 4.17 ms |
+| Claim on empty table | 0.108 ms | 0.115 ms | 4.72 ms |
+| Read p50 during drain | 0.82 ms | 1.00 ms | 5.27 ms |
+| Retry probes unserved | 0/200 | 0/200 | n/a |
+| Retry storm: fresh probes unserved | 0/200 | 0/200 | n/a |
+| Retry storm: fresh wait p50 | 24 ms | 38 ms | n/a |
+| Retry storm: due retries served | 20,000/20,000 | 20,000/20,000 | n/a |
+
+**Verdict.** Promising, not claimable: one process per arm cannot meet the bar. Open points for the full run: at 50k the two-stream drain was 20,472 msg/s against 29,283 for the coalesce key (noise or real cost); its claim at W = 0 is about 0.16 ms against 0.06 ms for the current one; and it must hold at 200k. Adopt (replace `ReadSql`, add the partial-index migration and three tests) only if the full run shows a flat claim, no unserved retry probes and no fresh starvation.
+
+Files: smoke summary in the session scratchpad (`e1smoke/summary.md`), not in the repo.
+
+## E2 300 s (2026-11-09)
+
+**Question.** With a 300 s stall, do dead tuples stay bounded once `PublishBatchTimeout` (30 s) ends the first stuck transaction, or does the horizon stay pinned?
+
+**Setup (as launched).** `-- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300`, about 66 min. The harness gained `--post` and records `dead_*_early` (30 s after the first timeout) against `dead_*_late` (last 30 s of the stall) and `xmin_age_late`.
+
+**Status.** **No data.** `results/stall300/timeseries.csv` holds only its header (08:35), `raw/` is empty, and no E2 process was alive at 08:40. The full test suite was started at about 08:36 against the same Docker host and may have disrupted it; this was not confirmed.
+
+**Verdict.** Nothing new to claim; the 11-08 E2 verdict stands. Relaunch on an idle host with output captured.
+
+## E9: INCLUDE payload, split payload/state, stored payload sizes (2026-11-09)
+
+**Question.** (A) Does a covering index (`INCLUDE (content)` or only the small columns) make the claim faster? (B) Does moving the payload to its own table, so completions update only a narrow state row, cut WAL and bloat? (C) How large is a payload once PostgreSQL stores it?
+
+**Setup.** `dotnet run -c Release --project benchmarks/Experiments/e9-include-split-size`, 12 min 52 s, PostgreSQL 17.11, commit `1189479` plus a dirty tree, 2 repetitions per cell, one process per arm, size and repetition, interleaved. Full tables: `benchmarks/Experiments/e9-include-split-size/results/summary.md`.
+
+**Part A: INCLUDE.**
+- Every locking claim (`FOR UPDATE SKIP LOCKED`, the library's `ReadSql`) is a plain Index Scan in every arm; the Index Only Scan appears only for the lockless `simple` shape. With a stale visibility map, even that scan fetched every heap row (2,000 heap fetches after 2,000 completions).
+- `INCLUDE (content)` makes the index 5.4x larger at 150 B, 31x at 1 KiB of random bytes, and 93x for TOASTed payloads, because the index holds the compressed value inline. Random payloads of 4 KiB or more cannot be inserted at all (`index row size 4144 exceeds btree version 4 maximum 2704`). Drain read p99 rose to 3-54 ms against 1.1-7.4 ms for `current`, WAL per message rose 20-100 %, and drain throughput fell everywhere except one noisy 150 B JSON cell.
+- `include-small` (non-payload columns only) matched `current` within noise. It is pointless while the claim locks rows.
+
+**Part B: split.** `single` is one table. `split` is `outbox_payloads(id, content)` plus a narrow state table, with both INSERTs in one transaction.
+
+| Size (stored) | WAL B/complete single → split | WAL B/insert single → split | Drain read p50 ms | Dead tuple KiB after 6 s E2E | E2E completed msg/s |
+|---|---|---|---|---|---|
+| 150 B (154 inline) | 780 → 429 | 596 → 786 | 0.66 → 0.99 | 650 → 89 | 976 → 1,874 (single noisy: 680-1,272) |
+| 1 KiB (1,028 inline) | 2,537 → 426 | 1,455 → 1,661 | 0.85 → 1.17 | 3,268 → 80 | 1,918 → 1,854 |
+| 4 KiB JSON (1,324 pglz inline) | 3,130 → 428 | 1,753 → 1,958 | 1.52 → 1.80 | 3,134 → 69 | 1,428 → 1,757 (single noisy) |
+| 16 KiB JSON (4,212 TOASTed) | 506 → 426 | 5,072 → 5,284 | 6.77 → 7.20 | 112 → 52 | 903 → 1,134 (both noisy) |
+
+- WAL and size cells are deterministic (min ≈ max). Throughput cells come from 2 repetitions with wide spreads, so they are not claimable.
+- The split's gain is exactly the predicted one: a completion no longer rewrites an inline payload, so completion WAL drops to about 427 B at every size, and dead-tuple volume falls 7-40x for inline payloads. Once the payload is TOASTed, there is little left to gain.
+- Costs: about 200 B more WAL per insert, and a claim twice as expensive (403 buffers, 0.13 ms against about 190 buffers, 0.075 ms; read p50 +0.3 ms) because it walks the state index and then the payload primary key.
+- End to end (inserts plus completions, insert-bound), WAL per operation is a wash: 450 → 542 at 150 B, 914 → 979 at 1 KiB, 1,312 → 1,129 at 4 KiB.
+
+**Part C: stored sizes.** Payloads under about 1,968 B of content are stored as written. Above that, pglz compresses JSON to about 40 % (2,756 B → 1,296 B) and still keeps it inline; random bytes go out of line uncompressed. Sample events:
+- small: 491-786 B, stored as is;
+- medium: 2.0-2.8 KB, stored as 962-1,296 B;
+- large: 10.9-14.3 KB, TOASTed to 3.6-4.4 KB.
+
+MessagePack+LZ4 payloads are stored larger than plain MessagePack after pglz (1,341 B against 1,260 B, and 5,499 B against 4,364 B), which supports the plain default.
+
+**Verdict.**
+- **INCLUDE: rejected**, for both variants. The row lock rules out the index-only scan, and the covering index only adds size, WAL and tail latency.
+- **Split: not adopted for now.** It wins only for WAL on completion and for dead tuples, for payloads stored inline. Delete-on-complete (E4) already removes the payload rewrite on completion without a schema change. With delete-on-complete, only retries would still copy the payload, and retries are rare once they have their own lane.
+- Revisit the split only if inline-payload bloat shows up with delete-on-complete enabled. The cheaper next step is a one-table arm with `ALTER TABLE ... SET (toast_tuple_target = 128)`, which compresses or moves small payloads out of line.

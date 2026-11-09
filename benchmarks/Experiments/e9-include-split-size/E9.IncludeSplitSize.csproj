@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><RunAnalyzers>false</RunAnalyzers>
+    <RootNamespace>E9.IncludeSplitSize</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
+  <ItemGroup>
+    <!-- The library for its migrations, SQL constants and serializers; the MessagePack integration for Part C. -->
+    <ProjectReference Include="../../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="../../../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
+    <PackageReference Include="Npgsql" />
+    <PackageReference Include="MemoryPack" />
+  </ItemGroup>
+</Project>

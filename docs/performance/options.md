@@ -34,7 +34,7 @@ This mode inserted rows with a lease so a local queue could publish them without
 services.Configure<OutboxOptions>(options =>
 {
     options.ConcurrentBatches = 2; // default 1; allowed 1 to 16; size the dispatch pool for it
-    options.OutboxProcessorMaxParalleism = 8; // per batch: up to 2 × 8 = 16 publishes in flight
+    options.OutboxProcessorMaxParalleism = 16; // default 16, per batch: up to 2 × 16 = 32 publishes in flight
 });
 ```
 
@@ -47,6 +47,10 @@ Each batch's read transaction stays open while it publishes, so it pins PostgreS
 `ConcurrentBatches` is capped at 16 (`OutboxOptions.MaxConcurrentBatches`). The dispatch pool does not bound the work: every batch's task is created before it waits for a connection, so tasks, queued work, pending confirms and memory grow with the setting, not with the pool. Beyond 16, one dispatch database and broker channel stop gaining throughput while open transactions and locked rows keep growing; add instances instead.
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
+
+## Default publish parallelism
+
+`OutboxProcessorMaxParalleism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 about the same (1.2 ms against 0.85 ms). The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism (median 16 at 16, 8 at 4). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.
 
 ## Retention
 

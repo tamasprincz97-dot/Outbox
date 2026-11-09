@@ -32,7 +32,7 @@
           "Total Cost": 4536.25,
           "Plan Rows": 6667,
           "Plan Width": 566,
-          "Actual Startup Time": 0.013,
+          "Actual Startup Time": 0.014,
           "Actual Total Time": 0.047,
           "Actual Rows": 100,
           "Actual Loops": 1,
@@ -93,9 +93,9 @@
       "Temp Read Blocks": 0,
       "Temp Written Blocks": 0
     },
-    "Planning Time": 0.037,
+    "Planning Time": 0.036,
     "Triggers": [
     ],
-    "Execution Time": 0.070
+    "Execution Time": 0.071
   }
 ]

@@ -1,5 +1,6 @@
 // E2: row lock while the broker stalls (docs/reviews/2026-11-08-research-corpus-vs-code.md section 3).
 // Run: dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall [-- --reps 3 --stalls 10,60 --cbs 1,4 --rate 200 --pool 10 --skip-fsync]
+// The 300 s extension (about 66 min): -- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300
 // Needs Docker and the PostgreSQL 17 at OUTBOX_COMPARISON_CONNECTION (default: the Outbox.Tuning server on 127.0.0.1:55432); it truncates the outbox tables.
 // Writes results/results.md, runs.csv, timeseries.csv, environment.json, pg_test_fsync.txt and raw/run-NN.json.
 // The parent process prepares the database, starts a private RabbitMQ container, then runs every (ConcurrentBatches, stall) arm
@@ -37,12 +38,13 @@ public sealed class Event : IOutboxEvent
 }
 
 internal sealed record Settings(int Reps, int[] Stalls, int[] Cbs, int Rate, int Pool, int Accounts, int Warmup, int Pre,
-    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync)
+    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync, int StallPost)
 {
     // The stall window, or the matching no-pause window of a baseline run (it mirrors the shortest stall's timeline).
     public int Window(int stall) => stall == 0 ? BaselineWindow : stall;
     // Long enough for the worker's outage backoff (1, 2, 4, 8, 16 s) to retry and the backlog to drain: 13 s after 10 s, 30 s after 60 s.
-    public int Post(int stall) => 10 + Window(stall) / 3;
+    // --post overrides it for stall arms (the 300 s run uses 45 s to fit its time cap).
+    public int Post(int stall) => stall > 0 && StallPost > 0 ? StallPost : 10 + Window(stall) / 3;
     public int Measured(int stall) => Pre + Window(stall) + Post(stall);
 }
 
@@ -63,6 +65,7 @@ internal static class Program
 {
     private const int TypeId = 9202;
     private const string TypeName = "E2BrokerStall.Event";
+    private const int PublishTimeoutSeconds = 30; // the library default PublishBatchTimeout, which this harness keeps
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true, NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals };
     private static string Here([CallerFilePath] string path = "") => Path.GetDirectoryName(path)!;
     private static string Arm(int cb, int stall) => stall == 0 ? $"cb{cb}-baseline" : $"cb{cb}-stall{stall}";
@@ -78,7 +81,7 @@ internal static class Program
             Seed: int.Parse(Arg("--seed", "42")), Output: Path.GetFullPath(Arg("--output", Path.Combine(Here(), "results"))),
             Connection: Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
                 "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare",
-            SkipFsync: args.Contains("--skip-fsync"));
+            SkipFsync: args.Contains("--skip-fsync"), StallPost: int.Parse(Arg("--post", "0")));
         if (args.Contains("--child"))
         {
             var summary = await Child(settings, int.Parse(Arg("--run", "0")), int.Parse(Arg("--rep", "0")), int.Parse(Arg("--cb", "1")),
@@ -471,6 +474,17 @@ internal static class Program
         m["dead_inbox_max"] = Max(x => x.DeadInbox);
         m["dead_accounts_max"] = Max(x => x.DeadAccounts);
         m["dead_accounts_end"] = measuredSamples.Length == 0 ? double.NaN : measuredSamples[^1].DeadAccounts;
+        // Bounded means dead tuples stop growing once PublishBatchTimeout ends the first stuck transaction:
+        // the last 30 s of the stall against the 30 s after the first timeout. Needs a stall of at least 90 s.
+        if (stall >= 3 * PublishTimeoutSeconds)
+        {
+            double MaxIn(double from, double to, Func<DbSample, double> f) => samples.Where(x => x.T >= from && x.T < to).Select(f).DefaultIfEmpty(double.NaN).Max();
+            m["dead_accounts_early"] = MaxIn(stallStart + PublishTimeoutSeconds, stallStart + 2 * PublishTimeoutSeconds, x => x.DeadAccounts);
+            m["dead_accounts_late"] = MaxIn(stallEnd - PublishTimeoutSeconds, stallEnd, x => x.DeadAccounts);
+            m["dead_outbox_early"] = MaxIn(stallStart + PublishTimeoutSeconds, stallStart + 2 * PublishTimeoutSeconds, x => x.DeadOutbox);
+            m["dead_outbox_late"] = MaxIn(stallEnd - PublishTimeoutSeconds, stallEnd, x => x.DeadOutbox);
+            m["xmin_age_late"] = MaxIn(stallEnd - PublishTimeoutSeconds, stallEnd, x => x.XminAge);
+        }
         m["pending_max"] = Max(x => x.Pending);
         m["pending_end"] = pendingEnd;
         // Seconds from unpause until the backlog is back to the pre-stall level (at least 100 rows, half a second of production).
@@ -566,6 +580,7 @@ internal static class Program
             }
             md.AppendLine();
         }
+        WriteBudget(s, md, arms);
         var failedRuns = runs.Where(r => r.Error is not null).ToArray();
         if (failedRuns.Length > 0)
         {
@@ -574,12 +589,52 @@ internal static class Program
             md.AppendLine();
         }
         md.AppendLine("## Limits").AppendLine();
-        md.AppendLine("- One host runs client, PostgreSQL and RabbitMQ. Three runs per arm show spread, not a distribution; read the 1 Hz series for shape.");
-        md.AppendLine("- Shortened from the spec to fit about 15-18 minutes: 3 processes per arm instead of 5, the 300 s stall omitted (`--stalls 10,60,300` adds it, about +20 min), short pre/post windows.");
-        md.AppendLine("- The baseline window is 10 s, so cb*-stall60 rows compare against a shorter clean run; compare rates and maxima, not totals.");
-        md.AppendLine("- The RabbitMQ container is shared across runs (each run uses a fresh queue); the client's 60 s heartbeat can close connections during the 60 s pause.");
+        md.AppendLine($"- One host runs client, PostgreSQL and RabbitMQ. {s.Reps} runs per arm show spread, not a distribution; read the 1 Hz series for shape.");
+        md.AppendLine($"- Stalls in this run: {string.Join(", ", s.Stalls.Select(x => $"{x} s"))}; recovery window after a stall: {(s.StallPost > 0 ? $"{s.StallPost} s" : "10 s + stall/3")}; short pre windows.");
+        md.AppendLine($"- The baseline window is {s.BaselineWindow} s, so stall rows compare against a shorter clean run; compare rates and maxima, not totals.");
+        md.AppendLine("- The RabbitMQ container is shared across runs (each run uses a fresh queue); the client's 60 s heartbeat can close connections during pauses of 60 s or more.");
+        md.AppendLine("- `received` under-counts when the queue is deleted before the consumer catches up; no budget line depends on it.");
         await File.WriteAllTextAsync(Path.Combine(s.Output, "results.md"), md.ToString());
         Console.WriteLine($"Wrote {Path.Combine(s.Output, "results.md")}");
+    }
+
+    // Pass/fail per arm. Every run must meet a line for the arm to pass it; the cell shows how many did.
+    private static void WriteBudget(Settings s, StringBuilder md, IGrouping<(int Cb, int Stall), RunSummary>[] arms)
+    {
+        var xminBudget = s.Rate * PublishTimeoutSeconds * 1.25;
+        md.AppendLine("## Budget").AppendLine();
+        md.AppendLine($"- **Horizon:** age(backend_xmin) max <= {N(xminBudget)} xids: one PublishBatchTimeout ({PublishTimeoutSeconds} s at {s.Rate} xid/s) plus 25%. " +
+                      $"With the stopgap's 5 s timeout the same rule gives {N(s.Rate * 5 * 1.25)}.");
+        md.AppendLine($"- **Dead tuples bounded:** for stalls of at least {3 * PublishTimeoutSeconds} s, the n_dead_tup max over the last {PublishTimeoutSeconds} s of the stall is at most 1.25x " +
+                      $"the max over the {PublishTimeoutSeconds} s after the first timeout, for the business table and the outbox (outbox floor 100).");
+        md.AppendLine("- **Producers:** commit p99 in the stall window <= 3x the median window p99 of the baseline with the same ConcurrentBatches.");
+        md.AppendLine("- A line passes only when every run meets it; cells show runs passing / runs.").AppendLine();
+        md.AppendLine("| arm | xmin age max | horizon | dead business early -> late | dead outbox early -> late | bounded | commit p99 stall (limit) | producers | verdict |");
+        md.AppendLine("|---|---|---|---|---|---|---|---|---|");
+        foreach (var g in arms)
+        {
+            var ok = g.Where(r => r.Error is null).ToArray();
+            double V(RunSummary r, string key) => r.Metrics.GetValueOrDefault(key, double.NaN);
+            string Line(Func<RunSummary, bool?> pass)
+            {
+                var results = ok.Select(pass).Where(x => x is not null).ToArray();
+                if (results.Length == 0) return "n/a";
+                var passed = results.Count(x => x == true);
+                return $"{(passed == results.Length ? "PASS" : "FAIL")} {passed}/{results.Length}";
+            }
+            var baseline = arms.FirstOrDefault(a => a.Key == (g.Key.Cb, 0))?.Where(r => r.Error is null).Select(r => V(r, "commit_p99_stall_ms")).Order().ToArray() ?? [];
+            var p99Limit = baseline.Length == 0 ? double.NaN : 3 * baseline[baseline.Length / 2];
+            var horizon = Line(r => V(r, "xmin_age_max") <= xminBudget);
+            var bounded = Line(r => double.IsNaN(V(r, "dead_accounts_early")) ? null
+                : V(r, "dead_accounts_late") <= 1.25 * V(r, "dead_accounts_early") && V(r, "dead_outbox_late") <= 1.25 * Math.Max(V(r, "dead_outbox_early"), 100));
+            var producers = g.Key.Stall == 0 || double.IsNaN(p99Limit) ? "n/a" : Line(r => V(r, "commit_p99_stall_ms") <= p99Limit);
+            var verdict = ok.Length < g.Count() ? "FAIL (failed runs)" : new[] { horizon, bounded, producers }.Any(l => l.StartsWith("FAIL")) ? "FAIL" : "PASS";
+            string Pair(string early, string late) => ok.All(r => double.IsNaN(V(r, early))) ? "-"
+                : $"{Cell(ok.Select(r => V(r, early)))} -> {Cell(ok.Select(r => V(r, late)))}";
+            md.AppendLine($"| {Arm(g.Key.Cb, g.Key.Stall)} | {Cell(ok.Select(r => V(r, "xmin_age_max")))} | {horizon} | {Pair("dead_accounts_early", "dead_accounts_late")} | " +
+                          $"{Pair("dead_outbox_early", "dead_outbox_late")} | {bounded} | {Cell(ok.Select(r => V(r, "commit_p99_stall_ms")))} ({(double.IsNaN(p99Limit) ? "-" : N(p99Limit))}) | {producers} | **{verdict}** |");
+        }
+        md.AppendLine();
     }
 
     private static string Cell(IEnumerable<double> values)
