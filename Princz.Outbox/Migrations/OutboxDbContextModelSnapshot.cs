@@ -26,15 +26,18 @@ namespace Princz.Outbox.Migrations
                 {
                     b.Property<string>("MessageId")
                         .HasColumnType("text")
-                        .HasColumnName("message_id");
+                        .HasColumnName("message_id")
+                        .HasColumnOrder(1);
 
                     b.Property<string>("ConsumerType")
                         .HasColumnType("text")
-                        .HasColumnName("consumer_type");
+                        .HasColumnName("consumer_type")
+                        .HasColumnOrder(2);
 
                     b.Property<DateTime>("ProcessedOnUtc")
                         .HasColumnType("timestamptz")
-                        .HasColumnName("processed_on_utc");
+                        .HasColumnName("processed_on_utc")
+                        .HasColumnOrder(0);
 
                     b.HasKey("MessageId", "ConsumerType");
 
@@ -58,20 +61,22 @@ namespace Princz.Outbox.Migrations
                         .IsRequired()
                         .HasColumnType("bytea")
                         .HasColumnName("content")
-                        .HasColumnOrder(5);
+                        .HasColumnOrder(8);
 
                     b.Property<string>("Error")
                         .HasColumnType("text")
                         .HasColumnName("error")
-                        .HasColumnOrder(4);
+                        .HasColumnOrder(7);
 
                     b.Property<DateTime?>("FailedPermanentlyOnUtc")
                         .HasColumnType("timestamptz")
-                        .HasColumnName("failed_permanently_on_utc");
+                        .HasColumnName("failed_permanently_on_utc")
+                        .HasColumnOrder(4);
 
                     b.Property<DateTimeOffset?>("NextRetryAt")
                         .HasColumnType("timestamptz")
-                        .HasColumnName("next_retry_at");
+                        .HasColumnName("next_retry_at")
+                        .HasColumnOrder(3);
 
                     b.Property<DateTime>("OccurredOnUtc")
                         .HasColumnType("timestamptz")
@@ -87,12 +92,13 @@ namespace Princz.Outbox.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
                         .HasDefaultValue(0)
-                        .HasColumnName("retry_count");
+                        .HasColumnName("retry_count")
+                        .HasColumnOrder(6);
 
                     b.Property<int>("TypeId")
                         .HasColumnType("integer")
                         .HasColumnName("type_id")
-                        .HasColumnOrder(3);
+                        .HasColumnOrder(5);
 
                     b.HasKey("Id");
 
@@ -105,8 +111,12 @@ namespace Princz.Outbox.Migrations
                         .HasFilter("failed_permanently_on_utc IS NOT NULL");
 
                     b.HasIndex("OccurredOnUtc", "Id")
-                        .HasDatabaseName("IX_outbox_messages_pending")
-                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL");
+                        .HasDatabaseName("IX_outbox_messages_fresh")
+                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL");
+
+                    b.HasIndex("NextRetryAt", "OccurredOnUtc", "Id")
+                        .HasDatabaseName("IX_outbox_messages_due")
+                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL");
 
                     b.ToTable("outbox_messages", "outbox", t =>
                         {

@@ -1,4 +1,4 @@
-# Princz.Outbox
+﻿# Princz.Outbox
 
 New performance work: [selectable writers, optional versioned MessagePack (LZ4 opt-in) and bounded overlapping batches](docs/performance/options.md).
 
@@ -53,16 +53,43 @@ contexts need the corresponding model migration in their own migration assembly.
 the strategy. Register a context without one for producing, or use the Npgsql writer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
-`SELECT … FOR UPDATE SKIP LOCKED` takes up to `OutboxProcessorBatchSize` rows, the batch
+`SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `OutboxProcessorBatchSize` rows, the batch
 publishes them with bounded concurrency while holding that transaction, then saves the
 confirmed successes and the failures and commits, in one round trip. No claim is written:
 other workers simply skip the locked rows, and rows left unfinished are readable again the
 moment the transaction ends. A count check inside the transaction rolls the batch back if any
 outcome fails to update its row, so a reported acknowledgement is always durable.
 
+Retries run in their own lane. `AddOutboxProcessorBackgroundService` registers two hosted
+services: the fresh drain claims only rows that are not waiting for a retry, in write order
+(index `IX_outbox_messages_fresh`), and a retry worker wakes every `RetryPollInterval`
+(default 1 s) and dispatches the retries whose time has come, earliest first
+(`IX_outbox_messages_due`), one batch at a time until a batch comes back short. Both use the
+same dispatcher, retry accounting and outage backoff, so a backlog of waiting retries no
+longer slows fresh dispatch and a retry burst no longer starves fresh rows (experiment E1:
+200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 22-30k). A
+retry is sent up to `RetryPollInterval` after its delay. A replayed dead letter rejoins the
+fresh lane. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, ct)`. The single
+`OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
+versions must be recreated (see the release notes).
+
+By default a published message keeps its row, with `processed_on_utc` set, until the cleanup
+service deletes it after `ProcessedRetentionDuration`. `services.AddOutboxDeleteOnComplete()`
+deletes the row in the batch's save instead, with the same count check and in the same commit.
+In experiment E4 that wrote 35-47% less WAL at 512 B payloads, halved dead tuples and made
+cleanup almost free, because the payload is never rewritten. The cost is history: published
+messages leave no row to audit or query, and `ProcessedRetentionDuration` has no effect.
+Retries, dead letters and replay are unchanged, and inbox deduplication does not use outbox
+rows. It works with `AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection
+modes; a store you build yourself takes `DeleteOnComplete = true`.
+
+The `outbox.oldest_pending_age` gauge reports the age of the oldest message that could be
+dispatched now: the oldest fresh one, or the retry due longest. Retries still waiting for their time do
+not count, so a growing value means dispatch is stuck or behind, not that retries are waiting.
+
 Because a batch holds a connection while it publishes, each phase has a limit:
 `BatchReadTimeout` (connection wait and read), `PublishBatchTimeout`, and a fixed 30-second
-save. Size the dispatch pool for `ConcurrentBatches` connections, preferably with a separate
+save. Size the dispatch pool for `ConcurrentBatches` + 1 connections (the retry lane's), preferably with a separate
 `dispatchDataSource`, and keep PostgreSQL's `idle_in_transaction_session_timeout` above
 `PublishBatchTimeout` plus the 30-second save. A process crash or lost connection rolls the batch back; anything it had
 already published is published again, so consumers must handle duplicates. Delivery is at least
@@ -148,8 +175,8 @@ services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSou
 ```
 
 `UseOutboxDispatchSettings(concurrentBatches, connections)`, with `Pooled`, keeps one warm connection per lane
-(`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches`, maximum two more for dead-letter
-reads and replays), sets `No Reset On Close=true`, since the dispatcher leaves no session
+(`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches` + 1 for the retry lane, maximum two
+more for dead-letter reads, replays and the oldest-pending gauge), sets `No Reset On Close=true`, since the dispatcher leaves no session
 state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
 multiplexing off (the dispatcher prepares statements per connection), sends a keepalive every
 30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
@@ -158,8 +185,8 @@ same value as `ConcurrentBatches` and the same `connections` mode as the registr
 it only on a data source the dispatcher owns.
 
 Pass `connections: OutboxDispatchConnections.Lanes` (to `AddNpgsqlOutboxServices` or
-`AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` of them, each
-with its statements prepared once (`NpgsqlLaneOutboxStore`). Reads measured 24-30% faster than
+`AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` + 1 of them
+(the retry lane keeps one too), each with its statements prepared once (`NpgsqlLaneOutboxStore`). Reads measured 24-30% faster than
 the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled connection per batch on the
 settings above); saves cost the same. Pick `Lanes` when dispatch runs often and can keep its
 connections; keep `Pooled` when idle connections are scarce, for example behind a pooler.

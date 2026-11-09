@@ -11,6 +11,17 @@ public class OutboxOptionsValidatorTests
     public void Defaults_AreValid() => Assert.True(Validator.Validate(null, new OutboxOptions()).Succeeded);
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveRetryPollInterval_IsRejected(int seconds)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { RetryPollInterval = TimeSpan.FromSeconds(seconds) });
+
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.RetryPollInterval), result.FailureMessage);
+    }
+
+    [Theory]
     [InlineData(nameof(OutboxOptions.ProcessedRetentionDuration), 0)]
     [InlineData(nameof(OutboxOptions.ProcessedRetentionDuration), -1)]
     [InlineData(nameof(OutboxOptions.FailedRetentionDuration), 0)]

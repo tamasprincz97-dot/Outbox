@@ -67,7 +67,8 @@ namespace Princz.Outbox.Test.TestCases
                 await dbContext.Database.ExecuteSqlRawAsync(
                     "UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
 
-                await proc.DispatchAsync(ct);
+                // The first attempt claims the fresh row; every later one finds it in the due lane.
+                await proc.DispatchAsync(i == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due, ct);
 
                 // Clear the EF tracking cache so the next Execute sees fresh DB state
                 dbContext.ChangeTracker.Clear();

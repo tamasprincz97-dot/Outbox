@@ -4,14 +4,16 @@ namespace Princz.Outbox.Outbox.Storage;
 public interface IOutboxStore
 {
     /// <summary>
-    /// Takes ownership of up to <paramref name="batchSize"/> eligible messages for the lifetime of the returned batch.
-    /// A concurrent reader skips them until that batch is saved or disposed. Dispose the batch exactly when publishing has finished.
+    /// Takes ownership of up to <paramref name="batchSize"/> eligible messages of one <paramref name="lane"/> for the lifetime
+    /// of the returned batch. A concurrent reader skips them until that batch is saved or disposed. Dispose the batch exactly
+    /// when publishing has finished.
     /// </summary>
-    ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default);
+    ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default);
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
+    /// <summary>Puts a dead letter back with no retries spent. It rejoins the <see cref="OutboxReadLane.Fresh"/> lane.</summary>
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
-    /// <summary>When the oldest message that is neither processed nor dead-lettered was written; null when there is none.
-    /// Messages waiting for a retry count as pending.</summary>
+    /// <summary>When the oldest message that could be dispatched now was written: a fresh one, or a retry already due. Null
+    /// when there is none. Messages still waiting for their retry time do not count.</summary>
     ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default);
 }
 
@@ -32,6 +34,15 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// <exception cref="InvalidOperationException">An id does not belong to this batch, appears twice, or did not update its row.</exception>
     ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         TimeSpan[] retryIntervals, CancellationToken ct = default);
+}
+
+/// <summary>Which rows a read claims. Each lane has its own partial index, so neither claim walks past the other's rows.</summary>
+public enum OutboxReadLane
+{
+    /// <summary>Rows not waiting for a retry (never tried, released, or replayed), in write order.</summary>
+    Fresh,
+    /// <summary>Rows whose retry time has come, earliest first.</summary>
+    Due,
 }
 
 /// <summary>The content memory is valid only until its owning batch is disposed.</summary>

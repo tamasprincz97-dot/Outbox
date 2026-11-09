@@ -28,12 +28,14 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         private int _readCount;
         internal TaskCompletionSource Idle { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int size, CancellationToken ct = default)
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int size, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
+            // Only the fresh drain is observed; the retry lane's polls would shift the read count.
+            if (lane != OutboxReadLane.Fresh) return await inner.ReadBatchAsync(size, lane, ct);
             if (failRead?.Invoke(Interlocked.Increment(ref _readCount)) == true)
                 throw new InvalidOperationException("simulated read failure");
 
-            var batch = await inner.ReadBatchAsync(size, ct);
+            var batch = await inner.ReadBatchAsync(size, lane, ct);
             if (batch.Messages.Count == 0) Idle.TrySetResult();
             return batch;
         }

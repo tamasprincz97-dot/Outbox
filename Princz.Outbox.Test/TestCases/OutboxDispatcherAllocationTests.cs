@@ -181,7 +181,7 @@ public sealed class OutboxDispatcherAllocationTests
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
             .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => new(this);
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
             TimeSpan[] retryIntervals, CancellationToken ct = default) =>
             new(new OutboxSavedOutcomes(confirmed.Length, failures.Length, _messages.Length - confirmed.Length - failures.Length));
@@ -197,7 +197,7 @@ public sealed class OutboxDispatcherAllocationTests
             .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
         internal List<FakeOutboxReadBatch> Batches { get; } = [];
 
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
             var batch = new FakeOutboxReadBatch(Messages);
             Batches.Add(batch);

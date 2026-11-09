@@ -223,9 +223,9 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         {
             // Holds the only connection, so a read waits in the pool until its token fires.
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: deadline.Token));
         }
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, new CancellationToken(true)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: new CancellationToken(true)));
 
         await using (var tableLock = new NpgsqlConnection(TestDbContextFactory.ConnectionString))
         {
@@ -235,7 +235,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
                 await command.ExecuteNonQueryAsync();
             // SKIP LOCKED skips row locks, not a table lock, so only cancellation ends this wait.
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: deadline.Token));
         }
 
         var held = await store.ReadBatchAsync(10);

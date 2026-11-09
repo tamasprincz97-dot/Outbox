@@ -230,7 +230,7 @@ internal static class ProcessComparison
     /// <summary>Copies the messages into a pooled batch per read, as the real store does, and saves without I/O.</summary>
     private sealed class MemoryStore(OutboxStoredMessage[] messages) : IOutboxStore
     {
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
         public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => ValueTask.FromResult<DateTime?>(null);

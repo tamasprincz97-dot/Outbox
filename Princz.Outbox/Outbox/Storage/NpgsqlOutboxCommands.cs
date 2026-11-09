@@ -4,27 +4,37 @@ using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Outbox.Storage;
 
-/// <summary>The dispatch read: locks and reads up to a batch of eligible rows. Pooled; bound per batch.</summary>
+/// <summary>
+/// The dispatch read: locks and reads up to a batch of eligible rows of one lane. One command per lane SQL, built on first
+/// use, so a connection that only ever reads fresh rows never prepares the due claim. Pooled; bound per batch.
+/// </summary>
 internal sealed class NpgsqlOutboxReadCommand : IPooledResettable
 {
-    private readonly NpgsqlCommand _command = new(NpgsqlOutboxStore.ReadSql);
-    private readonly NpgsqlParameter<int> _limit = new() { NpgsqlDbType = NpgsqlDbType.Integer };
+    // Indexed by OutboxReadLane.
+    private readonly NpgsqlCommand?[] _lanes = new NpgsqlCommand?[2];
+    private NpgsqlCommand? _bound;
 
-    internal NpgsqlOutboxReadCommand() => _command.Parameters.Add(_limit);
-
-    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, int batchSize)
+    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxReadLane lane, int batchSize)
     {
-        _limit.TypedValue = batchSize;
-        return _command.Bind(connection, transaction);
+        _bound = _lanes[(int)lane] ??= new NpgsqlCommand(lane == OutboxReadLane.Due ? NpgsqlOutboxStore.DueReadSql : NpgsqlOutboxStore.FreshReadSql)
+        {
+            Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } },
+        };
+        ((NpgsqlParameter<int>)_bound.Parameters[0]).TypedValue = batchSize;
+        return _bound.Bind(connection, transaction);
     }
 
     public bool TryReset()
     {
-        _command.Unbind();
+        _bound?.Unbind();
+        _bound = null;
         return true;
     }
 
-    public void Dispose() => _command.Dispose();
+    public void Dispose()
+    {
+        foreach (var command in _lanes) command?.Dispose();
+    }
 }
 
 /// <summary>
@@ -44,6 +54,15 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         )
         SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
         """;
+    // The opt-in alternative (AddOutboxDeleteOnComplete): same guard, but the row is gone instead of waiting for cleanup.
+    internal const string DeleteCompleteSql = """
+        WITH deleted AS (
+            DELETE FROM outbox.outbox_messages
+            WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+            RETURNING id
+        )
+        SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
+        """;
     internal const string RetrySql = """
         WITH updated AS (
             UPDATE outbox.outbox_messages m
@@ -59,6 +78,8 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     // Without an outcome statement, probe first so an aborted transaction cannot silently roll back at COMMIT.
     private const string ProbeSql = "SELECT 1";
 
+    // Fixed per instance, so a pooled command never mixes completion modes.
+    private readonly string _completeSql;
     private readonly List<Guid> _completed = [];
     private readonly List<Guid> _retryIds = [];
     private readonly List<int> _retryCounts = [];
@@ -69,14 +90,16 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     private readonly NpgsqlCommand?[] _shapes = new NpgsqlCommand?[4];
     private NpgsqlCommand? _bound;
 
+    internal NpgsqlOutboxSaveCommand(bool deleteOnComplete = false) => _completeSql = deleteOnComplete ? DeleteCompleteSql : CompleteSql;
+
     // A parameter belongs to one command, so each shape has its own; all shapes share the value lists.
     private NpgsqlCommand Create(bool complete, bool retry)
     {
         var command = new NpgsqlCommand((complete, retry) switch
         {
-            (true, false) => $"{CompleteSql};\nCOMMIT",
+            (true, false) => $"{_completeSql};\nCOMMIT",
             (false, true) => $"{RetrySql};\nCOMMIT",
-            (true, true) => $"{CompleteSql};\n{RetrySql};\nCOMMIT",
+            (true, true) => $"{_completeSql};\n{RetrySql};\nCOMMIT",
             _ => $"{ProbeSql};\nCOMMIT",
         });
         var parameters = command.Parameters;

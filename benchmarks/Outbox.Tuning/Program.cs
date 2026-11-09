@@ -149,7 +149,7 @@ internal static class Program
         await Sql(source, "UPDATE outbox.outbox_messages SET processed_on_utc=NULL; ANALYZE outbox.outbox_messages");
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.ReadSql, connection, transaction);
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.FreshReadSql, connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = 100 });
         var plan = (string)(await command.ExecuteScalarAsync())!;
         await File.WriteAllTextAsync(Path.Combine(output, "read-plan.json"), plan);

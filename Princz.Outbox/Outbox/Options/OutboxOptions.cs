@@ -62,13 +62,23 @@ namespace Princz.Outbox.Outbox.Options
         /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
+        /// <summary>
+        /// How often the retry lane looks for retries whose time has come. Default: 1 second. Each poll dispatches due retries one
+        /// batch at a time until a batch comes back short, on its own connection, beside the fresh drain. A retry is therefore
+        /// sent up to this long after its <see cref="RetryIntervals"/> delay; a zero delay retries on the next poll.
+        /// </summary>
+        public TimeSpan RetryPollInterval { get; set; } = TimeSpan.FromSeconds(1);
+
         /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>
         public TimeSpan[] RetryIntervals { get; set; } = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
 
         /// <summary>Max retries derived from RetryIntervals.Length. After this, failed_permanently_on_utc is set.</summary>
         public int MaxRetries => RetryIntervals.Length;
 
-        /// <summary>How long published outbox rows are kept before cleanup deletes them. Default: 7 days.</summary>
+        /// <summary>
+        /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Has no effect with
+        /// <c>AddOutboxDeleteOnComplete</c>, which deletes a row as soon as it is published.
+        /// </summary>
         public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
 
         /// <summary>
@@ -106,6 +116,9 @@ namespace Princz.Outbox.Outbox.Options
 
             if (options.PublishBatchTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");
+
+            if (options.RetryPollInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be positive.");
 
             if (options.RetryIntervals is not { Length: > 0 } || options.RetryIntervals.Any(static interval => interval < TimeSpan.Zero))
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryIntervals)} must contain nonnegative retry delays.");

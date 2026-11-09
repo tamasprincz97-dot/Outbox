@@ -61,24 +61,45 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
         return (NpgsqlConnection)((ICloneable)original).Clone();
     }
 
-    internal const string ReadSql = """
+    // One claim per lane, each over its own partial index (IX_outbox_messages_fresh, IX_outbox_messages_due). NO KEY UPDATE
+    // is enough for the UPDATE outcomes, which never change the key. With DeleteOnComplete the save's DELETE upgrades the
+    // lock to FOR UPDATE, which conflicts only with FOR KEY SHARE (foreign keys into outbox_messages; the library creates
+    // none). statement_timestamp(), unlike clock_timestamp(), is stable
+    // within the statement, so the planner can bound the due scan instead of filtering every waiting row.
+    internal const string FreshReadSql = """
+        SELECT id, type_id, retry_count, octet_length(content), content
+        FROM outbox.outbox_messages
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+        ORDER BY occurred_on_utc, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
+        """;
+    internal const string DueReadSql = """
         SELECT id, type_id, retry_count, octet_length(content), content
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
-          AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+          AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+        ORDER BY next_retry_at, occurred_on_utc, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
         """;
     // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
     private readonly ObjectPool<OutboxMessageBatch> _batches = NpgsqlCommandPool.Create(static () => new OutboxMessageBatch(capacity: 1, reusable: true));
+
+    /// <summary>
+    /// Completes a published message by deleting its row instead of setting <c>processed_on_utc</c>: less WAL and no rewrite
+    /// of the payload, but no processed history. Retries and dead letters are unchanged. Set once, when the store is built.
+    /// </summary>
+    public bool DeleteOnComplete { get; init; }
+
+    /// <summary>A save command in this store's completion mode.</summary>
+    private protected NpgsqlOutboxSaveCommand NewSave() => new(DeleteOnComplete);
 
     /// <summary>An open connection for one batch and the session that lends its commands and takes it back.</summary>
     private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
+    public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        if (lane is not (OutboxReadLane.Fresh or OutboxReadLane.Due)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(lane));
         var (connection, session) = await AcquireAsync(ct);
         NpgsqlTransaction? transaction = null;
         OutboxMessageBatch? messages = null;
@@ -88,7 +109,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
             var read = session.RentRead();
             try
             {
-                var command = read.Bind(connection, transaction, batchSize);
+                var command = read.Bind(connection, transaction, lane, batchSize);
                 await command.EnsurePreparedAsync(ct);
                 await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
                 if (await reader.ReadAsync(ct))
@@ -185,10 +206,18 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
         ThrowIfDisposed();
         await using var connection = await OpenAsync(ct);
         await using var command = connection.CreateCommand();
-        // Same predicate as IX_outbox_messages_pending, whose first column is occurred_on_utc, so this is one index probe.
+        // Two index probes. Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due,
+        // the retry due longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
+        // ponytail: the due half is the retry due longest, not the oldest due row by occurred_on_utc; min() over the due
+        // range would scan the whole due backlog on every refresh.
         command.CommandText = """
-            SELECT min(occurred_on_utc) FROM outbox.outbox_messages
-            WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+            SELECT LEAST(
+                (SELECT min(occurred_on_utc) FROM outbox.outbox_messages
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL),
+                (SELECT occurred_on_utc FROM outbox.outbox_messages
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+                 ORDER BY next_retry_at, occurred_on_utc, id LIMIT 1))
             """;
         return await command.ExecuteScalarAsync(ct) is DateTime oldest ? oldest : null;
     }

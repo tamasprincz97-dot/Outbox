@@ -8,8 +8,9 @@ using Princz.Outbox.Outbox.Options;
 namespace Princz.Outbox.Outbox.BackgroundService;
 
 /// <summary>
-/// Waits for a signal (a commit, the poll timer or startup), then drains until nothing is left. A broker outage and a
-/// worker error each pause with a growing delay on the registered clock before the next attempt.
+/// The fresh lane: waits for a signal (a commit, the poll timer or startup), then drains fresh rows until nothing is left.
+/// A broker outage and a worker error each pause with a growing delay on the registered clock before the next attempt.
+/// Retries are <see cref="OutboxRetryService"/>'s.
 /// </summary>
 internal sealed class OutboxBackgroundService(
     IOptions<OutboxOptions> outboxOptions,
@@ -44,8 +45,8 @@ internal sealed class OutboxBackgroundService(
                 catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                 {
                     OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
-                    // Linear backoff: 2 s, 4 s ... 30 s. A stop cancels the delay, which ends the loop below.
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(2 * consecutiveErrors, 30)), _timeProvider, stoppingToken);
+                    // A stop cancels the delay, which ends the loop below.
+                    await Task.Delay(GetErrorDelay(consecutiveErrors), _timeProvider, stoppingToken);
                     notifier.SignalNewMessages(); // drain again without waiting for the poll
                 }
             }
@@ -86,8 +87,11 @@ internal sealed class OutboxBackgroundService(
         return mayHaveMore;
     }
 
+    /// <summary>Linear backoff after a worker error: 2, 4 ... 30 seconds.</summary>
+    internal static TimeSpan GetErrorDelay(int consecutiveErrors) => TimeSpan.FromSeconds(Math.Min(2 * consecutiveErrors, 30));
+
     /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
-    private static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
+    internal static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
         TimeSpan.FromSeconds(consecutiveOutages >= 6 ? 30 : 1 << (consecutiveOutages - 1));
 
     private async Task PollAsync(CancellationToken ct)

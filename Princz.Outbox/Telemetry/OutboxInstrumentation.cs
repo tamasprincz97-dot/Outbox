@@ -41,8 +41,9 @@ namespace Princz.Outbox.Telemetry
         }
 
         /// <summary>
-        /// Age of the oldest message not yet processed or dead-lettered, in seconds; 0 when nothing is pending. Rate counters
-        /// go quiet when the relay is stuck, but this keeps growing. The worker refreshes it at most every 5 seconds.
+        /// Age of the oldest message that could be dispatched now (a fresh one, or a retry already due), in seconds; 0 when
+        /// there is none. Retries still waiting for their time do not count. Rate counters go quiet when the relay is stuck,
+        /// but this keeps growing. The worker refreshes it at most every 5 seconds.
         /// Instrument name: <c>outbox.oldest_pending_age</c>.
         /// </summary>
         public static readonly ObservableGauge<double> OldestPendingAge =
@@ -50,7 +51,7 @@ namespace Princz.Outbox.Telemetry
                 "outbox.oldest_pending_age",
                 static () => OldestPendingAgeSeconds,
                 unit: "s",
-                description: "Age of the oldest pending outbox message, from a value the worker caches.");
+                description: "Age of the oldest outbox message dispatchable now (fresh or retry due), from a value the worker caches.");
 
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.

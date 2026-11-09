@@ -52,6 +52,22 @@ This is overlapping batch dispatch, not arbitrary prefetch or an unbounded chann
 
 `OutboxProcessorMaxParalleism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 about the same (1.2 ms against 0.85 ms). The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism (median 16 at 16, 8 at 4). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.
 
+## Retry lane
+
+```csharp
+services.Configure<OutboxOptions>(options => options.RetryPollInterval = TimeSpan.FromSeconds(1)); // default; must be positive
+```
+
+Failed messages wait in their own stream. The fresh drain claims only rows with no pending retry (`IX_outbox_messages_fresh`, write order); a separate hosted service, registered by `AddOutboxProcessorBackgroundService`, wakes every `RetryPollInterval` and dispatches retries whose time has come (`IX_outbox_messages_due`, earliest first), one batch at a time until a batch comes back short. In experiment E1 a single stream filtering `next_retry_at` row by row fell to 3.2k msg/s with read p99 62 ms behind 200k waiting retries, and a retry burst starved fresh rows; two lanes held ~29-30k msg/s, p99 ~1.7 ms, with neither stream starved. The cost is latency: a retry goes out up to `RetryPollInterval` after its delay (E1 retry wait p50 22-29 ms at a 50 ms poll), and the retry lane takes one more dispatch connection while it runs (see `UseOutboxDispatchSettings`). With `OutboxDispatchConnections.Lanes` it keeps its own held lane, so it never waits for a fresh lane and fresh batches never wait for it.
+
+## Delete on complete
+
+```csharp
+services.AddOutboxDeleteOnComplete(); // opt-in; before or after AddOutboxServices<T> / AddNpgsqlOutboxServices
+```
+
+The save deletes each published row instead of setting `processed_on_utc`. The statement keeps the completion's safety check: every id must delete exactly one row of the batch, or a division by zero aborts the transaction before the `COMMIT` in the same command. In experiment E4 ([write-up](experiments-2026-11-08.md#e4-delete-on-completion-vs-update-plus-cleanup)) it wrote 35-47% less WAL at 512 B payloads, left half the dead tuples and cut cleanup from 225 to 28 ms, because the UPDATE rewrites the row with its inline payload and cleanup deletes it again later. At 8 KiB (TOAST) it removed the cleanup stalls, but the drain ran about 12% slower; 128 KiB and compressible payloads were not measured, so it is not the default. The cost: no processed history (no audit or query of published messages), and `ProcessedRetentionDuration` has no effect; the cleanup service still deletes dead letters and inbox rows. Retries, dead letters and replay are unchanged, and inbox deduplication does not depend on outbox rows. A store built by hand takes `new NpgsqlPooledOutboxStore(source) { DeleteOnComplete = true }` (or the lane store); the mode is fixed per store, so its pooled save commands never mix the two statements.
+
 ## Retention
 
 `ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive. `InboxRetentionDuration` must also be at least `FailedRetentionDuration`, and its default rose from 7 to 30 days to match: `ReplayAsync` can resend any dead letter still stored, and a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, keep the consumer's inbox retention at or above the producer's failed retention by hand.

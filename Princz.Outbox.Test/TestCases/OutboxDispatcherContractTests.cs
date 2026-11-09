@@ -180,6 +180,28 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     }
 
     [Fact]
+    public async Task DueLane_AloneUnavailableRowSpendsItsRetries_OnlyAnIndependentOutageDoesNot()
+    {
+        await SeedAsync(1);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync(
+                "UPDATE outbox.outbox_messages SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source);
+
+        var outage = await Dispatcher(store, new DelegatePublisher(static _ =>
+            new OutboxPublisherUnavailableException("connection closed") { IndependentOfMessage = true })).DispatchAsync(OutboxReadLane.Due);
+        Assert.True(outage.PublisherUnavailable);
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+
+        // No other row shares the batch to prove the broker reachable, yet the row is charged and reaches its limit.
+        var unroutable = await Dispatcher(store, new DelegatePublisher(static _ =>
+            new OutboxPublisherUnavailableException("unroutable"))).DispatchAsync(OutboxReadLane.Due);
+        Assert.False(unroutable.PublisherUnavailable);
+        Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
     public async Task RepeatedOutageCycles_NeverDeadLetter()
     {
         await SeedAsync(2);
@@ -221,7 +243,12 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         {
             OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = 3, RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]
         }), NullLogger<OutboxDispatcher>.Instance);
-        for (var i = 0; i < 5; i++) await dispatcher.DispatchAsync();
+        // Released rows stay fresh; the poison row's zero-delay retries move it to the due lane.
+        for (var i = 0; i < 5; i++)
+        {
+            await dispatcher.DispatchAsync();
+            await dispatcher.DispatchAsync(OutboxReadLane.Due);
+        }
         var dead = Assert.Single(await store.GetDeadLettersAsync(10));
         await using var db = TestDbContextFactory.CreateDbContext();
         var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();

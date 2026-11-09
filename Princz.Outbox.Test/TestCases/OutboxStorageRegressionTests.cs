@@ -1,6 +1,5 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -11,7 +10,7 @@ namespace Princz.Outbox.Test.TestCases;
 public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
     [Fact]
-    public async Task UpgradeFromPreviousSchema_PreservesPendingRowsAndAcceptsLargeNewMessages()
+    public async Task MigratedDatabase_OrdersColumnsWithoutAlignmentPadding()
     {
         var database = new TestDbInDocker();
         await database.InitializeAsync();
@@ -19,24 +18,12 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
         {
             var options = new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(database.ConnectionString).Options;
             await using var db = new OutboxDbContext(options);
-            var migrator = db.GetService<IMigrator>();
-            await migrator.MigrateAsync("20260603000000_AddLeaseColumnsAndInboxTable");
-            await db.Database.ExecuteSqlRawAsync("INSERT INTO outbox.outbox_message_types (assembly_qualified_type_name) VALUES ('upgrade')");
-            var existingId = Guid.NewGuid();
-            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO outbox.outbox_messages (id, type_id, occurred_on_utc, content) VALUES ({existingId}, {1}, {DateTime.UtcNow}, {new byte[] { 4, 5, 6 }})");
-            await migrator.MigrateAsync();
-            Assert.Equal(new byte[] { 4, 5, 6 }, (await db.OutboxMessages.SingleAsync(m => m.Id == existingId)).Content);
-            db.OutboxMessageTypes.Add(new OutboxMessageEntityType { Id = 42, AssemblyQualifiedTypeName = "explicit-after-upgrade" });
-            await db.SaveChangesAsync();
-            var content = new byte[131072];
-            new Random(457).NextBytes(content);
-            db.OutboxMessages.Add(new OutboxMessageEntity
-            {
-                Id = Guid.NewGuid(), TypeId = 42, OccurredOnUtc = DateTime.UtcNow, Content = content
-            });
-            await db.SaveChangesAsync();
-            Assert.Equal(2, await db.OutboxMessages.CountAsync());
-            Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+            await db.Database.MigrateAsync();
+            // Column tetris: 8-byte columns, then 4-byte ones, then variable-length ones.
+            var columns = await db.Database.SqlQueryRaw<string>(
+                "SELECT attname::text AS \"Value\" FROM pg_attribute WHERE attrelid = 'outbox.outbox_messages'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum")
+                .ToListAsync();
+            Assert.Equal(["id", "occurred_on_utc", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "type_id", "retry_count", "error", "content"], columns);
         }
         finally { await database.DisposeAsync(); }
     }
@@ -80,6 +67,9 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
             Assert.Contains("IX_outbox_messages_processed", indexes);
             Assert.Contains("IX_outbox_messages_dead_letters", indexes);
             Assert.Contains("IX_inbox_messages_processed", indexes);
+            Assert.Contains("IX_outbox_messages_fresh", indexes);
+            Assert.Contains("IX_outbox_messages_due", indexes);
+            Assert.DoesNotContain("IX_outbox_messages_pending", indexes);
         }
         finally { await database.DisposeAsync(); }
     }

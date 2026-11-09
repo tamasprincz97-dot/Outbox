@@ -205,7 +205,7 @@ internal static class CrashComparison
         private int _count;
         internal int Count => Volatile.Read(ref _count);
         internal Guid[] Completed() => _completed.ToArray();
-        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => new Batch(await inner.ReadBatchAsync(batchSize, ct), this);
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new Batch(await inner.ReadBatchAsync(batchSize, lane, ct), this);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
         public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => inner.GetOldestPendingAsync(ct);

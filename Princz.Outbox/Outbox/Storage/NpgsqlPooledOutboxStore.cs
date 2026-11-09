@@ -17,12 +17,13 @@ namespace Princz.Outbox.Outbox.Storage;
 /// </remarks>
 public sealed class NpgsqlPooledOutboxStore : NpgsqlOutboxStore, IOutboxDispatchSession
 {
-    public NpgsqlPooledOutboxStore(NpgsqlDataSource dataSource) : base(dataSource) { }
+    // The pool builds commands lazily, so they see DeleteOnComplete as set by the initializer.
+    public NpgsqlPooledOutboxStore(NpgsqlDataSource dataSource) : base(dataSource) => _saves = NpgsqlCommandPool.Create(NewSave);
 
-    internal NpgsqlPooledOutboxStore(Func<DbContext> createContext) : base(createContext) { }
+    internal NpgsqlPooledOutboxStore(Func<DbContext> createContext) : base(createContext) => _saves = NpgsqlCommandPool.Create(NewSave);
 
     private readonly ObjectPool<NpgsqlOutboxReadCommand> _reads = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxReadCommand());
-    private readonly ObjectPool<NpgsqlOutboxSaveCommand> _saves = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxSaveCommand());
+    private readonly ObjectPool<NpgsqlOutboxSaveCommand> _saves;
 
     // The store is its own session, so a batch costs no session object.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]

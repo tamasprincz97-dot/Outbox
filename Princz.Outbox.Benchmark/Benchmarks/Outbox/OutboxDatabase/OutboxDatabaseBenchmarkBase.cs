@@ -217,7 +217,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         var read = Rent(commands, Reads, static () => new NpgsqlOutboxReadCommand(), lane.Read);
         try
         {
-            var command = read.Bind(connection, transaction, BatchSize);
+            var command = read.Bind(connection, transaction, OutboxReadLane.Fresh, BatchSize);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             lane.Messages.Lease(BatchSize);
             await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))

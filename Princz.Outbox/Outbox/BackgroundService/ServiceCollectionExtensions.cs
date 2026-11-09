@@ -18,7 +18,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
     public static class ServiceCollectionExtensions
     {
         /// <summary>
-        /// Registers the outbox background processor hosted service and options validation.
+        /// Registers the outbox background processor: the fresh-lane drain and the retry lane
+        /// (<see cref="OutboxOptions.RetryPollInterval"/>), as two hosted services, and options validation.
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
         /// </summary>
         public static void AddOutboxProcessorBackgroundService(this IServiceCollection services)
@@ -27,6 +28,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
             services.TryAddSingleton<OutboxPipeline>();
             services.AddHostedService<OutboxBackgroundService>();
+            services.AddHostedService<OutboxRetryService>();
             services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         }
 
@@ -48,8 +50,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
             {
                 var factory = sp.GetRequiredService<IDbContextFactory<T>>();
                 return connections == OutboxDispatchConnections.Lanes
-                    ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp))
-                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext);
+                    ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp)) { DeleteOnComplete = DeletesOnComplete(sp) }
+                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext) { DeleteOnComplete = DeletesOnComplete(sp) };
             });
             services.AddOutboxDispatcher();
         }
@@ -90,8 +92,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxStore>(sp => connections == OutboxDispatchConnections.Lanes
-                ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
-                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource));
+                ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp)) { DeleteOnComplete = DeletesOnComplete(sp) }
+                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource) { DeleteOnComplete = DeletesOnComplete(sp) });
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
                 sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
@@ -99,7 +101,23 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.AddOutboxDispatcher();
         }
 
-        private static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches;
+        // One held lane per fresh batch, plus one for the retry lane's single batch, so it never opens and drops a connection
+        // per poll. Fresh batches never wait for a lane (a busy store opens another), so the retry lane cannot starve them.
+        private static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;
+
+        /// <summary>
+        /// Completes a published message by deleting its row instead of setting <c>processed_on_utc</c>. Measured 35-47% less
+        /// WAL at 512 B payloads, and the payload is never rewritten. The cost: no history of published messages, so
+        /// <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no effect. Retries, dead letters and replay are unchanged,
+        /// and inbox deduplication does not depend on outbox rows. Applies to the store that <c>AddOutboxServices</c> or
+        /// <c>AddNpgsqlOutboxServices</c> builds, in either connection mode; call it before or after them. A store you build
+        /// yourself takes <see cref="NpgsqlOutboxStore.DeleteOnComplete"/> instead.
+        /// </summary>
+        public static void AddOutboxDeleteOnComplete(this IServiceCollection services) => services.TryAddSingleton(new DeleteOnCompleteMarker());
+
+        private sealed class DeleteOnCompleteMarker { }
+
+        private static bool DeletesOnComplete(IServiceProvider sp) => sp.GetService<DeleteOnCompleteMarker>() is not null;
 
         /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
         public static void AddOutboxDispatcher(this IServiceCollection services)

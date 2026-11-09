@@ -196,7 +196,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
     public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
     {
-        var batch = await _store.ReadBatchAsync(batchSize, ct); var messages = batch.Messages;
+        var batch = await _store.ReadBatchAsync(batchSize, ct: ct); var messages = batch.Messages;
         if (messages.Count != batchSize) { await batch.DisposeAsync(); Program.Assert(false, $"{Name}: acquired count"); }
         var ids = new Guid[messages.Count];
         for (var i = 0; i < ids.Length; i++) ids[i] = messages[i].Id;
@@ -215,7 +215,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
             Program.Assert(result.Acquired == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
             return;
         }
-        await using var batch = await _store.ReadBatchAsync(batchSize, ct); var messages = batch.Messages;
+        await using var batch = await _store.ReadBatchAsync(batchSize, ct: ct); var messages = batch.Messages;
         Program.Assert(messages.Count == batchSize, $"{Name}: acquired count"); var ids = new Guid[messages.Count];
         for (var i = 0; i < messages.Count; i++) { ids[i] = messages[i].Id; await publisher.Publish(JsonSerializer.Deserialize<ComparisonMessage>(messages[i].Content.Span, Program.Json)!, ct); }
         Program.Assert((await batch.SaveAsync(ids, default, [], ct)).Completed == batchSize, $"{Name}: completed count");

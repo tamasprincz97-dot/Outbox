@@ -42,14 +42,15 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     public Task DisposeAsync() => Task.CompletedTask;
 
     [Theory]
-    [InlineData(OutboxDispatchConnections.Pooled, 4)]
+    [InlineData(OutboxDispatchConnections.Pooled, 5)]
     [InlineData(OutboxDispatchConnections.Lanes, 0)]
     public void UseOutboxDispatchSettings_SizesThePoolToTheLanes_AndSkipsResetAndEnlistment(OutboxDispatchConnections connections, int minPoolSize)
     {
         var builder = new NpgsqlDataSourceBuilder("Host=unused;No Reset On Close=false;Enlist=true")
             .UseOutboxDispatchSettings(concurrentBatches: 4, connections);
         Assert.Equal(minPoolSize, builder.ConnectionStringBuilder.MinPoolSize);
-        Assert.Equal(6, builder.ConnectionStringBuilder.MaxPoolSize);
+        // Four fresh lanes, the retry lane, and two spare.
+        Assert.Equal(7, builder.ConnectionStringBuilder.MaxPoolSize);
         Assert.True(builder.ConnectionStringBuilder.NoResetOnClose);
         Assert.False(builder.ConnectionStringBuilder.Enlist);
         Assert.False(builder.ConnectionStringBuilder.Multiplexing);

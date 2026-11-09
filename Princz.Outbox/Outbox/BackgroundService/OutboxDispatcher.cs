@@ -31,12 +31,15 @@ public sealed class OutboxDispatcher(
     private static readonly ConcurrentDictionary<int, byte> s_loggedUnknownTypes = new();
     private readonly record struct PublishResult(PublishState State, string? Error);
 
-    /// <summary>Await the returned value exactly once.</summary>
+    /// <summary>Dispatches one batch of fresh rows. Await the returned value exactly once.</summary>
+    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, ct);
+
+    /// <summary>Dispatches one batch of the given lane's rows. Await the returned value exactly once.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
+    public async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, CancellationToken ct = default)
     {
         var transactionStarted = Stopwatch.GetTimestamp();
-        var owned = await ReadAsync(ct);
+        var owned = await ReadAsync(lane, ct);
         OutboxInstrumentation.OutboxReadDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
         var batch = owned.Messages;
         var count = batch.Count;
@@ -86,7 +89,12 @@ public sealed class OutboxDispatcher(
             // batch belong to their messages. Without one, this is an outage and spends no retries.
             // ponytail: as many individually hanging messages as the publish parallelism also look like an
             // outage and stall dispatch until one is removed; add an outage time limit if that occurs.
-            var brokerReachable = false;
+            // The due lane reads only rows that already failed, so a batch of them may have no success to prove the broker
+            // reachable. There only an outage independent of the message is an outage; otherwise a row that keeps failing as
+            // unavailable would never spend a retry and, keeping its next_retry_at, would stay first and block the lane.
+            // ponytail: a broker stall that the publisher reports only through publish timeouts spends one retry per due row;
+            // share recent success evidence across lanes if that matters.
+            var brokerReachable = lane == OutboxReadLane.Due;
             for (var i = 0; i < count && !brokerReachable; i++)
                 brokerReachable = outcomes[i].State == PublishState.Published;
             var publisherUnavailable = false;
@@ -159,11 +167,11 @@ public sealed class OutboxDispatcher(
 
     /// <summary>The publish deadline starts after this, so reading needs its own limit to keep the transaction's age finite.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<IOutboxReadBatch> ReadAsync(CancellationToken ct)
+    private async ValueTask<IOutboxReadBatch> ReadAsync(OutboxReadLane lane, CancellationToken ct)
     {
         using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         readDeadline.CancelAfter(_options.BatchReadTimeout);
-        try { return await store.ReadBatchAsync(_options.OutboxProcessorBatchSize, readDeadline.Token); }
+        try { return await store.ReadBatchAsync(_options.OutboxProcessorBatchSize, lane, readDeadline.Token); }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             return ThrowHelper.ThrowTimeoutException<IOutboxReadBatch>($"Reading an outbox batch took longer than {nameof(OutboxOptions.BatchReadTimeout)}.", ex);

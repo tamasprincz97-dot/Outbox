@@ -42,29 +42,40 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     [Theory]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore))]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore))]
-    public void DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected)
+    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), false)]
+    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
+    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
+    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
+    public void DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
     {
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
         services.AddNpgsqlOutboxServices(source, connections: connections);
+        // After the store registration: the opt-in is read when the store is built.
+        if (deleteOnComplete) services.AddOutboxDeleteOnComplete();
         using var provider = services.BuildServiceProvider();
-        Assert.IsType(expected, provider.GetRequiredService<IOutboxStore>());
+        var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
+        Assert.IsType(expected, store);
+        Assert.Equal(deleteOnComplete, store.DeleteOnComplete);
     }
 
     [Theory]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore))]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore))]
-    public void DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected)
+    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), false)]
+    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
+    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
+    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
+    public void DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        if (deleteOnComplete) services.AddOutboxDeleteOnComplete();
         services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(
             new TestDbContextFactory<FirstMicroserviceDbContext>("Host=localhost;Database=unused;Username=unused"));
         services.AddOutboxServices<FirstMicroserviceDbContext>(connections);
         using var provider = services.BuildServiceProvider();
-        Assert.IsType(expected, provider.GetRequiredService<IOutboxStore>());
+        var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
+        Assert.IsType(expected, store);
+        Assert.Equal(deleteOnComplete, store.DeleteOnComplete);
     }
 }

@@ -14,7 +14,8 @@ namespace Princz.Outbox.Outbox.Storage;
 /// </summary>
 /// <remarks>
 /// Commands never move to another connection: Npgsql keeps prepared statements per physical connection. At most
-/// <c>lanes</c> idle lanes are kept (<see cref="Options.OutboxOptions.ConcurrentBatches"/>); a lane returned beyond that, or
+/// <c>lanes</c> idle lanes are kept (the helpers pass <see cref="Options.OutboxOptions.ConcurrentBatches"/> + 1, one for the
+/// retry lane; pass the same when building the store by hand); a lane returned beyond that, or
 /// whose connection is no longer open, or whose read or save failed midway, is returned to the data source's pool instead.
 /// The held connections count against the data source's pool for as long as the store lives.
 /// <para>
@@ -69,7 +70,7 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
     private sealed class Lane(NpgsqlLaneOutboxStore store, NpgsqlConnection connection) : IOutboxDispatchSession, IDisposable
     {
         private readonly NpgsqlOutboxReadCommand _read = new();
-        private NpgsqlOutboxSaveCommand _save = new();
+        private NpgsqlOutboxSaveCommand _save = store.NewSave();
         private bool _reusable = true;
 
         internal NpgsqlConnection Connection => connection;
@@ -87,7 +88,7 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
             // Its value lists grew past the retained size: replace the command, not the lane. The new one finds the statement
             // already prepared on this connection by its SQL text.
             save.Dispose();
-            _save = new();
+            _save = store.NewSave();
         }
 
         public ValueTask ReleaseAsync(NpgsqlConnection _, bool reusable)

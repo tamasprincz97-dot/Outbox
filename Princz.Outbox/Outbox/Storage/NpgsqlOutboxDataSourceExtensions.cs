@@ -7,11 +7,12 @@ public static class NpgsqlOutboxDataSourceExtensions
     /// <summary>
     /// Configures a data source for the outbox dispatcher (pass it as the <c>dispatchDataSource</c>):
     /// <list type="bullet">
-    /// <item><c>Minimum Pool Size</c>: with <see cref="OutboxDispatchConnections.Pooled"/>, <paramref name="concurrentBatches"/>,
-    /// one warm connection per lane (<see cref="Options.OutboxOptions.ConcurrentBatches"/>), so no batch waits for a physical
-    /// connect after an idle spell. With <see cref="OutboxDispatchConnections.Lanes"/>, 0: the lanes hold their own connections
-    /// open, so warm pooled ones would only sit idle beside them.</item>
-    /// <item><c>Maximum Pool Size</c> = lanes + 2: room for dead-letter reads and replays next to the lanes.</item>
+    /// <item><c>Minimum Pool Size</c>: with <see cref="OutboxDispatchConnections.Pooled"/>, <paramref name="concurrentBatches"/> + 1,
+    /// one warm connection per fresh lane (<see cref="Options.OutboxOptions.ConcurrentBatches"/>) and one for the retry lane, so
+    /// no batch waits for a physical connect after an idle spell. With <see cref="OutboxDispatchConnections.Lanes"/>, 0: the
+    /// lanes hold their own connections open, so warm pooled ones would only sit idle beside them.</item>
+    /// <item><c>Maximum Pool Size</c> = lanes + 3: the fresh lanes, the retry lane, and room for dead-letter reads, replays and
+    /// the oldest-pending gauge next to them.</item>
     /// <item><c>No Reset On Close</c>: the dispatcher leaves no session state behind, so returning a connection skips the
     /// reset statements Npgsql would otherwise send with its next use.</item>
     /// <item><c>Enlist=false</c>: dispatch never joins an ambient <c>TransactionScope</c>, and opening skips that check.</item>
@@ -29,8 +30,8 @@ public static class NpgsqlOutboxDataSourceExtensions
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrentBatches);
         var settings = builder.ConnectionStringBuilder;
-        settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches;
-        settings.MaxPoolSize = concurrentBatches + 2;
+        settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches + 1;
+        settings.MaxPoolSize = concurrentBatches + 3;
         settings.NoResetOnClose = true;
         settings.Enlist = false;
         settings.Pooling = true;
