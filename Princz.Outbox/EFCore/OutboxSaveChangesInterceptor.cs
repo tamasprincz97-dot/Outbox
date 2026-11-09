@@ -1,4 +1,4 @@
-using CommunityToolkit.Diagnostics;
+﻿using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
@@ -6,6 +6,7 @@ using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Princz.Outbox.Telemetry;
 
 namespace Princz.Outbox.EFCore
 {
@@ -23,11 +24,20 @@ namespace Princz.Outbox.EFCore
 
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
+        private readonly TimeSpan _maxIdClockSkew;
+        private readonly TimeSpan? _maxIdAge;
 
-        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider)
+        /// <param name="serializer">Serializes the pending messages at save.</param>
+        /// <param name="timeProvider">The clock the id check (<see cref="Outbox.Options.OutboxOptions.MaxIdClockSkew"/>) uses.</param>
+        /// <param name="maxIdClockSkew">Defaults to <see cref="Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
+        /// <param name="maxIdAge">See <see cref="Outbox.Options.OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
+        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
+            TimeSpan? maxIdAge = null)
         {
             _serializer = serializer;
             _timeProvider = timeProvider;
+            _maxIdClockSkew = maxIdClockSkew ?? Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew;
+            _maxIdAge = maxIdAge;
         }
 
         /// <summary>
@@ -42,7 +52,8 @@ namespace Princz.Outbox.EFCore
         public static void AddPendingMessage(Type messageType, object message)
         {
             var id = ValidateMessage(messageType, message);
-            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message, id)), TrimConsumedHead());
+            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message, id,
+                OutboxEventId.CurrentTraceParent())), TrimConsumedHead());
         }
 
         /// <summary>
@@ -63,7 +74,7 @@ namespace Princz.Outbox.EFCore
             lock (state)
             {
                 state.ResetForLease(dbContext.ContextId);
-                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message, id)));
+                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent())));
             }
         }
 
@@ -166,14 +177,23 @@ namespace Princz.Outbox.EFCore
             try
             {
                 var now = _timeProvider.GetUtcNow();
+                var format = _serializer.Format;
+                // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
+                foreach (var (_, item) in attempt.Messages)
+                    OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
                 foreach (var (_, item) in attempt.Messages)
                 {
+                    var (content, encoding) = _serializer.Serialize(item.Message, item.MessageType);
                     var entity = new OutboxMessageEntity
                     {
                         Id = item.Id,
-                        OccurredOnUtc = now.UtcDateTime,
                         TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
-                        Content = _serializer.Serialize(item.Message, item.MessageType),
+                        Content = content,
+                        ContentFormat = format,
+                        ContentEncoding = encoding,
+                        // Captured when the message was added, which is its enqueue: the save may run under another Activity.
+                        TraceParent = item.TraceParent,
+                        CorrelationId = OutboxEventId.CorrelationOf(item.Message),
                     };
                     // Register before tracking so a tracking error also releases every created entity.
                     attempt.AddedMessages.Add(entity);
@@ -207,6 +227,8 @@ namespace Princz.Outbox.EFCore
                 }
                 if (succeeded)
                 {
+                    // Saved, not necessarily committed: an enclosing transaction may still roll back.
+                    OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
                     state.Pending.RemoveAll(static item => item.IsConsumed);
                 }
                 else
@@ -293,5 +315,6 @@ namespace Princz.Outbox.EFCore
         }
     }
 
-    internal sealed record OutboxPendingMessage(Type MessageType, object Message, Guid Id);
+    /// <summary>A pending message; TraceParent is the traceparent of the Activity recorded when it was added.</summary>
+    internal sealed record OutboxPendingMessage(Type MessageType, object Message, Guid Id, string? TraceParent);
 }

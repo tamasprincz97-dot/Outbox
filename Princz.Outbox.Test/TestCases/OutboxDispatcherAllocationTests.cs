@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -179,7 +180,7 @@ public sealed class OutboxDispatcherAllocationTests
     private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
     {
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
-            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
+            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
@@ -194,7 +195,7 @@ public sealed class OutboxDispatcherAllocationTests
     private sealed class MemoryStore(int count) : IOutboxStore
     {
         internal OutboxStoredMessage[] Messages { get; } = Enumerable.Range(0, count)
-            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
+            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
         internal List<FakeOutboxReadBatch> Batches { get; } = [];
 
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)

@@ -13,17 +13,23 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
         private readonly IOutboxNotifier? _notifier;
+        private readonly TimeSpan? _maxIdClockSkew;
+        private readonly TimeSpan? _maxIdAge;
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
             IOutboxSerializer serializer,
             TimeProvider timeProvider,
-            IOutboxNotifier? notifier = null)
+            IOutboxNotifier? notifier = null,
+            TimeSpan? maxIdClockSkew = null,
+            TimeSpan? maxIdAge = null)
         {
             _dbFactory = dbFactory;
             _serializer = serializer;
             _timeProvider = timeProvider;
             _notifier = notifier;
+            _maxIdClockSkew = maxIdClockSkew;
+            _maxIdAge = maxIdAge;
         }
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
@@ -34,7 +40,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             {
                 var transaction = await context.Database.BeginTransactionAsync();
                 return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
-                    _timeProvider, _notifier);
+                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge);
             }
             catch
             {

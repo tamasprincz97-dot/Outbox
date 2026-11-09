@@ -228,7 +228,7 @@ internal static class Program
             consumer.ReceivedAsync += (_, delivery) =>
             {
                 var now = Stopwatch.GetTimestamp();
-                var message = (Event)serializer.Deserialize(delivery.Body.Span, typeof(Event))!;
+                var message = (Event)serializer.Deserialize(delivery.Body.Span, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!;
                 lock (gate)
                 {
                     if (!seen.Add(message.OutboxMessageId)) { duplicates++; return Task.CompletedTask; }

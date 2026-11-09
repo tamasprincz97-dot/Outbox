@@ -77,7 +77,7 @@ internal static class Program
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-        ORDER BY occurred_on_utc, id LIMIT 100 FOR UPDATE SKIP LOCKED
+        ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED
         """;
 
     // Same statement as OutboxCleanupService's DeleteProcessedSql (private there), with Npgsql positional parameters.
@@ -235,8 +235,8 @@ internal static class Program
         // trigger at 50 + 0.2 * SeedRows dead tuples, which the run must not reach (checked and reported as autovacuum count).
         var now = DateTime.UtcNow;
         await using (var cmd = admin.CreateCommand("""
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, processed_on_utc, type_id, content)
-            SELECT gen_random_uuid(), $1 + g * $2, $1 + g * $2, $3, convert_to(repeat('x', $4), 'UTF8')
+            INSERT INTO outbox.outbox_messages(id, processed_on_utc, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM $1 + g * $2) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1 + g * $2, $3, convert_to(repeat('x', $4), 'UTF8'), 4, 0
             FROM generate_series(1, $5) g
             """))
         {

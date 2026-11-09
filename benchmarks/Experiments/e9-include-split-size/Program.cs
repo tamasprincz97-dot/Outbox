@@ -1,4 +1,4 @@
-// E9: does a covering pending index with the payload (INCLUDE ... content) help the claim, would splitting immutable from
+﻿// E9: does a covering pending index with the payload (INCLUDE ... content) help the claim, would splitting immutable from
 // mutable columns help, and how big are stored payloads? See README.md for the questions and how to read the results.
 //
 //   dotnet run -c Release --project benchmarks/Experiments/e9-include-split-size [-- options]
@@ -146,32 +146,36 @@ internal static class Program
     private static string BaseConnection => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
         "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare";
 
-    // The library's own SQL, read from its internal constants so the baseline cannot drift from the shipped code.
-    private static string LibraryConst(string type, string name) =>
-        (string)typeof(NpgsqlOutboxStore).Assembly.GetType(type, throwOnError: true)!
-            .GetField(name, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
-    private static readonly string LibReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "FreshReadSql");
-    private static readonly string LibCompleteSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "CompleteSql");
+    // The library's own SQL, read from its internal OutboxLayoutSql.Single so the baseline cannot drift from the shipped code.
+    private static string LibraryConst(string name)
+    {
+        const BindingFlags Any = BindingFlags.NonPublic | BindingFlags.Public;
+        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Outbox.Storage.OutboxLayoutSql", throwOnError: true)!;
+        var single = type.GetField("Single", Any | BindingFlags.Static)!.GetValue(null)!;
+        return (string)type.GetProperty(name, Any | BindingFlags.Instance)!.GetValue(single)!;
+    }
+    private static readonly string LibReadSql = LibraryConst("FreshRead");
+    private static readonly string LibCompleteSql = LibraryConst("Complete");
 
     private const string Predicate = "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL";
     // The fresh lane's predicate: every index arm and the 'simple' shape use it, so all of them can serve the library's claim.
     private const string FreshPredicate = Predicate + " AND next_retry_at IS NULL";
     private const string LockClause = " FOR NO KEY UPDATE SKIP LOCKED";
     private const string PendingIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {FreshPredicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (id) WHERE {FreshPredicate}""";
 
     private static readonly IndexArm[] IndexArms =
     [
         new("current", """outbox."IX_outbox_messages_fresh" """, PendingIndexSql),
         new("include", """outbox."IX_e9_pending_include" """,
-            $"""CREATE INDEX "IX_e9_pending_include" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count, content) WHERE {FreshPredicate}"""),
+            $"""CREATE INDEX "IX_e9_pending_include" ON outbox.outbox_messages (id) INCLUDE (type_id, retry_count, content) WHERE {FreshPredicate}"""),
         new("include-small", """outbox."IX_e9_pending_include_small" """,
-            $"""CREATE INDEX "IX_e9_pending_include_small" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count) WHERE {FreshPredicate}"""),
+            $"""CREATE INDEX "IX_e9_pending_include_small" ON outbox.outbox_messages (id) INCLUDE (type_id, retry_count) WHERE {FreshPredicate}"""),
     ];
 
     // Part A claim shapes. 'lib' is the library's FreshReadSql (the fresh lane); every arm's index carries its predicate,
     // so only octet_length(content) and the selected columns separate it from 'simple'. 'simple' is the shape of Milan Jovanović's claim (no retry filter; he orders by
-    // occurred_on_utc alone), which the 'include' index covers. Each with and without the row lock; a '-lock' shape is never
+    // occurred_on_utc alone; here that is id), which the 'include' index covers. Each with and without the row lock; a '-lock' shape is never
     // index-only (LockRows needs the ctid). Each shape runs on its own freshly seeded table (see RunTrialA).
     private static string Unlocked(string sql)
     {
@@ -183,7 +187,7 @@ internal static class Program
         SELECT id, type_id, retry_count, content
         FROM outbox.outbox_messages
         WHERE {FreshPredicate}
-        ORDER BY occurred_on_utc, id LIMIT $1
+        ORDER BY id LIMIT $1
         """;
     private static readonly (string Name, string Sql)[] ClaimShapes =
     [
@@ -193,9 +197,9 @@ internal static class Program
         ("lib-lock", LibReadSql),
     ];
 
-    // Part B 'split'. occurred_on_utc is duplicated into the state row so the pending index orders exactly like the library's
-    // (occurred_on_utc, id); ordering by id alone would rely on application-chosen, time-ordered ids, which the library
-    // recommends (Guid.CreateVersion7) but does not enforce. 8 bytes per state row.
+    // Part B 'split' (this experiment's own tables, kept as measured). occurred_on_utc is duplicated into the state row so the
+    // pending index ordered like the library's did then, (occurred_on_utc, id); the library now orders by id alone (time-ordered
+    // ids are enforced) and has no occurred_on_utc. 8 bytes per state row.
     private const string SplitDdl = """
         CREATE SCHEMA IF NOT EXISTS e9;
         DROP TABLE IF EXISTS e9.outbox_state, e9.outbox_payloads;
@@ -232,7 +236,9 @@ internal static class Program
         sql.Contains(from, StringComparison.Ordinal) ? sql.Replace(from, to, StringComparison.Ordinal)
             : throw new InvalidOperationException($"Library SQL no longer mentions {from}.");
 
-    private const string InsertSingleSql = "INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content) VALUES ($1, $2, $3, $4)";
+    // $2 (the time) is bound but unused: the library table has no time column, the time-ordered id carries it. Kept so the
+    // single and split inserts share their parameters.
+    private const string InsertSingleSql = "INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding) VALUES ($1, $3, $4, 4, 0)";
     private const string InsertPayloadSql = "INSERT INTO e9.outbox_payloads(id, occurred_on_utc, type_id, content) VALUES ($1, $2, $3, $4)";
     private const string InsertStateSql = "INSERT INTO e9.outbox_state(id, occurred_on_utc) VALUES ($1, $2)";
 
@@ -541,7 +547,7 @@ internal static class Program
         foreach (var (shape, lines, notes) in new[] { ("small", 1, 0), ("medium", 12, 300), ("large", 80, 1500) })
         {
             var order = OrderPlaced.Create(lines, notes);
-            foreach (var (name, serializer) in serializers) rows.Add(("event", shape, name, serializer.Serialize(order)));
+            foreach (var (name, serializer) in serializers) rows.Add(("event", shape, name, serializer.Serialize(order).Content));
             rows.Add(("event", shape, "random bytes (JSON length)", RandomPayload(rows.First(r => r.Label == shape && r.Codec == "SystemTextJson").Bytes.Length)));
         }
         for (var n = 1824; n <= 2208; n += 16)
@@ -687,19 +693,19 @@ internal static class Program
         {
             await Exec(admin, $"TRUNCATE {Table}");
             await Exec(admin, $"""
-                INSERT INTO {Table}(id, occurred_on_utc, type_id, content)
-                SELECT gen_random_uuid(), now() - interval '10 minutes' + g * (interval '10 minutes' / $3), $1, $2
+                INSERT INTO {Table}(id, type_id, content)
+                SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '10 minutes' + g * (interval '10 minutes' / $3)) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2
                 FROM generate_series(1, $3) g
                 """, TypeId, payload, o.Backlog);
             await Exec(admin, $"VACUUM (ANALYZE) {Table}");
             if (!stale) return;
             await Exec(admin, $"""
                 UPDATE {Table} SET processed_on_utc = clock_timestamp()
-                WHERE id IN (SELECT id FROM {Table} WHERE {Predicate} ORDER BY occurred_on_utc, id LIMIT $1)
+                WHERE id IN (SELECT id FROM {Table} WHERE {Predicate} ORDER BY id LIMIT $1)
                 """, o.Churn);
             await Exec(admin, $"""
-                INSERT INTO {Table}(id, occurred_on_utc, type_id, content)
-                SELECT gen_random_uuid(), clock_timestamp() + g * interval '1 microsecond', $1, $2 FROM generate_series(1, $3) g
+                INSERT INTO {Table}(id, type_id, content)
+                SELECT (lpad(to_hex(floor(extract(epoch FROM clock_timestamp() + g * interval '1 microsecond') * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2 FROM generate_series(1, $3) g
                 """, TypeId, payload, o.Churn);
             await Exec(admin, $"ANALYZE {Table}");
         }
@@ -974,8 +980,8 @@ internal static class Program
         await complete.PrepareAsync();
         var refillCount = new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer };
         await using var refillCommand = new NpgsqlCommand("""
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), clock_timestamp(), $1, $2 FROM generate_series(1, $3)
+            INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 4, 0 FROM generate_series(1, $3)
             """, connection)
         {
             Parameters =
@@ -1276,7 +1282,7 @@ internal static class Program
         {
             Line("## Part A: claim plans (EXPLAIN ANALYZE, BUFFERS)");
             Line();
-            Line("Shapes: `simple` = Milan Jovanović's claim shape (`WHERE pending ORDER BY occurred_on_utc, id LIMIT 100`, selecting id, type_id, retry_count, content); " +
+            Line("Shapes: `simple` = Milan Jovanović's claim shape (`WHERE pending ORDER BY id LIMIT 100`, selecting id, type_id, retry_count, content); " +
                  "`lib` = the library's FreshReadSql; every arm's index uses its `next_retry_at IS NULL` predicate. `-lock` adds `FOR NO KEY UPDATE SKIP LOCKED`. " +
                  $"VM fresh = right after VACUUM; stale = after completing the oldest {o.Churn:N0} rows and inserting {o.Churn:N0} new ones without VACUUM. " +
                  "Cell: scan node (repetition 0) / heap fetches on the first run / buffers first run, then median of 5 / median ms. " +

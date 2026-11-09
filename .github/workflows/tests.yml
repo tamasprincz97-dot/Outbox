@@ -10,6 +10,13 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Tier 2: suites that are not parameterized over layouts run against OUTBOX_TEST_LAYOUT.
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -20,9 +27,9 @@ jobs:
           dotnet build Princz.Outbox.sln -c Release
           dotnet build benchmarks/Outbox.Tuning -c Release
       - name: Test with disposable PostgreSQL and RabbitMQ
-        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --logger trx --results-directory artifacts/tests
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: regression-results
-          path: artifacts/tests/
+          name: regression-results-${{ matrix.layout }}
+          path: artifacts/tests/${{ matrix.layout }}/

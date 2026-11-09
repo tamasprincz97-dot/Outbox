@@ -192,8 +192,8 @@ internal static class Child
         await Program.ExecAsync(adminSource, "TRUNCATE outbox.outbox_messages");
         // Distinct repetitive text per row, like Outbox.Tuning's default payload; TOAST compresses it, the client sees full size.
         await using (var seed = adminSource.CreateCommand("""
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), clock_timestamp(), $1, convert_to(rpad(md5(g::text), $2, 'order-product-customer-'), 'UTF8')
+            INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, convert_to(rpad(md5(g::text), $2, 'order-product-customer-'), 'UTF8'), 4, 0
             FROM generate_series(1, $3) g
             """))
         {
@@ -358,7 +358,7 @@ internal sealed class RetainedSlabReader(NpgsqlDataSource source, int batch, int
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
     private readonly byte[] _slab = GC.AllocateUninitializedArray<byte>(batch * payload);
     private readonly NpgsqlCommand _command = new(ReadSql) { Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batch } } };

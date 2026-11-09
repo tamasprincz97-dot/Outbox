@@ -3,6 +3,7 @@ using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using Princz.Outbox.Outbox.Interface;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
@@ -15,7 +16,7 @@ namespace Outbox.Tuning;
 internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSerializer serializer,
     bool oneTrip)
 {
-    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer());
+    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer(OutboxLayoutSql.Single));
 
     internal async ValueTask<IOutboxUnitOfWork> Create()
     {
@@ -52,10 +53,10 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
-            var now = TimeProvider.System.GetUtcNow();
+            var id = OutboxEventId.ForEnqueue(message, TimeProvider.System.GetUtcNow(), Princz.Outbox.Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew);
             var offset = writer.WrittenCount;
-            serializer.Serialize(message, writer);
-            _buffer.Add(OutboxEventId.Of(message), now, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset);
+            var encoding = serializer.Serialize(message, writer);
+            _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset, encoding);
         }
 
         public async Task CommitAsync(CancellationToken ct = default)
@@ -73,11 +74,11 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                     else
                     {
                         // COMMIT adds no rows, so the affected count is the insert's in both shapes.
-                        var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
+                        var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, serializer.Format, oneTrip).ExecuteNonQueryAsync(ct);
                         if (inserted != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
                         if (!oneTrip) await transaction.CommitAsync(ct);
                     }
-                    _lifetime.Committed(null, _buffer.Count > 0);
+                    _lifetime.Committed(null, _buffer.Count);
                 }
                 catch { _lifetime.CommitFailed(); throw; }
             }

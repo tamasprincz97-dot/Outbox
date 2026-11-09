@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Diagnostics;
 using System.Text.Json;
 using EricksonLopez.Outbox;
@@ -158,7 +159,7 @@ internal static class ProcessComparison
 
     private static Func<Task> Princz(byte[][] bodies)
     {
-        var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
+        var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
         var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }

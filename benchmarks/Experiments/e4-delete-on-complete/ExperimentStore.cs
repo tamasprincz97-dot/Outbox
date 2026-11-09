@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Data;
 using Npgsql;
 using NpgsqlTypes;
@@ -20,7 +21,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
 
     private const string UpdateCompleteSql = """
@@ -71,7 +72,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
                 command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize });
                 await using var reader = await command.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
-                    messages.Add(new OutboxStoredMessage(reader.GetGuid(0), reader.GetInt32(1), reader.GetFieldValue<byte[]>(3), reader.GetInt32(2)));
+                    messages.Add(new OutboxStoredMessage(reader.GetGuid(0), reader.GetInt32(1), reader.GetFieldValue<byte[]>(3), reader.GetInt32(2), OutboxContentFormat.Raw, OutboxContentEncoding.None));
             }
             return new Batch(_completeSql, connection, transaction, messages);
         }
@@ -86,10 +87,10 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
     public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
     {
         await using var command = dataSource.CreateCommand("""
-            SELECT min(occurred_on_utc) FROM outbox.outbox_messages
+            SELECT min(id) FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
             """);
-        return await command.ExecuteScalarAsync(ct) is DateTime oldest ? oldest : null;
+        return await command.ExecuteScalarAsync(ct) is Guid oldest ? Princz.Outbox.Utils.OutboxMessageIds.GetTimestamp(oldest).UtcDateTime : null;
     }
 
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) =>

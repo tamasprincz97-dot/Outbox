@@ -1,6 +1,8 @@
+﻿using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -13,21 +15,30 @@ using Xunit;
 
 namespace Princz.Outbox.Test.TestCases
 {
-    public class RetentionTests : TestDbTestBase
+    public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
     {
-        public RetentionTests(TestDbInDockerFixture testDbInDockerFixture) : base(testDbInDockerFixture)
+        /// <summary>The retention the Npgsql registration path builds for this layout.</summary>
+        private static ServiceProvider NpgsqlPath(NpgsqlDataSource source, OutboxStorageLayout layout)
         {
+            var services = new ServiceCollection();
+            services.AddLogging();
+            services.AddNpgsqlOutboxServices(source);
+            services.AddOutboxStorageLayout(layout);
+            return services.BuildServiceProvider();
         }
 
-        [Fact]
-        public async Task CleanupService_DeletesProcessedRowsPastRetention_LeavesRecentRows()
+        // Both registration paths: EF (AddOutboxServices, layout from the model) and Npgsql (AddOutboxStorageLayout).
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CleanupService_DeletesProcessedRowsPastRetention_LeavesRecentRows(bool npgsqlPath)
         {
             // Arrange
             var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
             using var setupContext = dbFactory.CreateDbContext();
-            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await setupContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products CASCADE");
 
             // Create 10 messages and process them
@@ -43,12 +54,9 @@ namespace Princz.Outbox.Test.TestCases
             // Insert 5 more messages that remain unprocessed
             var (_, _) = await TestDataFactory.CreateTestData(dbFactory, count: 5);
 
-            // Backdate ProcessedOnUtc on the first 10 to exceed retention cutoff
-            using var backdateContext = dbFactory.CreateDbContext();
-            var cutoff = DateTime.UtcNow.AddDays(-8);
-            await backdateContext.Database.ExecuteSqlRawAsync(
-                "UPDATE outbox.outbox_messages SET processed_on_utc = {0} WHERE processed_on_utc IS NOT NULL",
-                cutoff);
+            // Run cleanup 8 days later, so the first 10 are past retention. (Backdating processed_on_utc instead would describe
+            // messages processed before their id time; retention walks ids below the cutoff, so it would never see them.)
+            var later = new LaterClock(TimeSpan.FromDays(8));
 
             // Act
             var cleanupOptions = Options.Create(new OutboxOptions
@@ -61,11 +69,15 @@ namespace Princz.Outbox.Test.TestCases
                 InboxRetentionDuration = TimeSpan.FromDays(7),
             });
 
-            var cleanup = new OutboxCleanupService<FirstMicroserviceDbContext>(
-                TestDbContextFactory,
+            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+            await using var npgsql = NpgsqlPath(source, Layout);
+            var retention = (npgsqlPath ? npgsql : sp).GetRequiredService<IOutboxRetention>();
+            Assert.Equal(Layout, ((NpgsqlOutboxStore)retention).Layout);
+            var cleanup = new OutboxCleanupService(
+                retention,
                 cleanupOptions,
-                TimeProvider.System,
-                NullLogger<OutboxCleanupService<FirstMicroserviceDbContext>>.Instance);
+                later,
+                NullLogger<OutboxCleanupService>.Instance);
 
             await cleanup.CleanupAsync(CancellationToken.None);
 
@@ -77,6 +89,14 @@ namespace Princz.Outbox.Test.TestCases
             var allUnprocessed = await assertContext.OutboxMessages
                 .AllAsync(m => m.ProcessedOnUtc == null);
             Assert.True(allUnprocessed);
+            // Under Split no orphan record or state row is left behind either.
+            foreach (var table in new[] { Tables.FirstInsert, Tables.State })
+                Assert.Equal(5L, await assertContext.Database.SqlQueryRaw<long>($"SELECT count(*) AS \"Value\" FROM {table}").SingleAsync());
+        }
+
+        private sealed class LaterClock(TimeSpan ahead) : TimeProvider
+        {
+            public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + ahead;
         }
 
         [Fact]
@@ -111,11 +131,11 @@ namespace Princz.Outbox.Test.TestCases
                 InboxRetentionDuration = TimeSpan.FromDays(7),
             });
 
-            var cleanup = new OutboxCleanupService<FirstMicroserviceDbContext>(
-                TestDbContextFactory,
+            var cleanup = new OutboxCleanupService(
+                sp.GetRequiredService<IOutboxRetention>(),
                 cleanupOptions,
                 TimeProvider.System,
-                NullLogger<OutboxCleanupService<FirstMicroserviceDbContext>>.Instance);
+                NullLogger<OutboxCleanupService>.Instance);
 
             await cleanup.CleanupAsync(CancellationToken.None);
 
@@ -125,4 +145,16 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(1, remaining);
         }
     }
+
+[Collection(Name)]
+public sealed class SingleTableRetentionTests(LayoutDatabases databases) : RetentionTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "RetentionTests";
+}
+
+[Collection(SingleTableRetentionTests.Name)]
+public sealed class SplitRetentionTests(LayoutDatabases databases) : RetentionTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableRetentionTests.Name)]
+public sealed class RetentionTestsCollection : ICollectionFixture<LayoutDatabases>;
 }

@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Utils;
 using System.Reflection;
 using System.Text.Json;
 using MassTransit;
@@ -35,32 +36,144 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     private const int OversizedBytes = 17 * 1024 * 1024;
 
     [Fact]
-    public async Task MixedLegacyJsonAndMessagePack_UseTheStoredRowsContentTypeAndExactBytes()
+    public async Task MixedFormatsInOneBatch_UseEachRowsStoredFormatEncodingAndExactBytes()
     {
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         var json = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        var serializer = new MessagePackOutboxSerializer(legacySerializer: json);
+        var serializer = new MessagePackOutboxSerializer(useLz4: true, legacySerializer: json);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, Serializer = serializer });
-        var payload = new MessagePackOutboxTests.Event { OutboxMessageId = Guid.NewGuid(), Text = new string('x', 8192) };
-        foreach (var (bytes, contentType) in new[]
+        var payload = new MessagePackOutboxTests.Event { OutboxMessageId = OutboxMessageIds.New(), Text = "mixed" };
+        var large = new MessagePackOutboxTests.Event { OutboxMessageId = OutboxMessageIds.New(), Text = new string('x', 8192) };
+        var small = serializer.Serialize(payload);
+        var compressed = serializer.Serialize(large);
+        Assert.Equal(OutboxContentEncoding.MessagePackLz4BlockArray, compressed.Encoding);
+        // (row, expected content-type, expected content-encoding, expected text)
+        var rows = new (OutboxStoredMessage Row, string ContentType, string? Encoding, string Text)[]
         {
-            (json.Serialize(payload), SystemTextJsonOutboxSerializer.ContentType),
-            (serializer.Serialize(payload), MessagePackOutboxSerializer.ContentType)
-        })
+            // Headers come from the columns.
+            (new(Guid.NewGuid(), 1, small.Content, 0, OutboxContentFormat.MessagePack, small.Encoding), OutboxContentTypes.MessagePack, null, payload.Text),
+            (new(Guid.NewGuid(), 1, compressed.Content, 0, OutboxContentFormat.MessagePack, compressed.Encoding),
+                OutboxContentTypes.MessagePack, OutboxContentTypes.MessagePackLz4BlockArrayEncoding, large.Text),
+            (new(Guid.NewGuid(), 1, json.Serialize(payload).Content, 0, OutboxContentFormat.Json, OutboxContentEncoding.None), OutboxContentTypes.Json, null, payload.Text),
+        };
+        using var batch = OutboxMessageBatch.CopyFrom(rows.Select(row => row.Row).ToArray());
+        await Task.WhenAll(batch.Select(message => publisher.PublishAsync(message).AsTask()));
+        for (var i = 0; i < rows.Length; i++)
         {
-            await publisher.PublishAsync(new OutboxStoredMessage(payload.OutboxMessageId, 1, bytes, 0));
             var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
             Assert.NotNull(delivered);
+            var (row, contentType, encoding, text) = rows.Single(row => row.Row.Id == Guid.Parse(delivered.BasicProperties.MessageId!));
             Assert.Equal(contentType, delivered.BasicProperties.ContentType);
-            Assert.Equal(bytes, delivered.Body.ToArray());
+            Assert.Equal(encoding, delivered.BasicProperties.ContentEncoding);
+            Assert.Equal(row.Content.ToArray(), delivered.Body.ToArray());
             Assert.True(delivered.BasicProperties.Persistent);
-            var decoded = Assert.IsType<MessagePackOutboxTests.Event>(serializer.DeserializeMemory(delivered.Body, typeof(MessagePackOutboxTests.Event)));
-            Assert.Equal(payload.OutboxMessageId, decoded.OutboxMessageId);
-            Assert.Equal(payload.Text, decoded.Text);
+            var decoded = Assert.IsType<MessagePackOutboxTests.Event>(
+                serializer.DeserializeMemory(delivered.Body, typeof(MessagePackOutboxTests.Event), row.Format, row.Encoding));
+            Assert.Equal(text, decoded.Text);
         }
+    }
+
+    [Fact]
+    public async Task StoredFormat_SetsHeadersWithoutSniffing_EvenWithoutASerializer()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName });
+        // The bytes look like JSON; the row's format wins every time, and nothing sniffs the bytes.
+        var body = "{\"a\":1}"u8.ToArray();
+        await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, body, 0, OutboxContentFormat.MemoryPack, OutboxContentEncoding.None));
+        await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, body, 0, OutboxContentFormat.MessagePack, OutboxContentEncoding.MessagePackLz4BlockArray));
+        await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, body, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None));
+        // A custom format with no serializer to map it.
+        await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, body, 0, (OutboxContentFormat)1000, OutboxContentEncoding.None));
+        var expected = new (string Type, string? Encoding)[]
+        {
+            (OutboxContentTypes.MemoryPack, null),
+            (OutboxContentTypes.MessagePack, OutboxContentTypes.MessagePackLz4BlockArrayEncoding),
+            (OutboxContentTypes.OctetStream, null),
+            (OutboxContentTypes.OctetStream, null),
+        };
+        foreach (var (type, encoding) in expected)
+        {
+            var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
+            Assert.NotNull(delivered);
+            Assert.Equal(type, delivered.BasicProperties.ContentType);
+            Assert.Equal(encoding, delivered.BasicProperties.ContentEncoding);
+        }
+    }
+
+    [Fact]
+    public async Task StoredTraceparentAndCorrelation_AreSentOnlyWhenPresent_AndTimestampIsTheIdTime()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        // One channel, so the second send reuses the first one's properties and must not inherit its values.
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
+        var time = new DateTimeOffset(2026, 11, 9, 10, 30, 15, 999, TimeSpan.Zero);
+        var traceParent = $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01";
+        var correlation = Guid.NewGuid();
+        var full = new OutboxStoredMessage(OutboxMessageIds.New(time), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw,
+            OutboxContentEncoding.None, traceParent, correlation);
+        var bare = new OutboxStoredMessage(OutboxMessageIds.New(time.AddSeconds(5)), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw,
+            OutboxContentEncoding.None);
+        await publisher.PublishAsync(full);
+        await publisher.PublishAsync(bare);
+
+        var first = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
+        Assert.NotNull(first);
+        Assert.Equal(full.Id.ToString("D"), first.BasicProperties.MessageId);
+        Assert.Equal(traceParent, System.Text.Encoding.UTF8.GetString((byte[])first.BasicProperties.Headers!["traceparent"]!));
+        Assert.Equal(correlation.ToString("D"), first.BasicProperties.CorrelationId);
+        Assert.Equal(time.ToUnixTimeSeconds(), first.BasicProperties.Timestamp.UnixTime);
+
+        var second = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
+        Assert.NotNull(second);
+        Assert.Equal(bare.Id.ToString("D"), second.BasicProperties.MessageId);
+        Assert.False(second.BasicProperties.Headers?.ContainsKey("traceparent") ?? false);
+        Assert.Null(second.BasicProperties.CorrelationId);
+        Assert.Equal(time.AddSeconds(5).ToUnixTimeSeconds(), second.BasicProperties.Timestamp.UnixTime);
+    }
+
+    [Fact]
+    public async Task RoutingKeyForType_IsResolvedOncePerType_AndNullFallsBackToTheDefault()
+    {
+        await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var fallback = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var routed = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        var calls = new System.Collections.Concurrent.ConcurrentDictionary<int, int>();
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
+        {
+            RoutingKey = fallback.QueueName,
+            RoutingKeyForType = typeId =>
+            {
+                calls.AddOrUpdate(typeId, 1, static (_, count) => count + 1);
+                return typeId == 7 ? routed.QueueName : null;
+            },
+        });
+        OutboxStoredMessage Message(int typeId) => new(OutboxMessageIds.New(), typeId, new byte[] { (byte)typeId }, 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+        for (var i = 0; i < 3; i++)
+        {
+            await publisher.PublishAsync(Message(7));
+            await publisher.PublishAsync(Message(8));
+        }
+
+        Assert.Equal(new Dictionary<int, int> { [7] = 1, [8] = 1 }, calls.OrderBy(pair => pair.Key).ToDictionary());
+        for (var i = 0; i < 3; i++)
+        {
+            Assert.Equal(new byte[] { 7 }, (await reader.BasicGetAsync(routed.QueueName, autoAck: true))!.Body.ToArray());
+            Assert.Equal(new byte[] { 8 }, (await reader.BasicGetAsync(fallback.QueueName, autoAck: true))!.Body.ToArray());
+        }
+        Assert.Null(await reader.BasicGetAsync(routed.QueueName, autoAck: true));
+        Assert.Null(await reader.BasicGetAsync(fallback.QueueName, autoAck: true));
     }
 
     [Fact]
@@ -72,9 +185,9 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var serializer = new MemoryPackOutboxSerializer();
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, Serializer = serializer, ContentType = "application/vnd.example.event" });
-        var payload = new ProductAddedEvent { Id = 1, Name = "explicit", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
-        var bytes = serializer.Serialize(payload);
-        await publisher.PublishAsync(new OutboxStoredMessage(payload.OutboxMessageId, 1, bytes, 0));
+        var payload = new ProductAddedEvent { Id = 1, Name = "explicit", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() };
+        var bytes = serializer.Serialize(payload).Content;
+        await publisher.PublishAsync(new OutboxStoredMessage(payload.OutboxMessageId, 1, bytes, 0, serializer.Format, OutboxContentEncoding.None));
         var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
         Assert.NotNull(delivered);
         Assert.Equal("application/vnd.example.event", delivered.BasicProperties.ContentType);
@@ -95,7 +208,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             var payload = new byte[51200];
             id.TryWriteBytes(payload);
             payload[^1] = 77;
-            using var batch = OutboxMessageBatch.CopyFrom(new[] { new OutboxStoredMessage(id, 1, payload, 0) });
+            using var batch = OutboxMessageBatch.CopyFrom(new[] { new OutboxStoredMessage(id, 1, payload, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None) });
             await publisher.PublishAsync(batch[0]);
         }));
         var received = new HashSet<Guid>();
@@ -121,7 +234,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = $"missing-{Guid.NewGuid():N}" });
         var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
         Assert.False(failure.IndependentOfMessage);
         Assert.IsType<PublishReturnException>(failure.InnerException);
     }
@@ -135,7 +248,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var exchange = $"outbox-recovery-{Guid.NewGuid():N}";
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
-        var message = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0);
+        var message = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
         var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () => await publisher.PublishAsync(message));
         Assert.Contains("404", failure.ToString());
 
@@ -168,7 +281,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var maxUnconfirmed = 0;
         await Task.WhenAll(ids.Select(async id =>
         {
-            await publisher.PublishAsync(new OutboxStoredMessage(id, 1, id.ToByteArray(), 0));
+            await publisher.PublishAsync(new OutboxStoredMessage(id, 1, id.ToByteArray(), 0, OutboxContentFormat.Raw, OutboxContentEncoding.None));
             var unconfirmed = CountingConnection.Written(counting) - Interlocked.Increment(ref returned) + 1;
             for (var max = Volatile.Read(ref maxUnconfirmed); unconfirmed > max; max = Volatile.Read(ref maxUnconfirmed))
                 if (Interlocked.CompareExchange(ref maxUnconfirmed, unconfirmed, max) == max) break;
@@ -193,7 +306,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             arguments: new Dictionary<string, object?> { ["x-max-length"] = 1, ["x-overflow"] = "reject-publish" });
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
-        OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0);
+        OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
         await publisher.PublishAsync(Message());
         var rejected = await Assert.ThrowsAsync<RabbitMQ.Client.Exceptions.PublishException>(async () => await publisher.PublishAsync(Message()));
@@ -213,7 +326,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         for (var i = 0; i < 10; i++)
             await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
         Assert.Equal(1, recorded.Count);
     }
 
@@ -229,10 +342,10 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         Assert.Equal(1, CountingConnection.Created(counting));
 
         await Assert.ThrowsAsync<OutboxPublishInterruptedException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
 
         await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
-            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()));
+            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()));
         Assert.Equal(2, CountingConnection.Created(counting));
         Assert.Equal(64u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
     }
@@ -246,7 +359,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         var publishes = Enumerable.Range(0, 200).Select(i => publisher.PublishAsync(new OutboxStoredMessage(
-            Guid.NewGuid(), 1, i == 100 ? new byte[OversizedBytes] : new byte[] { 1 }, 0)).AsTask()).ToArray();
+            Guid.NewGuid(), 1, i == 100 ? new byte[OversizedBytes] : new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()).ToArray();
         var failures = await Task.WhenAll(publishes.Select(async publish => await Record.ExceptionAsync(() => publish)));
         Assert.Contains(failures, failure => failure is not null);
         Assert.All(failures, failure => Assert.True(failure is null or OutboxPublishInterruptedException, failure?.ToString()));
@@ -261,12 +374,12 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
         var publishes = Enumerable.Range(0, 128).Select(_ =>
-            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask()).ToArray();
+            publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()).ToArray();
         await publisher.DisposeAsync();
         Assert.All(publishes, publish => Assert.True(publish.IsCompletedSuccessfully));
         Assert.Equal(128u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
         var late = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
         Assert.True(late.IndependentOfMessage);
         Assert.True(connection.IsOpen);
     }
@@ -281,7 +394,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         using var canceled = new CancellationTokenSource();
         canceled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 9 }, 0), canceled.Token));
+            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 9 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), canceled.Token));
         await publisher.DisposeAsync();
         await publisher.DisposeAsync();
         Assert.True(connection.IsOpen);
@@ -419,11 +532,11 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private async Task SeedAsync(params byte[][] contents)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         for (var i = 0; i < contents.Length; i++)
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = Guid.NewGuid(), TypeId = 1, Content = contents[i], OccurredOnUtc = DateTime.UtcNow.AddSeconds(i)
+                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = contents[i]
             });
         await db.SaveChangesAsync();
     }
@@ -450,14 +563,14 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             var contents = Enumerable.Range(0, 50).Select(i => i == 10 ? new byte[OversizedBytes] : new[] { (byte)i }).ToArray();
             await SeedAsync(contents);
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
             var result = await Dispatcher(store, publisher, parallelism: 16).DispatchAsync();
 
             Assert.Equal(49, result.Acknowledged);
             Assert.Equal(1, result.Retried);
             await using var db = TestDbContextFactory.CreateDbContext();
-            var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+            var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
             Assert.Equal(Enumerable.Range(0, 50).Select(i => i == 10 ? 1 : 0), rows.Select(m => m.RetryCount));
             var delivered = new HashSet<string>();
             while (await reader.BasicGetAsync(queue.QueueName, autoAck: true) is { } message) delivered.Add(message.BasicProperties.MessageId!);
@@ -488,8 +601,8 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             // B's oversized row is older, so B's batch of one reads it and A's batch skips it and reads the healthy row.
             await SeedAsync(new byte[OversizedBytes], new byte[] { 1 });
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var storeA = new NpgsqlPooledOutboxStore(source);
-            using var storeB = new NpgsqlPooledOutboxStore(source);
+            using var storeA = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+            using var storeB = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var options = Options.Create(new OutboxOptions
             {
                 OutboxProcessorBatchSize = 1, OutboxProcessorMaxParalleism = 1, PublishBatchTimeout = TimeSpan.FromSeconds(30),
@@ -511,7 +624,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             }
 
             await using var db = TestDbContextFactory.CreateDbContext();
-            var healthy = (await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc)
+            var healthy = (await db.OutboxMessages.OrderBy(m => m.Id)
                 .Select(m => new { m.ProcessedOnUtc, m.RetryCount, m.FailedPermanentlyOnUtc }).ToListAsync())[1];
             Assert.NotNull(healthy.ProcessedOnUtc);
             Assert.Equal(0, healthy.RetryCount);
@@ -555,13 +668,13 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(GatedConnection.Wrap(connection, gate),
                 new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
             gate.Close();
-            var oversized = publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0)).AsTask();
+            var oversized = publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask();
             await gate.Held.WaitAsync(TimeSpan.FromSeconds(10));
-            var alone = publisher.PublishAloneAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0)).AsTask();
+            var alone = publisher.PublishAloneAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask();
 
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
             await Assert.ThrowsAsync<OutboxPublishNotSentException>(async () =>
-                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 2 }, 0), deadline.Token));
+                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), deadline.Token));
 
             gate.Open();
             await Assert.ThrowsAsync<OutboxPublishInterruptedException>(() => oversized);
@@ -590,7 +703,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
                 new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
             await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
             var result = await Dispatcher(store, new DeleteExchangeAfterFirstPublish(real, admin, exchange), parallelism: 1).DispatchAsync();
 
@@ -628,7 +741,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
                 new RabbitMqOutboxPublisherOptions { RoutingKey = "outbox-connection-closed", ChannelCount = 1 });
             await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
             var result = await Dispatcher(store, new CloseConnectionAfterFirstPublish(real, connection), parallelism: 1).DispatchAsync();
 
@@ -667,7 +780,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var bound = await RabbitMqOutboxPublisher.CreateAsync(connection,
                 new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
             await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             var paused = await Dispatcher(store, unbound, parallelism: 8).DispatchAsync();
@@ -707,7 +820,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
                 new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 2 });
             await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var dispatcher = Dispatcher(store, publisher, parallelism: 8);
 
             var paused = await dispatcher.DispatchAsync();
@@ -742,7 +855,7 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
         {
             await broker.StopAsync();
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var serializer = new SystemTextJsonOutboxSerializer(TestDataFactory.OutboxJsonSerializerOptions);
             foreach (IOutboxPublisher publisher in new IOutboxPublisher[] { direct, new MassTransitOutboxPublisher(bus, serializer) })
             {
@@ -771,13 +884,13 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
     private async Task SeedAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         db.OutboxMessages.Add(new OutboxMessageEntity
         {
-            Id = Guid.NewGuid(), TypeId = 1, OccurredOnUtc = DateTime.UtcNow,
+            Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Json, ContentEncoding = OutboxContentEncoding.None,
             Content = JsonSerializer.SerializeToUtf8Bytes(new ProductAddedEvent
             {
-                Id = 1, Name = "outage", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid()
+                Id = 1, Name = "outage", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New()
             }, TestDataFactory.OutboxJsonSerializerOptions)
         });
         await db.SaveChangesAsync();

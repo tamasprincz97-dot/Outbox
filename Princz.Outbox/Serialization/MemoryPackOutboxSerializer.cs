@@ -1,31 +1,36 @@
-﻿using MemoryPack;
+﻿using CommunityToolkit.Diagnostics;
+using MemoryPack;
 using System.Buffers;
 
 namespace Princz.Outbox.Serialization
 {
     public sealed class MemoryPackOutboxSerializer : IOutboxSerializer
     {
-        public const string ContentType = "application/x-memorypack";
-        public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
+        public const string ContentType = OutboxContentTypes.MemoryPack;
+        public OutboxContentFormat Format => OutboxContentFormat.MemoryPack;
 
-        public object? Deserialize(ReadOnlySpan<byte> data, Type type)
+
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
         {
+            if (format != OutboxContentFormat.MemoryPack || encoding != OutboxContentEncoding.None)
+                ThrowHelper.ThrowInvalidDataException($"The MemoryPack serializer cannot read content stored as {format}/{encoding}.");
             return MemoryPackSerializer.Deserialize(type, data);
         }
 
-        public byte[] Serialize<T>(T outboxMessagePayload)
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload)
         {
-            return MemoryPackSerializer.Serialize(outboxMessagePayload);
+            return new(MemoryPackSerializer.Serialize(outboxMessagePayload), OutboxContentEncoding.None);
         }
 
-        public void Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
         {
             MemoryPackSerializer.Serialize(bufferWriter, outboxMessagePayload);
+            return OutboxContentEncoding.None;
         }
 
-        public byte[] Serialize(object message, Type type)
+        public OutboxSerializedContent Serialize(object message, Type type)
         {
-            return MemoryPackSerializer.Serialize(type, message);
+            return new(MemoryPackSerializer.Serialize(type, message), OutboxContentEncoding.None);
         }
     }
 }

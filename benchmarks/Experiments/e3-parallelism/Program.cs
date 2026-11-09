@@ -283,12 +283,12 @@ internal static class Program
             Volatile.Read(ref stall.Duplicates), recovery, complete);
     }
 
-    /// <summary>Same rows for every arm: one INSERT, distinct occurred_on_utc in insertion order.</summary>
+    /// <summary>Same rows for every arm: one INSERT, distinct id times in insertion order.</summary>
     private static async Task Seed(NpgsqlDataSource source, int type, int count, int payload)
     {
         await using var command = source.CreateCommand("""
-            INSERT INTO outbox.outbox_messages (id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), clock_timestamp(), $1, convert_to('{"t":"' || repeat('x', $2) || '"}', 'UTF8')
+            INSERT INTO outbox.outbox_messages (id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, convert_to('{"t":"' || repeat('x', $2) || '"}', 'UTF8'), 1, 0
             FROM generate_series(1, $3)
             """);
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = type });

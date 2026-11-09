@@ -1,6 +1,6 @@
 // E1: index key for retry-waiting rows. Compares the shipped two-lane claims ("current"), the former pending index + single
 // claim ("pending"), an index on
-// (coalesce(next_retry_at, '-infinity'), occurred_on_utc, id) and a matching ORDER BY/filter ("coalesce"), and with two
+// (coalesce(next_retry_at, '-infinity'), id) and a matching ORDER BY/filter ("coalesce"), and with two
 // ordered streams, fresh rows and due retries, claimed in one statement with a fixed share for retries ("twostream").
 // The orchestrator runs every (arm, waiting level, repetition) in its own fresh child process, interleaved, against a
 // freshly truncated and reseeded table, then writes results/summary.md plus raw CSV. See the header of summary.md.
@@ -101,29 +101,33 @@ internal static class Program
     private static string BaseConnection => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
         "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare";
 
-    // The library's own SQL, read from its internal constants so the baseline cannot drift from the shipped code.
-    private static string LibraryConst(string type, string name) =>
-        (string)typeof(NpgsqlOutboxStore).Assembly.GetType(type, throwOnError: true)!
-            .GetField(name, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
-    private static readonly string CurrentFreshReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "FreshReadSql");
-    private static readonly string CurrentDueReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "DueReadSql");
+    // The library's own SQL, read from its internal OutboxLayoutSql.Single so the baseline cannot drift from the shipped code.
+    private static string LibraryConst(string name)
+    {
+        const BindingFlags Any = BindingFlags.NonPublic | BindingFlags.Public;
+        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Outbox.Storage.OutboxLayoutSql", throwOnError: true)!;
+        var single = type.GetField("Single", Any | BindingFlags.Static)!.GetValue(null)!;
+        return (string)type.GetProperty(name, Any | BindingFlags.Instance)!.GetValue(single)!;
+    }
+    private static readonly string CurrentFreshReadSql = LibraryConst("FreshRead");
+    private static readonly string CurrentDueReadSql = LibraryConst("DueRead");
     // The single claim the library shipped before the two lanes (c71dfec^), kept as the "pending" arm.
     private const string PendingReadSql = """
         SELECT id, type_id, retry_count, octet_length(content), content
         FROM outbox.outbox_messages
         WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
-    private static readonly string CompleteSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "CompleteSql");
-    private static readonly string RetrySql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "RetrySql");
+    private static readonly string CompleteSql = LibraryConst("Complete");
+    private static readonly string RetrySql = LibraryConst("Retry");
 
     private const string Predicate = "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL";
     private const string Key = "coalesce(next_retry_at, '-infinity'::timestamptz)";
     private const string PendingIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_e1_pending" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_pending" ON outbox.outbox_messages (id) WHERE {Predicate}""";
     private const string CoalesceIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_e1_retry_key" ON outbox.outbox_messages (({Key}), occurred_on_utc, id) WHERE {Predicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_retry_key" ON outbox.outbox_messages (({Key}), id) WHERE {Predicate}""";
 
     // A volatile clock_timestamp() cannot be an index condition, so the scan could not stop at the first not-yet-due key.
     // statement_timestamp() is stable and can. The clock_timestamp() form is EXPLAINed as well, to show the difference.
@@ -132,14 +136,14 @@ internal static class Program
         FROM outbox.outbox_messages
         WHERE {Predicate}
           AND {Key} <= {now}
-        ORDER BY {Key}, occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY {Key}, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
 
     // Two ordered streams, each with its own partial index: fresh rows by age, due retries by due time.
     private const string FreshIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_e1_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NULL""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_fresh" ON outbox.outbox_messages (id) WHERE {Predicate} AND next_retry_at IS NULL""";
     private const string DueIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_e1_due" ON outbox.outbox_messages (next_retry_at, occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_e1_due" ON outbox.outbox_messages (next_retry_at, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
 
     // One round trip. Due retries take up to a quarter of the batch (rounded up), fresh rows fill the rest, and when fresh rows
     // run short the third branch gives the free slots to further due retries. Append runs the branches in order and the outer
@@ -152,7 +156,7 @@ internal static class Program
             SELECT id, type_id, retry_count, content
             FROM outbox.outbox_messages
             WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-            ORDER BY next_retry_at, occurred_on_utc, id
+            ORDER BY next_retry_at, id
             LIMIT ceil($1 * 0.25)::int FOR UPDATE SKIP LOCKED
         )
         SELECT id, type_id, retry_count, octet_length(content), content
@@ -163,7 +167,7 @@ internal static class Program
                 SELECT id, type_id, retry_count, content
                 FROM outbox.outbox_messages
                 WHERE {Predicate} AND next_retry_at IS NULL
-                ORDER BY occurred_on_utc, id
+                ORDER BY id
                 LIMIT $1 FOR UPDATE SKIP LOCKED) fresh
             UNION ALL
             SELECT * FROM (
@@ -171,7 +175,7 @@ internal static class Program
                 FROM outbox.outbox_messages
                 WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
                   AND id NOT IN (SELECT id FROM due)
-                ORDER BY next_retry_at, occurred_on_utc, id
+                ORDER BY next_retry_at, id
                 LIMIT $1 FOR UPDATE SKIP LOCKED) more_due
         ) claimed
         LIMIT $1
@@ -183,19 +187,19 @@ internal static class Program
         SELECT id, type_id, retry_count, octet_length(content), content
         FROM outbox.outbox_messages
         WHERE {Predicate} AND next_retry_at IS NULL
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
     private const string DueOnlyReadSql = $"""
         SELECT id, type_id, retry_count, octet_length(content), content
         FROM outbox.outbox_messages
         WHERE {Predicate} AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-        ORDER BY next_retry_at, occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        ORDER BY next_retry_at, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
 
     // The library's own migration indexes. Every other arm drops them (SetIndexes), so no arm runs with another arm's indexes.
     private const string LibraryIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NULL""" + ";" +
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_due" ON outbox.outbox_messages (next_retry_at, occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (id) WHERE {Predicate} AND next_retry_at IS NULL""" + ";" +
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_due" ON outbox.outbox_messages (next_retry_at, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
 
     private static readonly Arm[] Arms =
     [
@@ -418,8 +422,8 @@ internal static class Program
         await Exec(admin, "TRUNCATE outbox.outbox_messages");
         await SetIndexes(admin, arm);
         await Exec(admin, """
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content, retry_count, next_retry_at, error)
-            SELECT gen_random_uuid(), now() - interval '2 hours' + g * interval '1 ms', $1, $2, 1, now() + interval '1 day', 'e1 seeded failure'
+            INSERT INTO outbox.outbox_messages(id, type_id, content, retry_count, next_retry_at, error, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '2 hours' + g * interval '1 ms') * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 1, now() + interval '1 day', 'e1 seeded failure', 4, 0
             FROM generate_series(1, $3) g
             """, TypeId, payload, r.Waiting);
         await Exec(admin, "VACUUM (ANALYZE) outbox.outbox_messages");
@@ -437,8 +441,8 @@ internal static class Program
 
         // 3. A ready backlog, spread over the last 10 minutes, then the claim with it present.
         await Exec(admin, """
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), now() - interval '10 minutes' + g * (interval '10 minutes' / $3), $1, $2
+            INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '10 minutes' + g * (interval '10 minutes' / $3)) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 4, 0
             FROM generate_series(1, $3) g
             """, TypeId, payload, o.Backlog);
         await Exec(admin, "VACUUM (ANALYZE) outbox.outbox_messages");
@@ -453,12 +457,12 @@ internal static class Program
         }
         if (r.Rep == 0) await SavePlan(results, arm.Name, r.Waiting, "claim", claim);
 
-        // 4. Steady drain. Due-retry probes become due during the first half; their original occurred_on_utc lies inside the
+        // 4. Steady drain. Due-retry probes become due during the first half; their id time lies inside the
         //    backlog's span. Every dispatched message is replaced by a new one, so the backlog never drains.
         await Exec(admin, """
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content, retry_count, next_retry_at, error)
-            SELECT gen_random_uuid(), now() - interval '10 minutes' + random() * interval '10 minutes', $1, $2, 1,
-                   clock_timestamp() + make_interval(secs => 2 + random() * $4), 'e1 probe'
+            INSERT INTO outbox.outbox_messages(id, type_id, content, retry_count, next_retry_at, error, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '10 minutes' + random() * interval '10 minutes') * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 1,
+                   clock_timestamp() + make_interval(secs => 2 + random() * $4), 'e1 probe', 4, 0
             FROM generate_series(1, $3) g
             """, ProbeTypeId, payload, o.Probes, o.Seconds / 2.0 - 2);
         await Checkpoint(admin);
@@ -549,14 +553,14 @@ internal static class Program
     private static async Task RetryStorm(NpgsqlDataSource admin, Arm arm, Options o, TrialResult r, byte[] payload)
     {
         await Exec(admin, """
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content, retry_count, next_retry_at, error)
-            SELECT gen_random_uuid(), now() - interval '90 minutes' + g * interval '1 ms', $1, $2, 1,
-                   now() - interval '1 minute' + g * interval '1 microsecond', 'e1 due storm'
+            INSERT INTO outbox.outbox_messages(id, type_id, content, retry_count, next_retry_at, error, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '90 minutes' + g * interval '1 ms') * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 1,
+                   now() - interval '1 minute' + g * interval '1 microsecond', 'e1 due storm', 4, 0
             FROM generate_series(1, $3) g
             """, DueTypeId, payload, o.Due);
         await Exec(admin, """
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), now() - interval '30 minutes' + g * interval '1 ms', $1, $2
+            INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM now() - interval '30 minutes' + g * interval '1 ms') * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 4, 0
             FROM generate_series(1, $3) g
             """, FreshProbeTypeId, payload, o.Probes);
         await Exec(admin, "VACUUM (ANALYZE) outbox.outbox_messages");
@@ -622,8 +626,8 @@ internal static class Program
         await complete.PrepareAsync();
         var refillCount = new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer };
         await using var refill = new NpgsqlCommand("""
-            INSERT INTO outbox.outbox_messages(id, occurred_on_utc, type_id, content)
-            SELECT gen_random_uuid(), clock_timestamp(), $1, $2 FROM generate_series(1, $3)
+            INSERT INTO outbox.outbox_messages(id, type_id, content, content_format, content_encoding)
+            SELECT (lpad(to_hex(floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint), 12, '0') || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid, $1, $2, 4, 0 FROM generate_series(1, $3)
             """, connection)
         {
             Parameters =
@@ -893,14 +897,14 @@ internal static class Program
         Line("## Method");
         Line();
         Line($"- Arms: `current` = the shipped two-lane design: the library's `IX_outbox_messages_fresh`/`IX_outbox_messages_due` and its `FreshReadSql` for the regular workers plus one extra worker on `DueReadSql` (both read by reflection). " +
-             "`pending` = the former single claim (`IX_e1_pending (occurred_on_utc, id)` + the pre-lane `ReadSql` with `clock_timestamp()`). Every arm except `current` drops the library's two indexes. " +
-             "`coalesce` = the pending index replaced by `IX_e1_retry_key ((coalesce(next_retry_at,'-infinity')), occurred_on_utc, id)` with the same partial predicate, " +
-             "filter `coalesce(...) <= statement_timestamp()` and `ORDER BY coalesce(...), occurred_on_utc, id`. " +
+             "`pending` = the former single claim (`IX_e1_pending (id)` + the pre-lane `ReadSql` with `clock_timestamp()`). Every arm except `current` drops the library's two indexes. " +
+             "`coalesce` = the pending index replaced by `IX_e1_retry_key ((coalesce(next_retry_at,'-infinity')), id)` with the same partial predicate, " +
+             "filter `coalesce(...) <= statement_timestamp()` and `ORDER BY coalesce(...), id`. " +
              "`coalesce+clock_timestamp` (EXPLAIN only, same index and data as `coalesce`) keeps the library's volatile `clock_timestamp()`, which cannot be an index condition. " +
-             "`twostream` = `IX_e1_fresh (occurred_on_utc, id) WHERE ... AND next_retry_at IS NULL` plus `IX_e1_due (next_retry_at, occurred_on_utc, id) WHERE ... AND next_retry_at IS NOT NULL`; " +
-             "one statement claims up to ceil(25 %) of the batch from due retries (by next_retry_at, due <= statement_timestamp()), fills with fresh rows (by occurred_on_utc), then gives any free slots to further due retries. " +
-             $"`separate` = the twostream indexes, but the {o.Workers} regular workers claim only fresh rows (`... AND next_retry_at IS NULL ORDER BY occurred_on_utc, id LIMIT n FOR UPDATE SKIP LOCKED`) " +
-             $"and one extra worker on its own connection, a background retry loop, claims only due retries (`next_retry_at <= statement_timestamp() ORDER BY next_retry_at, occurred_on_utc, id`), sleeping {o.RetryPollMs} ms after an empty claim; " +
+             "`twostream` = `IX_e1_fresh (id) WHERE ... AND next_retry_at IS NULL` plus `IX_e1_due (next_retry_at, id) WHERE ... AND next_retry_at IS NOT NULL`; " +
+             "one statement claims up to ceil(25 %) of the batch from due retries (by next_retry_at, due <= statement_timestamp()), fills with fresh rows (by id, which carries the enqueue time), then gives any free slots to further due retries. " +
+             $"`separate` = the twostream indexes, but the {o.Workers} regular workers claim only fresh rows (`... AND next_retry_at IS NULL ORDER BY id LIMIT n FOR UPDATE SKIP LOCKED`) " +
+             $"and one extra worker on its own connection, a background retry loop, claims only due retries (`next_retry_at <= statement_timestamp() ORDER BY next_retry_at, id`), sleeping {o.RetryPollMs} ms after an empty claim; " +
              "its plan rows are `separate` (fresh claim) and `separate:due-worker` (due claim). `twostream+1` = twostream with the same extra worker, every worker running the twostream claim.");
         Line($"- Fairness: `separate` and `twostream+1` use {o.Workers + 1} connections, the other arms {o.Workers} (column Conns). Compare `separate` with `twostream+1` for like for like; " +
              "against plain `twostream` it has one more connection's worth of claim capacity. Extra-worker columns: its claims, the share that came back empty (idle polling), rows it dispatched, and its claim p50. " +
@@ -909,7 +913,7 @@ internal static class Program
              $"add a ready backlog of {o.Backlog:N0} rows, VACUUM ANALYZE, EXPLAIN the claim (LIMIT {Batch}); each EXPLAIN is the median of {ExplainRepeats} rolled-back runs.");
         Line($"- Steady drain for {o.Seconds} s with {o.Workers} workers (one connection each, prepared statements, batch {Batch}): claim, then the library's CompleteSql/RetrySql, COMMIT, then insert as many fresh rows, so the backlog never drains. " +
              $"{o.RetryRate:P1} of messages are retried with a 1 h delay (they join the waiting set). No broker: publishing costs nothing, which isolates the database. Read latency = client-side time of the claim statement including reading the rows.");
-        Line($"- Starvation: {o.Probes} probe rows whose next_retry_at falls 2..{o.Seconds / 2} s into the drain and whose occurred_on_utc lies inside the backlog's span. Latency = processed_on_utc - next_retry_at; unserved = still pending at the end.");
+        Line($"- Starvation: {o.Probes} probe rows whose next_retry_at falls 2..{o.Seconds / 2} s into the drain and whose id time lies inside the backlog's span. Latency = processed_on_utc - next_retry_at; unserved = still pending at the end.");
         Line("- WAL B/msg = WAL insert LSN delta over the drain / dispatched messages; it includes the refill INSERTs, which are identical across arms. CHECKPOINT precedes the drain. Drain HOT % is from pg_stat_user_tables (completions are never HOT: processed_on_utc is in the partial predicate).");
         Line("- Retry write: the library's RetrySql on 2,000 ready rows in transactions of 100, alone on the server. Pass 1 right after CHECKPOINT on densely seeded pages; pass 2 on the same rows after VACUUM, which gives HOT room. HOT % from pg_stat_get_xact_tuples_hot_updated.");
         Line($"- Retry storm (after the retry-write step, same process; skip with `--due 0`): {o.Due:N0} due retries (occurred 90 min ago, due 1 min ago) and {o.Probes} fresh probe rows " +

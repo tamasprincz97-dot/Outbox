@@ -1,9 +1,10 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Interface;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 
@@ -18,6 +19,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly BufferWriter<byte> _writer;
     private readonly TimeProvider _timeProvider;
     private readonly IOutboxNotifier? _notifier;
+    private readonly TimeSpan _maxIdClockSkew;
+    private readonly TimeSpan? _maxIdAge;
     // Null when the caller passes no pool; the buffer is then disposed with the writer.
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
@@ -31,7 +34,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
 
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, BufferWriter<byte> bufferWriter,
-        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool)
+        TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool, OutboxLayoutSql sql,
+        TimeSpan? maxIdClockSkew = null, TimeSpan? maxIdAge = null)
     {
         _connection = connection;
         _transaction = transaction;
@@ -40,18 +44,20 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _timeProvider = timeProvider;
         _notifier = notifier;
         _pool = pool;
-        _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer();
+        _maxIdClockSkew = maxIdClockSkew ?? Options.OutboxOptions.DefaultMaxIdClockSkew;
+        _maxIdAge = maxIdAge;
+        // The pool, when given, builds buffers for the same layout.
+        _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer(sql);
     }
 
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
-        var id = OutboxEventId.Of(message);
-        var now = _timeProvider.GetUtcNow();
+        var id = OutboxEventId.ForEnqueue(message, _timeProvider.GetUtcNow(), _maxIdClockSkew, _maxIdAge);
         var offset = _writer.WrittenCount;
-        _serializer.Serialize(message, _writer);
-        _buffer.Add(id, now, MessageTypeHelper.GetIdFromType<T>(),
-            offset, _writer.WrittenCount - offset);
+        var encoding = _serializer.Serialize(message, _writer);
+        _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(),
+            offset, _writer.WrittenCount - offset, encoding, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
     }
 
     public async Task CommitAsync(CancellationToken ct = default)
@@ -64,12 +70,12 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
             {
                 if (_buffer.Count > 0)
                 {
-                    var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, CommitWithInsert);
+                    var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, _serializer.Format, CommitWithInsert);
                     await command.EnsurePreparedAsync(ct);
                     await command.ExecuteNonQueryAsync(ct);
                 }
                 if (!CommitWithInsert || _buffer.Count == 0) await _transaction.CommitAsync(ct);
-                _lifetime.Committed(_notifier, _buffer.Count > 0);
+                _lifetime.Committed(_notifier, _buffer.Count);
             }
             catch { _lifetime.CommitFailed(); throw; }
         }

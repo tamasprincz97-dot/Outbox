@@ -3,10 +3,10 @@ using Microsoft.EntityFrameworkCore.Migrations;
 
 #nullable disable
 
-namespace Princz.Outbox.Migrations
+namespace Princz.Outbox.Migrations.Split
 {
     /// <inheritdoc />
-    public partial class OutboxInitialSchema : Migration
+    public partial class OutboxSplitInitialSchema : Migration
     {
         /// <inheritdoc />
         protected override void Up(MigrationBuilder migrationBuilder)
@@ -30,6 +30,27 @@ namespace Princz.Outbox.Migrations
                 });
 
             migrationBuilder.CreateTable(
+                name: "outbox_message_records",
+                schema: "outbox",
+                columns: table => new
+                {
+                    id = table.Column<Guid>(type: "uuid", nullable: false),
+                    type_id = table.Column<int>(type: "integer", nullable: false),
+                    content_format = table.Column<short>(type: "smallint", nullable: false),
+                    content_encoding = table.Column<short>(type: "smallint", nullable: false),
+                    correlation_id = table.Column<Guid>(type: "uuid", nullable: true),
+                    traceparent = table.Column<string>(type: "text", nullable: true),
+                    content = table.Column<byte[]>(type: "bytea", nullable: false)
+                },
+                constraints: table =>
+                {
+                    table.PrimaryKey("PK_outbox_message_records", x => x.id);
+                    table.CheckConstraint("CK_outbox_message_records_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+                    table.CheckConstraint("CK_outbox_message_records_traceparent", "traceparent IS NULL OR octet_length(traceparent) = 55");
+                })
+                .Annotation("Npgsql:StorageParameter:vacuum_truncate", false);
+
+            migrationBuilder.CreateTable(
                 name: "outbox_message_types",
                 schema: "outbox",
                 columns: table => new
@@ -43,32 +64,29 @@ namespace Princz.Outbox.Migrations
                 });
 
             migrationBuilder.CreateTable(
-                name: "outbox_messages",
+                name: "outbox_message_state",
                 schema: "outbox",
                 columns: table => new
                 {
                     id = table.Column<Guid>(type: "uuid", nullable: false),
-                    occurred_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: false),
                     processed_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
                     next_retry_at = table.Column<DateTimeOffset>(type: "timestamptz", nullable: true),
                     failed_permanently_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
-                    type_id = table.Column<int>(type: "integer", nullable: false),
                     retry_count = table.Column<int>(type: "integer", nullable: false, defaultValue: 0),
-                    error = table.Column<string>(type: "text", nullable: true),
-                    content = table.Column<byte[]>(type: "bytea", nullable: false)
+                    error = table.Column<string>(type: "text", nullable: true)
                 },
                 constraints: table =>
                 {
-                    table.PrimaryKey("PK_outbox_messages", x => x.id);
-                    table.CheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+                    table.PrimaryKey("PK_outbox_message_state", x => x.id);
                     table.ForeignKey(
-                        name: "FK_outbox_messages_outbox_message_types_type_id",
-                        column: x => x.type_id,
+                        name: "FK_outbox_message_state_outbox_message_records_id",
+                        column: x => x.id,
                         principalSchema: "outbox",
-                        principalTable: "outbox_message_types",
+                        principalTable: "outbox_message_records",
                         principalColumn: "id",
-                        onDelete: ReferentialAction.Restrict);
-                });
+                        onDelete: ReferentialAction.Cascade);
+                })
+                .Annotation("Npgsql:StorageParameter:vacuum_truncate", false);
 
             migrationBuilder.CreateIndex(
                 name: "IX_inbox_messages_processed",
@@ -77,32 +95,18 @@ namespace Princz.Outbox.Migrations
                 column: "processed_on_utc");
 
             migrationBuilder.CreateIndex(
-                name: "IX_outbox_messages_dead_letters",
+                name: "IX_outbox_message_state_dead_letters",
                 schema: "outbox",
-                table: "outbox_messages",
+                table: "outbox_message_state",
                 columns: new[] { "failed_permanently_on_utc", "id" },
                 filter: "failed_permanently_on_utc IS NOT NULL");
 
             migrationBuilder.CreateIndex(
-                name: "IX_outbox_messages_due",
+                name: "IX_outbox_message_state_due",
                 schema: "outbox",
-                table: "outbox_messages",
-                columns: new[] { "next_retry_at", "occurred_on_utc", "id" },
+                table: "outbox_message_state",
+                columns: new[] { "next_retry_at", "id" },
                 filter: "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL");
-
-            migrationBuilder.CreateIndex(
-                name: "IX_outbox_messages_fresh",
-                schema: "outbox",
-                table: "outbox_messages",
-                columns: new[] { "occurred_on_utc", "id" },
-                filter: "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL");
-
-            migrationBuilder.CreateIndex(
-                name: "IX_outbox_messages_processed",
-                schema: "outbox",
-                table: "outbox_messages",
-                column: "processed_on_utc",
-                filter: "processed_on_utc IS NOT NULL");
         }
 
         /// <inheritdoc />
@@ -113,11 +117,15 @@ namespace Princz.Outbox.Migrations
                 schema: "outbox");
 
             migrationBuilder.DropTable(
-                name: "outbox_messages",
+                name: "outbox_message_state",
                 schema: "outbox");
 
             migrationBuilder.DropTable(
                 name: "outbox_message_types",
+                schema: "outbox");
+
+            migrationBuilder.DropTable(
+                name: "outbox_message_records",
                 schema: "outbox");
         }
     }

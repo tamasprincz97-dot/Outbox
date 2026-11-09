@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using DotNext.Threading;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -43,16 +45,16 @@ internal sealed class RabbitMqConfirmedChannel
 
     /// <summary>Completes when the broker confirms this message. Memory and properties must stay valid until then.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string type, Guid id,
-        ReadOnlyMemory<byte> body, CancellationToken ct)
+    internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
+        string type, OutboxStoredMessage message, CancellationToken ct)
     {
         ConfirmWaiter waiter;
         await _send.AcquireAsync(ct);
         try
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
-            waiter = Arm(sequence, id, contentType, type);
-            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, body, ct); }
+            waiter = Arm(sequence, message, contentType, contentEncoding, type);
+            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct); }
             catch
             {
                 Disarm(waiter);
@@ -64,13 +66,13 @@ internal sealed class RabbitMqConfirmedChannel
         await waiter.WaitAsync(ct);
     }
 
-    private ConfirmWaiter Arm(ulong sequence, Guid id, string contentType, string type)
+    private ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
     {
         lock (_gate)
         {
             if (_closed is { } reason) throw new OperationInterruptedException(reason);
             var waiter = _free.TryPop(out var reused) ? reused : new ConfirmWaiter(this);
-            waiter.Arm(sequence, id, contentType, type);
+            waiter.Arm(sequence, message, contentType, contentEncoding, type);
             _pending.Add(sequence, waiter);
             return waiter;
         }
@@ -183,16 +185,26 @@ internal sealed class RabbitMqConfirmedChannel
         /// </summary>
         internal BasicProperties Properties { get; } = new() { Persistent = true };
 
-        internal void Arm(ulong sequence, Guid id, string contentType, string type)
+        internal void Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
         {
             _core.Reset();
             Sequence = sequence;
+            var id = message.Id;
             Id = id;
             Properties.ContentType = contentType;
+            // Null clears the previous message's value on the reused properties.
+            Properties.ContentEncoding = contentEncoding;
             // A fresh string per message: the client, a logger or a tracing listener may keep it after the confirm.
             Properties.MessageId = id.ToString("D");
             Properties.Type = type;
+            // The enqueue time carried by the id, in seconds: a struct on the reused properties, so no allocation.
+            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / 1000);
+            // One string per correlated message; null clears the previous message's value.
+            Properties.CorrelationId = message.CorrelationId?.ToString("D");
             Properties.Headers?.Clear();
+            // The producer's stored traceparent, forwarded verbatim; untraced rows send no header.
+            if (message.TraceParent is { } traceParent)
+                (Properties.Headers ??= new Dictionary<string, object?>(1))["traceparent"] = traceParent;
             Returned = null;
             _settled = 0;
             _owners = 2;

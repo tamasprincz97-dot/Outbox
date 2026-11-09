@@ -146,7 +146,7 @@ internal static class Program
                 // Timestamp taken before the commit: e2e covers commit + wake-up + read + publish + delivery.
                 unit.AddOutboxMessage(new Event
                 {
-                    OutboxMessageId = Guid.NewGuid(),
+                    OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New(),
                     Text = string.Create(Inv, $"{run}|{seq}|{Stopwatch.GetTimestamp()}")
                 });
                 await unit.CommitAsync();
@@ -222,7 +222,7 @@ internal static class Program
         consumer.ReceivedAsync += (_, delivery) =>
         {
             var now = Stopwatch.GetTimestamp();
-            var parts = ((Event)serializer.DeserializeMemory(delivery.Body, typeof(Event))!).Text.Split('|');
+            var parts = ((Event)serializer.DeserializeMemory(delivery.Body, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!).Text.Split('|');
             if (parts[0] != runId) Interlocked.Increment(ref foreign);
             else if (!latencies.TryAdd(int.Parse(parts[1], Inv), (now - long.Parse(parts[2], Inv)) * 1000.0 / Stopwatch.Frequency))
                 Interlocked.Increment(ref duplicates);

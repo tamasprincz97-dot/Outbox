@@ -1,4 +1,4 @@
-using BenchmarkDotNet.Attributes;
+﻿using BenchmarkDotNet.Attributes;
 using Npgsql;
 using Princz.Outbox.Utils;
 
@@ -23,13 +23,12 @@ public class InsertOutboxMessagesInBusinessTransactionBenchmark : OutboxDatabase
 
     private protected override async Task UnitAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare)
     {
-        var insert = Rent(commands, Inserts, static () => new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlArrayWriteBuffer(), lane.Insert);
+        var insert = Rent(commands, Inserts, static () => new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlArrayWriteBuffer(Princz.Outbox.Outbox.Storage.OutboxLayoutSql.Single), lane.Insert);
         try
         {
-            var now = DateTimeOffset.UtcNow;
             for (var i = 0; i < BatchSize; i++)
-                insert.Add(OutboxMessageIds.New(), now, InsertedTypeId, i * PayloadBytes, PayloadBytes);
-            var command = insert.Bind(connection, transaction, lane.Payload, end: true);
+                insert.Add(OutboxMessageIds.New(), InsertedTypeId, i * PayloadBytes, PayloadBytes, Princz.Outbox.Serialization.OutboxContentEncoding.None);
+            var command = insert.Bind(connection, transaction, lane.Payload, Princz.Outbox.Serialization.OutboxContentFormat.Raw, end: true);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             await command.ExecuteNonQueryAsync();
         }

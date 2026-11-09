@@ -14,9 +14,10 @@ internal sealed class NpgsqlOutboxReadCommand : IPooledResettable
     private readonly NpgsqlCommand?[] _lanes = new NpgsqlCommand?[2];
     private NpgsqlCommand? _bound;
 
-    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxReadLane lane, int batchSize)
+    /// <param name="sql">The owning store's layout; constant per instance, since a read command belongs to one store.</param>
+    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxLayoutSql sql, OutboxReadLane lane, int batchSize)
     {
-        _bound = _lanes[(int)lane] ??= new NpgsqlCommand(lane == OutboxReadLane.Due ? NpgsqlOutboxStore.DueReadSql : NpgsqlOutboxStore.FreshReadSql)
+        _bound = _lanes[(int)lane] ??= new NpgsqlCommand(sql.ReadSql(lane))
         {
             Parameters = { new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer } },
         };
@@ -45,41 +46,16 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
 {
     private const int RetainedListCapacity = 4096;
 
-    // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same command never runs.
-    internal const string CompleteSql = """
-        WITH updated AS (
-            UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
-            WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
-            RETURNING id
-        )
-        SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
-        """;
-    // The opt-in alternative (AddOutboxDeleteOnComplete): same guard, but the row is gone instead of waiting for cleanup.
-    internal const string DeleteCompleteSql = """
-        WITH deleted AS (
-            DELETE FROM outbox.outbox_messages
-            WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
-            RETURNING id
-        )
-        SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
-        """;
-    internal const string RetrySql = """
-        WITH updated AS (
-            UPDATE outbox.outbox_messages m
-            SET retry_count = r.count + 1, error = r.error,
-                next_retry_at = CASE WHEN r.count + 1 >= @max_retries THEN NULL ELSE clock_timestamp() + r.delay END,
-                failed_permanently_on_utc = CASE WHEN r.count + 1 >= @max_retries THEN clock_timestamp() ELSE NULL END
-            FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
-            WHERE m.id = r.id AND m.processed_on_utc IS NULL
-            RETURNING m.id
-        )
-        SELECT 1 / CASE WHEN count(*) = cardinality(@retry_ids::uuid[]) THEN 1 ELSE 0 END FROM updated
-        """;
     // Without an outcome statement, probe first so an aborted transaction cannot silently roll back at COMMIT.
     private const string ProbeSql = "SELECT 1";
 
-    // Fixed per instance, so a pooled command never mixes completion modes.
+    // Fixed per instance, so a pooled command never mixes layouts or completion modes. The statements are in OutboxLayoutSql;
+    // their 1/CASE guard raises an error inside the transaction, so the COMMIT later in the same command never runs.
     private readonly string _completeSql;
+    private readonly string _retrySql;
+    // Partitioned tables only: partprune cannot prune id = ANY($1) in a generic plan, which would lock and probe every
+    // partition; a custom plan prunes at plan time and locks only the partitions holding the batch's ids.
+    private readonly string _prefix;
     private readonly List<Guid> _completed = [];
     private readonly List<Guid> _retryIds = [];
     private readonly List<int> _retryCounts = [];
@@ -90,17 +66,27 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     private readonly NpgsqlCommand?[] _shapes = new NpgsqlCommand?[4];
     private NpgsqlCommand? _bound;
 
-    internal NpgsqlOutboxSaveCommand(bool deleteOnComplete = false) => _completeSql = deleteOnComplete ? DeleteCompleteSql : CompleteSql;
+    internal const string CustomPlansSql = "SET LOCAL plan_cache_mode = force_custom_plan";
+
+    internal NpgsqlOutboxSaveCommand(OutboxLayoutSql sql, OutboxCompletion completion = OutboxCompletion.MarkProcessed, bool customPlans = false)
+    {
+        _completeSql = sql.CompleteSql(completion);
+        _retrySql = sql.Retry;
+        _prefix = customPlans ? CustomPlansSql + ";\n" : "";
+    }
+
+    /// <summary>The statement text of one shape (tests).</summary>
+    internal string TextOf(bool complete, bool retry) => (_shapes[(complete ? 1 : 0) | (retry ? 2 : 0)] ??= Create(complete, retry)).CommandText;
 
     // A parameter belongs to one command, so each shape has its own; all shapes share the value lists.
     private NpgsqlCommand Create(bool complete, bool retry)
     {
         var command = new NpgsqlCommand((complete, retry) switch
         {
-            (true, false) => $"{_completeSql};\nCOMMIT",
-            (false, true) => $"{RetrySql};\nCOMMIT",
-            (true, true) => $"{_completeSql};\n{RetrySql};\nCOMMIT",
-            _ => $"{ProbeSql};\nCOMMIT",
+            (true, false) => $"{_prefix}{_completeSql};\nCOMMIT",
+            (false, true) => $"{_prefix}{_retrySql};\nCOMMIT",
+            (true, true) => $"{_prefix}{_completeSql};\n{_retrySql};\nCOMMIT",
+            _ => $"{_prefix}{ProbeSql};\nCOMMIT",
         });
         var parameters = command.Parameters;
         if (complete)

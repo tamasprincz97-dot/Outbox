@@ -1,4 +1,4 @@
-using CommunityToolkit.Diagnostics;
+﻿using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.Cleanup;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
@@ -6,6 +6,8 @@ using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 using Npgsql;
@@ -49,10 +51,20 @@ namespace Princz.Outbox.Outbox.BackgroundService
             services.TryAddSingleton<IOutboxStore>(sp =>
             {
                 var factory = sp.GetRequiredService<IDbContextFactory<T>>();
+                var layout = ModelLayout(sp, factory);
                 return connections == OutboxDispatchConnections.Lanes
-                    ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp)) { DeleteOnComplete = DeletesOnComplete(sp) }
-                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext) { DeleteOnComplete = DeletesOnComplete(sp) };
+                    ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp))
+                    {
+                        Completion = Completion(sp, layout), Layout = layout,
+                        Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
+                    }
+                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext)
+                    {
+                        Completion = Completion(sp, layout), Layout = layout,
+                        Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
+                    };
             });
+            AddRetention(services);
             services.AddOutboxDispatcher();
         }
 
@@ -92,12 +104,24 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
             services.TryAddSingleton<IOutboxStore>(sp => connections == OutboxDispatchConnections.Lanes
-                ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp)) { DeleteOnComplete = DeletesOnComplete(sp) }
-                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource) { DeleteOnComplete = DeletesOnComplete(sp) });
-            services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
-                sp.GetRequiredService<IOutboxSerializer>(),
-                sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
-                writerMode, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.CommitWithInsert));
+                ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
+                {
+                    Completion = Completion(sp, Layout(sp)), Layout = Layout(sp),
+                    Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
+                }
+                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource)
+                {
+                    Completion = Completion(sp, Layout(sp)), Layout = Layout(sp),
+                    Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
+                });
+            services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp =>
+            {
+                var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
+                return new NpgsqlOutboxUnitOfWorkProvider(dataSource, sp.GetRequiredService<IOutboxSerializer>(),
+                    sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
+                    writerMode, options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
+            });
+            AddRetention(services);
             services.AddOutboxDispatcher();
         }
 
@@ -106,18 +130,99 @@ namespace Princz.Outbox.Outbox.BackgroundService
         private static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;
 
         /// <summary>
-        /// Completes a published message by deleting its row instead of setting <c>processed_on_utc</c>. Measured 35-47% less
-        /// WAL at 512 B payloads, and the payload is never rewritten. The cost: no history of published messages, so
-        /// <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no effect. Retries, dead letters and replay are unchanged,
-        /// and inbox deduplication does not depend on outbox rows. Applies to the store that <c>AddOutboxServices</c> or
-        /// <c>AddNpgsqlOutboxServices</c> builds, in either connection mode; call it before or after them. A store you build
-        /// yourself takes <see cref="NpgsqlOutboxStore.DeleteOnComplete"/> instead.
+        /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed).
+        /// DeleteMessage deletes the whole message: measured 35-47% less WAL at 512 B payloads under SingleTable and no payload
+        /// rewrite, but no history of published messages, so <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no
+        /// effect. DeleteState (Split only) deletes the state row and keeps the record as history until retention. Retries,
+        /// dead letters and replay are the same in every mode, and inbox deduplication does not depend on outbox rows. Applies
+        /// to the store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either connection mode;
+        /// call it before or after them. DeleteState with a SingleTable layout throws here when the layout is already
+        /// registered, otherwise when the store is resolved. A store you build yourself takes
+        /// <see cref="NpgsqlOutboxStore.Completion"/> instead.
         /// </summary>
-        public static void AddOutboxDeleteOnComplete(this IServiceCollection services) => services.TryAddSingleton(new DeleteOnCompleteMarker());
+        public static void AddOutboxCompletion(this IServiceCollection services, OutboxCompletion completion)
+        {
+            if (!Enum.IsDefined(completion)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(completion));
+            if (services.LastOrDefault(static d => d.ServiceType == typeof(LayoutMarker))?.ImplementationInstance is LayoutMarker layout)
+                OutboxLayoutSql.Validate(layout.Layout, completion);
+            services.TryAddSingleton(new CompletionMarker(completion));
+        }
 
-        private sealed class DeleteOnCompleteMarker { }
+        private sealed record CompletionMarker(OutboxCompletion Completion);
 
-        private static bool DeletesOnComplete(IServiceProvider sp) => sp.GetService<DeleteOnCompleteMarker>() is not null;
+        private static OutboxCompletion Completion(IServiceProvider sp, OutboxStorageLayout layout)
+        {
+            var completion = sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.MarkProcessed;
+            OutboxLayoutSql.Validate(layout, completion);
+            return completion;
+        }
+
+        /// <summary>
+        /// Selects the table layout for the store, writer and retention that the outbox registrations build. Call before or
+        /// after them. On the EF path (<c>AddOutboxServices</c>) the layout comes from the DbContext model; a different value
+        /// here throws at first resolve. A store you build yourself takes <see cref="NpgsqlOutboxStore.Layout"/> instead.
+        /// </summary>
+        public static void AddOutboxStorageLayout(this IServiceCollection services, OutboxStorageLayout layout)
+        {
+            if (!Enum.IsDefined(layout)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(layout));
+            if (services.LastOrDefault(static d => d.ServiceType == typeof(CompletionMarker))?.ImplementationInstance is CompletionMarker completion)
+                OutboxLayoutSql.Validate(layout, completion.Completion);
+            services.TryAddSingleton(new LayoutMarker(layout));
+        }
+
+        private sealed record LayoutMarker(OutboxStorageLayout Layout);
+
+        private static OutboxStorageLayout Layout(IServiceProvider sp) => sp.GetService<LayoutMarker>()?.Layout ?? OutboxStorageLayout.SingleTable;
+
+        private static OutboxStorageLayout ModelLayout<T>(IServiceProvider sp, IDbContextFactory<T> factory) where T : DbContext
+        {
+            using var context = factory.CreateDbContext(); // the connection is never opened
+            var layout = OutboxLayoutSql.LayoutOf(context.Model);
+            if (sp.GetService<LayoutMarker>() is { } marker && marker.Layout != layout)
+                ThrowHelper.ThrowInvalidOperationException($"AddOutboxStorageLayout({marker.Layout}) does not match {typeof(T).Name}'s model ({layout}).");
+            return layout;
+        }
+
+        // The built-in stores are their own retention. A custom IOutboxStore registered first must bring its own retention,
+        // or cleanup fails at resolve. The schema check compares the store's partitioning with the catalog at startup.
+        private static void AddRetention(IServiceCollection services)
+        {
+            services.TryAddSingleton<IOutboxRetention>(sp => sp.GetRequiredService<IOutboxStore>() as IOutboxRetention
+                ?? ThrowHelper.ThrowInvalidOperationException<IOutboxRetention>(
+                    $"The registered {nameof(IOutboxStore)} does not implement {nameof(IOutboxRetention)}; register one."));
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, OutboxSchemaCheck>());
+        }
+
+        /// <summary>
+        /// Turns on partition maintenance for the stores the outbox registrations build (<c>AddOutboxServices</c>,
+        /// <c>AddNpgsqlOutboxServices</c>; call before or after them). The schema must have been created with
+        /// <see cref="OutboxPartitioning.EnableSql"/> using the same <paramref name="interval"/>. Also sets
+        /// <see cref="OutboxOptions.MaxIdAge"/> to 1 day when it is null, and validates the options against the partitioning.
+        /// A store you build yourself takes <see cref="NpgsqlOutboxStore.Partitioning"/> instead.
+        /// </summary>
+        /// <param name="services">The service collection.</param>
+        /// <param name="interval">Partition width. Default 1 day.</param>
+        /// <param name="ahead">Intervals kept ready beyond now. Default 7.</param>
+        /// <param name="runCleanupService">
+        /// False means another process runs cleanup (and with it partition maintenance) for this database; this process then
+        /// only acknowledges partitioned mode (no Critical log at startup).
+        /// </param>
+        public static void AddOutboxPartitioning(this IServiceCollection services, TimeSpan? interval = null, int ahead = 7,
+            bool runCleanupService = true)
+        {
+            services.TryAddSingleton(new OutboxPartitioningMarker(new OutboxPartitioning { Interval = interval ?? TimeSpan.FromDays(1), Ahead = ahead }));
+            services.AddOptions<OutboxOptions>().PostConfigure(static o => o.MaxIdAge ??= TimeSpan.FromDays(1));
+            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxPartitioningValidator>());
+            if (runCleanupService) services.AddOutboxCleanupService();
+        }
+
+        // The marker's value, with DetachTimeout derived from the dispatch timeouts: a DETACH waits for every claim to end.
+        private static OutboxPartitioning? Partitioning(IServiceProvider sp) =>
+            sp.GetService<OutboxPartitioningMarker>()?.Value.WithDetachTimeout(sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
+
+        private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
+
+        private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();
 
         /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
         public static void AddOutboxDispatcher(this IServiceCollection services)
@@ -170,17 +275,23 @@ namespace Princz.Outbox.Outbox.BackgroundService
         }
 
         /// <summary>
-        /// Registers the background cleanup service that purges old outbox and inbox records.
-        /// Call after AddOutboxServices&lt;T&gt; and register the DbContext factory as a singleton.
+        /// Registers the background cleanup service that purges old outbox and inbox records through whatever
+        /// <see cref="IOutboxRetention"/> is registered. <c>AddOutboxServices</c> and <c>AddNpgsqlOutboxServices</c> register
+        /// their built-in store as the retention; with a custom <see cref="IOutboxStore"/>, register an <see cref="IOutboxRetention"/> too.
         /// </summary>
-        public static void AddOutboxCleanupService<T>(this IServiceCollection services)
-            where T : DbContext, IOutboxDbContext
+        public static void AddOutboxCleanupService(this IServiceCollection services)
         {
             // Fallback so consumers aren't forced to register a TimeProvider; an explicit
             // registration (e.g. a fake clock in tests) wins because of TryAdd semantics.
             services.TryAddSingleton(TimeProvider.System);
-            services.AddHostedService<OutboxCleanupService<T>>();
+            services.TryAddSingleton(new OutboxCleanupMarker());
+            services.AddHostedService<OutboxCleanupService>();
         }
+
+        /// <summary>Kept for source compatibility: forwards to <see cref="AddOutboxCleanupService(IServiceCollection)"/>.</summary>
+        public static void AddOutboxCleanupService<T>(this IServiceCollection services)
+            where T : DbContext, IOutboxDbContext
+            => services.AddOutboxCleanupService();
     }
 }
 

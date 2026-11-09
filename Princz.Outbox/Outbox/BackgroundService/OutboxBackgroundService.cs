@@ -107,7 +107,7 @@ internal sealed class OutboxBackgroundService(
     private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
     private DateTimeOffset _oldestPendingRefreshedAt = DateTimeOffset.MinValue;
 
-    /// <summary>Feeds the outbox.oldest_pending_age gauge with one cheap query, at most every 5 seconds.</summary>
+    /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
     internal async Task RefreshOldestPendingAgeAsync(CancellationToken ct)
     {
         if (store is null) return;
@@ -116,9 +116,10 @@ internal sealed class OutboxBackgroundService(
         _oldestPendingRefreshedAt = now;
         try
         {
-            var oldest = await store.GetOldestPendingAsync(ct);
+            var (oldest, deadLetters) = await store.GetBacklogAsync(ct);
             OutboxInstrumentation.OldestPendingAgeSeconds =
                 oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
+            if (deadLetters is { } count) OutboxInstrumentation.DeadLetterCount = count;
         }
         // ponytail: a failed refresh keeps the last value and is not logged; the drain hits the same database and logs it.
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }

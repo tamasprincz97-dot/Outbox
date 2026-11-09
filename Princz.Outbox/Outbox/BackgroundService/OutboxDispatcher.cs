@@ -16,13 +16,19 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// Dispatches one batch while its transaction holds the row locks: read, publish, save the outcomes, commit.
 /// The batch holds one connection across broker I/O, so every phase has a time limit.
 /// </summary>
+/// <remarks>
+/// With a listener on <see cref="OutboxInstrumentation.ActivitySourceName"/>, each batch is one <c>outbox.dispatch</c> span that
+/// links the traceparents stored with its messages; there are no per-message spans.
+/// </remarks>
 public sealed class OutboxDispatcher(
     IOutboxStore store,
     IOutboxPublisher publisher,
     IOptions<OutboxOptions> options,
-    ILogger<OutboxDispatcher> logger)
+    ILogger<OutboxDispatcher> logger,
+    TimeProvider? timeProvider = null)
 {
     private readonly OutboxOptions _options = options.Value;
+    private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
     private readonly ParallelOptions _parallelOptions = new() { MaxDegreeOfParallelism = options.Value.OutboxProcessorMaxParalleism };
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
@@ -55,6 +61,9 @@ public sealed class OutboxDispatcher(
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
         try
         {
+            // The batch span becomes Activity.Current and the finally stops it. It is not kept in a local, so the untraced path
+            // allocates nothing for it, not even a larger state machine.
+            if (OutboxInstrumentation.ActivitySource.HasListeners()) StartBatchActivity(batch, lane);
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             // ponytail: three fresh time-limit sources per batch (~450 B). Pooling them with TryReset races the
@@ -138,6 +147,7 @@ public sealed class OutboxDispatcher(
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
             saved = true;
+            RecordAgeAtPublish(successes.AsSpan(0, successful));
             OutboxInstrumentation.MessagesRetried.Add(outcome.Retried);
             OutboxInstrumentation.MessagesFailedPermanently.Add(deadLettered);
             ct.ThrowIfCancellationRequested();
@@ -161,8 +171,51 @@ public sealed class OutboxDispatcher(
                 // Only the written entries hold error text.
                 failures.AsSpan(0, failedCount).Clear();
                 ArrayPool<OutboxRetry>.Shared.Return(failures);
+                StopBatchActivity();
             }
         }
+    }
+
+    /// <summary>
+    /// The batch span: one per dispatched batch, linked to every stored traceparent (links are fixed at creation, so samplers
+    /// see them). It covers publishing and saving.
+    /// </summary>
+    private static void StartBatchActivity(IReadOnlyList<OutboxStoredMessage> batch, OutboxReadLane lane)
+    {
+        List<ActivityLink>? links = null;
+        for (var i = 0; i < batch.Count; i++)
+        {
+            if (batch[i].TraceParent is { } traceParent && ActivityContext.TryParse(traceParent, null, isRemote: true, out var context))
+                (links ??= new List<ActivityLink>(batch.Count)).Add(new ActivityLink(context));
+        }
+        var activity = OutboxInstrumentation.ActivitySource.StartActivity(BatchSpanName, ActivityKind.Producer,
+            parentContext: default, tags: null, links: links);
+        if (activity is { IsAllDataRequested: true })
+        {
+            activity.SetTag("messaging.batch.message_count", batch.Count);
+            activity.SetTag("outbox.lane", lane == OutboxReadLane.Due ? "due" : "fresh");
+        }
+    }
+
+    private const string BatchSpanName = "outbox.dispatch";
+
+    /// <summary>
+    /// Stops the span <see cref="StartBatchActivity"/> made current. Activity.Current flows only into awaited calls, never back,
+    /// so here it is still that span, or the caller's Activity when none was started (a dispatch never runs inside another).
+    /// </summary>
+    private static void StopBatchActivity()
+    {
+        if (Activity.Current is { OperationName: BatchSpanName } activity && ReferenceEquals(activity.Source, OutboxInstrumentation.ActivitySource))
+            activity.Dispose();
+    }
+
+    /// <summary>Enqueue-to-completion age of each completed message: now minus the time in its id. Skipped without a listener.</summary>
+    private void RecordAgeAtPublish(ReadOnlySpan<Guid> completed)
+    {
+        if (!OutboxInstrumentation.MessageAgeAtPublish.Enabled || completed.IsEmpty) return;
+        var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
+        foreach (var id in completed)
+            OutboxInstrumentation.MessageAgeAtPublish.Record((now - Utils.OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
     }
 
     /// <summary>The publish deadline starts after this, so reading needs its own limit to keep the transaction's age finite.</summary>
@@ -222,12 +275,13 @@ public sealed class OutboxDispatcher(
         }
         catch (Exception ex) when (ex is OutboxPublisherUnavailableException || (ex is OperationCanceledException && publishToken.IsCancellationRequested))
         {
-            results[index] = new PublishResult(PublishState.Unavailable, ex.ToString());
+            results[index] = new PublishResult(PublishState.Unavailable, OutboxErrorText.Describe(ex));
         }
         catch (Exception ex)
         {
+            // The full exception (stack included) goes to the log; the row stores only its type and message.
             OutboxLogger.LogPublishFailed(logger, ex, batch[index].Id);
-            results[index] = new PublishResult(PublishState.Failed, ex.ToString());
+            results[index] = new PublishResult(PublishState.Failed, OutboxErrorText.Describe(ex));
         }
     }
 }

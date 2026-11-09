@@ -27,7 +27,7 @@ namespace Princz.Outbox.Test.TestCases
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             var serializer = services.GetRequiredService<IOutboxSerializer>();
             using var dbContext = dbFactory.CreateDbContext();
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await dbContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
             var testEntity = TestDataFactory.CreateRandomTestEntity();
@@ -56,7 +56,9 @@ namespace Princz.Outbox.Test.TestCases
 
             var integrationEvent = await testDbContext.OutboxMessages.SingleOrDefaultAsync();
             Assert.NotNull(integrationEvent);
-            var deserializedIntegrationEvent = serializer.Deserialize(integrationEvent!.Content, typeof(ProductAddedEvent));
+            var deserializedIntegrationEvent = serializer.Deserialize(integrationEvent!.Content, typeof(ProductAddedEvent),
+                integrationEvent.ContentFormat, integrationEvent.ContentEncoding);
+            Assert.Equal(serializer.Format, integrationEvent.ContentFormat);
 
             Assert.NotNull(deserializedIntegrationEvent);
             Assert.Equivalent(testEntity, savedTestEntity);
@@ -73,7 +75,7 @@ namespace Princz.Outbox.Test.TestCases
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await dbContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
             var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: eventCount);
             var harness = services.GetRequiredService<ITestHarness>();
@@ -125,7 +127,7 @@ namespace Princz.Outbox.Test.TestCases
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var setupContext = dbFactory.CreateDbContext();
-            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await setupContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
             var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: eventCount);
             var harness = services.GetRequiredService<ITestHarness>();

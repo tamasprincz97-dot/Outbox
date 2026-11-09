@@ -1,11 +1,15 @@
-using CommunityToolkit.Diagnostics;
+﻿using CommunityToolkit.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using System.Buffers;
 using System.Data;
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
+using Princz.Outbox.Logging;
 using NpgsqlTypes;
+using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Outbox.Storage;
@@ -15,7 +19,7 @@ namespace Princz.Outbox.Outbox.Storage;
 /// where a batch's connection and commands come from: <see cref="NpgsqlPooledOutboxStore"/> rents a pooled connection per
 /// batch, <see cref="NpgsqlLaneOutboxStore"/> keeps a few open ones. The caller owns the data source.
 /// </summary>
-public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposable
+public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDisposable, IAsyncDisposable
 {
     private readonly NpgsqlDataSource? _dataSource;
     private readonly Func<DbContext>? _createContext;
@@ -61,35 +65,64 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
         return (NpgsqlConnection)((ICloneable)original).Clone();
     }
 
-    // One claim per lane, each over its own partial index (IX_outbox_messages_fresh, IX_outbox_messages_due). NO KEY UPDATE
-    // is enough for the UPDATE outcomes, which never change the key. With DeleteOnComplete the save's DELETE upgrades the
-    // lock to FOR UPDATE, which conflicts only with FOR KEY SHARE (foreign keys into outbox_messages; the library creates
-    // none). statement_timestamp(), unlike clock_timestamp(), is stable
-    // within the statement, so the planner can bound the due scan instead of filtering every waiting row.
-    internal const string FreshReadSql = """
-        SELECT id, type_id, retry_count, octet_length(content), content
-        FROM outbox.outbox_messages
-        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
-        ORDER BY occurred_on_utc, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
-        """;
-    internal const string DueReadSql = """
-        SELECT id, type_id, retry_count, octet_length(content), content
-        FROM outbox.outbox_messages
-        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
-          AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-        ORDER BY next_retry_at, occurred_on_utc, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
-        """;
+    // Locks and integrity. SingleTable: one claim per lane, each over its own partial index (IX_outbox_messages_fresh,
+    // IX_outbox_messages_due), locking FOR NO KEY UPDATE, which is enough for the UPDATE outcomes (they never change the key).
+    // DeleteMessage's DELETE upgrades the lock to FOR UPDATE, which conflicts only with FOR KEY SHARE; the outbox tables have
+    // no foreign keys. Split: the claim locks only state rows, inside a MATERIALIZED CTE over the state lane indexes, and
+    // reads the immutable records unlocked. There is no foreign key between the tables: the writers insert a record and its
+    // state row in one statement or transaction. Record rows are deleted only after their state row in the same statement
+    // (DeleteMessage, retention), or once they have none (DeleteState history), so every multi-table statement goes state,
+    // then records, and there is no new deadlock edge. The statements live in OutboxLayoutSql.
+
     // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
     private readonly ObjectPool<OutboxMessageBatch> _batches = NpgsqlCommandPool.Create(static () => new OutboxMessageBatch(capacity: 1, reusable: true));
 
     /// <summary>
-    /// Completes a published message by deleting its row instead of setting <c>processed_on_utc</c>: less WAL and no rewrite
-    /// of the payload, but no processed history. Retries and dead letters are unchanged. Set once, when the store is built.
+    /// What a published message's save does (<see cref="OutboxCompletion"/>); retention follows it. Retries and dead letters
+    /// are the same in every mode. <see cref="OutboxCompletion.DeleteState"/> needs <see cref="OutboxStorageLayout.Split"/>
+    /// (the first save or purge throws otherwise). Set once, when the store is built. Default MarkProcessed.
     /// </summary>
-    public bool DeleteOnComplete { get; init; }
+    public OutboxCompletion Completion { get; init; }
 
-    /// <summary>A save command in this store's completion mode.</summary>
-    private protected NpgsqlOutboxSaveCommand NewSave() => new(DeleteOnComplete);
+    /// <summary>
+    /// The table layout this store reads, saves and purges; it must match the schema. Set once, when the store is built.
+    /// Default <see cref="OutboxStorageLayout.SingleTable"/>.
+    /// </summary>
+    public OutboxStorageLayout Layout { get; init; }
+
+    /// <summary>
+    /// Partition maintenance for tables made partitioned by <see cref="OutboxPartitioning.EnableSql"/>; null (the default) for
+    /// plain tables. When set, the save batch asks for custom plans (so the outcome statements prune partitions) and
+    /// <see cref="PurgeAsync(DateTime, DateTime, DateTime, int, CancellationToken)"/> creates and drops partitions. Set once,
+    /// when the store is built; it must match the schema, or PurgeAsync throws.
+    /// </summary>
+    public OutboxPartitioning? Partitioning { get; init; }
+
+    /// <summary>The clock partition maintenance creates partitions by. Default <see cref="TimeProvider.System"/>.</summary>
+    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+
+    /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
+    public ILogger? Logger { get; init; }
+
+    // Whether the tables are partitioned, detected once (OutboxPartitioning.Mode).
+    private int _mode;
+    private int _defaultsLogged;
+
+    // A static instance per layout, so this allocates nothing.
+    private protected OutboxLayoutSql Sql => OutboxLayoutSql.For(Layout);
+
+    /// <summary>A save command in this store's layout and completion mode.</summary>
+    private protected NpgsqlOutboxSaveCommand NewSave()
+    {
+        OutboxLayoutSql.Validate(Layout, Completion);
+        return new(Sql, Completion, customPlans: Partitioning is not null && !GenericPlans);
+    }
+
+    /// <summary>
+    /// E12's <c>-gen</c> arm only (design 4.12 rule 4): leaves out the save batch's <c>SET LOCAL plan_cache_mode</c> in
+    /// partitioned mode. Read when a save command is built, so set it before the first batch.
+    /// </summary>
+    internal bool GenericPlans { get; set; }
 
     /// <summary>An open connection for one batch and the session that lends its commands and takes it back.</summary>
     private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
@@ -109,7 +142,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
             var read = session.RentRead();
             try
             {
-                var command = read.Bind(connection, transaction, lane, batchSize);
+                var command = read.Bind(connection, transaction, Sql, lane, batchSize);
                 await command.EnsurePreparedAsync(ct);
                 await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
                 if (await reader.ReadAsync(ct))
@@ -136,8 +169,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
     }
 
     /// <summary>
-    /// Reads id, type id, retry count, content length and content, in that order. <paramref name="onRow"/> says the reader is
-    /// already on the first row.
+    /// Reads id, type id, retry count, content length, content, content format, content encoding, traceparent and correlation
+    /// id, in that order. <paramref name="onRow"/> says the reader is already on the first row. A traced row allocates its
+    /// traceparent string; an untraced, uncorrelated row allocates nothing.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false)
@@ -151,7 +185,11 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
             // Straight into the batch's payload slab: no per-message buffer.
             await using (var stream = reader.GetStream(4))
                 await stream.ReadExactlyAsync(batch.ReservePayload(size), ct);
-            batch.Add(id, typeId, size, retryCount);
+            var format = (OutboxContentFormat)reader.GetInt16(5);
+            var encoding = (OutboxContentEncoding)reader.GetInt16(6);
+            var traceParent = await reader.IsDBNullAsync(7, ct) ? null : reader.GetString(7);
+            Guid? correlationId = await reader.IsDBNullAsync(8, ct) ? null : reader.GetGuid(8);
+            batch.Add(id, typeId, size, retryCount, format, encoding, traceParent, correlationId);
         }
     }
 
@@ -162,11 +200,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
         await using var connection = await OpenAsync(ct);
         await using var command = connection.CreateCommand();
-        command.CommandText = """
-            SELECT id, type_id, retry_count, error, failed_permanently_on_utc
-            FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
-            ORDER BY failed_permanently_on_utc, id LIMIT $1
-            """;
+        command.CommandText = Sql.DeadLetters;
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit });
         var items = new List<OutboxDeadLetter>();
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -189,11 +223,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
             await durable.ExecuteNonQueryAsync(ct);
         }
         await using var command = connection.CreateCommand();
-        command.CommandText = """
-            UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
-                failed_permanently_on_utc = NULL
-            WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
-            """;
+        command.CommandText = Sql.Replay;
         command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
         var replayed = await command.ExecuteNonQueryAsync(ct);
         await transaction.CommitAsync(ct);
@@ -201,25 +231,171 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDispo
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
+    public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => (await GetBacklogAsync(ct)).OldestPending;
+
+    /// <summary>The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
     {
         ThrowIfDisposed();
         await using var connection = await OpenAsync(ct);
         await using var command = connection.CreateCommand();
-        // Two index probes. Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due,
-        // the retry due longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
-        // ponytail: the due half is the retry due longest, not the oldest due row by occurred_on_utc; min() over the due
-        // range would scan the whole due backlog on every refresh.
-        command.CommandText = """
-            SELECT LEAST(
-                (SELECT min(occurred_on_utc) FROM outbox.outbox_messages
-                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL),
-                (SELECT occurred_on_utc FROM outbox.outbox_messages
-                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
-                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
-                 ORDER BY next_retry_at, occurred_on_utc, id LIMIT 1))
-            """;
-        return await command.ExecuteScalarAsync(ct) is DateTime oldest ? oldest : null;
+        // The fresh lane's oldest row, or the retry due longest; retries still waiting do not count.
+        command.CommandText = Sql.OldestPending;
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        return new OutboxBacklog(await reader.IsDBNullAsync(0, ct) ? null : reader.GetDateTime(0), reader.GetInt64(1));
+    }
+
+    /// <inheritdoc/>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore,
+        int batchSize, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        OutboxLayoutSql.Validate(Layout, Completion);
+        await using var connection = await OpenAsync(ct);
+        var sql = Sql;
+        // Plain tables: the row purge has no upper id bound.
+        var bound = AllOnes;
+        int created = 0, dropped = 0;
+        if (await ModeAsync(connection, ct) == OutboxPartitioning.Mode.Partitioned)
+        {
+            var maintained = await OutboxPartitioning.MaintainAsync(connection, sql, Maintenance(), TimeProvider.GetUtcNow().UtcDateTime,
+                processedBefore, failedBefore, Log, ct);
+            (created, dropped, bound) = (maintained.Created, maintained.Dropped, maintained.PurgeBound);
+        }
+        var processed = await PurgeAsync(connection, sql.PurgeProcessedSql(Completion), processedBefore, batchSize, bound, ct);
+        var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound, ct);
+        var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null, ct);
+        return new OutboxPurged(processed, failed, inbox, created, dropped);
+    }
+
+    private static readonly Guid AllOnes = new("ffffffff-ffff-ffff-ffff-ffffffffffff");
+
+    private ILogger Log => Logger ?? NullLogger.Instance;
+
+    // A partitioned schema with no Partitioning configured keeps working (producers would otherwise run out of partitions),
+    // with the defaults and a warning.
+    private OutboxPartitioning Maintenance()
+    {
+        if (Partitioning is { } configured) return configured;
+        if (Interlocked.Exchange(ref _defaultsLogged, 1) == 0)
+            OutboxLogger.LogPartitioningDefaultsUsed(Log, OutboxPartitioning.Default.Interval, OutboxPartitioning.Default.Ahead);
+        return OutboxPartitioning.Default;
+    }
+
+    /// <summary>Detects once whether the tables are partitioned, and fails on a schema that does not match the configuration.</summary>
+    internal async ValueTask<OutboxPartitioning.Mode> ModeAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        var mode = (OutboxPartitioning.Mode)Volatile.Read(ref _mode);
+        if (mode != OutboxPartitioning.Mode.Unknown) return mode;
+        var found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
+        if (found.Half)
+            ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
+        if (!found.Partitioned && Partitioning is not null)
+            ThrowHelper.ThrowInvalidOperationException(
+                "The store is configured for partitioned tables but the outbox tables are not partitioned; run OutboxPartitioning.EnableSql on a new database.");
+        mode = found.Partitioned ? OutboxPartitioning.Mode.Partitioned : OutboxPartitioning.Mode.Plain;
+        Volatile.Write(ref _mode, (int)mode);
+        return mode;
+    }
+
+    /// <summary>
+    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a half-partitioned Split schema, a DEFAULT partition, or
+    /// partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
+    /// newest partition is less than one Interval ahead.
+    /// </summary>
+    internal async Task CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct)
+    {
+        NpgsqlConnection connection;
+        OutboxPartitioning.Detection found;
+        try
+        {
+            connection = await OpenAsync(ct);
+        }
+        catch (Exception e) when (e is NpgsqlException or TimeoutException or System.Net.Sockets.SocketException)
+        {
+            OutboxLogger.LogSchemaCheckSkipped(logger, e);
+            return;
+        }
+        await using (connection)
+        {
+            found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
+            if (found.Half)
+                ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
+            if (found.HasDefault)
+                ThrowHelper.ThrowInvalidOperationException("An outbox table has a DEFAULT partition, which partition maintenance does not support; drop it.");
+            if (!found.Partitioned)
+            {
+                if (Partitioning is not null)
+                    ThrowHelper.ThrowInvalidOperationException(
+                        "AddOutboxPartitioning is configured but the outbox tables are not partitioned; run OutboxPartitioning.EnableSql on a new database.");
+                return;
+            }
+            var newest = await OutboxPartitioning.NewestBoundAsync(connection, Sql, ct);
+            if (!maintainedOrDeclared) OutboxLogger.LogPartitionsNotMaintained(logger, newest);
+            var interval = (Partitioning ?? OutboxPartitioning.Default).Interval;
+            var headroom = (newest ?? DateTime.MinValue) - TimeProvider.GetUtcNow().UtcDateTime;
+            if (newest is null || headroom < interval) OutboxLogger.LogPartitionHeadroomCritical(logger, newest is null ? TimeSpan.Zero : headroom, interval, newest);
+        }
+    }
+
+    /// <summary>
+    /// Repeats one LIMIT-bounded DELETE until a batch comes back short, so a large backlog goes in small, lock-friendly chunks.
+    /// <paramref name="bound"/> is the exclusive upper id bound ($3) of the outbox purges, which are keyset walks: each returns
+    /// the deleted ids, and the largest is the next batch's resume-after id ($4). The inbox purge has neither.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<int> PurgeAsync(NpgsqlConnection connection, string sql, DateTime cutoff, int batchSize, Guid? bound,
+        CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand(sql, connection)
+        {
+            Parameters =
+            {
+                new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = cutoff },
+                new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize },
+            },
+        };
+        NpgsqlParameter<Guid>? after = null;
+        if (bound is { } upper)
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = upper });
+            command.Parameters.Add(after = new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty });
+        }
+        int total = 0, deleted;
+        do
+        {
+            if (after is null) deleted = await command.ExecuteNonQueryAsync(ct);
+            else
+            {
+                deleted = 0;
+                var last = after.TypedValue;
+                await using (var reader = await command.ExecuteReaderAsync(ct))
+                    while (await reader.ReadAsync(ct))
+                    {
+                        deleted++;
+                        // Guid's CompareTo is not PostgreSQL's uuid order (byte order), so compare as the database does.
+                        var id = reader.GetGuid(0);
+                        if (UuidOrder(id, last) > 0) last = id;
+                    }
+                after.TypedValue = last;
+            }
+            total += deleted;
+        }
+        while (deleted == batchSize && !ct.IsCancellationRequested);
+        return total;
+    }
+
+    /// <summary>PostgreSQL's uuid order: the 16 bytes in RFC 4122 (big-endian) order, compared unsigned.</summary>
+    internal static int UuidOrder(Guid a, Guid b)
+    {
+        Span<byte> x = stackalloc byte[16], y = stackalloc byte[16];
+        a.TryWriteBytes(x, bigEndian: true, out _);
+        b.TryWriteBytes(y, bigEndian: true, out _);
+        return x.SequenceCompareTo(y);
     }
 
     /// <summary>Disposes the retained message batches and whatever the mode retains. Ones rented by running batches are disposed when they come back.</summary>

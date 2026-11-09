@@ -1,4 +1,5 @@
-﻿using System.Collections.Concurrent;
+﻿using Princz.Outbox.Utils;
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
@@ -16,7 +17,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// A trigger records, for every written outbox row, the session's application name and synchronous_commit.
 /// The application name tells the two data sources apart, so these tests read what PostgreSQL saw rather than library state.
 /// </summary>
-public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
+public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout), IAsyncLifetime
 {
     private const string Main = "outbox-main";
     private const string Dispatch = "outbox-dispatch";
@@ -24,7 +25,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     public async Task InitializeAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("""
+        await db.Database.ExecuteSqlRawAsync($$"""
             CREATE TABLE IF NOT EXISTS outbox.write_audit (seq bigserial PRIMARY KEY, write text NOT NULL);
             CREATE OR REPLACE FUNCTION outbox.audit_write() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -32,10 +33,13 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
                 VALUES (TG_OP || ' ' || current_setting('application_name') || ' ' || current_setting('synchronous_commit'));
                 RETURN NULL;
             END $$;
-            DROP TRIGGER IF EXISTS audit_write ON outbox.outbox_messages;
-            CREATE TRIGGER audit_write AFTER INSERT OR UPDATE ON outbox.outbox_messages
+            DROP TRIGGER IF EXISTS audit_insert ON {{Tables.FirstInsert}};
+            DROP TRIGGER IF EXISTS audit_update ON {{Tables.State}};
+            CREATE TRIGGER audit_insert AFTER INSERT ON {{Tables.FirstInsert}}
                 FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
-            TRUNCATE outbox.outbox_messages, outbox.write_audit;
+            CREATE TRIGGER audit_update AFTER UPDATE ON {{Tables.State}}
+                FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
+            {{Tables.Truncate}}, outbox.write_audit;
             """);
     }
 
@@ -66,11 +70,12 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         return builder.Build();
     }
 
-    private static ServiceProvider Provider(NpgsqlDataSource main, NpgsqlDataSource? dispatch, IOutboxPublisher? publisher = null)
+    private ServiceProvider Provider(NpgsqlDataSource main, NpgsqlDataSource? dispatch, IOutboxPublisher? publisher = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
+        services.AddOutboxStorageLayout(Layout);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         if (publisher is not null) services.AddSingleton(publisher);
         return services.BuildServiceProvider();
@@ -80,7 +85,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     {
         await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork();
         for (var i = 0; i < count; i++)
-            unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() });
+            unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
         await unit.CommitAsync();
     }
 
@@ -195,3 +200,15 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         }
     }
 }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxDispatchDataSourceTests(LayoutDatabases databases) : OutboxDispatchDataSourceTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxDispatchDataSourceTests";
+}
+
+[Collection(SingleTableOutboxDispatchDataSourceTests.Name)]
+public sealed class SplitOutboxDispatchDataSourceTests(LayoutDatabases databases) : OutboxDispatchDataSourceTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxDispatchDataSourceTests.Name)]
+public sealed class OutboxDispatchDataSourceTestsCollection : ICollectionFixture<LayoutDatabases>;

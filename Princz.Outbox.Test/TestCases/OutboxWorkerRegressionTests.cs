@@ -1,3 +1,5 @@
+﻿using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
 using MassTransit;
 using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -81,10 +83,10 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         for (var i = 0; i < count; i++)
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = Guid.NewGuid(), TypeId = 1, OccurredOnUtc = DateTime.UtcNow,
+                Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Json, ContentEncoding = OutboxContentEncoding.None,
                 Content = JsonSerializer.SerializeToUtf8Bytes(new ProductAddedEvent
                 {
-                    Id = i, Name = "worker", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid()
+                    Id = i, Name = "worker", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New()
                 }, TestDataFactory.OutboxJsonSerializerOptions)
             });
         await db.SaveChangesAsync();
@@ -107,13 +109,14 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     public async Task RegisteredNpgsqlWriter_CommitWakesTheIdleHostedDispatcher()
     {
         await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         var observed = new ObservedStore(store);
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(observed);
         services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
@@ -130,7 +133,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
             {
                 uow.AddOutboxMessage(new ProductAddedEvent
                 {
-                    Id = 99, Name = "post-commit", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid()
+                    Id = 99, Name = "post-commit", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New()
                 });
                 await uow.CommitAsync();
             }
@@ -187,9 +190,9 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff(bool interruptOutageWithWorkerErrors)
     {
         await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         var observed = new ObservedStore(store, read => interruptOutageWithWorkerErrors && read is 3 or 4);
         var publisher = new OutagePublisher(failures: 2);
         var clock = new WorkerClock();
@@ -199,6 +202,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddSingleton<IOutboxStore>(observed);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
@@ -248,7 +252,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         await using var services = CreateServices(1);
         await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
         var notifier = services.GetRequiredService<OutboxNotifier>();
@@ -272,7 +276,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         await using var services = CreateServices(1);
         await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await AddMessagesAsync(3);
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();

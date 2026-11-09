@@ -7,8 +7,9 @@ namespace Princz.Outbox.Serialization
 {
     public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
     {
-        public const string ContentType = "application/json";
-        public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
+        public const string ContentType = OutboxContentTypes.Json;
+        public OutboxContentFormat Format => OutboxContentFormat.Json;
+
 
         private static readonly JsonWriterOptions DefaultWriterOptions = new()
         {
@@ -17,17 +18,19 @@ namespace Princz.Outbox.Serialization
         };
         private static readonly ObjectPool<Utf8JsonWriter> Writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy());
 
-        public object? Deserialize(ReadOnlySpan<byte> data, Type type)
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
         {
+            if (format != OutboxContentFormat.Json || encoding != OutboxContentEncoding.None)
+                ThrowHelper.ThrowInvalidDataException($"The JSON serializer cannot read content stored as {format}/{encoding}.");
             return JsonSerializer.Deserialize(data, type, jsonSerializerOptions);
         }
 
-        public byte[] Serialize<T>(T outboxMessagePayload)
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload)
         {
-            return JsonSerializer.SerializeToUtf8Bytes(outboxMessagePayload, jsonSerializerOptions);
+            return new(JsonSerializer.SerializeToUtf8Bytes(outboxMessagePayload, jsonSerializerOptions), OutboxContentEncoding.None);
         }
 
-        public void Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
         {
             var jsonWriter = Writers.Get();
             try
@@ -39,11 +42,12 @@ namespace Princz.Outbox.Serialization
             {
                 Writers.Return(jsonWriter);
             }
+            return OutboxContentEncoding.None;
         }
 
-        public byte[] Serialize(object message, Type type)
+        public OutboxSerializedContent Serialize(object message, Type type)
         {
-            return JsonSerializer.SerializeToUtf8Bytes(message, type, jsonSerializerOptions);
+            return new(JsonSerializer.SerializeToUtf8Bytes(message, type, jsonSerializerOptions), OutboxContentEncoding.None);
         }
 
         private sealed class WriterPolicy : PooledObjectPolicy<Utf8JsonWriter>

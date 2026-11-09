@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Utils;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -30,7 +31,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     private async Task ResetAsync()
     {
         using var context = TestDbContextFactory.CreateDbContext();
-        await context.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages, data.products CASCADE");
+        await context.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate + ", data.products CASCADE");
     }
 
     private static ProductAddedEvent Message(string name) => new()
@@ -38,15 +39,15 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Id = 1,
         Name = name,
         CreationDate = new DateTime(2026, 10, 31, 0, 0, 0, DateTimeKind.Utc),
-        OutboxMessageId = Guid.NewGuid(),
+        OutboxMessageId = OutboxMessageIds.New(),
     };
 
     private async Task<string[]> ReadNamesAsync()
     {
         using var context = TestDbContextFactory.CreateDbContext();
-        var contents = await context.OutboxMessages.Select(x => x.Content).ToListAsync();
-        return contents.Select(content =>
-            ((ProductAddedEvent)TestDataFactory.JsonOutboxSerializer.Deserialize(content, typeof(ProductAddedEvent))!).Name)
+        var rows = await context.OutboxMessages.ToListAsync();
+        return rows.Select(row => ((ProductAddedEvent)TestDataFactory.JsonOutboxSerializer
+                .Deserialize(row.Content, typeof(ProductAddedEvent), row.ContentFormat, row.ContentEncoding)!).Name)
             .Order(StringComparer.Ordinal).ToArray();
     }
 

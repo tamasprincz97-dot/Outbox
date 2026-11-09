@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Durable storage operations independent of the broker and application DbContext.</summary>
@@ -15,6 +16,19 @@ public interface IOutboxStore
     /// <summary>When the oldest message that could be dispatched now was written: a fresh one, or a retry already due. Null
     /// when there is none. Messages still waiting for their retry time do not count.</summary>
     ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// <see cref="GetOldestPendingAsync"/> and the number of dead letters, which the worker exports as gauges. A store that
+    /// does not override this reports no dead-letter count.
+    /// </summary>
+    ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => OutboxBacklog.FromOldestAsync(GetOldestPendingAsync(ct));
+}
+
+/// <summary>What <see cref="IOutboxStore.GetBacklogAsync"/> reports. <paramref name="DeadLetters"/> is null when the store does
+/// not count them.</summary>
+public readonly record struct OutboxBacklog(DateTime? OldestPending, long? DeadLetters)
+{
+    internal static async ValueTask<OutboxBacklog> FromOldestAsync(ValueTask<DateTime?> oldest) => new(await oldest, null);
 }
 
 /// <summary>
@@ -45,8 +59,12 @@ public enum OutboxReadLane
     Due,
 }
 
-/// <summary>The content memory is valid only until its owning batch is disposed.</summary>
-public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount);
+/// <summary>The content memory is valid only until its owning batch is disposed. <paramref name="Format"/> and
+/// <paramref name="Encoding"/> are the row's stored content_format and content_encoding. <paramref name="TraceParent"/> is the
+/// W3C traceparent of the Activity that enqueued the row (null when none was recorded); <paramref name="CorrelationId"/> is
+/// <see cref="Interface.IOutboxCorrelated.CorrelationId"/> of an event that carries one.</summary>
+public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
+    OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent = null, Guid? CorrelationId = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error);

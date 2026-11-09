@@ -44,7 +44,8 @@ namespace Princz.Outbox.Test.TestCases
             protected override void OnModelCreating(ModelBuilder modelBuilder)
             {
                 base.OnModelCreating(modelBuilder);
-                modelBuilder.AddOutboxEntities();
+                // Tier 2: the fixture database is built in TestLayout.Current, so this context maps the same layout.
+                modelBuilder.AddOutboxEntities(TestLayout.Current);
             }
 
             protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
@@ -82,7 +83,7 @@ namespace Princz.Outbox.Test.TestCases
             // Isolate from other tests sharing this container.
             using (var truncate = dbFactory.CreateDbContext())
             {
-                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+                await truncate.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             }
 
             var entity = TestDataFactory.CreateRandomTestEntity();
@@ -226,8 +227,9 @@ namespace Princz.Outbox.Test.TestCases
 
             using var byoContext = new BringYourOwnDbContext(
                 new DbContextOptionsBuilder<BringYourOwnDbContext>().UseNpgsql(connectionString).Options);
-            using var outboxContext = new OutboxDbContext(
-                new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options);
+            using DbContext outboxContext = TestLayout.Current == OutboxStorageLayout.Split
+                ? new OutboxSplitDbContext(new DbContextOptionsBuilder<OutboxSplitDbContext>().UseNpgsql(connectionString).Options)
+                : new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options);
 
             var byoIndexes = DescribeOutboxMessageIndexes(byoContext);
             var outboxIndexes = DescribeOutboxMessageIndexes(outboxContext);
@@ -236,6 +238,54 @@ namespace Princz.Outbox.Test.TestCases
 
             // Be explicit that neither model indexes the FK column on its own.
             Assert.DoesNotContain("type_id", string.Join(";", byoIndexes));
+        }
+
+        /// <summary>The README's main route: a business context derived from <see cref="OutboxDbContext"/> with its own FK.</summary>
+        public sealed class DerivedContextWithOwnForeignKey : OutboxDbContext
+        {
+            public DerivedContextWithOwnForeignKey(DbContextOptions<DerivedContextWithOwnForeignKey> options) : base(options) { }
+
+            public DbSet<ConsumerParent> Parents { get; set; } = null!;
+            public DbSet<ConsumerChild> Children { get; set; } = null!;
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder)
+            {
+                base.OnModelCreating(modelBuilder);
+                modelBuilder.Entity<ConsumerChild>().HasOne(c => c.Parent).WithMany().HasForeignKey(c => c.ParentId);
+            }
+        }
+
+        [Fact]
+        public void DerivedOutboxDbContext_KeepsForeignKeyIndexesOfItsOwnEntities()
+        {
+            using var context = new DerivedContextWithOwnForeignKey(
+                new DbContextOptionsBuilder<DerivedContextWithOwnForeignKey>()
+                    .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
+
+            var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
+            Assert.Contains(child.GetIndexes(), i => i.Properties.Single().Name == nameof(ConsumerChild.ParentId));
+            Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
+        }
+
+        /// <summary>Overrides OnModelCreating without the base call, so EF maps the outbox entity by convention.</summary>
+        public sealed class DerivedContextWithoutBaseCall : OutboxDbContext
+        {
+            public DerivedContextWithoutBaseCall(DbContextOptions<DerivedContextWithoutBaseCall> options) : base(options) { }
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.Entity<ConsumerParent>();
+        }
+
+        [Fact]
+        public async Task DerivedOutboxDbContext_WithoutBaseOnModelCreating_FailsAtStoreResolve()
+        {
+            var services = new ServiceCollection();
+            services.AddDbContextFactory<DerivedContextWithoutBaseCall>(o =>
+                o.UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x"));
+            services.AddOutboxServices<DerivedContextWithoutBaseCall>();
+            await using var sp = services.BuildServiceProvider();
+
+            var error = Assert.Throws<InvalidOperationException>(() => sp.GetRequiredService<IOutboxStore>());
+            Assert.Contains("base.OnModelCreating", error.Message);
         }
 
         private static List<string> DescribeOutboxMessageIndexes(DbContext context)
@@ -272,7 +322,7 @@ namespace Princz.Outbox.Test.TestCases
             // Isolate from other tests sharing this container.
             using (var truncate = CreateContextWithInterceptor())
             {
-                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+                await truncate.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             }
 
             var entity = TestDataFactory.CreateRandomTestEntity();

@@ -29,8 +29,8 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
         private EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext> _eFCoreOutboxUnitOfWorkProvider;
 
         private const string _insertSql = "INSERT INTO outbox.outbox_messages " +
-                "(id, occurred_on_utc, type_id, content) " +
-                "VALUES($1, $2, $3, $4);";
+                "(id, type_id, content, content_format, content_encoding) " +
+                "VALUES($1, $2, $3, 3, 0);";
 
         private IDbContextFactory<FirstMicroserviceDbContext> _contextFactory;
 
@@ -100,6 +100,7 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
             var dbContext = _contextFactory.CreateDbContext();
             dbContext.Database.EnsureDeleted();
             dbContext.Database.EnsureCreated();
+            dbContext.Database.ExecuteSqlRaw(Princz.Outbox.Outbox.Storage.OutboxSchema.PostCreateSql(Princz.Outbox.Outbox.Storage.OutboxStorageLayout.SingleTable));
 
             dbContext.OutboxMessageTypes.Add(new OutboxMessageEntityType()
             {
@@ -124,7 +125,6 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 
             _insertCommand = new NpgsqlCommand(_insertSql, _connection);
             _insertCommand.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid });
-            _insertCommand.Parameters.Add(new NpgsqlParameter<DateTimeOffset> { NpgsqlDbType = NpgsqlDbType.TimestampTz });
             _insertCommand.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer });
             _insertCommand.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>> { NpgsqlDbType = NpgsqlDbType.Bytea });
             _insertCommand.Prepare();

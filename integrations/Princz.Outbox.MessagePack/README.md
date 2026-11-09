@@ -2,7 +2,7 @@
 
 Reference this project explicitly; the package ID is `Princz.Outbox.MessagePack`. This change does not publish a NuGet package.
 
-For direct RabbitMQ publishing, use `AddRabbitMqOutboxSerializer()`. It writes versioned plain MessagePack by default (LZ4 is opt-in), supports public POCOs without attributes, and reads existing JSON using `JsonSerializerDefaults.Web`. Decoding uses MessagePack's untrusted-data security settings. Pass your original serializer as `legacySerializer` if existing rows use custom JSON options or another representation.
+For direct RabbitMQ publishing, use `AddRabbitMqOutboxSerializer()`. It writes plain MessagePack by default (LZ4 is opt-in), supports public POCOs without attributes, and reads existing JSON using `JsonSerializerDefaults.Web`. Decoding uses MessagePack's untrusted-data security settings. Pass your original serializer as `legacySerializer` if existing rows use custom JSON options or another representation.
 
 ```csharp
 services.AddRabbitMqOutboxSerializer();
@@ -29,8 +29,8 @@ The RabbitMQ default uses MessagePack's built-in `SequencePool` with `ArrayPool<
 
 The existing `AddMessagePackOutboxSerializer(useLz4: true, legacySerializer: originalSerializer)` keeps its original contract-based resolver and explicit legacy-fallback behavior. Message types need MessagePack contracts or suitable resolver options when using that lower-level registration.
 
-New stored payloads begin with `PBOXMPK\0`, version byte `1`, and compression byte `0` (plain) or `1` (LZ4 block array). Both formats remain readable regardless of the current write setting. Existing unmarked rows require their original serializer as the explicit fallback. Unknown versions/compression values are rejected.
+New rows store the format and the compression in the row itself: `content_format = 2` (MessagePack) and `content_encoding = 0` (plain) or `1` (LZ4 block array). The body carries no outbox header, so any MessagePack reader decodes it (with LZ4 block-array decompression when the encoding is 1). Both columns are `NOT NULL` with no default, so every row says what it is; rows of another format (for example still pending after a serializer change) go to the `legacySerializer` fallback. Unknown encodings are rejected.
 
-The MassTransit publisher deserializes the stored representation and sends its normal transport envelope. The direct RabbitMQ publisher sends the stored representation itself; its consumers must use the matching decoder and legacy fallback. Passing `Serializer` lets the publisher identify each stored row: new MessagePack rows use `application/vnd.princz.outbox.messagepack`, while legacy JSON rows retain `application/json`. Omit an explicit `ContentType` override when both representations are present. Without a serializer or override, existing publisher calls retain their JSON content type.
+The MassTransit publisher deserializes the stored representation and sends its normal transport envelope. The direct RabbitMQ publisher sends the stored representation itself; its consumers must use the matching decoder. The publisher sets each message's headers from its row: new MessagePack rows are sent as `content-type: application/x-msgpack`, with `content-encoding: x-msgpack-lz4blockarray` when compressed. Passing `Serializer` maps custom formats (1000 and above). Omit an explicit `ContentType` override when several representations are present.
 
 See [options and migration details](../../docs/performance/options.md). Compression is workload dependent; measure both real payloads and high-entropy data before selecting it.

@@ -1,3 +1,5 @@
+﻿using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Utils;
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -20,7 +22,7 @@ namespace Princz.Outbox.Test.TestCases;
 public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
     private static readonly IOutboxSerializer Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
-    private static ProductAddedEvent Message() => new() { Id = 1, Name = "performance", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() };
+    private static ProductAddedEvent Message() => new() { Id = 1, Name = "performance", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() };
 
     private ServiceProvider Build(NpgsqlDataSource source, IOutboxPublisher publisher, OutboxWriterMode mode = OutboxWriterMode.Array,
         Action<OutboxOptions>? configure = null)
@@ -30,6 +32,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         services.AddSingleton(Serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source, writerMode: mode);
+        services.AddOutboxStorageLayout(TestLayout.Current);
         services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 2; o.OutboxProcessorMaxParalleism = 2; configure?.Invoke(o); });
         return services.BuildServiceProvider();
     }
@@ -40,13 +43,13 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         unit.AddOutboxMessage(Message());
         await unit.CommitAsync();
         await using var db = TestDbContextFactory.CreateDbContext();
-        return await db.OutboxMessages.OrderByDescending(x => x.OccurredOnUtc).Select(x => x.Id).FirstAsync();
+        return await db.OutboxMessages.OrderByDescending(x => x.Id).Select(x => x.Id).FirstAsync();
     }
 
     private async Task ResetAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
     }
 
     [Theory]
@@ -114,13 +117,13 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var provider = Build(source, publisher);
         var id = await SaveAsync(provider);
         // The writer takes no ownership: another worker can read the row as soon as it commits, and its abandoned read costs nothing.
-        using (var other = new NpgsqlPooledOutboxStore(source))
+        using (var other = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current })
         await using (var competing = await other.ReadBatchAsync(10))
             Assert.Equal(id, Assert.Single(competing.Messages).Id);
         await using var scope = provider.CreateAsyncScope();
         Assert.Equal(1, (await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync()).Acknowledged);
         Assert.Equal(id, Assert.Single(publisher.Ids));
-        var decoded = Assert.IsType<ProductAddedEvent>(Serializer.DeserializeMemory(publisher.Payload!, typeof(ProductAddedEvent)));
+        var decoded = Assert.IsType<ProductAddedEvent>(Serializer.DeserializeMemory(publisher.Payload!, typeof(ProductAddedEvent), Serializer.Format, OutboxContentEncoding.None));
         Assert.Equal("performance", decoded.Name);
         await using var db = TestDbContextFactory.CreateDbContext();
         var row = await db.OutboxMessages.SingleAsync();
@@ -136,11 +139,11 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         new Random(19).NextBytes(bytes);
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
-            db.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = bytes, OccurredOnUtc = DateTime.UtcNow });
+            db.OutboxMessages.Add(new OutboxMessageEntity { Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = bytes });
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
@@ -158,7 +161,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         {
             var content = new byte[1 << (8 + 2 * i)]; // 256 B .. 256 KB, so the slab grows several times
             random.NextBytes(content);
-            return new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = content, OccurredOnUtc = DateTime.UtcNow.AddSeconds(i) };
+            return new OutboxMessageEntity { Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = content };
         }).ToArray();
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
@@ -166,7 +169,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
         var first = await store.ReadBatchAsync(3);
         var stale = first.Messages;
@@ -190,7 +193,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
             for (var i = 0; i < 8; i++)
-                db.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
+                db.OutboxMessages.Add(new OutboxMessageEntity { Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = new byte[] { (byte)i } });
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -212,19 +215,19 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var provider = Build(source, new Publisher());
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("""
+        await db.Database.ExecuteSqlRawAsync($"""
             CREATE FUNCTION outbox.reject_insert() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'injected insert failure'; END $$;
-            CREATE TRIGGER reject_insert BEFORE INSERT ON outbox.outbox_messages FOR EACH ROW EXECUTE FUNCTION outbox.reject_insert();
+            CREATE TRIGGER reject_insert BEFORE INSERT ON {TestLayout.Tables.FirstInsert} FOR EACH ROW EXECUTE FUNCTION outbox.reject_insert();
             """);
         try { await Assert.ThrowsAsync<PostgresException>(() => SaveAsync(provider)); }
         finally
         {
-            await db.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_insert ON outbox.outbox_messages; DROP FUNCTION outbox.reject_insert()");
+            await db.Database.ExecuteSqlRawAsync($"DROP TRIGGER reject_insert ON {TestLayout.Tables.FirstInsert}; DROP FUNCTION outbox.reject_insert()");
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(id, Assert.Single(batch.Messages).Id);
     }
@@ -240,7 +243,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             for (var i = 0; i < 3; i++) unit.AddOutboxMessage(Message());
             await unit.CommitAsync();
         }
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(3, batch.Messages.Count);
     }
@@ -252,7 +255,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using (var seed = TestDbContextFactory.CreateDbContext())
         {
             for (var i = 0; i < 4; i++)
-                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
+                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = new byte[] { (byte)i } });
             await seed.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -282,7 +285,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using (var seed = TestDbContextFactory.CreateDbContext())
         {
             for (var i = 0; i < 3; i++)
-                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
+                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = new byte[] { (byte)i } });
             await seed.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);

@@ -85,7 +85,7 @@ namespace Princz.Outbox.Test.TestUtils
                 Name = testEntity.Name,
                 CreationDate = DateTime.UtcNow,
                 Id = testEntity.Id,
-                OutboxMessageId = Guid.NewGuid(),
+                OutboxMessageId = OutboxMessageIds.New(),
             };
         }
 

@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Serialization;
 using MassTransit;
 using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
@@ -28,12 +29,12 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
     private async Task<IOutboxUnitOfWork> CreateUnitOfWorkAsync(string writer, NpgsqlDataSource source) => writer switch
     {
         "array" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            writerMode: OutboxWriterMode.Array).CreateUnitOfWork(),
+            writerMode: OutboxWriterMode.Array, layout: TestLayout.Current).CreateUnitOfWork(),
         "copy" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            writerMode: OutboxWriterMode.Copy).CreateUnitOfWork(),
+            writerMode: OutboxWriterMode.Copy, layout: TestLayout.Current).CreateUnitOfWork(),
         "efcore" => await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
             TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWork(),
-        _ => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWork(),
+        _ => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: TestLayout.Current).CreateUnitOfWork(),
     };
 
     private async Task<bool> RowExistsAsync(Guid id)
@@ -113,10 +114,11 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
         try
         {
             var id = Guid.CreateVersion7();
-            var content = TestDataFactory.JsonOutboxSerializer.Serialize(Message(id));
+            var content = TestDataFactory.JsonOutboxSerializer.Serialize(Message(id)).Content;
             var publisher = new MassTransitOutboxPublisher(harness.Bus, TestDataFactory.JsonOutboxSerializer);
 
-            await publisher.PublishAsync(new OutboxStoredMessage(id, TestDataFactory.ProductAddedEventTypeId, content, 0));
+            await publisher.PublishAsync(new OutboxStoredMessage(id, TestDataFactory.ProductAddedEventTypeId, content, 0,
+                OutboxContentFormat.Json, OutboxContentEncoding.None));
 
             var published = harness.Published.Select<ProductAddedEvent>().Single();
             Assert.Equal(id, published.Context.MessageId);

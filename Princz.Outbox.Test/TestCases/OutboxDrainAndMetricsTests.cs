@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
@@ -179,14 +180,6 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Theory]
-    [InlineData("{\"a\":1}", "application/json")]
-    [InlineData("[1]", "application/json")]
-    [InlineData("PBOXMPK\0", "application/octet-stream")]
-    [InlineData("", "application/octet-stream")]
-    public void UnconfiguredContentType_DoesNotCallBinaryJson(string body, string expected) =>
-        Assert.Equal(expected, RabbitMqOutboxPublisher.UnconfiguredContentType(System.Text.Encoding.UTF8.GetBytes(body)));
-
-    [Theory]
     [InlineData(4, 1)]
     [InlineData(3, 0)]
     public async Task FailedPublish_CountsOnlyExhaustedMessagesAsPermanentFailures(int retryCount, long expected)
@@ -272,7 +265,7 @@ public sealed class OutboxDrainAndMetricsTests
     public void MassTransitPublisher_ThrowsUnknownType_ForAnUnregisteredTypeId()
     {
         var publisher = new MassTransitOutboxPublisher(null!, null!);
-        var message = new OutboxStoredMessage(Guid.NewGuid(), 987654, new byte[8], 0);
+        var message = new OutboxStoredMessage(Guid.NewGuid(), 987654, new byte[8], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
         var error = Assert.Throws<OutboxUnknownMessageTypeException>(() => { _ = publisher.PublishAsync(message); });
 
@@ -390,7 +383,7 @@ public sealed class OutboxDrainAndMetricsTests
                 if (Interlocked.CompareExchange(ref rowsLeft, remaining - take, remaining) == remaining) break;
             }
             var rows = new OutboxStoredMessage[take];
-            for (var i = 0; i < take; i++) rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], RetryCount);
+            for (var i = 0; i < take; i++) rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
             var batch = new FakeOutboxReadBatch(rows, (saved, _) =>
             {
                 if (Interlocked.Increment(ref _saves) == FailSaveAt) throw new InvalidOperationException("database rejected the outcome");

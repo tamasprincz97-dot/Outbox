@@ -1,3 +1,6 @@
+﻿using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -15,16 +18,16 @@ using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
     private async Task SeedAsync(int count)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         for (var i = 0; i < count; i++)
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = Guid.NewGuid(), TypeId = 1, Content = [(byte)i], OccurredOnUtc = DateTime.UtcNow.AddSeconds(i)
+                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
             });
         await db.SaveChangesAsync();
     }
@@ -55,7 +58,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         try
         {
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var competitor = new NpgsqlPooledOutboxStore(source);
+            using var competitor = PooledStore(source);
             await using var batch = await competitor.ReadBatchAsync(1);
             Assert.Empty(batch.Messages);
         }
@@ -68,7 +71,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var result = await Dispatcher(store, new SelectivelyFailingPublisher()).DispatchAsync();
         Assert.Equal(3, result.Acquired);
         Assert.Equal(2, result.Acknowledged);
@@ -85,7 +88,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new BlockingPublisher();
         var task = Dispatcher(store, publisher).DispatchAsync().AsTask();
         await publisher.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -105,7 +108,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100)).DispatchAsync();
         Assert.Equal(0, result.Acknowledged);
         Assert.Equal(0, result.Retried);
@@ -121,14 +124,14 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var result = await Dispatcher(store, new BlockingAfterFirstPublisher(), timeout: TimeSpan.FromMilliseconds(300), parallelism: 1).DispatchAsync();
         Assert.Equal(1, result.Acknowledged);
         Assert.Equal(1, result.Retried);
         Assert.Equal(1, result.Released);
         Assert.False(result.PublisherUnavailable);
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.Equal([0, 1, 0], rows.Select(m => m.RetryCount));
     }
 
@@ -137,7 +140,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
             ? new InvalidOperationException("poison")
             : new OutboxPublisherUnavailableException("broker down"));
@@ -146,7 +149,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.Equal(2, result.Released);
         Assert.True(result.PublisherUnavailable);
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.Equal([1, 0, 0], rows.Select(m => m.RetryCount));
     }
 
@@ -155,7 +158,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0 ? null : new OutboxPublisherUnavailableException("flapping"));
         var result = await Dispatcher(store, publisher).DispatchAsync();
         Assert.Equal(1, result.Acknowledged);
@@ -168,7 +171,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
             ? null
             : new OutboxPublisherUnavailableException("exchange missing") { IndependentOfMessage = true });
@@ -185,9 +188,9 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         await SeedAsync(1);
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync(
-                "UPDATE outbox.outbox_messages SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+                $"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
 
         var outage = await Dispatcher(store, new DelegatePublisher(static _ =>
             new OutboxPublisherUnavailableException("connection closed") { IndependentOfMessage = true })).DispatchAsync(OutboxReadLane.Due);
@@ -206,7 +209,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var dispatcher = Dispatcher(store, new DelegatePublisher(static _ => new OutboxPublisherUnavailableException("broker down")));
         for (var i = 0; i < 10; i++)
             Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
@@ -220,7 +223,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(4);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new SharedChannelFaultPublisher(poison: 1);
         var result = await Dispatcher(store, publisher, parallelism: 4).DispatchAsync();
         Assert.Equal(3, result.Acknowledged);
@@ -228,7 +231,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         Assert.False(result.PublisherUnavailable);
         Assert.Equal(1, publisher.MaxInFlightDuringSerialPass);
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.Equal([0, 1, 0, 0], rows.Select(m => m.RetryCount));
         Assert.Equal([true, false, true, true], rows.Select(m => m.ProcessedOnUtc is not null));
     }
@@ -238,7 +241,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var dispatcher = new OutboxDispatcher(store, new SharedChannelFaultPublisher(poison: 1), Options.Create(new OutboxOptions
         {
             OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = 3, RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]
@@ -251,7 +254,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         }
         var dead = Assert.Single(await store.GetDeadLettersAsync(10));
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.Equal(rows[1].Id, dead.Id);
         Assert.Equal([true, false, true], rows.Select(m => m.ProcessedOnUtc is not null));
         Assert.Equal(0, rows[0].RetryCount);
@@ -263,7 +266,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var calls = 0;
         var publisher = new DelegatePublisher(_ => Interlocked.Increment(ref calls) <= 3
             ? new OutboxPublishInterruptedException("channel closed")
@@ -285,7 +288,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         var options = new OutboxOptions { OutboxProcessorMaxParalleism = 64 };
         await SeedAsync(100);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new GatheringPublisher(64);
         var dispatch = new OutboxDispatcher(store, publisher, Options.Create(options), NullLogger<OutboxDispatcher>.Instance).DispatchAsync().AsTask();
         try
@@ -340,7 +343,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new BlockingPublisher();
         using var cancellation = new CancellationTokenSource();
         var dispatch = Dispatcher(store, publisher).DispatchAsync(cancellation.Token).AsTask();
@@ -356,12 +359,12 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var result = await Dispatcher(store, new BlockingPublisher(), timeout: TimeSpan.FromMilliseconds(100), parallelism: 1).DispatchAsync();
         Assert.Equal(0, result.Retried);
         Assert.Equal(3, result.Released);
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.All(rows, m =>
         {
             Assert.Equal(0, m.RetryCount);
@@ -374,7 +377,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
     {
         await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source);
+        using var store = PooledStore(source);
         var publisher = new BlockingAfterFirstPublisher();
         using var cancellation = new CancellationTokenSource();
         var dispatch = Dispatcher(store, publisher, parallelism: 1).DispatchAsync(cancellation.Token).AsTask();
@@ -382,7 +385,7 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatch);
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.OrderBy(m => m.OccurredOnUtc).ToListAsync();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
         Assert.NotNull(rows[0].ProcessedOnUtc);
         Assert.All(rows.Skip(1), m =>
         {
@@ -426,3 +429,15 @@ public sealed class OutboxDispatcherContractTests(TestDbInDockerFixture fixture)
         }
     }
 }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxDispatcherContractTests(LayoutDatabases databases) : OutboxDispatcherContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxDispatcherContractTests";
+}
+
+[Collection(SingleTableOutboxDispatcherContractTests.Name)]
+public sealed class SplitOutboxDispatcherContractTests(LayoutDatabases databases) : OutboxDispatcherContractTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxDispatcherContractTests.Name)]
+public sealed class OutboxDispatcherContractTestsCollection : ICollectionFixture<LayoutDatabases>;

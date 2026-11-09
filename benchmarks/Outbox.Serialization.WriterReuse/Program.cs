@@ -129,7 +129,7 @@ void SerializeOnce()
 
 void VerifyRoundtrip()
 {
-    var recovered = (ProbeEvent?)serializer.Deserialize(destination.WrittenSpan, typeof(ProbeEvent));
+    var recovered = (ProbeEvent?)serializer.Deserialize(destination.WrittenSpan, typeof(ProbeEvent), serializer.Format, OutboxContentEncoding.None);
     if (recovered is null || recovered.Id != payload.Id || recovered.Text != payload.Text || recovered.Number != payload.Number)
         throw new InvalidOperationException("Actual serializer roundtrip failed.");
 }

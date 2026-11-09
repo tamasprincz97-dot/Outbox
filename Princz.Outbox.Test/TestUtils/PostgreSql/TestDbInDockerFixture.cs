@@ -1,4 +1,5 @@
-﻿using Princz.Outbox.Test.TestContainers;
+﻿using Microsoft.EntityFrameworkCore;
+using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
@@ -30,6 +31,9 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
             using (var dbContext = TestDbInDocker.TestDbContextFactory.CreateDbContext())
             {
                 await dbContext.Database.EnsureCreatedAsync();
+                // What EnsureCreated cannot make (functions, fillfactor; under Split the fresh index, no linking FK).
+                await dbContext.Database.ExecuteSqlRawAsync(
+                    Princz.Outbox.Outbox.Storage.OutboxSchema.PostCreateSql(Princz.Outbox.Outbox.Storage.OutboxLayoutSql.LayoutOf(dbContext.Model)));
             }
             await TestDataFactory.SeedOutboxMessageTypesAsync(TestDbInDocker.TestDbContextFactory);
         }

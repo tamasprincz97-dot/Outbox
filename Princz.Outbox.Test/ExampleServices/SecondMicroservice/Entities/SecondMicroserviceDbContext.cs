@@ -12,6 +12,8 @@ namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Entities
         public SecondMicroserviceDbContext(DbContextOptions<SecondMicroserviceDbContext> options)
             : base(options) { }
 
+        protected override Princz.Outbox.Outbox.Storage.OutboxStorageLayout StorageLayout => Princz.Outbox.Test.TestUtils.TestLayout.Current;
+
         public virtual DbSet<ProductReplica> ReplicaProducts { get; set; }
     }
 }

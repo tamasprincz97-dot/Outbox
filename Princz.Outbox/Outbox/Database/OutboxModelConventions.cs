@@ -1,4 +1,4 @@
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Microsoft.EntityFrameworkCore.Metadata.Conventions;
@@ -15,11 +15,11 @@ namespace Princz.Outbox.Outbox.Database
     public static class OutboxModelConventions
     {
         /// <summary>
-        /// Applies the conventions required for the outbox schema. This suppresses the automatic
-        /// foreign-key index on <c>outbox_messages.type_id</c> (the outbox → outbox_message_types FK)
-        /// so that the generated schema matches the library's intended schema (which has no such index).
-        /// The outbox query patterns never filter or join on <c>type_id</c> alone, so the index is pure
-        /// write/storage overhead.
+        /// Applies the conventions required for the outbox schema. The outbox tables have no foreign keys,
+        /// so this is a safety net: it suppresses any convention foreign-key index on the outbox entity
+        /// (for example on <c>type_id</c>, should a consumer map a relationship to it), so the generated
+        /// schema keeps only the library's indexes. The shipped contexts call it too, so contexts derived
+        /// from them keep the foreign-key indexes of their own entities.
         /// <para>
         /// The suppression is scoped to the library's own <see cref="OutboxMessageEntity"/> ONLY: the
         /// <see cref="ForeignKeyIndexConvention"/> is <em>replaced</em> (not removed) with a subclass that

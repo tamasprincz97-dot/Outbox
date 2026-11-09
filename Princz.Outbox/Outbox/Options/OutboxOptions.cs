@@ -20,8 +20,14 @@ namespace Princz.Outbox.Outbox.Options
         /// </summary>
         public int OutboxProcessorMaxParalleism { get; set; } = 16;
 
-        /// <summary>Number of messages read per processor cycle. Default: 100.</summary>
+        /// <summary>
+        /// Number of messages read per processor cycle. Default: 100. Allowed: 1 to <see cref="MaxBatchSize"/>; 100 to 1000 is
+        /// the useful range. A batch holds its row locks and connection until every message in it is published.
+        /// </summary>
         public int OutboxProcessorBatchSize { get; set; } = 100;
+
+        /// <summary>Upper bound for <see cref="OutboxProcessorBatchSize"/>, the same as the cleanup batch.</summary>
+        public const int MaxBatchSize = 1000;
 
         /// <summary>
         /// Number of overlapping dispatch batches. Default: 1. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
@@ -77,7 +83,7 @@ namespace Princz.Outbox.Outbox.Options
 
         /// <summary>
         /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Has no effect with
-        /// <c>AddOutboxDeleteOnComplete</c>, which deletes a row as soon as it is published.
+        /// <c>AddOutboxCompletion(OutboxCompletion.DeleteMessage)</c>, which deletes a message as soon as it is published.
         /// </summary>
         public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
 
@@ -92,18 +98,43 @@ namespace Princz.Outbox.Outbox.Options
         /// Must be at least <see cref="FailedRetentionDuration"/>: a replayed message whose inbox row was already deleted is processed twice.
         /// </summary>
         public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(30);
+
+        /// <summary>Default of <see cref="MaxIdClockSkew"/>, also used by writers built without options.</summary>
+        public static readonly TimeSpan DefaultMaxIdClockSkew = TimeSpan.FromMinutes(1);
+
+        /// <summary>
+        /// How far into the future (by this process's <see cref="TimeProvider"/>) a message id's time may lie at enqueue.
+        /// Default: 1 minute. Every writer rejects ids outside [2020-01-01, now + this]; see
+        /// <see cref="Interface.IOutboxEvent.OutboxMessageId"/>. It bounds how far a producer whose clock runs ahead can push
+        /// its rows behind (in claim order) or in front of others.
+        /// </summary>
+        public TimeSpan MaxIdClockSkew { get; set; } = DefaultMaxIdClockSkew;
+
+        /// <summary>
+        /// Oldest id time accepted at enqueue (now - MaxIdAge, by this process's <see cref="TimeProvider"/>). Null (the default)
+        /// keeps only the 2020-01-01 floor. <c>AddOutboxPartitioning</c> sets it to 1 day when null, so an old id fails at enqueue
+        /// with an <see cref="ArgumentException"/> instead of with 23514 (no partition) inside the business transaction.
+        /// </summary>
+        public TimeSpan? MaxIdAge { get; set; }
     }
 
     internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
     {
         public ValidateOptionsResult Validate(string? name, OutboxOptions options)
         {
-            if (options.OutboxProcessorBatchSize <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be greater than 0.");
+            if (options.OutboxProcessorBatchSize is < 1 or > OutboxOptions.MaxBatchSize)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be between 1 and {OutboxOptions.MaxBatchSize}.");
 
             if (options.ConcurrentBatches is < 1 or > OutboxOptions.MaxConcurrentBatches)
                 return ValidateOptionsResult.Fail(
                     $"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and {OutboxOptions.MaxConcurrentBatches}.");
+
+            if (options.MaxIdClockSkew < TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdClockSkew)} must be nonnegative.");
+
+            if (options.MaxIdAge <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.");
 
             if (options.OutboxProcessorFrequencySeconds <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");

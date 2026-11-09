@@ -7,6 +7,7 @@ using System.Buffers;
 using Princz.Outbox.Outbox.BackgroundService;
 using Microsoft.Extensions.ObjectPool;
 using Princz.Outbox.Utils;
+using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
@@ -19,9 +20,17 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         bool useArrayInsert = false,
         bool useBinaryCopy = false,
         OutboxWriterMode writerMode = OutboxWriterMode.Compatibility,
-        bool commitWithInsert = false) : IOutboxUnitOfWorkProvider
+        bool commitWithInsert = false,
+        OutboxStorageLayout layout = OutboxStorageLayout.SingleTable,
+        TimeSpan? maxIdClockSkew = null,
+        TimeSpan? maxIdAge = null) : IOutboxUnitOfWorkProvider
     {
-        private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer());
+        // A static instance per layout; an undefined layout throws here, when the provider is built.
+        private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
+        private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = CreateBuffers(OutboxLayoutSql.For(layout));
+
+        private static ObjectPool<NpgsqlArrayWriteBuffer> CreateBuffers(OutboxLayoutSql sql) =>
+            NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql));
         // Checked once here rather than on every unit of work.
         private readonly OutboxWriterMode _mode = SelectMode(writerMode, useArrayInsert, useBinaryCopy, commitWithInsert);
 
@@ -51,9 +60,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 transaction = await connection.BeginTransactionAsync();
                 if (_mode == OutboxWriterMode.Array)
                     return new NpgsqlArrayOutboxUnitOfWork(connection, transaction, outboxSerializer,
-                        bufferWriter, timeProvider, notifier, _arrayBuffers) { CommitWithInsert = commitWithInsert };
+                        bufferWriter, timeProvider, notifier, _arrayBuffers, _sql, maxIdClockSkew, maxIdAge) { CommitWithInsert = commitWithInsert };
                 return new NpgsqlOutboxUnitOfWork(connection, transaction, outboxSerializer,
-                    bufferWriter, timeProvider, notifier) { CommitWithInsert = commitWithInsert, UseBinaryCopy = _mode == OutboxWriterMode.Copy };
+                    bufferWriter, timeProvider, notifier, maxIdClockSkew, maxIdAge) { CommitWithInsert = commitWithInsert, UseBinaryCopy = _mode == OutboxWriterMode.Copy, Sql = _sql };
             }
             catch
             {

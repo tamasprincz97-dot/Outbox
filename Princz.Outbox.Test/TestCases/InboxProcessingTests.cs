@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Utils;
 using System.Reflection;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
@@ -391,7 +392,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
 
     private static ProductAddedEvent CreateMessage() => new()
     {
-        Id = 1, Name = "inbox-transaction", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid()
+        Id = 1, Name = "inbox-transaction", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New()
     };
 
     private static ConsumeContext<ProductAddedEvent> CreateContext(ProductAddedEvent message, CancellationToken ct = default)

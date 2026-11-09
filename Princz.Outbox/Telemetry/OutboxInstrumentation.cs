@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
 namespace Princz.Outbox.Telemetry
@@ -22,6 +23,76 @@ namespace Princz.Outbox.Telemetry
         public const string MeterName = "Princz.Outbox";
 
         internal static readonly Meter Meter = new(MeterName, "1.0.0");
+
+        /// <summary>
+        /// The ActivitySource of the per-batch dispatch span (<c>outbox.dispatch</c>), which links the traceparents stored with
+        /// the batch's messages. Value: <c>"Princz.Outbox"</c>. Without a listener no span or link is created.
+        /// </summary>
+        public const string ActivitySourceName = "Princz.Outbox";
+
+        internal static readonly ActivitySource ActivitySource = new(ActivitySourceName, "1.0.0");
+
+        /// <summary>
+        /// Messages committed to the outbox by the writers (inflow, to compare with <see cref="MessagesPublished"/>). The EF
+        /// interceptor counts at SaveChanges, inside any enclosing transaction. Instrument name: <c>outbox.messages_enqueued</c>.
+        /// </summary>
+        public static readonly Counter<long> MessagesEnqueued =
+            Meter.CreateCounter<long>("outbox.messages_enqueued", unit: "messages", description: "Outbox messages committed by the writers.");
+
+        /// <summary>
+        /// Rows removed by retention, tagged <c>kind</c> = <c>processed</c>, <c>failed</c> or <c>inbox</c>.
+        /// Instrument name: <c>outbox.messages_purged</c>.
+        /// </summary>
+        public static readonly Counter<long> MessagesPurged =
+            Meter.CreateCounter<long>("outbox.messages_purged", unit: "messages", description: "Outbox and inbox rows removed by retention.");
+
+        /// <summary>
+        /// Seconds from enqueue (the time in the message id) to its saved completion, per completed message. It inherits the
+        /// producer's clock offset, bounded by <c>MaxIdClockSkew</c>. Instrument name: <c>outbox.message_age_at_publish</c>.
+        /// </summary>
+        public static readonly Histogram<double> MessageAgeAtPublish =
+            Meter.CreateHistogram<double>("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.");
+
+        private static long s_deadLetters;
+
+        /// <summary>The cached value the dead-letter gauge reports; the worker refreshes it with the oldest-pending age.</summary>
+        internal static long DeadLetterCount
+        {
+            get => Volatile.Read(ref s_deadLetters);
+            set => Volatile.Write(ref s_deadLetters, value);
+        }
+
+        /// <summary>
+        /// Dead letters currently stored (rows with failed_permanently_on_utc set), refreshed with
+        /// <see cref="OldestPendingAge"/> at most every 5 seconds. Instrument name: <c>outbox.dead_letters</c>.
+        /// </summary>
+        public static readonly ObservableGauge<long> DeadLetters =
+            Meter.CreateObservableGauge("outbox.dead_letters", static () => DeadLetterCount, unit: "messages",
+                description: "Dead-lettered outbox messages still stored, from a value the worker caches.");
+
+        private static double s_partitionHeadroomSeconds = double.NaN;
+
+        /// <summary>The cached headroom the gauge reports; NaN (nothing reported) until this process maintained partitions.</summary>
+        internal static double PartitionHeadroomSeconds
+        {
+            get => Volatile.Read(ref s_partitionHeadroomSeconds);
+            set => Volatile.Write(ref s_partitionHeadroomSeconds, value);
+        }
+
+        /// <summary>
+        /// Time left until inserts run past the newest attached partition (newest upper bound minus now), in seconds, from the
+        /// last partition maintenance of this process. Reported only by processes that maintain partitions. Alert when it falls
+        /// below one partition Interval. Instrument name: <c>outbox.partition.headroom</c>.
+        /// </summary>
+        public static readonly ObservableGauge<double> PartitionHeadroom =
+            Meter.CreateObservableGauge("outbox.partition.headroom", static () => ReadPartitionHeadroom(), unit: "s",
+                description: "Time until the newest outbox partition is full, from the last maintenance in this process.");
+
+        private static IEnumerable<Measurement<double>> ReadPartitionHeadroom()
+        {
+            var seconds = PartitionHeadroomSeconds;
+            return double.IsNaN(seconds) ? [] : [new Measurement<double>(seconds)];
+        }
 
         public static readonly Counter<long> MessagesAcquired = Meter.CreateCounter<long>("outbox.messages_acquired", "messages");
         public static readonly Histogram<double> OutboxPublishDuration = Meter.CreateHistogram<double>("outbox.publish_duration", "ms");

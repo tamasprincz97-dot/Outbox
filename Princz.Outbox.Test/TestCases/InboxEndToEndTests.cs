@@ -1,4 +1,4 @@
-using Princz.Outbox.Inbox;
+﻿using Princz.Outbox.Inbox;
 using Princz.Outbox.Inbox.Repository;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -45,7 +45,7 @@ namespace Princz.Outbox.Test.TestCases
             var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
             using var setupContext = dbFactory.CreateDbContext();
-            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await setupContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.inbox_messages");
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 

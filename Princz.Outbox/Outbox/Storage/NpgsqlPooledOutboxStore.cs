@@ -17,7 +17,7 @@ namespace Princz.Outbox.Outbox.Storage;
 /// </remarks>
 public sealed class NpgsqlPooledOutboxStore : NpgsqlOutboxStore, IOutboxDispatchSession
 {
-    // The pool builds commands lazily, so they see DeleteOnComplete as set by the initializer.
+    // The pool builds commands lazily, so they see Completion as set by the initializer.
     public NpgsqlPooledOutboxStore(NpgsqlDataSource dataSource) : base(dataSource) => _saves = NpgsqlCommandPool.Create(NewSave);
 
     internal NpgsqlPooledOutboxStore(Func<DbContext> createContext) : base(createContext) => _saves = NpgsqlCommandPool.Create(NewSave);

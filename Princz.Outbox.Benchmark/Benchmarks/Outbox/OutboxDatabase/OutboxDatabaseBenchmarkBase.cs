@@ -1,4 +1,4 @@
-using System.Data;
+﻿using System.Data;
 using BenchmarkDotNet.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.ObjectPool;
@@ -60,8 +60,8 @@ public abstract class OutboxDatabaseBenchmarkBase
     private int _invocation;
     private protected Lane[] Lanes { get; private set; } = null!;
     private protected ObjectPool<NpgsqlOutboxReadCommand> Reads { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxReadCommand());
-    private protected ObjectPool<NpgsqlOutboxSaveCommand> Saves { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxSaveCommand());
-    private protected ObjectPool<NpgsqlArrayWriteBuffer> Inserts { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer());
+    private protected ObjectPool<NpgsqlOutboxSaveCommand> Saves { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single));
+    private protected ObjectPool<NpgsqlArrayWriteBuffer> Inserts { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer(OutboxLayoutSql.Single));
 
     /// <summary>Where this invocation's slice of each lane's <see cref="Lane.Ids"/> and <see cref="Lane.Failures"/> starts.</summary>
     private protected int Offset { get; private set; }
@@ -77,8 +77,8 @@ public abstract class OutboxDatabaseBenchmarkBase
         internal Guid[] ReadIds { get; } = new Guid[BatchSize];
         internal NpgsqlConnection Connection { get; set; } = null!;
         internal NpgsqlOutboxReadCommand Read { get; } = new();
-        internal NpgsqlOutboxSaveCommand Save { get; } = new();
-        internal NpgsqlArrayWriteBuffer Insert { get; } = new();
+        internal NpgsqlOutboxSaveCommand Save { get; } = new(OutboxLayoutSql.Single);
+        internal NpgsqlArrayWriteBuffer Insert { get; } = new(OutboxLayoutSql.Single);
     }
 
     [GlobalSetup]
@@ -100,8 +100,10 @@ public abstract class OutboxDatabaseBenchmarkBase
             {
                 db.Database.ExecuteSqlRaw("TRUNCATE outbox.outbox_messages");
                 db.Database.ExecuteSqlRaw($"""
-                    INSERT INTO outbox.outbox_messages (id, occurred_on_utc, type_id, content)
-                    SELECT gen_random_uuid(), now() - make_interval(secs => i), 1, decode(repeat('ab', {PayloadBytes}), 'hex')
+                    INSERT INTO outbox.outbox_messages (id, type_id, content, content_format, content_encoding)
+                    SELECT (lpad(to_hex(floor(extract(epoch FROM now() - make_interval(secs => i)) * 1000)::bigint), 12, '0')
+                            || substr(replace(gen_random_uuid()::text, '-', ''), 13))::uuid,
+                        1, decode(repeat('ab', {PayloadBytes}), 'hex'), 4, 0
                     FROM generate_series(1, {SeedRows}) AS i
                     """);
             }
@@ -113,7 +115,7 @@ public abstract class OutboxDatabaseBenchmarkBase
 
         var ids = new List<Guid>();
         using (var connection = _dataSource.OpenConnection())
-        using (var command = new NpgsqlCommand($"SELECT id FROM outbox.outbox_messages ORDER BY occurred_on_utc, id LIMIT {Concurrency * BatchSize * Invocations}", connection))
+        using (var command = new NpgsqlCommand($"SELECT id FROM outbox.outbox_messages ORDER BY id LIMIT {Concurrency * BatchSize * Invocations}", connection))
         using (var reader = command.ExecuteReader())
             while (reader.Read()) ids.Add(reader.GetGuid(0));
 
@@ -217,7 +219,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         var read = Rent(commands, Reads, static () => new NpgsqlOutboxReadCommand(), lane.Read);
         try
         {
-            var command = read.Bind(connection, transaction, OutboxReadLane.Fresh, BatchSize);
+            var command = read.Bind(connection, transaction, OutboxLayoutSql.Single, OutboxReadLane.Fresh, BatchSize);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             lane.Messages.Lease(BatchSize);
             await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess))
@@ -234,7 +236,7 @@ public abstract class OutboxDatabaseBenchmarkBase
     private protected async Task SaveAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare,
         ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures)
     {
-        var save = Rent(commands, Saves, static () => new NpgsqlOutboxSaveCommand(), lane.Save);
+        var save = Rent(commands, Saves, static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single), lane.Save);
         try
         {
             var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, RetryIntervals);

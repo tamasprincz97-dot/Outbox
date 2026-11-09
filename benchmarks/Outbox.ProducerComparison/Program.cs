@@ -65,7 +65,7 @@ internal static class Program
         var messages = Enumerable.Range(0, count).Select(_ => new ProducerEvent { Text = payload }).ToArray();
         var ids = new SequenceIds(messages);
         ids.Prepare(1);
-        var wireBytes = serializer.Serialize(messages[0]).Length;
+        var wireBytes = serializer.Serialize(messages[0]).Content.Length;
         var transactionBytes = (long)wireBytes * count;
         if (args.Contains("--check"))
         {
@@ -181,7 +181,7 @@ internal static class Program
 
     private static async Task Verify(NpgsqlDataSource source, IOutboxSerializer serializer, ProducerEvent[] messages, long business)
     {
-        var expected = messages.ToDictionary(m => m.OutboxMessageId, m => serializer.Serialize(m));
+        var expected = messages.ToDictionary(m => m.OutboxMessageId, m => serializer.Serialize(m).Content);
         await using var command = source.CreateCommand("SELECT id,content,type_id,processed_on_utc FROM outbox.outbox_messages WHERE id=ANY($1)");
         command.Parameters.Add(new NpgsqlParameter<Guid[]> { TypedValue = messages.Select(m => m.OutboxMessageId).ToArray() });
         await using (var reader = await command.ExecuteReaderAsync())
@@ -423,13 +423,13 @@ internal static class Program
     { Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path, JsonSerializer.Serialize(value, Json)); }
 
     private readonly record struct Observation(int Operation, double Milliseconds, long ManagedAllocatedBytes, double ClientCpuMilliseconds);
-    /// <summary>Gives each operation's events fresh, predictable ids; an event's id is its row id.</summary>
+    /// <summary>Gives each operation's events fresh, time-ordered ids; an event's id is its row id.</summary>
     private sealed class SequenceIds(ProducerEvent[] messages)
     {
         internal void Prepare(int operation)
         {
             for (var index = 0; index < messages.Length; index++)
-                messages[index].OutboxMessageId = new Guid(operation, (short)index, (short)(index >> 16), 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34);
+                messages[index].OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
         }
     }
 }

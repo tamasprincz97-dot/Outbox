@@ -1,0 +1,472 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using NpgsqlTypes;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Princz.Outbox.Utils;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>§6 test 1: the statement contract every <c>OutboxLayoutSql</c> instance keeps. No database.</summary>
+public sealed partial class OutboxLayoutSqlTests
+{
+    public static TheoryData<OutboxStorageLayout> Layouts => new() { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split };
+
+    private static readonly string[] ReadColumns =
+        ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "traceparent", "correlation_id"];
+
+    [GeneratedRegex(@"^\s*SELECT (?<columns>[^\r\n]+)\r?\n\s*FROM", RegexOptions.Multiline)]
+    private static partial Regex SelectList();
+
+    [GeneratedRegex(@"@(\w+)")]
+    private static partial Regex ParameterName();
+
+    [GeneratedRegex(@"\b[cr]\.")]
+    private static partial Regex Alias();
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void Reads_ReturnTheNineColumnContract(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        foreach (var read in new[] { sql.FreshRead, sql.DueRead })
+        {
+            // The first SELECT whose list spans its own line: the outer one (Split claims lock in a CTE on one line and read
+            // the record in a LATERAL after it). The read loop consumes these columns by ordinal.
+            var columns = SelectList().Matches(read)[0].Groups["columns"].Value;
+            Assert.Equal(ReadColumns, Alias().Replace(columns, "").Split(", "));
+            Assert.Contains("FOR NO KEY UPDATE SKIP LOCKED", read, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void Saves_KeepTheCountGuard_AndUseExactlyTheSaveCommandsParameters(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        foreach (var completion in Enum.GetValues<OutboxCompletion>())
+        {
+            if (completion == OutboxCompletion.DeleteState && layout == OutboxStorageLayout.SingleTable)
+            {
+                Assert.Null(sql.DeleteState);
+                Assert.Throws<ArgumentException>(() => sql.CompleteSql(completion));
+                continue;
+            }
+            var command = new NpgsqlOutboxSaveCommand(sql, completion);
+            foreach (var (complete, retry, statement) in new[] { (true, false, sql.CompleteSql(completion)), (false, true, sql.Retry) })
+            {
+                Assert.Contains("1 / CASE WHEN count(*) = cardinality(", statement, StringComparison.Ordinal);
+                Assert.Contains(statement, command.TextOf(complete, retry), StringComparison.Ordinal);
+                Assert.Equal(BoundParameters(command, complete, retry),
+                    ParameterName().Matches(statement).Select(m => m.Groups[1].Value).Distinct().Order(StringComparer.Ordinal));
+            }
+        }
+    }
+
+    // The names the save command binds for one shape (its private per-shape command).
+    private static IEnumerable<string> BoundParameters(NpgsqlOutboxSaveCommand command, bool complete, bool retry)
+    {
+        var shapes = (NpgsqlCommand?[])typeof(NpgsqlOutboxSaveCommand)
+            .GetField("_shapes", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(command)!;
+        return shapes[(complete ? 1 : 0) | (retry ? 2 : 0)]!.Parameters.Select(p => p.ParameterName).Order(StringComparer.Ordinal);
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void CopyTargets_FlagsMatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        (string Name, CopyColumns Flag)[] canonical =
+        [
+            ("id", CopyColumns.Id), ("type_id", CopyColumns.TypeId), ("content_format", CopyColumns.Format),
+            ("content_encoding", CopyColumns.Encoding), ("correlation_id", CopyColumns.CorrelationId),
+            ("traceparent", CopyColumns.TraceParent), ("content", CopyColumns.Content),
+        ];
+        var tables = new List<string>();
+        foreach (var target in sql.Copy)
+        {
+            var match = Regex.Match(target.Sql, @"^COPY outbox\.(\w+) \(([^)]*)\) FROM STDIN \(FORMAT BINARY\)$");
+            Assert.True(match.Success, target.Sql);
+            var expected = canonical.Where(c => target.Columns.HasFlag(c.Flag)).Select(c => c.Name);
+            Assert.Equal(expected, match.Groups[2].Value.Split(", "));
+            tables.Add(match.Groups[1].Value);
+        }
+        // Tables is the insert order, so Tables[0] is the first COPY target (records under Split).
+        Assert.Equal(sql.Tables, tables);
+    }
+}
+
+/// <summary>§6 tests 3, 4 and 6 in both layouts; the Split subclass adds tests 2 and 7.</summary>
+public abstract class OutboxLayoutContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
+{
+    private protected static readonly TimeSpan[] OneRetry = [TimeSpan.FromMinutes(1)];
+    private protected static readonly TimeSpan[] TwoRetries = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1)];
+
+    private protected async Task<Guid[]> SeedAsync(int count, DateTimeOffset? at = null)
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        var ids = new Guid[count];
+        var start = at ?? DateTimeOffset.UtcNow.AddMinutes(-1);
+        for (var i = 0; i < count; i++)
+        {
+            ids[i] = OutboxMessageIds.New(start.AddMilliseconds(i));
+            db.OutboxMessages.Add(new OutboxMessageEntity
+            {
+                Id = ids[i], TypeId = TestDataFactory.ProductAddedEventTypeId, ContentFormat = OutboxContentFormat.Raw,
+                ContentEncoding = OutboxContentEncoding.None, Content = Content(i),
+            });
+        }
+        await db.SaveChangesAsync();
+        return ids;
+    }
+
+    private protected static byte[] Content(int i) => Enumerable.Range(0, 64).Select(b => (byte)(b + i)).ToArray();
+
+    private protected async Task<T> ScalarAsync<T>(string sql, params object[] values)
+    {
+        await using var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var value in values) command.Parameters.AddWithValue(value);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    private protected async Task ExecuteAsync(string sql, params object[] values)
+    {
+        await using var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var value in values) command.Parameters.AddWithValue(value);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private protected Task<long> CountAsync(string table) => ScalarAsync<long>($"SELECT count(*) FROM {table}");
+
+    // §6 test 3: DeleteMessage and retention remove the message from every table, and the purge counts are message counts.
+    [Fact]
+    public async Task DeleteMessageAndPurge_RemoveEveryRowOfEveryTable_AndCountMessages()
+    {
+        var ids = await SeedAsync(4);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using (var deleting = PooledStore(source, OutboxCompletion.DeleteMessage))
+        await using (var batch = await deleting.ReadBatchAsync(10))
+            Assert.Equal(4, (await batch.SaveAsync(ids, default, OneRetry)).Completed);
+        Assert.Equal(0L, await CountAsync(Tables.FirstInsert));
+        Assert.Equal(0L, await CountAsync(Tables.State));
+
+        ids = await SeedAsync(7, DateTimeOffset.UtcNow.AddHours(-1));
+        using var store = PooledStore(source);
+        await using (var batch = await store.ReadBatchAsync(10))
+            // Four complete, three exhaust their only retry and become dead letters.
+            Assert.Equal(new OutboxSavedOutcomes(4, 3, 0), await batch.SaveAsync(ids[..4],
+                ids[4..].Select(id => new OutboxRetry(id, 0, "terminal")).ToArray(), OneRetry));
+        var later = DateTime.UtcNow.AddMinutes(1);
+        // Batches of 3 walk the keyset more than once.
+        var purged = await store.PurgeAsync(later, later, DateTime.UtcNow.AddDays(-1), batchSize: 3);
+        Assert.Equal((4, 3), (purged.Processed, purged.Failed));
+        Assert.Equal(0L, await CountAsync(Tables.FirstInsert));
+        Assert.Equal(0L, await CountAsync(Tables.State));
+    }
+
+    // §6 test 4: dead letters report type_id; a replay re-pends the message and it republishes with its content.
+    [Fact]
+    public async Task DeadLetter_ReportsItsType_AndReplayRepublishesItsContent()
+    {
+        var ids = await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await using (var batch = await store.ReadBatchAsync(10))
+            Assert.Equal(new OutboxSavedOutcomes(1, 1, 0),
+                await batch.SaveAsync(ids[..1], new OutboxRetry[] { new(ids[1], 0, "boom") }, OneRetry));
+        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
+        Assert.Equal((ids[1], TestDataFactory.ProductAddedEventTypeId, 1, "boom"), (dead.Id, dead.TypeId, dead.RetryCount, dead.Error));
+
+        Assert.Equal(1, await store.ReplayAsync(ids[1]));
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        var publisher = new RecordingPublisher();
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { RetryIntervals = OneRetry }),
+            NullLogger<OutboxDispatcher>.Instance);
+        Assert.Equal(1, (await dispatcher.DispatchAsync()).Acknowledged);
+        var published = Assert.Single(publisher.Messages);
+        Assert.Equal((ids[1], TestDataFactory.ProductAddedEventTypeId, 0), (published.Id, published.TypeId, published.RetryCount));
+        Assert.Equal(Content(1), published.Content);
+    }
+
+    // §6 test 6: a claim locks only what dispatch changes. A reader taking FOR KEY SHARE on the claimed messages' first
+    // table (records under Split) and a concurrent purge do not block the save, and the purge skips rows another session
+    // locked instead of waiting for them.
+    [Fact]
+    public async Task ClaimedRows_KeyShareReaderAndPurge_NeverBlockTheSave_AndPurgeSkipsLockedRows()
+    {
+        var ids = await SeedAsync(4, DateTimeOffset.UtcNow.AddHours(-1));
+        // ids[0..2] pending; ids[2], ids[3] processed a minute ago.
+        await ExecuteAsync($"UPDATE {Tables.State} SET processed_on_utc = now() - interval '1 minute' WHERE id = ANY($1)", ids[2..]);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var limit = TimeSpan.FromSeconds(5);
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal(ids[..2], batch.Messages.Select(m => m.Id));
+
+        await using var reader = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await reader.OpenAsync();
+        await using var transaction = await reader.BeginTransactionAsync();
+        await using (var timeout = new NpgsqlCommand("SET LOCAL lock_timeout = '2s'", reader, transaction))
+            await timeout.ExecuteNonQueryAsync();
+        await using (var keyShare = new NpgsqlCommand($"SELECT count(*) FROM (SELECT id FROM {Tables.FirstInsert} WHERE id = ANY($1) FOR KEY SHARE) s", reader, transaction))
+        {
+            keyShare.Parameters.AddWithValue(ids[..2]);
+            Assert.Equal(2L, await keyShare.ExecuteScalarAsync());
+        }
+        await using (var hold = new NpgsqlCommand($"SELECT id FROM {Tables.State} WHERE id = $1 FOR UPDATE", reader, transaction))
+        {
+            hold.Parameters.AddWithValue(ids[2]);
+            await hold.ExecuteScalarAsync();
+        }
+
+        var later = DateTime.UtcNow.AddMinutes(1);
+        await using var purgeSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var purger = PooledStore(purgeSource);
+        var purged = await purger.PurgeAsync(later, DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(-1), 10).AsTask().WaitAsync(limit);
+        Assert.Equal(1, purged.Processed); // ids[3]; ids[2] is locked and skipped
+        Assert.Equal(new OutboxSavedOutcomes(2, 0, 0), await batch.SaveAsync(ids[..2], default, OneRetry).AsTask().WaitAsync(limit));
+
+        await transaction.CommitAsync();
+        Assert.Equal(3, (await purger.PurgeAsync(later, later, DateTime.UtcNow.AddDays(-1), 10)).Processed);
+        Assert.Equal(0L, await CountAsync(Tables.FirstInsert));
+        Assert.Equal(0L, await CountAsync(Tables.State));
+    }
+
+    private sealed class RecordingPublisher : IOutboxPublisher
+    {
+        public List<(Guid Id, int TypeId, int RetryCount, byte[] Content)> Messages { get; } = [];
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            Messages.Add((message.Id, message.TypeId, message.RetryCount, message.Content.ToArray()));
+            return ValueTask.CompletedTask;
+        }
+    }
+}
+
+[Collection(Name)]
+public sealed class SingleTableOutboxLayoutContractTests(LayoutDatabases databases)
+    : OutboxLayoutContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxLayoutContractTests";
+}
+
+[Collection(SingleTableOutboxLayoutContractTests.Name)]
+public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
+    : OutboxLayoutContractTests(databases, OutboxStorageLayout.Split)
+{
+    private const string Records = "outbox.outbox_message_records";
+
+    private async Task<Dictionary<Guid, string>> RecordVersionsAsync()
+    {
+        await using var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand($"SELECT id, xmin::text || '/' || ctid::text FROM {Records}", connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var versions = new Dictionary<Guid, string>();
+        while (await reader.ReadAsync()) versions[reader.GetGuid(0)] = reader.GetString(1);
+        return versions;
+    }
+
+    // §6 test 2: the record (payload) is written once. Completion, retry, exhaustion and replay touch only state.
+    [Fact]
+    public async Task Record_IsNeverRewritten_ByCompleteRetryExhaustionOrReplay()
+    {
+        var ids = await SeedAsync(3);
+        var before = await RecordVersionsAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        await using (var batch = await store.ReadBatchAsync(10))
+            Assert.Equal(new OutboxSavedOutcomes(1, 2, 0), await batch.SaveAsync(ids[..1],
+                ids[1..].Select(id => new OutboxRetry(id, 0, "temporary")).ToArray(), TwoRetries));
+        await ExecuteAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second' WHERE next_retry_at IS NOT NULL");
+        await using (var due = await store.ReadBatchAsync(10, OutboxReadLane.Due))
+            Assert.Equal(2, (await due.SaveAsync(default, ids[1..].Select(id => new OutboxRetry(id, 1, "exhausted")).ToArray(), OneRetry)).Retried);
+        Assert.Equal(2, (await store.GetDeadLettersAsync(10)).Count);
+        Assert.Equal(1, await store.ReplayAsync(ids[1]));
+        await using (var replayed = await store.ReadBatchAsync(10))
+            Assert.Equal(1, (await replayed.SaveAsync(ids[1..2], default, OneRetry)).Completed);
+        Assert.Equal(before, await RecordVersionsAsync());
+
+        // The saving statements themselves, in one transaction: they update state rows and no record.
+        await using var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        // Deltas: the backend's counters can still hold earlier transactions' counts that were not flushed yet.
+        var records = await ScalarInAsync(connection, transaction, $"SELECT pg_stat_get_xact_tuples_updated('{Records}'::regclass)");
+        var state = await ScalarInAsync(connection, transaction, "SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)");
+        await ExecuteInAsync(connection, transaction, "UPDATE outbox.outbox_message_state SET failed_permanently_on_utc = NULL, next_retry_at = NULL WHERE id = $1", ids[2]);
+        await using (var complete = new NpgsqlCommand(OutboxLayoutSql.Split.Complete, connection, transaction))
+        {
+            complete.Parameters.Add(new NpgsqlParameter("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = new[] { ids[2] } });
+            await complete.ExecuteNonQueryAsync();
+        }
+        Assert.Equal(0L, await ScalarInAsync(connection, transaction, $"SELECT pg_stat_get_xact_tuples_updated('{Records}'::regclass)") - records);
+        // Two state updates: the reset above and the completion.
+        Assert.Equal(2L, await ScalarInAsync(connection, transaction, "SELECT pg_stat_get_xact_tuples_updated('outbox.outbox_message_state'::regclass)") - state);
+        await transaction.RollbackAsync();
+    }
+
+    private static async Task ExecuteInAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql, Guid id)
+    {
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue(id);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<long> ScalarInAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string sql)
+    {
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        return (long)(await command.ExecuteScalarAsync())!;
+    }
+
+    // §6 test 7: both Split claims lock state rows found through their own lane index inside the CTE.
+    [Fact]
+    public async Task Claims_LockRowsOverTheirLaneIndexScan_InsideTheCte()
+    {
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        var start = DateTimeOffset.UtcNow.AddHours(-1);
+        var ids = Enumerable.Range(0, 4000).Select(i => OutboxMessageIds.New(start.AddMilliseconds(i))).ToArray();
+        await ExecuteAsync($"""
+            INSERT INTO {Records} (id, type_id, content_format, content_encoding, content)
+                SELECT id, 1, 4, 0, decode('00', 'hex') FROM unnest($1::uuid[]) AS u(id)
+            """, ids);
+        await ExecuteAsync($"INSERT INTO {Tables.State} (id) SELECT id FROM unnest($1::uuid[]) AS u(id)", ids);
+        // 3,000 processed, 600 due retries, 400 fresh.
+        await ExecuteAsync($"""
+            WITH n AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM {Tables.State})
+            UPDATE {Tables.State} s SET
+                processed_on_utc = CASE WHEN n.n <= 3000 THEN now() END,
+                next_retry_at = CASE WHEN n.n > 3000 AND n.n <= 3600 THEN now() - interval '1 minute' END,
+                retry_count = CASE WHEN n.n > 3000 AND n.n <= 3600 THEN 1 ELSE 0 END
+            FROM n WHERE s.id = n.id;
+            ANALYZE {Records}; ANALYZE {Tables.State};
+            """);
+        foreach (var (read, index) in new[] { (OutboxLayoutSql.Split.FreshRead, "IX_outbox_message_state_fresh"), (OutboxLayoutSql.Split.DueRead, "IX_outbox_message_state_due") })
+        {
+            var plan = JsonDocument.Parse(await ScalarAsync<string>("EXPLAIN (FORMAT JSON) " + read.Replace("$1", "100", StringComparison.Ordinal)));
+            var cte = Nodes(plan.RootElement[0].GetProperty("Plan")).Single(n => n.TryGetProperty("Subplan Name", out var name) && name.GetString() == "CTE c");
+            // Limit -> LockRows -> Index Scan: the lock is taken on rows the lane index returns, in order.
+            var lockRows = Assert.Single(Nodes(cte), n => n.GetProperty("Node Type").GetString() == "LockRows");
+            var scan = lockRows.GetProperty("Plans")[0];
+            Assert.Equal(("Index Scan", index), (scan.GetProperty("Node Type").GetString(), scan.GetProperty("Index Name").GetString()));
+        }
+    }
+
+    private static IEnumerable<JsonElement> Nodes(JsonElement node)
+    {
+        yield return node;
+        if (node.TryGetProperty("Plans", out var children))
+            foreach (var child in children.EnumerateArray())
+                foreach (var descendant in Nodes(child))
+                    yield return descendant;
+    }
+}
+
+[CollectionDefinition(SingleTableOutboxLayoutContractTests.Name)]
+public sealed class OutboxLayoutContractTestsCollection : ICollectionFixture<LayoutDatabases>;
+
+/// <summary>§6 tests 8 and 12: a layout against the other layout's database, and allocation parity between the layouts.</summary>
+[Collection(Name)]
+public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
+{
+    internal const string Name = "OutboxLayoutCrossTests";
+
+    // §6 test 8: a Split store on a single-table database fails on its first read; a marker that contradicts the EF model
+    // fails at resolve.
+    [Fact]
+    public async Task Mismatch_SplitStoreOnSingleTable_Throws42P01_AndAMarkerContradictingTheModelThrowsAtResolve()
+    {
+        var single = databases.Factory(OutboxStorageLayout.SingleTable);
+        await using var source = NpgsqlDataSource.Create(single.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = OutboxStorageLayout.Split };
+        var error = await Assert.ThrowsAsync<PostgresException>(async () => { await using var batch = await store.ReadBatchAsync(10); });
+        Assert.Equal(PostgresErrorCodes.UndefinedTable, error.SqlState);
+
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(single);
+        services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
+        services.AddOutboxServices<FirstMicroserviceDbContext>();
+        await using var provider = services.BuildServiceProvider();
+        Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<IOutboxStore>());
+    }
+
+    // §6 test 12: a warm read-and-complete loop allocates the same per batch in both layouts (the statements differ only in
+    // text, and both read the same nine columns).
+    [Fact]
+    public async Task SteadyStateReadAndSave_AllocatesTheSameInBothLayouts()
+    {
+        var single = await PerBatchAllocationAsync(OutboxStorageLayout.SingleTable);
+        var split = await PerBatchAllocationAsync(OutboxStorageLayout.Split);
+        // ponytail: process-wide byte counter, so allow 3% (about 120 B of a ~4.1 KB batch; the medians measured within 80 B
+        // of each other, in either direction). One extra object per message (>= 24 B x 10 = 240 B) is above it; a per-thread counter would
+        // be exact but misses the work Npgsql continues on pool threads.
+        Assert.True(Math.Abs(single - split) <= Math.Max(single, split) * 0.03,
+            $"Per batch: SingleTable {single:F0} B, Split {split:F0} B.");
+    }
+
+    private static readonly TimeSpan[] Intervals = [TimeSpan.FromMinutes(1)];
+
+    private async Task<double> PerBatchAllocationAsync(OutboxStorageLayout layout)
+    {
+        const int batches = 100, size = 10;
+        var factory = databases.Factory(layout);
+        await using var source = NpgsqlDataSource.Create(factory.ConnectionString + ";Maximum Pool Size=1");
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        var provider = new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider(source,
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Outbox.UnitOfWork.Npgsql.OutboxWriterMode.Array, layout: layout);
+        var tables = OutboxTestTables.For(layout);
+        var measured = new List<double>();
+        for (var round = 0; round < 6; round++)
+        {
+            await using (var connection = await source.OpenConnectionAsync())
+            await using (var truncate = new NpgsqlCommand(tables.Truncate, connection))
+                await truncate.ExecuteNonQueryAsync();
+            await using (var unit = await provider.CreateUnitOfWork())
+            {
+                for (var i = 0; i < batches * size; i++)
+                    unit.AddOutboxMessage(new ExampleServices.IntegrationEvents.ProductAddedEvent
+                    {
+                        Id = i, Name = "parity", CreationDate = DateTime.UnixEpoch, OutboxMessageId = OutboxMessageIds.New(),
+                    });
+                await unit.CommitAsync();
+            }
+            var ids = new Guid[size];
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var b = 0; b < batches; b++)
+            {
+                await using var batch = await store.ReadBatchAsync(size);
+                for (var i = 0; i < size; i++) ids[i] = batch.Messages[i].Id;
+                await batch.SaveAsync(ids, default, Intervals);
+            }
+            var perBatch = (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)batches;
+            if (round > 0) measured.Add(perBatch); // round 0 warms the pool, the prepared statements and the JIT
+        }
+        // The median round: whether an await completes synchronously (no state machine box) depends on I/O timing, so single
+        // rounds vary both ways.
+        measured.Sort();
+        return measured[measured.Count / 2];
+    }
+}
+
+[CollectionDefinition(OutboxLayoutCrossTests.Name)]
+public sealed class OutboxLayoutCrossTestsCollection : ICollectionFixture<LayoutDatabases>;

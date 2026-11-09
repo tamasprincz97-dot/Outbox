@@ -1,3 +1,5 @@
+﻿using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Utils;
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -10,16 +12,13 @@ using Xunit;
 
 namespace Princz.Outbox.Test.TestCases
 {
-    public class OutboxWriteTests : TestDbTestBase
+    public abstract class OutboxWriteTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
     {
-        public OutboxWriteTests(TestDbInDockerFixture testDbInDockerFixture) : base(testDbInDockerFixture)
-        {
-        }
 
         private async Task TruncateTablesAsync(IDbContextFactory<FirstMicroserviceDbContext> dbFactory)
         {
             using var dbContext = dbFactory.CreateDbContext();
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await dbContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products CASCADE");
         }
 
@@ -29,12 +28,7 @@ namespace Princz.Outbox.Test.TestCases
                 TestDataFactory.JsonOutboxSerializer,
                 TimeProvider.System);
 
-            var options = new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
-                .UseNpgsql($"{TestDbContextFactory.ConnectionString};Application Name=UnitTest.OutboxSaveChangesInterceptor")
-                .AddInterceptors(interceptor)
-                .Options;
-
-            return new FirstMicroserviceDbContext(options);
+            return TestDbContextFactory.CreateDbContext(options => options.AddInterceptors(interceptor));
         }
 
         private static ProductAddedEvent CreatePendingEvent(string name)
@@ -44,7 +38,7 @@ namespace Princz.Outbox.Test.TestCases
                 Id = Random.Shared.Next(1, int.MaxValue),
                 Name = name,
                 CreationDate = DateTime.UtcNow,
-                OutboxMessageId = Guid.NewGuid(),
+                OutboxMessageId = OutboxMessageIds.New(),
             };
         }
 
@@ -144,4 +138,16 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(1, count);
         }
     }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxWriteTests(LayoutDatabases databases) : OutboxWriteTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxWriteTests";
+}
+
+[Collection(SingleTableOutboxWriteTests.Name)]
+public sealed class SplitOutboxWriteTests(LayoutDatabases databases) : OutboxWriteTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxWriteTests.Name)]
+public sealed class OutboxWriteTestsCollection : ICollectionFixture<LayoutDatabases>;
 }

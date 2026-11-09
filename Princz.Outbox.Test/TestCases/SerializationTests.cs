@@ -1,3 +1,5 @@
+﻿using Princz.Outbox.Utils;
+using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
@@ -19,8 +21,9 @@ namespace Princz.Outbox.Test.TestCases
 
             var serializer = TestDataFactory.MemoryPackOutboxSerializer;
 
-            byte[] bytes = serializer.Serialize(original);
-            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent));
+            var (bytes, encoding) = serializer.Serialize(original);
+            Assert.Equal(OutboxContentEncoding.None, encoding);
+            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent), serializer.Format, encoding);
 
             Assert.NotNull(deserialized);
             Assert.Equal(original.Id, deserialized.Id);
@@ -42,8 +45,9 @@ namespace Princz.Outbox.Test.TestCases
 
             var serializer = TestDataFactory.JsonOutboxSerializer;
 
-            byte[] bytes = serializer.Serialize(original);
-            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent));
+            var (bytes, encoding) = serializer.Serialize(original);
+            Assert.Equal(OutboxContentEncoding.None, encoding);
+            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent), serializer.Format, encoding);
 
             Assert.NotNull(deserialized);
             Assert.Equal(original.Id, deserialized.Id);
@@ -63,13 +67,14 @@ namespace Princz.Outbox.Test.TestCases
                 Id = 7,
                 Name = "VersionSmokeTest",
                 CreationDate = new DateTime(2026, 6, 3, 0, 0, 0, DateTimeKind.Utc),
-                OutboxMessageId = Guid.NewGuid(),
+                OutboxMessageId = OutboxMessageIds.New(),
             };
 
             var serializer = TestDataFactory.MemoryPackOutboxSerializer;
 
-            byte[] bytes = serializer.Serialize(original);
-            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent));
+            var (bytes, encoding) = serializer.Serialize(original);
+            Assert.Equal(OutboxContentEncoding.None, encoding);
+            var deserialized = (ProductAddedEvent?)serializer.Deserialize(bytes, typeof(ProductAddedEvent), serializer.Format, encoding);
 
             Assert.NotNull(deserialized);
             Assert.Equal(original.Id, deserialized.Id);

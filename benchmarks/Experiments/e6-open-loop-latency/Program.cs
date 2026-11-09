@@ -258,7 +258,7 @@ internal static class Program
         consumer.ReceivedAsync += (_, delivery) =>
         {
             var now = Stopwatch.GetTimestamp();
-            var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event))!;
+            var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!;
             if ((uint)message.Seq >= (uint)cap) Interlocked.Increment(ref unexpected);
             else if (Interlocked.CompareExchange(ref received[message.Seq], now, 0) != 0) Interlocked.Increment(ref duplicates);
             else

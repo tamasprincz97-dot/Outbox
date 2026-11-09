@@ -149,7 +149,7 @@ internal static class Program
         await Sql(source, "UPDATE outbox.outbox_messages SET processed_on_utc=NULL; ANALYZE outbox.outbox_messages");
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.FreshReadSql, connection, transaction);
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + OutboxLayoutSql.Single.FreshRead, connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = 100 });
         var plan = (string)(await command.ExecuteScalarAsync())!;
         await File.WriteAllTextAsync(Path.Combine(output, "read-plan.json"), plan);
@@ -244,7 +244,7 @@ internal static class Program
         {
             try
             {
-                var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event))!;
+                var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!;
                 if (!expectedPayloads.TryGetValue(message.OutboxMessageId, out var expectedText) || message.Text != expectedText)
                     throw new InvalidOperationException("Consumer decoded the wrong payload.");
                 await receiver.BasicAckAsync(delivery.DeliveryTag, false);
@@ -283,7 +283,7 @@ internal static class Program
                 await using var unit = await producer.CreateUnitOfWork();
                 foreach (var message in input)
                 {
-                    message.OutboxMessageId = Guid.NewGuid();
+                    message.OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
                     expected.Add(message.OutboxMessageId);
                     expectedPayloads.Add(message.OutboxMessageId, message.Text);
                     unit.AddOutboxMessage(message);

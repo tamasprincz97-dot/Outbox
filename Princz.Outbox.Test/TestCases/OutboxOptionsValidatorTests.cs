@@ -10,6 +10,16 @@ public class OutboxOptionsValidatorTests
     [Fact]
     public void Defaults_AreValid() => Assert.True(Validator.Validate(null, new OutboxOptions()).Succeeded);
 
+    [Fact]
+    public void NegativeMaxIdClockSkew_IsRejected_AndZeroIsAllowed()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { MaxIdClockSkew = TimeSpan.FromSeconds(-1) });
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.MaxIdClockSkew), result.FailureMessage);
+        Assert.True(Validator.Validate(null, new OutboxOptions { MaxIdClockSkew = TimeSpan.Zero }).Succeeded);
+        Assert.Equal(TimeSpan.FromMinutes(1), new OutboxOptions().MaxIdClockSkew);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]

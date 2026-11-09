@@ -1,4 +1,5 @@
 using Princz.Outbox.Utils;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Storage;
@@ -12,9 +13,15 @@ public sealed class RabbitMqOutboxPublisherOptions
 {
     public string Exchange { get; set; } = string.Empty;
     public string RoutingKey { get; set; } = string.Empty;
-    /// <summary>Overrides the content type reported by <see cref="Serializer"/> for every message.</summary>
+    /// <summary>
+    /// Optional routing key per message type id. Called once per type id, the first time a message of that type is published;
+    /// the result is cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
+    /// </summary>
+    public Func<int, string?>? RoutingKeyForType { get; set; }
+    /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
     public string? ContentType { get; set; }
-    /// <summary>Identifies stored bytes, including legacy rows. Without it or an override, the legacy JSON content type is used.</summary>
+    /// <summary>Maps custom formats (1000 and above) to a content type. Known formats map through <see cref="OutboxContentTypes"/>
+    /// without it; an unmapped format is sent as application/octet-stream.</summary>
     public IOutboxSerializer? Serializer { get; set; }
     public int ChannelCount { get; set; } = 4;
 }
@@ -25,7 +32,11 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// bounds how many are in flight. A message closing a channel interrupts the others on it, so
 /// <see cref="PublishAloneAsync"/> holds back every other send of this publisher while it republishes one.
 /// The caller owns the connection and topology.
-/// Stored bytes must match the serializer or explicit ContentType; raw JSON consumers need raw-JSON configuration.
+/// Each message's content-type and content-encoding come from its row's stored format and encoding, not from its bytes; an
+/// explicit ContentType overrides the content type. Raw JSON consumers need raw-JSON configuration.
+/// Each message also carries: message-id (the row id), type (the type id), timestamp (the time in the id, in seconds),
+/// correlation-id (only for a row with a stored correlation id) and a <c>traceparent</c> header (only for a row enqueued under a
+/// recorded Activity).
 /// This adapter does not produce MassTransit's transport envelope.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
@@ -39,6 +50,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private readonly ChannelSlot[] _slots;
     private readonly CachedString _exchange;
     private readonly CachedString _routingKey;
+    private readonly Func<int, string?>? _routingKeyForType;
+    // Resolved once per type id; a hit allocates nothing.
+    private readonly ConcurrentDictionary<int, CachedString> _routingKeys = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
     private readonly object _gate = new();
@@ -58,6 +72,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         _slots = Array.ConvertAll(channels, static channel => new ChannelSlot(channel));
         _exchange = new CachedString(options.Exchange);
         _routingKey = new CachedString(options.RoutingKey);
+        _routingKeyForType = options.RoutingKeyForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
     }
@@ -196,10 +211,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
             if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct);
-            var contentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span);
+            var contentType = _contentType ?? OutboxContentTypes.ContentType(message.Format)
+                ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
             // Faults on broker nacks and mandatory returns (a return is reported as unavailable below). Memory stays owned by the dispatch batch until this await completes.
-            await channel.SendAsync(_exchange, _routingKey, contentType, message.TypeId.ToString(CultureInfo.InvariantCulture),
-                message.Id, message.Content, ct);
+            await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), contentType, OutboxContentTypes.ContentEncoding(message.Encoding),
+                message.TypeId.ToString(CultureInfo.InvariantCulture), message, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
@@ -232,9 +248,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         }
     }
 
-    /// <summary>Keeps the legacy JSON label for JSON events, and stops labelling bytes that cannot be a JSON object or array as JSON.</summary>
-    internal static string UnconfiguredContentType(ReadOnlySpan<byte> body) =>
-        body is [(byte)'{' or (byte)'[', ..] ? SystemTextJsonOutboxSerializer.ContentType : "application/octet-stream";
+    private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey
+        : _routingKeys.GetOrAdd(typeId, static (id, self) => self._routingKeyForType!(id) is { } key ? new CachedString(key) : self._routingKey, this);
 
     /// <summary>A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]

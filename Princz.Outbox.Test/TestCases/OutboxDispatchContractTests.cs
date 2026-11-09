@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Utils;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
@@ -18,12 +19,9 @@ using Xunit;
 
 namespace Princz.Outbox.Test.TestCases
 {
-    public class OutboxDispatchContractTests : TestDbTestBase
+    public abstract class OutboxDispatchContractTests(LayoutDatabases databases, OutboxStorageLayout layout)
+        : LayoutDbTestBase(databases, layout)
     {
-        public OutboxDispatchContractTests(TestDbInDockerFixture testDbInDockerFixture)
-            : base(testDbInDockerFixture)
-        {
-        }
 
         /// <summary>
         /// T4 — A message that always fails publishing exhausts its retry budget and is dead-lettered.
@@ -38,7 +36,7 @@ namespace Princz.Outbox.Test.TestCases
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
 
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await dbContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
             await TestDataFactory.CreateTestData(dbFactory, count: 1);
@@ -65,7 +63,7 @@ namespace Princz.Outbox.Test.TestCases
             {
                 // Make sure any NextRetryAt guard is in the past before each Execute
                 await dbContext.Database.ExecuteSqlRawAsync(
-                    "UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
+                    $"UPDATE {Tables.State} SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
 
                 // The first attempt claims the fresh row; every later one finds it in the due lane.
                 await proc.DispatchAsync(i == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due, ct);
@@ -97,7 +95,7 @@ namespace Princz.Outbox.Test.TestCases
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var setupContext = dbFactory.CreateDbContext();
 
-            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await setupContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
             await TestDataFactory.CreateTestData(dbFactory, count: 20);
@@ -137,18 +135,18 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         /// <summary>
-        /// T7 — With BatchSize=1 the processor must always pick the oldest (lowest OccurredOnUtc) message,
-        /// proving FIFO ordering is honoured by the SQL ORDER BY occurred_on_utc clause.
+        /// T7 — With BatchSize=1 the processor must always pick the oldest message (lowest id time), proving FIFO ordering
+        /// is honoured by the fresh claim's ORDER BY id over time-ordered ids.
         /// </summary>
         [Fact]
-        public async Task FifoOrdering_MessagesProcessedByOccurredOnUtc()
+        public async Task FifoOrdering_MessagesProcessedInIdTimeOrder()
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
 
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            await dbContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
             // Insert a single dummy entity so products table has at least one row
@@ -174,17 +172,16 @@ namespace Princz.Outbox.Test.TestCases
                 baseTime.AddHours(4),   // 4th oldest
             };
 
-            var serializedContent = TestDataFactory.JsonOutboxSerializer.Serialize(baseEvent);
+            var serializedContent = TestDataFactory.JsonOutboxSerializer.Serialize(baseEvent).Content;
 
             var insertedEntities = new List<OutboxMessageEntity>();
             foreach (var ts in timestamps)
             {
                 var entity = new OutboxMessageEntity
                 {
-                    Id = Guid.NewGuid(),
-                    TypeId = typeId,
+                    Id = OutboxMessageIds.New(ts),
+                    TypeId = typeId, ContentFormat = OutboxContentFormat.Json, ContentEncoding = OutboxContentEncoding.None,
                     Content = serializedContent,
-                    OccurredOnUtc = ts,
                 };
                 dbContext.OutboxMessages.Add(entity);
                 insertedEntities.Add(entity);
@@ -192,8 +189,8 @@ namespace Princz.Outbox.Test.TestCases
             await dbContext.SaveChangesAsync();
             dbContext.ChangeTracker.Clear();
 
-            // Sort expected processing order by OccurredOnUtc ascending (oldest first)
-            var expectedOrder = insertedEntities.OrderBy(e => e.OccurredOnUtc).Select(e => e.Id).ToList();
+            // Sort expected processing order by id time ascending (oldest first)
+            var expectedOrder = insertedEntities.OrderBy(e => OutboxMessageIds.GetTimestamp(e.Id)).Select(e => e.Id).ToList();
 
             var harness = services.GetRequiredService<ITestHarness>();
             await harness.Start();
@@ -234,7 +231,7 @@ namespace Princz.Outbox.Test.TestCases
                     actualOrder.Add(justProcessed);
                 }
 
-                // Assert — processing order must match OccurredOnUtc ascending order
+                // Assert — processing order must match id time ascending order
                 Assert.Equal(expectedOrder, actualOrder);
             }
             finally
@@ -249,7 +246,7 @@ namespace Princz.Outbox.Test.TestCases
 
         private NpgsqlPooledOutboxStore CreateStore()
         {
-            return new NpgsqlPooledOutboxStore(TestDbContextFactory.CreateDbContext);
+            return new NpgsqlPooledOutboxStore(TestDbContextFactory.CreateDbContext) { Layout = Layout };
         }
 
         private sealed class RecordingPublisher : IOutboxPublisher
@@ -268,4 +265,16 @@ namespace Princz.Outbox.Test.TestCases
                 ValueTask.FromException(new InvalidOperationException("Test: poison message"));
         }
     }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxDispatchContractTests(LayoutDatabases databases) : OutboxDispatchContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxDispatchContractTests";
+}
+
+[Collection(SingleTableOutboxDispatchContractTests.Name)]
+public sealed class SplitOutboxDispatchContractTests(LayoutDatabases databases) : OutboxDispatchContractTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxDispatchContractTests.Name)]
+public sealed class OutboxDispatchContractTestsCollection : ICollectionFixture<LayoutDatabases>;
 }
