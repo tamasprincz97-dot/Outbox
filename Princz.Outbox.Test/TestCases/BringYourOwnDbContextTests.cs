@@ -1,4 +1,4 @@
-using System.Linq;
+﻿using System.Linq;
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Inbox;
 using Princz.Outbox.Outbox.BackgroundService;
@@ -145,8 +145,8 @@ namespace Princz.Outbox.Test.TestCases
 
         /// <summary>
         /// A consumer's own entity (NOT part of the outbox schema) that carries a foreign key. Used to
-        /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> only suppresses the FK
-        /// index on the outbox entity and leaves every other entity's automatic FK index intact.
+        /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> creates no automatic FK
+        /// index on any entity, the consumer's own included.
         /// </summary>
         public sealed class ConsumerParent
         {
@@ -193,27 +193,17 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public void AddOutboxConventions_DoesNotSuppressForeignKeyIndexesOnConsumerOwnEntities()
+        public void AddOutboxConventions_CreatesNoForeignKeyIndexAnywhereInTheModel()
         {
-            // Regression guard for the model-wide FK-index-suppression flaw: AddOutboxConventions must
-            // remove the FK index ONLY for OutboxMessageEntity. A consumer's own entity with a foreign
-            // key (ConsumerChild.ParentId) must still receive its automatic FK index, while the outbox
-            // entity must still have NO type_id FK index.
+            // Owner decision: no automatic FK index on any entity, the consumer's own included.
             using var context = new ByoContextWithOwnForeignKey(
                 new DbContextOptionsBuilder<ByoContextWithOwnForeignKey>()
                     .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
 
-            var childEntity = context.Model.FindEntityType(typeof(ConsumerChild))!;
-            var childIndexes = childEntity.GetIndexes()
-                .Select(i => string.Join(",", i.Properties.Select(p => p.GetColumnName())))
-                .ToList();
-
-            // The consumer's own FK column keeps its automatic index — proving the suppression is scoped.
-            Assert.Contains(childEntity.GetForeignKeys().Single().Properties.Single().GetColumnName(), childIndexes);
-
-            // And the outbox entity is still NOT FK-indexed on type_id.
-            var outboxIndexes = DescribeOutboxMessageIndexes(context);
-            Assert.DoesNotContain("type_id", string.Join(";", outboxIndexes));
+            var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
+            Assert.Single(child.GetForeignKeys());
+            Assert.Empty(child.GetIndexes());
+            Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
         }
 
         [Fact]
@@ -256,14 +246,15 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public void DerivedOutboxDbContext_KeepsForeignKeyIndexesOfItsOwnEntities()
+        public void DerivedOutboxDbContext_CreatesNoForeignKeyIndexOnItsOwnEntities()
         {
             using var context = new DerivedContextWithOwnForeignKey(
                 new DbContextOptionsBuilder<DerivedContextWithOwnForeignKey>()
                     .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
 
             var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
-            Assert.Contains(child.GetIndexes(), i => i.Properties.Single().Name == nameof(ConsumerChild.ParentId));
+            Assert.Single(child.GetForeignKeys());
+            Assert.Empty(child.GetIndexes());
             Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
         }
 

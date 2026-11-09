@@ -37,7 +37,7 @@ namespace Princz.Outbox.Outbox.Database
 
         protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
         {
-            // Scoped to the outbox entity: a context derived from this one keeps the foreign-key indexes of its own entities.
+            // No automatic foreign-key indexes anywhere in the model, including a derived context's own entities.
             configurationBuilder.AddOutboxConventions();
         }
     }
