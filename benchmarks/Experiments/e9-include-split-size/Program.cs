@@ -150,37 +150,39 @@ internal static class Program
     private static string LibraryConst(string type, string name) =>
         (string)typeof(NpgsqlOutboxStore).Assembly.GetType(type, throwOnError: true)!
             .GetField(name, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
-    private static readonly string LibReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "ReadSql");
+    private static readonly string LibReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "FreshReadSql");
     private static readonly string LibCompleteSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "CompleteSql");
 
     private const string Predicate = "processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL";
-    private const string LockClause = " FOR UPDATE SKIP LOCKED";
+    // The fresh lane's predicate: every index arm and the 'simple' shape use it, so all of them can serve the library's claim.
+    private const string FreshPredicate = Predicate + " AND next_retry_at IS NULL";
+    private const string LockClause = " FOR NO KEY UPDATE SKIP LOCKED";
     private const string PendingIndexSql =
-        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate}""";
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {FreshPredicate}""";
 
     private static readonly IndexArm[] IndexArms =
     [
         new("current", """outbox."IX_outbox_messages_fresh" """, PendingIndexSql),
         new("include", """outbox."IX_e9_pending_include" """,
-            $"""CREATE INDEX "IX_e9_pending_include" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count, content) WHERE {Predicate}"""),
+            $"""CREATE INDEX "IX_e9_pending_include" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count, content) WHERE {FreshPredicate}"""),
         new("include-small", """outbox."IX_e9_pending_include_small" """,
-            $"""CREATE INDEX "IX_e9_pending_include_small" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count) WHERE {Predicate}"""),
+            $"""CREATE INDEX "IX_e9_pending_include_small" ON outbox.outbox_messages (occurred_on_utc, id) INCLUDE (type_id, retry_count) WHERE {FreshPredicate}"""),
     ];
 
-    // Part A claim shapes. 'lib' is the library's ReadSql; its next_retry_at filter needs a column no arm's index carries,
-    // so it can never be index-only. 'simple' is the shape of Milan Jovanović's claim (no retry filter; he orders by
+    // Part A claim shapes. 'lib' is the library's FreshReadSql (the fresh lane); every arm's index carries its predicate,
+    // so only octet_length(content) and the selected columns separate it from 'simple'. 'simple' is the shape of Milan Jovanović's claim (no retry filter; he orders by
     // occurred_on_utc alone), which the 'include' index covers. Each with and without the row lock; a '-lock' shape is never
     // index-only (LockRows needs the ctid). Each shape runs on its own freshly seeded table (see RunTrialA).
     private static string Unlocked(string sql)
     {
         var trimmed = sql.TrimEnd();
-        if (!trimmed.EndsWith(LockClause.Trim(), StringComparison.Ordinal)) throw new InvalidOperationException("ReadSql no longer ends with the lock clause.");
+        if (!trimmed.EndsWith(LockClause.Trim(), StringComparison.Ordinal)) throw new InvalidOperationException("FreshReadSql no longer ends with the lock clause.");
         return trimmed[..^LockClause.Trim().Length].TrimEnd();
     }
     private static readonly string SimpleSql = $"""
         SELECT id, type_id, retry_count, content
         FROM outbox.outbox_messages
-        WHERE {Predicate}
+        WHERE {FreshPredicate}
         ORDER BY occurred_on_utc, id LIMIT $1
         """;
     private static readonly (string Name, string Sql)[] ClaimShapes =
@@ -724,7 +726,7 @@ internal static class Program
             }
         await File.AppendAllTextAsync(Path.Combine(results, "plans-a.csv"), planCsv.ToString());
 
-        // 4. Steady drain like E1, from a stale state: claim (library ReadSql) + library CompleteSql + COMMIT, then refill.
+        // 4. Steady drain like E1, from a stale state: claim (library FreshReadSql) + library CompleteSql + COMMIT, then refill.
         await Seed(stale: true);
         await Exec(admin, $"VACUUM (ANALYZE) {Table}");
         var statements = await PgDiagnostics.ResetStatementsAsync(admin);
@@ -1275,14 +1277,14 @@ internal static class Program
             Line("## Part A: claim plans (EXPLAIN ANALYZE, BUFFERS)");
             Line();
             Line("Shapes: `simple` = Milan Jovanović's claim shape (`WHERE pending ORDER BY occurred_on_utc, id LIMIT 100`, selecting id, type_id, retry_count, content); " +
-                 "`lib` = the library's ReadSql (adds the `next_retry_at` filter, which no arm's index carries). `-lock` adds `FOR UPDATE SKIP LOCKED`. " +
+                 "`lib` = the library's FreshReadSql; every arm's index uses its `next_retry_at IS NULL` predicate. `-lock` adds `FOR NO KEY UPDATE SKIP LOCKED`. " +
                  $"VM fresh = right after VACUUM; stale = after completing the oldest {o.Churn:N0} rows and inserting {o.Churn:N0} new ones without VACUUM. " +
                  "Cell: scan node (repetition 0) / heap fetches on the first run / buffers first run, then median of 5 / median ms. " +
                  "Every shape ran on its own freshly seeded (and, for stale, freshly churned) table, so no shape inherits another's hint bits, kill bits or aborted lock xmax; " +
                  "within a shape the first run is cold and later runs see what it set.");
             Line();
             Line("- The `-lock` shapes can never be an Index Only Scan: LockRows needs the heap tuple's ctid (a junk column), so the plan reads the heap whatever the index carries. " +
-                 "The Part A drain runs the library ReadSql with the lock, which no arm covers, so the drain can only show what the wider index costs, not a covering-scan benefit.");
+                 "The Part A drain runs the library FreshReadSql with the lock, which is never index-only, so the drain can only show what the wider index costs, not a covering-scan benefit.");
             Line();
             Line($"| Arm | Kind | Size | VM | {string.Join(" | ", ClaimShapes.Select(s => s.Name))} |");
             Line($"|---|---|---:|---|{string.Concat(ClaimShapes.Select(_ => "---|"))}");
@@ -1306,7 +1308,7 @@ internal static class Program
         {
             Line("## Part A: steady drain, inserts and sizes");
             Line();
-            Line($"Drain: {o.Workers} workers, library ReadSql + CompleteSql + COMMIT, refilled, {o.SecondsA} s after VACUUM + CHECKPOINT; WAL B/msg includes the refill INSERTs. " +
+            Line($"Drain: {o.Workers} workers, library FreshReadSql + CompleteSql + COMMIT, refilled, {o.SecondsA} s after VACUUM + CHECKPOINT; WAL B/msg includes the refill INSERTs. " +
                  $"Inserts: {o.Inserts} single-row autocommit INSERTs on one connection after CHECKPOINT. " +
                  $"WAL total = insert-LSN difference; non-FPI = record bytes without full-page images (pg_walinspect; source: {string.Join(", ", a.Select(t => t.WalSource).Distinct())}). " +
                  "Every phase starts after a CHECKPOINT and the arms touch very different numbers of pages, so compare arms on non-FPI WAL; total includes the FPIs.");

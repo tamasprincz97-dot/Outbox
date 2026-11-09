@@ -1,4 +1,5 @@
-// E1: index key for retry-waiting rows. Compares the library's pending index + ReadSql ("current") with an index on
+// E1: index key for retry-waiting rows. Compares the shipped two-lane claims ("current"), the former pending index + single
+// claim ("pending"), an index on
 // (coalesce(next_retry_at, '-infinity'), occurred_on_utc, id) and a matching ORDER BY/filter ("coalesce"), and with two
 // ordered streams, fresh rows and due retries, claimed in one statement with a fixed share for retries ("twostream").
 // The orchestrator runs every (arm, waiting level, repetition) in its own fresh child process, interleaved, against a
@@ -104,7 +105,16 @@ internal static class Program
     private static string LibraryConst(string type, string name) =>
         (string)typeof(NpgsqlOutboxStore).Assembly.GetType(type, throwOnError: true)!
             .GetField(name, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!.GetRawConstantValue()!;
-    private static readonly string CurrentReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "ReadSql");
+    private static readonly string CurrentFreshReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "FreshReadSql");
+    private static readonly string CurrentDueReadSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxStore", "DueReadSql");
+    // The single claim the library shipped before the two lanes (c71dfec^), kept as the "pending" arm.
+    private const string PendingReadSql = """
+        SELECT id, type_id, retry_count, octet_length(content), content
+        FROM outbox.outbox_messages
+        WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+          AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
+        ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
+        """;
     private static readonly string CompleteSql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "CompleteSql");
     private static readonly string RetrySql = LibraryConst("Princz.Outbox.Outbox.Storage.NpgsqlOutboxSaveCommand", "RetrySql");
 
@@ -182,9 +192,16 @@ internal static class Program
         ORDER BY next_retry_at, occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
 
+    // The library's own migration indexes. Every other arm drops them (SetIndexes), so no arm runs with another arm's indexes.
+    private const string LibraryIndexSql =
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_fresh" ON outbox.outbox_messages (occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NULL""" + ";" +
+        $"""CREATE INDEX IF NOT EXISTS "IX_outbox_messages_due" ON outbox.outbox_messages (next_retry_at, occurred_on_utc, id) WHERE {Predicate} AND next_retry_at IS NOT NULL""";
+
     private static readonly Arm[] Arms =
     [
-        new("current", PendingIndexSql, CurrentReadSql, null, null),
+        // The shipped design: library indexes and claims, regular workers on the fresh lane, one extra worker on the due lane.
+        new("current", LibraryIndexSql, CurrentFreshReadSql, "current:due-worker", CurrentDueReadSql, CurrentDueReadSql),
+        new("pending", PendingIndexSql, PendingReadSql, null, null),
         new("coalesce", CoalesceIndexSql, CoalesceReadSql("statement_timestamp()"), "coalesce+clock_timestamp", CoalesceReadSql("clock_timestamp()")),
         new("twostream", FreshIndexSql + ";\n" + DueIndexSql, TwoStreamReadSql, null, null),
         new("separate", FreshIndexSql + ";\n" + DueIndexSql, FreshOnlyReadSql, "separate:due-worker", DueOnlyReadSql, DueOnlyReadSql),
@@ -724,6 +741,8 @@ internal static class Program
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_retry_key" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_fresh" """);
         await Exec(source, """DROP INDEX IF EXISTS outbox."IX_e1_due" """);
+        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_outbox_messages_fresh" """);
+        await Exec(source, """DROP INDEX IF EXISTS outbox."IX_outbox_messages_due" """);
         await Exec(source, arm.IndexSql);
     }
 
@@ -872,7 +891,8 @@ internal static class Program
         Line();
         Line("## Method");
         Line();
-        Line($"- Arms: `current` = the former library pending index, recreated as `IX_e1_pending (occurred_on_utc, id)`, + the library's `ReadSql` (read by reflection). " +
+        Line($"- Arms: `current` = the shipped two-lane design: the library's `IX_outbox_messages_fresh`/`IX_outbox_messages_due` and its `FreshReadSql` for the regular workers plus one extra worker on `DueReadSql` (both read by reflection). " +
+             "`pending` = the former single claim (`IX_e1_pending (occurred_on_utc, id)` + the pre-lane `ReadSql` with `clock_timestamp()`). Every arm except `current` drops the library's two indexes. " +
              "`coalesce` = the pending index replaced by `IX_e1_retry_key ((coalesce(next_retry_at,'-infinity')), occurred_on_utc, id)` with the same partial predicate, " +
              "filter `coalesce(...) <= statement_timestamp()` and `ORDER BY coalesce(...), occurred_on_utc, id`. " +
              "`coalesce+clock_timestamp` (EXPLAIN only, same index and data as `coalesce`) keeps the library's volatile `clock_timestamp()`, which cannot be an index condition. " +
