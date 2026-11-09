@@ -6,7 +6,56 @@ Everything here is optional. The library never calls an extension, and the queri
 
 - `outbox.oldest_pending_age` (seconds): age of the oldest message that could be dispatched now, meaning fresh rows plus retries already due. Rows still waiting for a retry delay do not count. A value that keeps growing means dispatch is stuck or too slow.
 - `outbox.unknown_type` (counter): rows this process released without spending a retry because it does not know their type id. They stay pending for a process (for example a newer version) that knows the type.
-- Logs for broker outages, recoveries, failed drains and cleanup runs.
+- `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). Alert when it rises; replay or let retention remove them.
+- `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind.
+- `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
+- `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
+- Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` no processed row exists, and under `DeleteState` (Split) a processed message is a record without a state row and no processed time is stored.
+- Tracing: with a listener on the `Princz.Outbox` ActivitySource, each batch is one `outbox.dispatch` span linking the traceparents stored with its messages. Messages enqueued under a recorded Activity carry its traceparent to the broker (`traceparent` header).
+- `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
+- Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
+
+### Partitioned tables
+
+With [id-range partitioning](storage-layouts.md#partitioning-by-id), statistics and sizes live on the partitions; the parent has none. Sum over the partition tree:
+
+```sql
+-- Partitions of one parent: bounds as times, attached or pending detach, size
+SELECT t.part, outbox.message_time(t.lo) AS from_utc, outbox.message_time(t.hi) AS to_utc, t.attached, t.detach_pending,
+       pg_size_pretty(pg_total_relation_size(t.part)) AS size
+FROM outbox.partition_tables('outbox.outbox_messages') t ORDER BY t.lo;   -- Split: outbox.outbox_message_state
+
+-- Total size and dead tuples over the tree
+SELECT pg_size_pretty(sum(pg_total_relation_size(p.relid))) AS total, sum(s.n_dead_tup) AS dead
+FROM pg_partition_tree('outbox.outbox_messages') p LEFT JOIN pg_stat_user_tables s ON s.relid = p.relid;
+
+-- Headroom by hand: inserts fail with 23514 after this instant
+SELECT max(outbox.message_time(t.hi)) FROM outbox.partition_tables('outbox.outbox_messages') t
+WHERE t.attached AND NOT t.detach_pending;
+```
+
+A partition that stays `detach_pending` across cleanup cycles is waiting for a long transaction (`DETACH ... FINALIZE` waits for every older snapshot); see section 1. Each claim locks every partition and its indexes, so watch `LWLock:LockManager` waits in `pg_stat_activity` if the partition count grows.
+
+### Split layout
+
+Under `OutboxStorageLayout.Split` there is no `outbox.outbox_messages`. Status lives in `outbox.outbox_message_state` (the churn table: every completion, retry and dead-lettering writes only here) and content and type in `outbox.outbox_message_records` (written once). Every query below that names `outbox_messages` works on state when it reads only status columns (`processed_on_utc`, `next_retry_at`, `failed_permanently_on_utc`, `retry_count`, `error`); join records by `id` for `type_id` or content:
+
+```sql
+-- Pending work by lane (section 3), Split
+SELECT count(*) FILTER (WHERE next_retry_at IS NULL) AS fresh, count(*) FILTER (WHERE next_retry_at <= now()) AS retries_due,
+       count(*) FILTER (WHERE next_retry_at > now()) AS retries_waiting
+FROM outbox.outbox_message_state WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL;
+
+-- Dead letters with their type, Split
+SELECT s.id, r.type_id, outbox.message_time(s.id) AS enqueued_at, s.failed_permanently_on_utc, s.retry_count, s.error
+FROM outbox.outbox_message_state s JOIN outbox.outbox_message_records r ON r.id = s.id
+WHERE s.failed_permanently_on_utc IS NOT NULL ORDER BY s.failed_permanently_on_utc, s.id LIMIT 50;
+
+-- Records without a state row: processed history under DeleteState; under the other modes always 0
+SELECT count(*) FROM outbox.outbox_message_records r WHERE NOT EXISTS (SELECT 1 FROM outbox.outbox_message_state s WHERE s.id = r.id);
+```
+
+Autovacuum, bloat checks and `REINDEX` target the state table and its indexes (`IX_outbox_message_state_fresh`, `_due`, `_dead_letters`). The records table only grows by insert and shrinks by retention, so `n_tup_upd` stays 0 there; a non-zero value means something outside the library updates it. The Split claim plan is a LockRows over `IX_outbox_message_state_fresh` (or `_due`) inside the CTE, then a Nested Loop probing `PK_outbox_message_records` once per message (`LATERAL ... LIMIT 1`).
 
 ## 1. Long transactions holding back VACUUM
 
@@ -33,17 +82,15 @@ FROM pg_stat_user_tables
 WHERE schemaname = 'outbox';
 ```
 
-The outbox table churns: every message is inserted, updated (or deleted with `AddOutboxDeleteOnComplete`) and later deleted by cleanup. If `n_dead_tup` keeps climbing between autovacuum runs, tune autovacuum for this table only:
+The outbox table churns: every message is inserted, updated (or deleted with `OutboxCompletion.DeleteMessage` or `DeleteState`) and later deleted by cleanup. The schema already sets the churn table (`outbox_messages`, or `outbox_message_state` under Split) to `vacuum_truncate = off` and autovacuum by row count (scale factors 0, thresholds 1000, no cost delay; see [storage-layouts.md](storage-layouts.md#physical-schema-both-layouts)). If `n_dead_tup` still keeps climbing between autovacuum runs, tune it for this table only, for example:
 
 ```sql
 ALTER TABLE outbox.outbox_messages SET (
-  autovacuum_vacuum_scale_factor = 0,      -- vacuum by a fixed number of dead rows, not a share of the table
-  autovacuum_vacuum_threshold    = 10000,  -- example; pick it from your message rate
-  autovacuum_analyze_scale_factor = 0.05
+  autovacuum_vacuum_threshold = 10000      -- example; pick it from your message rate
 );
 ```
 
-The numbers are examples, not measured recommendations (experiment E5 still needs a rerun). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
+The shipped values are defaults, not measured recommendations (experiment E5 still needs a rerun; E12 measures them per layout, results pending). Autovacuum cannot help while a long transaction from section 1 pins the horizon.
 
 ## 3. Pending work by lane
 
@@ -58,6 +105,22 @@ SELECT count(*) AS dead_letters FROM outbox.outbox_messages WHERE failed_permane
 ```
 
 This counts rows, so run it ad hoc, not on a tight schedule against a large backlog. For a continuous signal use `outbox.oldest_pending_age`.
+
+No table stores the enqueue time: every id is a ULID or UUIDv7 whose first 48 bits are that time, and the migrations create `outbox.message_time(id)` to read it (the same instant as `OutboxMessageIds.GetTimestamp` in C#). Both queries below walk one partial index; under the Split layout read `outbox.outbox_message_state` instead of `outbox.outbox_messages`.
+
+```sql
+-- Age of the oldest fresh message (the lowest id is the oldest).
+SELECT now() - outbox.message_time(id) AS oldest_fresh_age
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+ORDER BY id LIMIT 1;
+
+-- Dead letters with their enqueue time.
+SELECT id, outbox.message_time(id) AS enqueued_at, failed_permanently_on_utc, retry_count, error
+FROM outbox.outbox_messages
+WHERE failed_permanently_on_utc IS NOT NULL
+ORDER BY failed_permanently_on_utc, id LIMIT 50;
+```
 
 ## 4. Per-statement cost with pg_stat_statements
 
@@ -81,7 +144,7 @@ SELECT * FROM pgstatindex('outbox."IX_outbox_messages_fresh"');
 SELECT * FROM pgstatindex('outbox."IX_outbox_messages_due"');
 ```
 
-Each call reads every page of the relation, so run it by hand, never on a schedule against a large bloated table.
+Under Split, run the same on `outbox.outbox_message_state` and `IX_outbox_message_state_*`, and `pgstattuple` on the records table's TOAST relation (`SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'outbox.outbox_message_records'::regclass`) for payload bloat. Each call reads every page of the relation, so run it by hand, never on a schedule against a large bloated table.
 
 ## 6. Slow plans with auto_explain
 

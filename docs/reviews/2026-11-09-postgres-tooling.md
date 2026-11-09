@@ -82,7 +82,7 @@ HypoPG needs a separate image. Either use a Debian `postgres:17` base with PGDG 
 |---|---|---|
 | pg_stat_statements | Run `SELECT pg_stat_statements_reset();` before each run. Afterwards, read `calls, mean_exec_time, rows, shared_blks_hit/read/dirtied/written, wal_records, wal_fpi, wal_bytes` for the claim, retry claim, completion UPDATE or DELETE, cleanup DELETE and inserts | Which statement produces the client-side WAL and dirtied pages, for example completion by UPDATE versus DELETE. `id = ANY($ids)` normalizes to one entry, so batch size does not split the stats |
 | pg_walinspect (keep) | Stay the source of **total** WAL per message (LSN deltas) | pg_stat_statements misses VACUUM WAL. It charges side-effect WAL (pruning, full-page images triggered by a read) to whichever statement triggered it, and commit-record WAL to the COMMIT entry |
-| pgstattuple | After each churn run, also call `pgstatindex('outbox."IX_outbox_messages_pending"')` and the other partial indexes, plus `pgstattuple(<reltoastrelid>)` | Whether bottom-up deletion and VACUUM keep the claim index compact (`avg_leaf_density`, `deleted_pages`), and how much TOAST bloat payloads above about 2 KB cause |
+| pgstattuple | After each churn run, also call `pgstatindex('outbox."IX_outbox_messages_fresh"')` and the other partial indexes, plus `pgstattuple(<reltoastrelid>)` | Whether bottom-up deletion and VACUUM keep the claim index compact (`avg_leaf_density`, `deleted_pages`), and how much TOAST bloat payloads above about 2 KB cause |
 | auto_explain (diagnostics profile) | Collect plans from the jsonlog | Whether the pending partial index is still chosen under bloat, and the buffer counts the LIMIT scan touches. EXPLAIN does **not** report how many rows SKIP LOCKED skipped or how many index entries were dead, so those must be inferred from buffer counts |
 | pev2 | Save `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON)` of each hot statement at small and large backlog, clean and bloated, next to the BenchmarkDotNet output. Run claim and completion inside `BEGIN … ROLLBACK` | Visual diff of pages touched before LIMIT is satisfied. Use the standalone `pev2.html` offline, not the hosted service |
 | pg_buffercache | Sample buffer and dirty-buffer counts per outbox relation, TOAST relation and index, filtered by `reldatabase` | Explains the WAL and bloat numbers. It does not change them |
@@ -154,7 +154,7 @@ Note in the docs that stats reset on Neon compute suspend.
 **3.5 Index and table bloat with pgstattuple** (Azure, Cloud SQL, Neon, RDS, Aurora. Supabase unverified). This reads every page, so run it ad hoc and never on a schedule against a large bloated table.
 
 ```sql
-SELECT * FROM pgstatindex('outbox."IX_outbox_messages_pending"');
+SELECT * FROM pgstatindex('outbox."IX_outbox_messages_fresh"');
 SELECT * FROM pgstattuple('outbox.outbox_messages');
 ```
 

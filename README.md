@@ -35,6 +35,16 @@ look like a duplicate of the first. Adding the same event twice fails the transa
 primary key. `IOutboxMessageIdGenerator` and the ULID generators were removed, along with the
 writer constructors that took one.
 
+## Guarantees, ordering, tracing and correlation
+
+- **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
+- **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one aggregate can arrive in either order. Put an aggregate version in the event and let the consumer discard stale ones.
+- **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Every effect is bounded by `MaxIdClockSkew` (default 1 minute), which writers enforce.
+- **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels.
+- **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
+- **Correlation.** An event implementing `IOutboxCorrelated` stores its `CorrelationId`, sent as the AMQP `correlation-id` (and MassTransit's `CorrelationId`). Use it for a business key that must survive trace sampling; leave it null otherwise.
+- **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. Which layout suits which payload size is decided by experiment E12, whose **results are pending**; until then SingleTable stays the default. Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](docs/storage-layouts.md).
+
 ## Synchronization context
 
 The library does not use `ConfigureAwait(false)`. It assumes it runs without a
@@ -48,8 +58,10 @@ Register an `IDbContextFactory<TContext>` for a PostgreSQL context implementing
 and publisher, and call `AddOutboxProcessorBackgroundService()`. Alternatively,
 `AddNpgsqlOutboxServices(dataSource)` registers the direct Npgsql writer and store.
 The caller owns a supplied data source. Apply the EF migrations before processing;
-`Princz.Outbox/outbox.sql` contains the idempotent deployment script. Bring-your-own
-contexts need the corresponding model migration in their own migration assembly.
+`Princz.Outbox/outbox.sql` (SingleTable) and `Princz.Outbox/outbox-split.sql` (Split) are the
+idempotent deployment scripts. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
+(the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
+their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
 `EFCoreOutboxUnitOfWorkProvider` doesn't work with a retrying execution strategy such as
 `EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
 the strategy. Register a context without one for producing, or use the Npgsql writer.
@@ -64,9 +76,9 @@ outcome fails to update its row, so a reported acknowledgement is always durable
 
 Retries run in their own lane. `AddOutboxProcessorBackgroundService` registers two hosted
 services: the fresh drain claims only rows that are not waiting for a retry, in write order
-(index `IX_outbox_messages_fresh`), and a retry worker wakes every `RetryPollInterval`
-(default 1 s) and dispatches the retries whose time has come, earliest first
-(`IX_outbox_messages_due`), one batch at a time until a batch comes back short. Both use the
+(index `IX_outbox_messages_fresh`; `IX_outbox_message_state_fresh` under Split), and a retry worker
+wakes every `RetryPollInterval` (default 1 s) and dispatches the retries whose time has come, earliest
+first (`IX_outbox_messages_due` or `IX_outbox_message_state_due`), one batch at a time until a batch comes back short. Both use the
 same dispatcher, retry accounting and outage backoff, so a backlog of waiting retries no
 longer slows fresh dispatch and a retry burst no longer starves fresh rows (experiment E1:
 200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 22-30k). A
@@ -75,15 +87,19 @@ fresh lane. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, c
 `OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
 versions must be recreated (see the release notes).
 
-By default a published message keeps its row, with `processed_on_utc` set, until the cleanup
-service deletes it after `ProcessedRetentionDuration`. `services.AddOutboxDeleteOnComplete()`
-deletes the row in the batch's save instead, with the same count check and in the same commit.
-In experiment E4 that wrote 35-47% less WAL at 512 B payloads, halved dead tuples and made
-cleanup almost free, because the payload is never rewritten. The cost is history: published
-messages leave no row to audit or query, and `ProcessedRetentionDuration` has no effect.
-Retries, dead letters and replay are unchanged, and inbox deduplication does not use outbox
-rows. It works with `AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection
-modes; a store you build yourself takes `DeleteOnComplete = true`.
+By default (`OutboxCompletion.MarkProcessed`) a published message keeps its row, with
+`processed_on_utc` set, until the cleanup service deletes it after `ProcessedRetentionDuration`.
+`services.AddOutboxCompletion(OutboxCompletion.DeleteMessage)` deletes the message in the batch's
+save instead, with the same count check and in the same commit. In experiment E4 that wrote
+35-47% less WAL at 512 B payloads, halved dead tuples and made cleanup almost free, because the
+payload is never rewritten. The cost is history: published messages leave no row to audit or
+query, and `ProcessedRetentionDuration` has no effect. Under the Split layout,
+`OutboxCompletion.DeleteState` deletes only the state row and keeps the immutable record as
+history (a record without a state row is processed) until its id time passes
+`ProcessedRetentionDuration`. Retries, dead letters and replay are the same in every mode, and
+inbox deduplication does not use outbox rows. It works with `AddOutboxServices<T>` and
+`AddNpgsqlOutboxServices` in both connection modes; a store you build yourself takes
+`Completion = ...`. `DeleteState` with `SingleTable` throws.
 
 The `outbox.oldest_pending_age` gauge reports the age of the oldest message that could be
 dispatched now: the oldest fresh one, or the retry due longest. Retries still waiting for their time do
@@ -280,8 +296,11 @@ Broker-closed channels are recreated on the next attempt, so a repaired exchange
 binding can recover through the same publisher instance.
 
 An explicit `ContentType` overrides serializer metadata for every row; leave it unset
-for mixed JSON/MessagePack tables. Existing calls without a serializer or override
-retain their JSON content type. This adapter uses raw bytes rather than
+for mixed JSON/MessagePack tables. Without it, each row's stored format sets the content type;
+a custom format needs `Serializer` to map it, or is sent as `application/octet-stream`.
+Every message carries `message-id`, `type` (the type id), `timestamp` (the id's time), and,
+when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` routes by type id,
+resolved once per type. This adapter uses raw bytes rather than
 MassTransit's envelope: configure compatible consumers, including raw JSON options
 when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
 existing normal MassTransit consumers.

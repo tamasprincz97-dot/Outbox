@@ -60,13 +60,28 @@ services.Configure<OutboxOptions>(options => options.RetryPollInterval = TimeSpa
 
 Failed messages wait in their own stream. The fresh drain claims only rows with no pending retry (`IX_outbox_messages_fresh`, write order); a separate hosted service, registered by `AddOutboxProcessorBackgroundService`, wakes every `RetryPollInterval` and dispatches retries whose time has come (`IX_outbox_messages_due`, earliest first), one batch at a time until a batch comes back short. In experiment E1 a single stream filtering `next_retry_at` row by row fell to 3.2k msg/s with read p99 62 ms behind 200k waiting retries, and a retry burst starved fresh rows; two lanes held ~29-30k msg/s, p99 ~1.7 ms, with neither stream starved. The cost is latency: a retry goes out up to `RetryPollInterval` after its delay (E1 retry wait p50 22-29 ms at a 50 ms poll), and the retry lane takes one more dispatch connection while it runs (see `UseOutboxDispatchSettings`). With `OutboxDispatchConnections.Lanes` it keeps its own held lane, so it never waits for a fresh lane and fresh batches never wait for it.
 
-## Delete on complete
+## Completion mode
 
 ```csharp
-services.AddOutboxDeleteOnComplete(); // opt-in; before or after AddOutboxServices<T> / AddNpgsqlOutboxServices
+services.AddOutboxCompletion(OutboxCompletion.DeleteMessage); // opt-in; before or after AddOutboxServices<T> / AddNpgsqlOutboxServices
 ```
 
-The save deletes each published row instead of setting `processed_on_utc`. The statement keeps the completion's safety check: every id must delete exactly one row of the batch, or a division by zero aborts the transaction before the `COMMIT` in the same command. In experiment E4 ([write-up](experiments-2026-11-08.md#e4-delete-on-completion-vs-update-plus-cleanup)) it wrote 35-47% less WAL at 512 B payloads, left half the dead tuples and cut cleanup from 225 to 28 ms, because the UPDATE rewrites the row with its inline payload and cleanup deletes it again later. At 8 KiB (TOAST) it removed the cleanup stalls, but the drain ran about 12% slower; 128 KiB and compressible payloads were not measured, so it is not the default. The cost: no processed history (no audit or query of published messages), and `ProcessedRetentionDuration` has no effect; the cleanup service still deletes dead letters and inbox rows. Retries, dead letters and replay are unchanged, and inbox deduplication does not depend on outbox rows. A store built by hand takes `new NpgsqlPooledOutboxStore(source) { DeleteOnComplete = true }` (or the lane store); the mode is fixed per store, so its pooled save commands never mix the two statements.
+`DeleteMessage`: the save deletes each published message instead of setting `processed_on_utc`. The statement keeps the completion's safety check: every id must delete exactly one row of the batch, or a division by zero aborts the transaction before the `COMMIT` in the same command. In experiment E4 ([write-up](experiments-2026-11-08.md#e4-delete-on-completion-vs-update-plus-cleanup)) it wrote 35-47% less WAL at 512 B payloads, left half the dead tuples and cut cleanup from 225 to 28 ms, because the UPDATE rewrites the row with its inline payload and cleanup deletes it again later. At 8 KiB (TOAST) it removed the cleanup stalls, but the drain ran about 12% slower; 128 KiB and compressible payloads were not measured, so it is not the default. The cost: no processed history (no audit or query of published messages), and `ProcessedRetentionDuration` has no effect; the cleanup service still deletes dead letters and inbox rows. Retries, dead letters and replay are unchanged, and inbox deduplication does not depend on outbox rows. A store built by hand takes `new NpgsqlPooledOutboxStore(source) { Completion = OutboxCompletion.DeleteMessage }` (or the lane store); the mode is fixed per store, so its pooled save commands never mix statements. Under the Split layout, `OutboxCompletion.DeleteState` deletes only the state row and keeps the record as history until retention ([storage-layouts.md](../storage-layouts.md#completion-modes)); E12 measures it against `MarkProcessed`.
+
+## Storage layout
+
+```csharp
+// EF path: the layout comes from the context's model.
+services.AddPooledDbContextFactory<OutboxSplitDbContext>(o => o.UseNpgsql(dataSource)); // or a context overriding StorageLayout => Split
+services.AddOutboxServices<OutboxSplitDbContext>();
+// Npgsql path: say it once; the store, the writer and retention follow.
+services.AddNpgsqlOutboxServices(dataSource);
+services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
+```
+
+`SingleTable` (default) keeps every column in `outbox.outbox_messages`. `Split` writes the immutable columns (id, type, format, encoding, traceparent, correlation id, content) once into `outbox_message_records` and the mutable ones into a narrow `outbox_message_state`, so completions, retries and dead-lettering rewrite only the state row. The cost is a second row per message on insert and a primary-key probe of records per claimed message. The layout is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the matching migration set); there is no conversion. A store built by hand takes `Layout = OutboxStorageLayout.Split`. Bring-your-own EF contexts call `modelBuilder.AddOutboxEntities(OutboxStorageLayout.Split)`.
+
+Which layout to pick per payload size and completion mode is E12's question (`benchmarks/Experiments/e12-split-layout`); **its results are pending**, so SingleTable stays the default and no size band is recommended yet. See [storage-layouts.md](../storage-layouts.md#choosing-a-layout) for the fixed decision rules and the expected trade-off.
 
 ## Retention
 

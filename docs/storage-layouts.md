@@ -1,0 +1,123 @@
+# Storage layouts and partitioning
+
+The outbox has two table layouts and an optional partitioned mode. All three choices are made when the database is created; none can be converted later. A different choice means a new database.
+
+| Choice | How | Default |
+|---|---|---|
+| Layout `SingleTable` | `outbox.sql` or the `OutboxDbContext` migrations | yes |
+| Layout `Split` (immutable `outbox_message_records` + mutable `outbox_message_state`) | `outbox-split.sql` or the `OutboxSplitDbContext` migrations, plus `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path | no |
+| Id-range partitioning, either layout | `OutboxPartitioning.EnableSql(layout, interval, ahead)` once, on the new, empty database, plus `AddOutboxPartitioning(interval, ahead)` in every process | no |
+
+## Choosing a layout
+
+**E12 results are pending.** The experiment that decides the default and the per-size advice (`benchmarks/Experiments/e12-split-layout`, design §7) is built but has not been run on the timed server yet. Until it has, SingleTable stays the default and the rest of this section is the expected trade-off, not a measurement. When E12 runs, its `results.md` applies these rules mechanically and this section takes its verdicts:
+
+- **Default switch:** Split becomes the default only if, at profile M (80% 500 B, 18% 4 KB, 2% 64 KB) with MarkProcessed, it writes at least 25% less WAL per message than the better of SingleTable and SingleTable with `fillfactor = 50` (non-overlapping ranges over three runs), drains at 0.95x or better, has claim p99 at most 1.2x, ends no larger, and is no more than 10% worse on WAL at 256 B.
+- **Per payload size and completion mode:** Split is recommended where it wins WAL by at least 25%; SingleTable (or SingleTable with DeleteMessage) where Split loses or lands within 10%; "either" in between.
+- **DeleteState** is recommended over MarkProcessed under Split where it wins WAL by at least 15% with claim p99 at most 1.1x.
+- **`fillfactor` and `lz4`** are documented as options where they win at least 10% WAL or drain throughput without raising claim p99 by more than 10%.
+
+| | SingleTable | Split |
+|---|---|---|
+| A completion or retry rewrites | the whole row, payload included (TOASTed content is not copied, but the inline part and every index entry are) | only the narrow state row; the record is never updated |
+| Claim | one index scan | index scan on state, then one primary-key probe on records per message (`LATERAL ... LIMIT 1`) |
+| Insert | one row | two rows in one statement (two COPY targets for the COPY writer) |
+| Dead tuples left for vacuum | wide rows | narrow state rows (plus records at retention) |
+| Claim order | id (enqueue time) | id (enqueue time) |
+| Processed history without a processed time | no | `DeleteState`: the record stays, the state row goes |
+
+Expected: Split pays off for larger payloads with MarkProcessed or retries, where SingleTable rewrites wide rows; SingleTable with DeleteMessage stays the cheapest at small payloads. E12 replaces "expected" with numbers.
+
+**Switching.** There is no conversion: a layout (and partitioning) is chosen when the database is created. To change it, create a new database with the other migration set, point new producers at it, and drain the old one with a dispatcher of the old layout until it is empty.
+
+**Raw SQL and EF caveats under Split.**
+- Anything that reads or writes `outbox.outbox_messages` directly (dashboards, CDC, scripts, the queries in older versions of monitoring.md) breaks: the table does not exist. Use `outbox_message_records` for content and type, `outbox_message_state` for status; `docs/monitoring.md` has both forms.
+- EF: `ExecuteDelete` is not supported on the split entity; `ExecuteUpdate` works only when its filter and setters touch one table. The library uses neither.
+- A record without a state row is invisible to the claims (they read state first). Never delete from `outbox_message_state` by hand to "complete" a message unless you mean DeleteState's semantics.
+
+**Per-table tuning.** Autovacuum targets the churn table: `outbox_message_state` under Split, `outbox_messages` under SingleTable. `outbox_message_records` changes only by insert and retention, so its defaults rarely need tuning. Fillfactor below 100 on the churn table leaves room for same-page (HOT) updates; E12's `L1-UF` (SingleTable, 50) and `S-UF` (state, 70) arms price it.
+
+**A two-partition table (pending / processed).** Some implementations partition the outbox `BY LIST ((processed_on_utc IS NULL))`, so completion moves a row to a processed partition. The library does not ship it. E12's `L1-LP` arm measures it with the library's SQL unchanged (PostgreSQL 17 accepts the DDL; the parent has no primary key, each partition has its own). Completion then becomes a cross-partition move, and a concurrent claim can fail with SQLSTATE 40001 "tuple to be locked was already moved to another partition". The fixed rule: it is documented as an alternative only if it shows no such failure at ConcurrentBatches 8, writes at least 15% less WAL per message than both SingleTable and Split with DeleteState, and keeps claim p99 within 1.1x of Split with DeleteState; otherwise this section records it as measured and rejected. Result: pending.
+
+## Physical schema (both layouts)
+
+- **No foreign keys.** Neither `outbox_message_types` nor (under Split) the records table is referenced. `outbox_message_types` stays the registry; writers take type ids only from `MessageTypeHelper`, which throws for an unregistered type. Under Split the writers insert a record and its state row in one statement or transaction, and every statement that removes a message deletes both tables explicitly, state first. Delete a message through its state row, never by hand from records alone. EF's `ExecuteDelete` is not supported on the split entity; `ExecuteUpdate` works only when it touches one table.
+- **Indexes:** the primary keys (btree `fillfactor = 100`: ids arrive nearly in order), the fresh index `(id)`, the due index `(next_retry_at, id)` and the dead-letter index, all partial. No processed index: retention walks the primary key by id range (`id < outbox.id_upper_bound(cutoff)`; a message is processed after its id time), in id order, keyset-paged, so pending and dead-letter rows inside the range are read once per cleanup run.
+- **Storage parameters** on the churn table (`outbox_messages`, or `outbox_message_state` under Split): `vacuum_truncate = off`, and autovacuum by row count (`autovacuum_vacuum_scale_factor = 0`, `autovacuum_vacuum_threshold = 1000`, the same for insert and analyze, `autovacuum_vacuum_cost_delay = 0`). `outbox_message_records` has `vacuum_truncate = off` only. They are defaults (`OutboxSchema.ChurnStorageParameters`); tune them with `ALTER TABLE ... SET (...)`.
+- **What EF cannot express** is in `OutboxSchema.PostCreateSql(layout)`: the functions `outbox.message_time(id)` and `outbox.id_upper_bound(t)`, the PK fillfactor, and under Split the fresh index on state `(id)` (EF would also index `id` on records), the state autovacuum parameters and the removal of EF's entity-splitting link `state.id -> records.id`. Each migration set runs it as its last, hand-written migration (`OutboxPostCreate`, `OutboxSplitPostCreate`), and the `.sql` scripts include it. **A database created with `EnsureCreated` must run it once afterwards** (`ExecuteSqlRaw(OutboxSchema.PostCreateSql(layout))`); it is idempotent.
+
+## Completion modes
+
+| `OutboxCompletion` | Layouts | Save | Retention of processed messages |
+|---|---|---|---|
+| `MarkProcessed` (default) | both | sets `processed_on_utc` | rows with `processed_on_utc < cutoff` |
+| `DeleteMessage` | both | deletes the message (both tables under Split) | nothing left to purge |
+| `DeleteState` | Split only | deletes the state row; the record stays as history, `processed_on_utc` is never set | records without a state row whose id time is before the cutoff |
+
+Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. Under `DeleteState` the tables hold no processed count: use the `outbox.messages_*` counters. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter.
+
+## Partitioning by id
+
+Every message id is a ULID or UUIDv7, so its first 48 bits are its enqueue time in milliseconds. With partitioning, the outbox tables are `PARTITION BY RANGE (id)` with bounds built from times, and retention drops whole partitions instead of deleting rows: no per-row WAL, no dead tuples, no vacuum of purged pages. The primary key stays `(id)` and rows never move. Under Split, records and state get identical bounds. The inbox is not partitioned.
+
+**Measured verdict: pending.** E12's `-P` arms decide it; until they run, partitioning is opt-in and unmeasured on this codebase, so do not enable it without a reason. The rule, fixed before the data: partitioning is recommended for a layout only if, at profile M with MarkProcessed, it writes at least 20% less WAL per message (non-overlapping) or ends at least 30% smaller with 30% less autovacuum time, drains at 0.95x or better, and keeps claim p99 and insert p99 during maintenance within 1.2x, with no maintenance stall above 50 ms at p99. E12 also sets the `MaxPartitions` default (the largest of 14, 25 or 38 partitions whose claim p99 stays within 1.3x with LockManager waits under 5%) and decides whether the `SET LOCAL plan_cache_mode` prefix stays.
+
+### Turning it on
+
+1. Create the database with the layout's migration (or `.sql` script).
+2. Run `OutboxPartitioning.EnableSql(layout, interval, ahead)` once:
+   - shipped contexts: `await db.Database.MigrateAsync(); await db.Database.ExecuteSqlRawAsync(OutboxPartitioning.EnableSql(layout, interval, ahead));`
+   - your own EF migrations: paste the generated text into `migrationBuilder.Sql(...)` at the end of the migration that creates the outbox tables (pasting keeps it frozen); its `Down` drops the parents, which drops their partitions, plus `DROP FUNCTION IF EXISTS` for the `outbox.*` functions below;
+   - Npgsql only: run `outbox.sql` / `outbox-split.sql`, then the `EnableSql` text in one `NpgsqlCommand`.
+
+   It raises 55000 if any outbox row exists, and is a no-op on tables that are already partitioned. The text contains no braces, so it is safe for `ExecuteSqlRaw`.
+3. Call `services.AddOutboxPartitioning(interval, ahead)` in every process. A producer-only process whose database is maintained by a dispatcher deployment passes `runCleanupService: false`. A store built by hand takes `Partitioning = new OutboxPartitioning { Interval = ..., Ahead = ... }`.
+
+`AddOutboxPartitioning` also sets `OutboxOptions.MaxIdAge` to 1 day when it is null: writers then reject ids older than `now - MaxIdAge` with `ArgumentException`, instead of failing with 23514 (no partition) inside your business transaction.
+
+### What it does at run time
+
+Partition maintenance runs inside retention (`OutboxCleanupService`, once at start and then every cleanup period) on every instance that runs cleanup, serialised by one transaction-scoped advisory lock (key `OutboxPartitioning.PartitionLockKey`). It works through PgBouncer in transaction mode.
+
+- **Ensure:** creates partitions contiguously from the newest bound to `now + Interval * Ahead`. A new partition is `CREATE TABLE ... (LIKE parent)` with its own `<name>_bounds` CHECK, then `ATTACH`, which the CHECK makes scanless. Changing `Interval` realigns from the next boundary.
+- **Retire:** a partition whose upper bound is older than the processed cutoff is detached (`DETACH ... CONCURRENTLY`, never blocking DML) and dropped only if every row in it would already be deleted by retention: no pending row (fresh, due or waiting retry), no processed row newer than the cutoff, no unexpired dead letter. Otherwise it stays, and its expired rows go by the normal row purge. Anything left standalone after a crash, a timeout or a replay racing the detach is re-checked and dropped or re-attached by the next cycle.
+- **Row purge:** only inside expired partitions that had to stay. Processed rows therefore live from `ProcessedRetentionDuration` up to `ProcessedRetentionDuration + Interval + cleanup period`.
+- The save batch starts with `SET LOCAL plan_cache_mode = force_custom_plan`, so the outcome statements prune to the partitions that hold the batch's ids.
+
+### Choosing the values
+
+`AddOutboxPartitioning` validates (at the first options resolve):
+
+1. `Interval` is whole seconds, at least 1 s (1 h or more in production); `Ahead` is at least 2.
+2. `Interval * Ahead >= MaxIdClockSkew + 2 * cleanup period`, where the cleanup period is `max(OutboxProcessorFrequencySeconds * 60 s, 60 s)`.
+3. `MaxIdAge + MaxIdClockSkew <= ProcessedRetentionDuration`.
+4. `ceil(ProcessedRetentionDuration / Interval) + Ahead + 1 <= MaxPartitions` (default 48). Each claim locks every partition and its indexes, so keep the count small.
+5. `DetachTimeout` (derived: `max(2 min, 2 * PublishBatchTimeout + BatchReadTimeout)`) exceeds `PublishBatchTimeout + BatchReadTimeout`.
+
+The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 partitions.
+
+### Failure modes
+
+- **Running out of partitions.** If no instance runs cleanup for `Interval * Ahead`, inserts fail with 23514. A startup check logs Critical when the tables are partitioned and the process neither maintains them nor declares that another process does, or when the newest partition is less than one Interval ahead. Alert on `outbox.partition.headroom` below one Interval.
+- **Startup fails** on a schema the store cannot serve: `AddOutboxPartitioning` over plain tables, only one Split table partitioned, or a DEFAULT partition on an outbox table. A partitioned schema without `AddOutboxPartitioning` keeps working: retention maintains it with the defaults and logs a warning once.
+- **Pinned partitions.** A pending row or an unexpired dead letter keeps its partition; rows of a type no process can dispatch keep theirs forever. An Error log names expired partitions kept alive once the count exceeds `MaxPartitions`.
+- **Long transactions** (for example `pg_dump`) delay `DETACH CONCURRENTLY` and `FINALIZE`; retention of those partitions waits, DML does not.
+- **Replay racing a detach.** Replaying an *expired* dead letter while its partition is being detached can make a batch that claimed it fail its save once (22012) and publish again: at-least-once, as documented.
+
+### Requirements and operations
+
+- The application role must own the outbox tables (or be a member of the owner role) and have CREATE on schema `outbox`.
+- There are no foreign keys between the partitioned outbox tables or to `outbox_message_types`, and never a DEFAULT partition.
+- Every new partition gets its table's storage parameters (above) and a fillfactor-100 primary key; tune them per partition with `ALTER TABLE outbox.<partition> SET (...)`. A partitioned parent takes no storage parameters.
+- `partition_guard` has no processed index to use: for each expired candidate partition under `MarkProcessed` it reads the partition's heap once per cleanup cycle until the partition goes.
+- Later migrations: ADD/DROP/ALTER COLUMN on a parent recurses. `CREATE INDEX` on a parent recurses but cannot be CONCURRENTLY; use `CREATE INDEX ON ONLY parent`, then CONCURRENTLY per partition, then `ALTER INDEX ... ATTACH PARTITION`. Anything touching the (absent) foreign keys needs `IF EXISTS`.
+- CDC needs `publish_via_partition_root = true`. Sum sizes and statistics over `pg_partition_tree` (see [monitoring](monitoring.md)).
+- There is no way back (no DisableSql): recreate the database to leave partitioned mode.
+
+### SQL functions
+
+`EnableSql` and `OutboxPartitioning.FunctionsSql` (idempotent `CREATE OR REPLACE`) install, in schema `outbox`: `message_time(id)`, `id_upper_bound(t)` (the lowest uuid whose time is at or after `t`; partition bounds and retention use it), `uuid_constant`, `partition_tables(parent)` (every attached, pending or standalone table of a parent, with its bounds), `create_partitions`, `partition_guard`, `attach_standalone` and `finish_partition`.
+
+## E12
+
+`benchmarks/Experiments/e12-split-layout` (README there) runs every arm through the real registrations against a fresh database per cell and writes `results.md` with the rules above applied mechanically. `--smoke` checks the pipeline in about a minute; `--profile standard` (default) is about 5 hours; `--profile full` is design §7's matrix with its longer windows. Results: pending.
