@@ -4,6 +4,8 @@ New performance work: [selectable writers, optional versioned MessagePack (LZ4 o
 
 [Remaining performance ideas and validation priorities](docs/performance/remaining-ideas.md).
 
+[Monitoring and troubleshooting](docs/monitoring.md): long transactions, dead tuples, lanes, pg_stat_statements, bloat.
+
 Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
 
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).
