@@ -20,7 +20,8 @@ namespace Princz.Outbox.Outbox.Storage;
 /// The held connections count against the data source's pool for as long as the store lives.
 /// <para>
 /// Npgsql only notices a dead socket when it next uses it, so after a server restart, a failover or an idle drop by a
-/// firewall, each idle lane fails one batch before it is dropped. Lanes are never pruned and <c>Connection Lifetime</c> does
+/// firewall, the first batch on a dead lane fails. Its broken connection then drops every idle lane, so the following
+/// batches open fresh connections instead of each failing on another dead lane. Lanes are never pruned and <c>Connection Lifetime</c> does
 /// not apply to them, so set <c>Keepalive</c> on the data source;
 /// <see cref="NpgsqlOutboxDataSourceExtensions.UseOutboxDispatchSettings"/> with <see cref="OutboxDispatchConnections.Lanes"/>
 /// does that and keeps <c>Minimum Pool Size</c> at 0, so no warm pooled connections sit idle beside the held lanes.
@@ -56,6 +57,18 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
 
     private void Return(Lane lane)
     {
+        if (!lane.IsOpen)
+        {
+            // Its connection broke. A restart or failover breaks every idle lane too, and each would fail a batch of its
+            // own before being found out, so drop them all now and let the next batches open fresh ones. After a single
+            // killed backend this also drops healthy lanes; reopening one costs a connect and a prepare.
+            // A disposed lane goes back to the data source's pool, which would hand the dead socket out again; clearing the
+            // pool first makes those connections close on return (and closes its idle ones, dead too after a restart).
+            NpgsqlConnection.ClearPool(lane.Connection);
+            lane.Dispose();
+            while (_idle.Reader.TryRead(out var idle)) idle.Dispose();
+            return;
+        }
         // TryWrite fails when the idle limit is reached or the store is disposed (the channel is completed).
         if (!lane.IsUsable || !_idle.Writer.TryWrite(lane)) lane.Dispose();
     }
@@ -74,7 +87,8 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
         private bool _reusable = true;
 
         internal NpgsqlConnection Connection => connection;
-        internal bool IsUsable => _reusable && connection.FullState == ConnectionState.Open;
+        internal bool IsOpen => connection.FullState == ConnectionState.Open;
+        internal bool IsUsable => _reusable && IsOpen;
 
         // Rebinding to the same connection keeps the commands prepared, so EnsurePreparedAsync sends nothing after the first batch.
         public NpgsqlOutboxReadCommand RentRead() => _read;

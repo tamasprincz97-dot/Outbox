@@ -199,7 +199,7 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 | E6 open-loop latency | Bimodal tail of 0.25 to 2 s, likely WAL or checkpoint I/O (not tested); closed-loop measurement hides it | None. Measure more |
 | E7 LISTEN/NOTIFY | p50 2.5 s to 4.5 ms for about 6 ms/s of CPU while messages flow | **Opt-in**, after adding reconnect |
 | E8 large-payload alloc | Dispatch allocates about 0.02x the payload, not 2x; no GCs | None |
-| E10 pooled vs lanes (2026-11-09) | End to end on localhost, Lanes is no faster (read p50 ranges overlap, drain msg/s equal); with ConcurrentBatches 4 it recovers 3x slower after a backend kill or a server restart | **Keep Pooled as the default**; Lanes stays opt-in |
+| E10 pooled vs lanes (2026-11-09) | End to end on localhost, Lanes is no faster (read p50 ranges overlap, drain msg/s equal). With ConcurrentBatches 4 it first recovered 3x slower after a fault; after the lane store learned to drop every idle lane when one breaks, it recovers like Pooled (re-run) | **Keep Pooled as the default**; Lanes stays opt-in, now with no recovery penalty |
 
 ## Caveats
 
@@ -307,5 +307,17 @@ In every run of every arm: nothing lost, no foreign or duplicate deliveries, no 
 **Reading.** On localhost the lane store's prepared-statement and no-reset savings do not show end to end: the read p50 ranges overlap at both ConcurrentBatches values and drain throughput is the same. After a fault, each held lane is a dead connection that fails one dispatch tick before it is dropped, and each failed tick costs the error delay (about 2 s). With ConcurrentBatches 4 that is 4 failed ticks and about 6 s to recover, against one failed tick and 2 s for Pooled, whose pool discards all its broken idle connections at once. With ConcurrentBatches 1 the two modes recover alike.
 
 **Verdict.** **Keep Pooled as the default; Lanes stays opt-in.** Clause 1b is "insufficient" (no read advantage) and clause 2c fails for ConcurrentBatches 4 in both fault phases. If Lanes is to become attractive, it first needs to drop every idle lane when one lane fails with a broken connection, so recovery costs one tick like Pooled; and a test against a remote server, where a round trip saved per batch is worth more than on localhost. Files: `benchmarks/Experiments/e10-pooled-vs-lanes/results/` (`results.md`, `runs.csv`, `timeseries.csv`, `statements.csv`, `relations.csv`).
+
+
+**Re-run after the recovery fix (2026-11-09).** `NpgsqlLaneOutboxStore` now treats a lane that comes back with a broken connection as a sign that the server went away: it clears the data source's pool, so the dead sockets of dropped lanes are not handed out again, and drops every idle lane, so the next batches open fresh connections instead of each failing on another dead lane. The new contract test `BrokenLane_DropsEveryIdleLane_SoOnlyOneBatchFails` fails without the change and passes with it. Same command and settings, `--output results/drop-idle`, 25 min.
+
+| arm | P1 msg/s | P1 read p50 ms | P2 e2e p99 ms | P4 recovery s | P4 store exceptions | P5 recovery s | P5 store exceptions |
+|---|---|---|---|---|---|---|---|
+| pooled cb1 | 12,167 [11,696-12,762] | 0.82 [0.80-0.87] | 20.63 [20.23-21.12] | 2.11 [2.08-2.13] | 1 | 0.08 [0.08-0.08] | 1 |
+| lanes cb1 | 12,653 [12,033-13,144] | 0.78 [0.75-0.81] | 20.39 [20.13-20.48] | 2.09 [2.08-2.11] | 1 | 0.08 [0.08-0.10] | 1 |
+| pooled cb4 | 38,505 [30,486-39,415] | 1.06 [0.98-1.16] | 20.50 [20.21-20.93] | 2.05 [2.05-2.05] | 1 | 0.05 [0.04-0.05] | 1 |
+| lanes cb4 | 37,648 [34,870-38,975] | 1.09 [1.05-1.11] | 20.40 [20.25-20.75] | **2.05 [2.05-2.06]** | **1** | **0.06 [0.05-0.71]** | 1 [1-3] |
+
+Lanes cb4 recovery went from 6.07 s to 2.05 s after a backend kill and from 5.62 s to 0.06 s after a restart, with one failed batch instead of four. Lanes cb1 also drops from two exceptions to one after a backend kill. Again nothing lost, duplicated, retried or left pending. Every recovery clause now passes for both ConcurrentBatches values; the verdict stays "keep Pooled" only because clause 1b is still insufficient: the read p50 ranges overlap. Two Docker image builds for the diagnostics image overlapped the first repetitions of this run, so the low ends of the cb4 msg/s ranges (30,486 and 34,870) are probably host noise; the medians match the first run within 5%. What would still change the default is a measured read advantage, which needs a run against a remote server.
 
 The lease-claim experiment (claim in a short transaction instead of holding it during publish), previously called E10 in the tooling review, is now E11.

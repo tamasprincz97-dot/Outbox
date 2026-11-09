@@ -399,6 +399,27 @@ public sealed class LaneOutboxStoreContractTests(TestDbInDockerFixture fixture) 
     }
 
     [Fact]
+    public async Task BrokenLane_DropsEveryIdleLane_SoOnlyOneBatchFails()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Application Name=lane-broken");
+        using var store = CreateStore(source);
+        // Two lanes idle at once, as after two concurrent batches.
+        var first = await store.ReadBatchAsync(1);
+        var second = await store.ReadBatchAsync(1);
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+        // A restart in miniature: every lane's backend dies while idle.
+        await using (var admin = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString))
+        await using (var kill = admin.CreateCommand("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'lane-broken'"))
+            await kill.ExecuteNonQueryAsync();
+        await Assert.ThrowsAnyAsync<NpgsqlException>(async () => { await using var stale = await store.ReadBatchAsync(1); });
+        // The other dead lane was dropped with the broken one, and not left in the pool; the next batch must not fail on it.
+        await using var next = await store.ReadBatchAsync(1);
+        Assert.Equal(1, (await next.SaveAsync(ids, default, Intervals)).Completed);
+    }
+
+    [Fact]
     public async Task IdleLanes_AreCappedAtTheLaneCount()
     {
         await SeedAsync(4);
