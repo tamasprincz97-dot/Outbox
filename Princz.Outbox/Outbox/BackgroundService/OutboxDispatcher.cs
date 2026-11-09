@@ -1,6 +1,7 @@
 using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Logging;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
@@ -22,9 +23,12 @@ public sealed class OutboxDispatcher(
     ILogger<OutboxDispatcher> logger)
 {
     private readonly OutboxOptions _options = options.Value;
+    private readonly ParallelOptions _parallelOptions = new() { MaxDegreeOfParallelism = options.Value.OutboxProcessorMaxParalleism };
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
-    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
+    private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted, UnknownType }
+    // Type ids already logged as unknown, so a row that keeps coming back logs once per process, not once per batch.
+    private static readonly ConcurrentDictionary<int, byte> s_loggedUnknownTypes = new();
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once.</summary>
@@ -42,6 +46,7 @@ public sealed class OutboxDispatcher(
             return default;
         }
         var saved = false;
+        var failedCount = 0;
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(count);
         var successes = ArrayPool<Guid>.Shared.Rent(count);
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
@@ -65,9 +70,8 @@ public sealed class OutboxDispatcher(
                 await PublishInParallelAsync(batch, outcomes, publishToken, ct);
             }
 
-            // An interrupted message shared a channel with whatever closed it. Republished alone,
-            // a repeat is its own fault, so a poison row cannot spend the retries of its neighbours.
-            // Anything not reached (deadline, outage) stays Interrupted and is released without spending a retry.
+            // Republished through PublishAloneAsync, so a failure there is charged to the message; anything not reached
+            // stays Interrupted and spends no retry.
             for (var i = 0; i < count; i++)
             {
                 if (outcomes[i].State != PublishState.Interrupted) continue;
@@ -77,7 +81,6 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
 
             var successful = 0;
-            var failed = 0;
             var deadLettered = 0;
             // A success proves the broker is reachable, so timeouts and unavailability in the same
             // batch belong to their messages. Without one, this is an outage and spends no retries.
@@ -87,6 +90,7 @@ public sealed class OutboxDispatcher(
             for (var i = 0; i < count && !brokerReachable; i++)
                 brokerReachable = outcomes[i].State == PublishState.Published;
             var publisherUnavailable = false;
+            var unknownTypes = 0;
             for (var i = 0; i < count; i++)
             {
                 switch (outcomes[i].State)
@@ -96,12 +100,17 @@ public sealed class OutboxDispatcher(
                         break;
                     case PublishState.Failed:
                     case PublishState.Unavailable when brokerReachable:
-                        failures[failed++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
+                        failures[failedCount++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!);
                         if (batch[i].RetryCount + 1 >= _options.RetryIntervals.Length) deadLettered++;
                         break;
                     case PublishState.Unavailable:
                     case PublishState.Outage:
                         publisherUnavailable = true;
+                        break;
+                    // During a rolling deploy another version may know the type, so the row is released without
+                    // spending a retry instead of being dead-lettered by a process that cannot read it.
+                    case PublishState.UnknownType:
+                        unknownTypes++;
                         break;
                     // Unfinished and Interrupted are released without spending a retry.
                 }
@@ -116,7 +125,7 @@ public sealed class OutboxDispatcher(
             OutboxSavedOutcomes outcome;
             try
             {
-                outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failed),
+                outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
                     _options.RetryIntervals, saveDeadline.Token);
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
@@ -124,7 +133,11 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesRetried.Add(outcome.Retried);
             OutboxInstrumentation.MessagesFailedPermanently.Add(deadLettered);
             ct.ThrowIfCancellationRequested();
-            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released, publisherUnavailable);
+            // Rows of an unknown type come straight back on the next read, so they do not count as work left to do;
+            // otherwise a backlog of them would make the drain read them again in a tight loop.
+            // ponytail: a full batch of them still reads as "may have more" and loops until another version takes them;
+            // the outbox.unknown_type counter shows it. Add a per-row delay that spends no retry if that lasts.
+            return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - unknownTypes, publisherUnavailable);
         }
         finally
         {
@@ -137,7 +150,9 @@ public sealed class OutboxDispatcher(
                 OutboxInstrumentation.OutboxTransactionDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
                 ArrayPool<PublishResult>.Shared.Return(outcomes, clearArray: true);
                 ArrayPool<Guid>.Shared.Return(successes);
-                ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
+                // Only the written entries hold error text.
+                failures.AsSpan(0, failedCount).Clear();
+                ArrayPool<OutboxRetry>.Shared.Return(failures);
             }
         }
     }
@@ -159,7 +174,7 @@ public sealed class OutboxDispatcher(
     private Task PublishInParallelAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
         CancellationToken publishToken, CancellationToken abandonToken) =>
         Parallel.ForAsync(0, batch.Count,
-            new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
+            _parallelOptions,
             (index, _) => PublishAtAsync(index, batch, results, publishToken, abandonToken, alone: false));
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -170,15 +185,23 @@ public sealed class OutboxDispatcher(
         if (publishToken.IsCancellationRequested) return;
         try
         {
-            var message = batch[index];
-            if (alone)
-                await publisher.PublishIsolatedAsync(message, publishToken);
-            else
-                await publisher.PublishAsync(message, publishToken);
+            if (alone) await publisher.PublishAloneAsync(batch[index], publishToken);
+            else await publisher.PublishAsync(batch[index], publishToken);
 
             results[index] = new PublishResult(PublishState.Published, null);
         }
-        catch (OperationCanceledException) when (abandonToken.IsCancellationRequested) { }
+        // A host stop: the result is discarded, so it must not count as an outage either. The publisher cannot tell a stop
+        // from the deadline, so a message it held back or found disposed reports an outage that belongs here.
+        catch (Exception ex) when (abandonToken.IsCancellationRequested
+            && ex is OperationCanceledException or OutboxPublisherUnavailableException { IndependentOfMessage: true } or OutboxPublishNotSentException) { }
+        // Never sent: left as it was (Unfinished or Interrupted), so it is released without a retry and is not an outage.
+        catch (OutboxPublishNotSentException) { }
+        catch (OutboxUnknownMessageTypeException ex)
+        {
+            OutboxInstrumentation.UnknownTypes.Add(1, new KeyValuePair<string, object?>("outbox.type_id", ex.TypeId));
+            if (s_loggedUnknownTypes.TryAdd(ex.TypeId, 0)) OutboxLogger.LogUnknownMessageType(logger, ex.TypeId);
+            results[index] = new PublishResult(PublishState.UnknownType, null);
+        }
         catch (OutboxPublishInterruptedException) when (!alone)
         {
             // Republished alone or released, so this attempt's text is never stored.

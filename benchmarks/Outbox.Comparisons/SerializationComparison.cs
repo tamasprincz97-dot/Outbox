@@ -11,7 +11,6 @@ using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
@@ -94,7 +93,7 @@ internal static class SerializationComparison
         consumer.ReceivedAsync += async (_, _) => await received.Writer.WriteAsync(true);
         await reader.BasicConsumeAsync(Queue, autoAck: true, consumer);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = Queue, ChannelCount = 4 });
-        var store = new NpgsqlOutboxStore(db);
+        var store = new NpgsqlPooledOutboxStore(db);
         var raw = new List<Sample>(); var footprints = new List<Footprint>();
         try
         {
@@ -108,7 +107,7 @@ internal static class SerializationComparison
                         foreach (var row in rows.OrderBy(_ => Random.Shared.Next()))
                         {
                             await Prepare(db, row);
-                            var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, new ByteAetherUlidMessageIdGenerator(), TimeProvider.System);
+                            var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
                             double saveTicks = 0, dispatchTicks = 0; long saveAllocated = 0, dispatchAllocated = 0;
                             // The rows at 512 B store identical bytes, yet whichever ran first after a cell changed measured up to 1.17x slower.
                             for (var i = -WarmOperations; i < iterations; i++)
@@ -147,7 +146,7 @@ internal static class SerializationComparison
     private static async Task<Footprint> Measure(NpgsqlDataSource db, Row row, int payloadBytes)
     {
         await Prepare(db, row);
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, new ByteAetherUlidMessageIdGenerator(), TimeProvider.System);
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
         for (var saved = 0; saved < SizeRows; saved += 100)
         {
             await using var unit = await provider.CreateUnitOfWork();

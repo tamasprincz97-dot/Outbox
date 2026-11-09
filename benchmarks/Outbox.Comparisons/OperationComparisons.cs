@@ -62,7 +62,7 @@ internal static class StorageComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -233,6 +233,7 @@ internal static class ProcessComparison
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => ValueTask.FromResult<DateTime?>(null);
 
         private sealed class Batch(OutboxMessageBatch messages) : IOutboxReadBatch
         {
@@ -410,7 +411,7 @@ internal static class InboxComparison
         public Task ReceiveFault(ReceiveContext context, Exception exception) { _fault = exception; _received.Release(); return Task.CompletedTask; }
     }
 
-    private sealed class PrinczInboxConsumer(IInboxService inbox, IInboxRepository repository, ILogger<InboxConsumer<ComparisonMessage>> logger) : InboxConsumer<ComparisonMessage>(inbox, repository, logger)
+    private sealed class PrinczInboxConsumer(IInboxRepository repository, ILogger<InboxConsumer<ComparisonMessage>> logger) : InboxConsumer<ComparisonMessage>(repository, logger)
     {
         internal static readonly StrongBox Calls = new();
         protected override Task ConsumeMessage(ComparisonMessage message, IInboxProcessingSession session, CancellationToken ct) { Interlocked.Increment(ref Calls.Value); return Task.CompletedTask; }

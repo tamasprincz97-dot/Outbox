@@ -5,14 +5,14 @@ These options are explicit choices. They preserve durable initial saves, persist
 ## Producer selection
 
 ```csharp
-services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Prepared);
+services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array);
 ```
 
 Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
 
-Modes are `Compatibility` (existing default), `Prepared` (V2 with pooled metadata/parameter holders), `Array` (typed UNNEST), and `Copy` (binary COPY). `PublishAfterCommit` was removed with persisted leases and now throws at registration. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
+Modes are `Compatibility` (existing default, prepared statements), `Array` (typed UNNEST), and `Copy` (binary COPY). `Prepared` is obsolete: it measured slower than `Compatibility` and now selects it. `PublishAfterCommit` was removed with persisted leases and now throws at registration. Existing `useArrayInsert` and `useBinaryCopy` flags remain supported; do not combine them with a non-default writer mode.
 
-Prepared statements remain attached to their owning connector; only reusable typed parameter holders are pooled. The optional CommandPool adapter is separate from this producer selection and still cannot join a business transaction.
+Prepared statements remain attached to their owning connector. The optional CommandPool adapter is separate from this producer selection and still cannot join a business transaction.
 
 ## Committing in the insert's round trip
 
@@ -20,7 +20,7 @@ Prepared statements remain attached to their owning connector; only reusable typ
 services.Configure<OutboxOptions>(options => options.CommitWithInsert = true);
 ```
 
-Off by default. The `Compatibility`, `Prepared` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
+Off by default. The `Compatibility` and `Array` writers then send `COMMIT` in one batch with the insert, so a save waits on one round trip instead of two. PostgreSQL still flushes before replying, and a failed insert skips the `COMMIT`. A unit with no messages commits as before. `Copy` has no batch to carry it and is rejected, and the EF writer ignores the option.
 
 Use it when you accept this cost: the ambiguous window now covers the insert as well as the commit. If the client process dies, loses its connection, or gives up without a successful cancel while the insert waits on a lock, such as behind a migration's table lock, the transaction can still commit after the caller stopped waiting. The server has already received `COMMIT`. The save stays atomic and nothing is lost, but a caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
 
@@ -33,16 +33,24 @@ This mode inserted rows with a lease so a local queue could publish them without
 ```csharp
 services.Configure<OutboxOptions>(options =>
 {
-    options.ConcurrentBatches = 2; // default 1; at least 1; size the dispatch pool for it
+    options.ConcurrentBatches = 2; // default 1; allowed 1 to 16; size the dispatch pool for it
     options.OutboxProcessorMaxParalleism = 8; // per batch: up to 2 × 8 = 16 publishes in flight
 });
 ```
 
-The worker runs up to `ConcurrentBatches` lanes, each repeating read/publish/save in its own DI scope and transaction. Lanes start after a full batch and stop on a partial one, so sparse traffic costs one read and a slow message delays only its own lane. The public `OutboxPipeline.DispatchAsync` remains a finite wave. This allows the database read for one batch to run while another batch waits for broker confirms. Each cycle keeps its own transaction, row locks, outcome commit and payload ownership, and holds one dispatch connection until it commits, so the dispatch pool needs at least `ConcurrentBatches` connections.
+The worker runs up to `ConcurrentBatches` lanes, each repeating read/publish/save in its own transaction (a DI scope per batch only with `AddScopedMassTransitOutboxPublisher()`). Lanes start after a full batch and stop on a partial one, so sparse traffic costs one read and a slow message delays only its own lane. The public `OutboxPipeline.DispatchAsync` remains a finite wave. This allows the database read for one batch to run while another batch waits for broker confirms. Each cycle keeps its own transaction, row locks, outcome commit and payload ownership, and holds one dispatch connection until it commits, so the dispatch pool needs at least `ConcurrentBatches` connections.
 
-Each batch limits only its own publishing to `OutboxProcessorMaxParalleism`; nothing caps batches together, so up to `ConcurrentBatches * OutboxProcessorMaxParalleism` publishes can be in flight. A broker stall therefore charges a retry to more messages, and a closed shared channel can interrupt messages of several batches. An interrupted message is republished without its own batch's siblings, but other batches keep publishing during that retry, so a failure they cause can be charged to it. Messages not started before the batch's publish deadline spend no retry. The shared gate this replaces allocated about 170 B per message under contention (measured 2026-11-07).
+Each batch limits only its own publishing to `OutboxProcessorMaxParalleism`; nothing caps batches together, so one pipeline can have up to `ConcurrentBatches * OutboxProcessorMaxParalleism` publishes in flight. That bound is per pipeline: a deployment can have `instances * ConcurrentBatches * OutboxProcessorMaxParalleism` in flight, and nothing caps that total. A broker stall is classified per batch: a batch with nothing confirmed counts as an outage and spends no retries, while a batch that had a confirmed publish charges a retry to its own messages still in flight. A closed shared channel can interrupt messages of several batches. An interrupted message is republished through `IOutboxPublisher.PublishAloneAsync`: `RabbitMqOutboxPublisher` holds back every other send, from all batches, until it finishes, so only its own failure is charged to it. A send held back until its batch's deadline was never sent; it is released without a retry and is not an outage. A custom publisher keeps this guarantee only if it overrides `PublishAloneAsync`. Messages not started before the batch's publish deadline spend no retry. The shared gate this replaces allocated about 170 B per message under contention (measured 2026-11-07).
+
+Each batch's read transaction stays open while it publishes, so it pins PostgreSQL's xmin horizon and vacuum cannot clean dead rows behind it, in any table. In the worst case, a stalled broker, `ConcurrentBatches` transactions per instance stay open for up to `PublishBatchTimeout` plus the fixed 30-second save, and every instance adds its own. Alert on `outbox.transaction_duration` approaching that bound, and set `idle_in_transaction_session_timeout` above `PublishBatchTimeout` + 30 seconds; a lower value kills healthy batches and their publishes are sent again.
+
+`ConcurrentBatches` is capped at 16 (`OutboxOptions.MaxConcurrentBatches`). The dispatch pool does not bound the work: every batch's task is created before it waits for a connection, so tasks, queued work, pending confirms and memory grow with the setting, not with the pool. Beyond 16, one dispatch database and broker channel stop gaining throughput while open transactions and locked rows keep growing; add instances instead.
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * OutboxProcessorBatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
+
+## Retention
+
+`ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive. `InboxRetentionDuration` must also be at least `FailedRetentionDuration`, and its default rose from 7 to 30 days to match: `ReplayAsync` can resend any dead letter still stored, and a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, keep the consumer's inbox retention at or above the producer's failed retention by hand.
 
 ## Direct RabbitMQ binary default and explicit codecs
 
@@ -56,11 +64,11 @@ services.AddRabbitMqOutboxSerializer(
     legacySerializer: new SystemTextJsonOutboxSerializer(jsonOptions));
 ```
 
-The new RabbitMQ helper defaults to MessagePack/LZ4 with a contractless resolver for public event classes. With no explicit legacy serializer, it reads JSON using `JsonSerializerDefaults.Web`; pass the original serializer for custom JSON settings. The first serializer registration wins, so explicit `AddSystemTextJsonSerializer(...)` and `AddMemoryPackSerializer()` remain supported. MemoryPack needs generated event contracts. This helper selects the stored/wire representation for a new RabbitMQ setup; it does not override existing registrations or change MassTransit's transport envelope.
+The new RabbitMQ helper defaults to plain MessagePack (LZ4 is opt-in) with a contractless resolver for public event classes. With no explicit legacy serializer, it reads JSON using `JsonSerializerDefaults.Web`; pass the original serializer for custom JSON settings. The first serializer registration wins, so explicit `AddSystemTextJsonSerializer(...)` and `AddMemoryPackSerializer()` remain supported. MemoryPack needs generated event contracts. This helper selects the stored/wire representation for a new RabbitMQ setup; it does not override existing registrations or change MassTransit's transport envelope.
 
 `MessagePackOutboxSerializer.CreateRabbitMqDefault(...)` provides the same selection for constructing a serializer/publisher before building the host; register that serializer instance as `IOutboxSerializer`. The default uses MessagePack's built-in sequence pool backed by `ArrayPool<byte>.Shared`, removing repeated large scratch-buffer allocations at the cost of retaining more reusable memory. See the [paired codec and incremental-reader results](rabbitmq-codecs-streaming-2026-11-05.md) and the integration README for concrete startup code.
 
-The lower-level `AddMessagePackOutboxSerializer(...)` keeps its existing contract-based resolver and explicit legacy-fallback behavior. New payloads carry eight magic bytes, a version byte and a compression byte. The reader accepts both new plain and new compressed rows regardless of its current write option. Unsupported versions or compression values fail explicitly. Both registration helpers use MessagePack's untrusted-data security settings. Set `useLz4: false` for plain MessagePack or supply resolver options for explicit contracts.
+The lower-level `AddMessagePackOutboxSerializer(...)` keeps its existing contract-based resolver and explicit legacy-fallback behavior. New payloads carry eight magic bytes, a version byte and a compression byte. The reader accepts both new plain and new compressed rows regardless of its current write option. Unsupported versions or compression values fail explicitly. Both registration helpers use MessagePack's untrusted-data security settings. Compression is opt-in: with `useLz4: true`, LZ4 is applied per payload only when the serialized body is at least `lz4MinBytes` (default 1024). Plain is the default because high-entropy payloads measured slower compressed; enable LZ4 for repetitive text. Supply resolver options for explicit contracts.
 
 The core `IOutboxSerializer.DeserializeMemory` default method preserves existing custom serializers while allowing memory-based codecs to avoid the span-to-array copy. The normal MassTransit publisher now calls that method and continues to produce its usual MassTransit transport envelope.
 

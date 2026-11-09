@@ -1,17 +1,17 @@
 # Princz.Outbox
 
-New performance work: [selectable writers, optional versioned MessagePack/LZ4 and bounded overlapping batches](docs/performance/options.md).
+New performance work: [selectable writers, optional versioned MessagePack (LZ4 opt-in) and bounded overlapping batches](docs/performance/options.md).
 
 [Remaining performance ideas and validation priorities](docs/performance/remaining-ideas.md).
 
 Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
 
-Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.
+Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).
 
 ## Projects
 
 - `Princz.Outbox` — the library
-- `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, Redis)
+- `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - `Princz.Outbox.SampleApplication` — sample host
 
@@ -21,6 +21,23 @@ Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-
 dotnet build Princz.Outbox.sln
 dotnet test Princz.Outbox.sln
 ```
+
+## Message ids
+
+Every event carries one id from start to finish: `IOutboxEvent.OutboxMessageId` is the
+outbox row id, the transport message id (AMQP `message_id`, and MassTransit's `MessageId`)
+and the inbox deduplication key. Give each event a new id when you create it, for example
+with `Guid.CreateVersion7()`, which also keeps the primary-key index in time order. Writers
+and `InboxConsumer` reject `Guid.Empty`, because an unset id would make every later message
+look like a duplicate of the first. Adding the same event twice fails the transaction on the
+primary key. `IOutboxMessageIdGenerator` and the ULID generators were removed, along with the
+writer constructors that took one.
+
+## Synchronization context
+
+The library does not use `ConfigureAwait(false)`. It assumes it runs without a
+`SynchronizationContext`, as ASP.NET Core, worker services and console hosts do. Don't block
+synchronously (`.Result`, `.Wait()`) on its async APIs under a UI or legacy ASP.NET context.
 
 ## Durable processing
 
@@ -47,9 +64,16 @@ Because a batch holds a connection while it publishes, each phase has a limit:
 `BatchReadTimeout` (connection wait and read), `PublishBatchTimeout`, and a fixed 30-second
 save. Size the dispatch pool for `ConcurrentBatches` connections, preferably with a separate
 `dispatchDataSource`, and keep PostgreSQL's `idle_in_transaction_session_timeout` above
-`PublishBatchTimeout`. A process crash or lost connection rolls the batch back; anything it had
+`PublishBatchTimeout` plus the 30-second save. A process crash or lost connection rolls the batch back; anything it had
 already published is published again, so consumers must handle duplicates. Delivery is at least
 once.
+
+The read transaction stays open while the batch publishes, so it holds back PostgreSQL's xmin
+horizon: vacuum cannot remove dead rows newer than the oldest open batch, in any table. With a
+stalled broker, up to `ConcurrentBatches` transactions per instance stay open for up to
+`PublishBatchTimeout` plus the save each, and every instance adds its own. Alert on the
+`outbox.transaction_duration` histogram (from connection open to return) when it nears that
+limit, since a longer value means a batch is stuck past its deadlines.
 
 Upgrading from the lease-based dispatcher: stop every old worker, then apply the migrations and
 start new ones. The `DropLegacyLeaseColumns` migration removes the `locked_by` and `leased_until`
@@ -82,9 +106,18 @@ a rolled-back outer transaction must reconstruct its unit of work and events.
 ## Inbox transactions
 
 Use `AddInboxServices<TContext>()` for EF or `AddNpgsqlInboxServices(dataSource)` for
-PostgreSQL without Redis. Existing Redis overloads add a best-effort completed-message
-cache and advisory lock. The durable marker stays uncommitted during processing.
+direct Npgsql. Deduplication lives entirely in the database transaction; there is no
+Redis layer. Derive consumers from the `InboxConsumer<T>(IInboxRepository, ILogger)`
+constructor. The durable marker stays uncommitted during processing.
 Failure, disposal or connection loss rolls it back so redelivery can retry.
+
+Inbox rows are the deduplication record, so `InboxRetentionDuration` must cover every way a
+message can arrive again. `ReplayAsync` can resend any dead letter the producer still stores,
+which is `FailedRetentionDuration` (default 30 days). If the consumer's inbox row was already
+deleted, the replayed message is processed a second time. Validation rejects an
+`InboxRetentionDuration` below `FailedRetentionDuration`, and both now default to 30 days. When
+producer and consumer are different services, set the consumer's inbox retention to at least the
+producer's failed retention yourself; validation only sees one service's options.
 
 Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
 for atomic business writes. EF handlers use `session.DbContext`; direct Npgsql handlers
@@ -107,12 +140,32 @@ Each batch's outcome commit waits for the disk. For a higher dispatch rate,
 give the dispatcher its own data source that does not wait:
 
 ```csharp
-var dispatch = new NpgsqlDataSourceBuilder(connectionString);
+var dispatch = new NpgsqlDataSourceBuilder(connectionString).UseOutboxDispatchSettings(concurrentBatches: 4, OutboxDispatchConnections.Pooled);
 dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
 await using var dispatchDataSource = dispatch.Build();
 
 services.AddNpgsqlOutboxServices(dataSource, dispatchDataSource: dispatchDataSource);
 ```
+
+`UseOutboxDispatchSettings(concurrentBatches, connections)`, with `Pooled`, keeps one warm connection per lane
+(`Minimum Pool Size` = `OutboxOptions.ConcurrentBatches`, maximum two more for dead-letter
+reads and replays), sets `No Reset On Close=true`, since the dispatcher leaves no session
+state behind, `Enlist=false`, since dispatch never joins a `TransactionScope`, keeps
+multiplexing off (the dispatcher prepares statements per connection), sends a keepalive every
+30 s to the idle warm connections, and names the sessions `outbox-dispatcher` unless you set
+an application name. Pass the
+same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use
+it only on a data source the dispatcher owns.
+
+Pass `connections: OutboxDispatchConnections.Lanes` (to `AddNpgsqlOutboxServices` or
+`AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` of them, each
+with its statements prepared once (`NpgsqlLaneOutboxStore`). Reads measured 24-30% faster than
+the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled connection per batch on the
+settings above); saves cost the same. Pick `Lanes` when dispatch runs often and can keep its
+connections; keep `Pooled` when idle connections are scarce, for example behind a pooler.
+With `Lanes`, `UseOutboxDispatchSettings(..., OutboxDispatchConnections.Lanes)` sets
+`Minimum Pool Size=0`, since the lanes already are the warm connections, and its keepalive
+notices a dead idle lane early.
 
 Saving keeps using `dataSource`, so saved messages stay as durable as your business
 transaction. Leave `synchronous_commit` on there. A PostgreSQL crash or failover can forget the
@@ -126,20 +179,50 @@ and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
 
 ## Retired options
 
-- `singleDispatcher: true` and `OutboxWriterMode.PublishAfterCommit` now throw at registration.
-  Row locks already let several workers dispatch safely, and publish-after-commit depended on
-  persisted leases. Use `OutboxWriterMode.Array` and `ConcurrentBatches` instead.
+- `singleDispatcher: true` now throws at registration. Row locks already let several workers
+  dispatch safely. Use `ConcurrentBatches` instead.
+- `OutboxWriterMode.PublishAfterCommit` and `OutboxWriterMode.Prepared` were removed. Publish-after-commit
+  depended on persisted leases; use `OutboxWriterMode.Array` instead. `Prepared` already selected the
+  compatibility writer, which prepares its statements; use `OutboxWriterMode.Compatibility`.
+- `IOutboxDbService`, the legacy unprocessed-message readers and `NpgsqlOutboxUnitOfWorkV2` were removed.
+  Write through an `IOutboxUnitOfWorkProvider`; the dispatcher reads through `IOutboxStore`.
+- `IOutboxPublisher.PublishIsolatedAsync` was renamed `PublishAloneAsync`; it must hold back every other send of the
+  publisher until it finishes (override it if you throw `OutboxPublishInterruptedException`).
+- `IInboxRepository.TryAddAsync`/`RemoveAsync`,
+  `OutboxConstants.OutboxMessageTypeName` and the name-based `MessageTypeHelper` methods and `MessageTypeHelper.GetTypeFromId` (use `TryGetTypeFromId`) were removed.
 - `OutboxOptions.LeaseDuration`, `CommittedBatchCapacity` and `MaxCommittedBatchBytes` were removed.
 - Custom `IOutboxStore` implementations now implement `ReadBatchAsync` and return an
   `IOutboxReadBatch` whose `SaveAsync` commits on the reading transaction. See
   [the release notes](docs/performance/release-notes.md).
 
+## Event contracts and rolling deploys
+
+During a rolling deploy the old and the new version run side by side, so each one reads rows
+and messages the other wrote. Every event contract must stay readable in both directions:
+
+- **No `required` members.** A payload written before the member existed does not carry it.
+  System.Text.Json rejects such a payload, so the row fails to deserialize and spends its
+  retries. Give a new member a default value instead.
+- **MemoryPack members are append-only.** MemoryPack writes members by position, not by
+  name. Add new members only at the end, and never remove, reorder or change the type of an
+  existing one: an older reader then simply ignores the new trailing members, and a newer
+  reader gets defaults for members an older writer did not send. If a member has to go, switch
+  the contract to `[MemoryPackable(GenerateType.VersionTolerant)]` with explicit
+  `[MemoryPackOrder]` numbers first, in a deploy of its own.
+
+A row whose type id this version does not know (the newer version registered it) cannot be
+published by `MassTransitOutboxPublisher`. It is released without spending a retry, because
+dead-lettering it during a rolling deploy would lose work another instance can publish.
+Each such row is counted in `outbox.unknown_type`, tagged with `outbox.type_id`, and each
+type id is logged once per process. The counter rising briefly during a deploy is expected;
+alert when it keeps rising, because then no running version knows that type.
+
 ## Direct RabbitMQ publishing
 
 For new direct RabbitMQ setups, reference the optional
 [MessagePack integration](integrations/Princz.Outbox.MessagePack/README.md) and call
-`services.AddRabbitMqOutboxSerializer()`. It defaults to versioned MessagePack with
-LZ4, supports public event classes without attributes, and can decode existing JSON
+`services.AddRabbitMqOutboxSerializer()`. It defaults to versioned plain MessagePack
+(pass `useLz4: true` for LZ4), supports public event classes without attributes, and can decode existing JSON
 rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
 so each stored row gets the matching content type. Explicit JSON and MemoryPack
 registrations remain supported; the first serializer registration wins. MemoryPack
@@ -155,9 +238,10 @@ The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
 tracking. `OutboxProcessorMaxParalleism` (default 4), not `ChannelCount`, sets how many
 publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 64 is about 2x faster for small messages in batches, but a broker
-stall after a success charges a retry to everything in flight, so up to 64 messages per stall
-rather than 4. See [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md). Mandatory returns and nacks fail only
-their own publish. A closed channel fails everything in flight on it: those messages
+stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
+so up to 64 messages per stalled batch rather than 4. See [the measurements](docs/reviews/2026-11-03-wolverine-performance-options.md). Mandatory returns and nacks fail only
+their own publish, except that a batch where nothing was confirmed and messages came back returned
+(a missing binding) counts as an outage and spends no retries. A closed channel fails everything in flight on it: those messages
 are republished one at a time, which can produce duplicates, and only a message that
 closes a channel while alone spends a retry. A closed connection, or a missing or
 forbidden exchange, counts as an outage and pauses dispatch until it is fixed, even if
@@ -178,11 +262,8 @@ existing normal MassTransit consumers.
 The compatibility Npgsql producer remains the default. `useArrayInsert: true` selects
 typed-list UNNEST; `useBinaryCopy: true` selects binary COPY. They are mutually
 exclusive and keep business/outbox writes on the same transaction. Reduced allocation
-can come with a throughput cost, so select using workload measurements. V2 reuses
-typed parameter holders without moving connector-specific prepared state to another
-connection; returned holders clear payload references.
-Prepared V2 is available through explicit `NpgsqlOutboxUnitOfWorkV2` construction;
-the provider's current flags select compatibility, UNNEST or COPY.
+can come with a throughput cost, so select using workload measurements. The
+compatibility writer prepares its statements.
 
 The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
 uses the real source-pinned NuGet dependency. Build and test the local package with:

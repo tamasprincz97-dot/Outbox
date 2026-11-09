@@ -12,22 +12,20 @@ using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using StackExchange.Redis;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases
 {
     public class InboxIdempotencyTests : InboxDurableTestBase
     {
-        public InboxIdempotencyTests(CombinedDbRedisFixture fixture) : base(fixture)
+        public InboxIdempotencyTests(TestDbInDockerFixture fixture) : base(fixture)
         {
         }
 
         private sealed class CountingInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
@@ -39,10 +37,9 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         private sealed class FirstProductAddedInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
@@ -54,10 +51,9 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         private sealed class SecondProductAddedInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
@@ -71,10 +67,9 @@ namespace Princz.Outbox.Test.TestCases
         /// <summary>Throws on the first handler invocation, then succeeds — to exercise the
         /// "handler failed → processing transaction rolled back → redelivery reprocesses" path.</summary>
         private sealed class FailOnceInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
@@ -187,63 +182,6 @@ namespace Princz.Outbox.Test.TestCases
                     typeof(SecondProductAddedInboxConsumer).FullName!,
                 ],
                 rows);
-        }
-
-        [Fact]
-        public async Task RedisUnavailable_FallsBackToDb_HandlerRuns()
-        {
-            // Arrange — build a provider with a broken Redis so the fast-path always fails
-            // syncTimeout=200 ensures commands fail fast rather than waiting the default 5s
-            await using var badMux = ConnectionMultiplexer.Connect(
-                "localhost:1,abortConnect=false,connectTimeout=100,syncTimeout=200");
-
-            var services = new ServiceCollection();
-            services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);
-            services.AddOutboxServices<FirstMicroserviceDbContext>();
-            services.AddInboxServices<FirstMicroserviceDbContext>(badMux);
-            services.AddSingleton(TimeProvider.System);
-            services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
-            services.Configure<OutboxOptions>(opts =>
-            {
-                opts.OutboxProcessorBatchSize = 100;
-                opts.OutboxProcessorFrequencySeconds = 5;
-                opts.OutboxProcessorMaxParalleism = 4;
-            });
-            services.AddMassTransitTestHarness(cfg =>
-            {
-                cfg.AddConsumer<CountingInboxConsumer>();
-                cfg.SetTestTimeouts(TimeSpan.FromSeconds(30));
-            });
-
-            await using var sp = services.BuildServiceProvider();
-            CountingInboxConsumer.Reset();
-
-            var harness = sp.GetRequiredService<ITestHarness>();
-            await harness.Start();
-
-            var outboxMessageId = Guid.NewGuid();
-            var evt = new ProductAddedEvent
-            {
-                Id = Random.Shared.Next(1, int.MaxValue),
-                Name = "redis-down-test",
-                CreationDate = DateTime.UtcNow,
-                OutboxMessageId = outboxMessageId
-            };
-
-            // Act
-            await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
-
-            // Assert — handler ran despite Redis being unavailable
-            Assert.Equal(1, CountingInboxConsumer.CallCount);
-
-            // Assert — durable DB dedup record was written
-            using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
-            var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
-                .ToListAsync();
-            Assert.Single(rows);
         }
 
         [Fact]

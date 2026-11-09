@@ -256,7 +256,7 @@ internal static class ComparisonProgram
 
     private static IOutboxStore CreateStore(NpgsqlDataSource source, string mode) => mode switch
     {
-        "core" => new NpgsqlOutboxStore(source),
+        "core" => new NpgsqlPooledOutboxStore(source),
         "paired-explicit" => new NativePrepareStore(source, true),
         "paired-auto" => new NativePrepareStore(source, false),
 #if COMMAND_POOL

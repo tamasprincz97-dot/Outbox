@@ -7,7 +7,6 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
@@ -83,7 +82,7 @@ internal static class Program
             Console.WriteLine("Skipped oversized producer cell.");
             return;
         }
-        var factory = Factory(source, serializer, ids, writer);
+        var factory = Factory(source, serializer, writer);
         await Reset(admin);
         for (var operation = 0; operation < warmups; operation++)
         {
@@ -140,14 +139,14 @@ internal static class Program
     }
 
     private static Func<ValueTask<IOutboxUnitOfWork>> Factory(NpgsqlDataSource source,
-        IOutboxSerializer serializer, IOutboxMessageIdGenerator ids, string writer)
+        IOutboxSerializer serializer, string writer)
     {
         if (writer is "one-trip-array" or "two-trip-array")
         {
-            var prototype = new ArrayCommitPrototype(source, serializer, ids, writer == "one-trip-array");
+            var prototype = new ArrayCommitPrototype(source, serializer, writer == "one-trip-array");
             return prototype.Create;
         }
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializer, ids, TimeProvider.System,
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializer, TimeProvider.System,
             writerMode: writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Array);
         return provider.CreateUnitOfWork;
     }
@@ -251,7 +250,7 @@ internal static class Program
         {
             var messages = new[] { new ProducerEvent { Text = "check" }, new ProducerEvent { Text = "check-two" } };
             var ids = new SequenceIds(messages); ids.Prepare(1);
-            var factory = Factory(source, serializer, ids, writer);
+            var factory = Factory(source, serializer, writer);
             await Reset(admin);
             await Commit(factory, messages);
             await Verify(admin, serializer, messages, 1);
@@ -424,16 +423,13 @@ internal static class Program
     { Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path, JsonSerializer.Serialize(value, Json)); }
 
     private readonly record struct Observation(int Operation, double Milliseconds, long ManagedAllocatedBytes, double ClientCpuMilliseconds);
-    private sealed class SequenceIds(ProducerEvent[] messages) : IOutboxMessageIdGenerator
+    /// <summary>Gives each operation's events fresh, predictable ids; an event's id is its row id.</summary>
+    private sealed class SequenceIds(ProducerEvent[] messages)
     {
-        private int _index;
         internal void Prepare(int operation)
         {
-            _index = 0;
             for (var index = 0; index < messages.Length; index++)
                 messages[index].OutboxMessageId = new Guid(operation, (short)index, (short)(index >> 16), 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x34);
         }
-        public Guid GenerateNewMessageId() => messages[_index++].OutboxMessageId;
-        public Guid GenerateNewMessageId(DateTimeOffset timestamp) => GenerateNewMessageId();
     }
 }

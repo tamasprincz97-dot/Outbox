@@ -15,7 +15,7 @@ payload adapter is introduced.
 
 | Mode | Store used | Preparation |
 |---|---|---|
-| `core` | Actual production `NpgsqlOutboxStore` | Existing explicit PrepareAsync |
+| `core` | Actual production `NpgsqlPooledOutboxStore` | Existing explicit PrepareAsync |
 | `paired-explicit` | Small benchmark `NativePrepareStore` | Explicit PrepareAsync |
 | `paired-auto` | Same benchmark store | Omit explicit PrepareAsync; driver MaxAutoPrepare=16, AutoPrepareMinUsages=1 |
 | `commandpool` | Actual optional `CommandPoolOutboxStore` | Retained connector-owned prepared slots |

@@ -1,0 +1,37 @@
+{
+  "utc": "2026-11-08T20:48:20.2311919+00:00",
+  "cpu": "AMD Ryzen 9 9900X 12-Core Processor",
+  "logicalCores": 24,
+  "os": "Microsoft Windows 10.0.26200",
+  "runtime": "10.0.10",
+  "serverGc": false,
+  "concurrentGc": "Interactive",
+  "postgres": "PostgreSQL 17.11 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+  "pgSettings": {
+    "checkpoint_timeout": "300s",
+    "commit_delay": "0",
+    "fsync": "on",
+    "full_page_writes": "on",
+    "max_connections": "100",
+    "max_wal_size": "1024MB",
+    "shared_buffers": "163848kB",
+    "synchronous_commit": "on",
+    "wal_level": "replica",
+    "wal_sync_method": "fdatasync"
+  },
+  "rabbitmq": "4.4.0",
+  "docker": "29.5.3 | Docker Desktop | NCPU=20 | MemTotal=33653682176",
+  "dockerContainers": "outbox-dataaccess-bench-pg postgres:17-alpine 127.0.0.1:5432-\u003E5432/tcp\noutbox-comparisons-rabbit rabbitmq:4-alpine 127.0.0.1:55672-\u003E5672/tcp\noutbox-comparisons-pg postgres:17-alpine 127.0.0.1:55432-\u003E5432/tcp\ntamas-reactive-resume-reactive-resume-1 ghcr.io/reactive-resume/reactive-resume:v6 127.0.0.1:3000-\u003E3000/tcp\ntamas-reactive-resume-postgres-1 postgres:18 5432/tcp",
+  "dockerContainerLimits": "",
+  "gitCommit": "c7d4ab70dc38964ea8015c12d2da7b35f80c6cd6",
+  "gitDirtyFiles": 152,
+  "dispatch": {
+    "writer": "Array",
+    "batch": 100,
+    "parallelism": 32,
+    "concurrentBatches": 4,
+    "channels": 4,
+    "worker": "OutboxBackgroundService (commit signal \u002B 5 s poll)"
+  },
+  "args": ""
+}

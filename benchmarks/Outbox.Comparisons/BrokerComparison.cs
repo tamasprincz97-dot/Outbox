@@ -61,7 +61,7 @@ internal static class BrokerComparison
         [
             new PrinczAdapter(db, name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),
             new PrinczAdapter(db, name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
-            new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
             new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true),
             new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native"),
             new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native-asynccommit", asyncDb),

@@ -1,5 +1,5 @@
 ﻿using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
@@ -24,9 +24,9 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             var serializer = services.GetRequiredService<IOutboxSerializer>();
-            using var dbContext = dbService.CreateDbContext();
+            using var dbContext = dbFactory.CreateDbContext();
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
@@ -40,12 +40,15 @@ namespace Princz.Outbox.Test.TestCases
             // Save entity to populate ID by database
             await dbContext.SaveChangesAsync();
             var testEntityIntegrationEvent = TestDataFactory.CreateTestEntityCreatedEvent(testEntity);
-            var outboxMessage = dbService.AddOutboxMessage(dbContext, testEntityIntegrationEvent);
-            await dbContext.SaveChangesAsync();
-            await transaction.CommitAsync();
+            // The unit of work saves the outbox row on this context and commits the transaction.
+            await using (var unitOfWork = new EFCoreOutboxUnitOfWork<FirstMicroserviceDbContext>(dbContext, transaction, serializer, TimeProvider.System))
+            {
+                unitOfWork.AddOutboxMessage(testEntityIntegrationEvent);
+                await unitOfWork.CommitAsync();
+            }
 
             // Assert
-            using var testDbContext = dbService.CreateDbContext();
+            using var testDbContext = dbFactory.CreateDbContext();
 
             var savedTestEntity = await testDbContext.Products.SingleOrDefaultAsync(x => x.Id == testEntity.Id);
             Assert.NotNull(savedTestEntity);
@@ -60,64 +63,6 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equivalent(deserializedIntegrationEvent, testEntityIntegrationEvent);
         }
 
-        [Fact]
-        public async Task OutboxProcessor_Should_QueryUnprocessedOutboxMessages()
-        {
-            // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
-            var (entities, events) = await TestDataFactory.CreateTestData(dbService, count: 100);
-
-            // Act
-            using var messages = await OutboxDbMethods.QueryUnprocessedOutboxMessages(dbContext, 100, CancellationToken.None);
-            var messagesArray = messages.GetArrayWithActualContent();
-
-            Assert.Equal(100, messagesArray.Count);
-        }
-
-        [Fact]
-        public async Task OutboxProcessor_Should_QueryDistinctMessagesInParallel()
-        {
-            // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
-            var (entities, events) = await TestDataFactory.CreateTestData(dbService, count: 100);
-
-            // Act
-            using var dbContext1 = dbService.CreateDbContext();
-            // We need to use separate transactions for 'SELECT FOR UPDATE SKIP LOCKED' to work properly
-            await using var transaction1 = await dbContext1.Database.BeginTransactionAsync();
-            var task1 = OutboxDbMethods.QueryUnprocessedOutboxMessages(dbContext1, batchSize: 50, CancellationToken.None);
-            using var dbContext2 = dbService.CreateDbContext();
-            await using var transaction2 = await dbContext2.Database.BeginTransactionAsync();
-            var task2 = OutboxDbMethods.QueryUnprocessedOutboxMessages(dbContext2, batchSize: 50, CancellationToken.None);
-
-            // Simulate mulitple processes querying messages
-            await Task.WhenAll(task1, task2);
-            await transaction1.CommitAsync();
-            await transaction2.CommitAsync();
-            using var messages1 = await task1;
-            using var messages2 = await task2;
-
-            var messagesArray1 = messages1.GetArrayWithActualContent();
-            var messagesArray2 = messages2.GetArrayWithActualContent();
-
-            // Assert
-            Assert.Equal(50, messagesArray1.Count);
-            Assert.Equal(50, messagesArray2.Count);
-
-            var idList1 = messagesArray1.Select(x => x.Id).ToList();
-            var idList2 = messagesArray2.Select(x => x.Id).ToList();
-
-            Assert.Empty(idList1.Intersect(idList2).ToList());
-        }
-
         [Theory]
         [InlineData(1)]
         [InlineData(10)]
@@ -126,11 +71,11 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var dbContext = dbFactory.CreateDbContext();
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
-            var (entities, events) = await TestDataFactory.CreateTestData(dbService, count: eventCount);
+            var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: eventCount);
             var harness = services.GetRequiredService<ITestHarness>();
             await harness.Start();
             var consumerHarness = harness.GetConsumerHarness<LogProductAddedEventConsumer>();
@@ -178,11 +123,11 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var setupContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var setupContext = dbFactory.CreateDbContext();
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
-            var (entities, events) = await TestDataFactory.CreateTestData(dbService, count: eventCount);
+            var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: eventCount);
             var harness = services.GetRequiredService<ITestHarness>();
             await harness.Start();
 
@@ -192,7 +137,7 @@ namespace Princz.Outbox.Test.TestCases
             await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Assert â€” all messages must have ProcessedOnUtc set
-            using var testDbContext = dbService.CreateDbContext();
+            using var testDbContext = dbFactory.CreateDbContext();
             var messagesInDb = await testDbContext.OutboxMessages.ToListAsync();
             Assert.Equal(eventCount, messagesInDb.Count);
             Assert.True(messagesInDb.All(x => x.ProcessedOnUtc != null));

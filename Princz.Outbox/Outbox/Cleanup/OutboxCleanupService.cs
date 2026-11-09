@@ -29,20 +29,23 @@ namespace Princz.Outbox.Outbox.Cleanup
         /// </summary>
         private const int DeleteBatchSize = 1000;
 
+        // Each statement locks the rows it picks and skips locked ones, so cleanup on several instances takes different rows
+        // instead of queuing on the same oldest ones. MATERIALIZED runs the pick once: inlined, the LIMIT could be
+        // evaluated again and delete rows it never locked.
         private const string DeleteProcessedSql =
-            "DELETE FROM outbox.outbox_messages WHERE id IN (" +
-            "SELECT id FROM outbox.outbox_messages " +
-            "WHERE processed_on_utc IS NOT NULL AND processed_on_utc < {0} LIMIT {1})";
+            "WITH picked AS MATERIALIZED (SELECT id FROM outbox.outbox_messages " +
+            "WHERE processed_on_utc IS NOT NULL AND processed_on_utc < {0} LIMIT {1} FOR UPDATE SKIP LOCKED) " +
+            "DELETE FROM outbox.outbox_messages m USING picked WHERE m.id = picked.id";
 
         private const string DeleteFailedSql =
-            "DELETE FROM outbox.outbox_messages WHERE id IN (" +
-            "SELECT id FROM outbox.outbox_messages " +
-            "WHERE failed_permanently_on_utc IS NOT NULL AND failed_permanently_on_utc < {0} LIMIT {1})";
+            "WITH picked AS MATERIALIZED (SELECT id FROM outbox.outbox_messages " +
+            "WHERE failed_permanently_on_utc IS NOT NULL AND failed_permanently_on_utc < {0} LIMIT {1} FOR UPDATE SKIP LOCKED) " +
+            "DELETE FROM outbox.outbox_messages m USING picked WHERE m.id = picked.id";
 
         private const string DeleteInboxSql =
-            "DELETE FROM outbox.inbox_messages WHERE ctid IN (" +
-            "SELECT ctid FROM outbox.inbox_messages " +
-            "WHERE processed_on_utc < {0} LIMIT {1})";
+            "WITH picked AS MATERIALIZED (SELECT ctid FROM outbox.inbox_messages " +
+            "WHERE processed_on_utc < {0} LIMIT {1} FOR UPDATE SKIP LOCKED) " +
+            "DELETE FROM outbox.inbox_messages i USING picked WHERE i.ctid = picked.ctid";
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {

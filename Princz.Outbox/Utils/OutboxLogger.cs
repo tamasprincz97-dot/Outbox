@@ -4,7 +4,9 @@ namespace Princz.Outbox.Logging
 {
     internal static partial class OutboxLogger
     {
-        public const string InboxUniqueCheckLogMessage = "Performed InboxConsumer message id unique check";
+        /// <summary>Adds the message id to every log entry of a consume, with any logging provider that supports scopes.</summary>
+        internal static readonly Func<ILogger, Guid, IDisposable?> BeginMessageScope =
+            LoggerMessage.DefineScope<Guid>("OutboxMessageId: {OutboxMessageId}");
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
         internal static partial void LogInboxDuplicateMessage(ILogger logger, string messageId);
@@ -14,16 +16,10 @@ namespace Princz.Outbox.Logging
 
         // Debug: one line per drain is noise at Information; the metrics carry throughput.
         [LoggerMessage(Level = LogLevel.Debug, Message = "Drain {IterationCount} completed. Processed {ProcessedMessages} messages. Total processed: {TotalProcessedMessages}")]
-        internal static partial void LogIterationCompleted(ILogger logger, int iterationCount, int processedMessages, int totalProcessedMessages);
-
-        [LoggerMessage(Level = LogLevel.Error, Message = "An error occurred in OutboxBackgroundService")]
-        internal static partial void LogError(ILogger logger, Exception exception);
+        internal static partial void LogIterationCompleted(ILogger logger, long iterationCount, int processedMessages, long totalProcessedMessages);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService finished. Total iterations: {IterationCount}, Total processed messages: {TotalProcessedMessages}")]
-        internal static partial void LogFinished(ILogger logger, int iterationCount, int totalProcessedMessages);
-
-        [LoggerMessage(Level = LogLevel.Information, Message = "Outbox processing completed. Total time: {TotalTime}ms, Query time: {QueryTime}ms, Publish time: {PublishTime}ms, Update time: {UpdateTime}ms, Messages processed: {MessageCount}")]
-        internal static partial void LogProcessingPerformance(ILogger logger, long totalTime, long queryTime, long publishTime, long updateTime, int messageCount);
+        internal static partial void LogFinished(ILogger logger, long iterationCount, long totalProcessedMessages);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Outbox processor tick failed (consecutive errors: {Count})")]
         internal static partial void LogProcessorTickFailed(ILogger logger, Exception exception, int count);
@@ -34,17 +30,6 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]
         internal static partial void LogPublisherRecovered(ILogger logger, int count);
 
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Message {MessageId} dead-lettered after {RetryCount} retries")]
-        internal static partial void LogMessageDeadLettered(ILogger logger, Guid messageId, int retryCount);
-
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Inbox Redis lock unavailable for message {MessageId} — proceeding without lock; DB dedup ensures correctness")]
-        internal static partial void LogInboxRedisLockUnavailable(ILogger logger, string messageId, Exception exception);
-
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Failed to mark message {MessageId} as processed in Redis — message was processed via DB dedup, next redelivery will be deduplicated by DB")]
-        internal static partial void LogMarkAsProcessedFailed(ILogger logger, string messageId, Exception exception);
-
-        [LoggerMessage(Level = LogLevel.Error, Message = "Failed to remove inbox dedup record for message {MessageId} after a handler failure — redelivery may be suppressed and the message lost")]
-        internal static partial void LogInboxDedupRemovalFailed(ILogger logger, string messageId, Exception exception);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error while consuming message")]
         internal static partial void LogConsumeFailed(ILogger logger, Exception exception);
@@ -52,19 +37,13 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}")]
         internal static partial void LogPublishFailed(ILogger logger, Exception exception, Guid messageId);
 
+        [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with type id {TypeId} have no registered type in this process; they are released without spending a retry (logged once per type id, counted in outbox.unknown_type)")]
+        internal static partial void LogUnknownMessageType(ILogger logger, int typeId);
+
         [LoggerMessage(Level = LogLevel.Error, Message = "Outbox cleanup iteration failed")]
         internal static partial void LogCleanupFailed(ILogger logger, Exception exception);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "Outbox cleanup: {Processed} processed, {Failed} failed, {Inbox} inbox records deleted")]
         internal static partial void LogCleanupCompleted(ILogger logger, int processed, int failed, int inbox);
-
-        [LoggerMessage(Level = LogLevel.Information, Message = "This instance is now the active outbox dispatcher")]
-        internal static partial void LogDispatchLockAcquired(ILogger logger);
-
-        [LoggerMessage(Level = LogLevel.Debug, Message = "The outbox dispatch lock ended with its session")]
-        internal static partial void LogDispatchLockEnded(ILogger logger, Exception exception);
-
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Lost the outbox dispatch lock with its database session")]
-        internal static partial void LogDispatchLockLost(ILogger logger, Exception exception);
     }
 }

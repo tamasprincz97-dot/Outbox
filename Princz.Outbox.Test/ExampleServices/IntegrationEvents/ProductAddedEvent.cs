@@ -3,15 +3,14 @@ using MemoryPack;
 
 namespace Princz.Outbox.Test.ExampleServices.IntegrationEvents
 {
+    // Wire contract: no required members, new members only at the end (see the README).
     [MemoryPackable]
-    public sealed partial record ProductAddedEvent : IOutboxEvent
+    public sealed partial record ProductAddedEvent : OutboxEvent
     {
         public int Id { get; init; }
 
-        public required string Name { get; init; }
+        public string Name { get; init; } = "";
 
-        public required DateTime CreationDate { get; init; }
-
-        public Guid OutboxMessageId { get; init; }
+        public DateTime CreationDate { get; init; }
     }
 }

@@ -1,51 +1,52 @@
-using System.Buffers;
+using DotNext.Buffers;
+using System.Collections;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
+using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Holds the row locks of one read. The reading connection and transaction are the only way to save its outcomes.</summary>
 /// <remarks>
-/// The connection, prepared statements, descriptors, payloads and outcome statements belong to a pooled dispatch slot
-/// (<see cref="NpgsqlBatchBuffers"/>) that goes back to the store's pool, connection still open, when this batch is disposed.
+/// The session lends the save command for the save alone and takes the connection back on dispose: a pooled store disposes
+/// it, a lane store keeps it open for the next batch. The descriptors and payloads come from the store's message pool, so
+/// the batch is its own message list: the pooled buffers never escape, and a list kept past dispose reads as empty.
 /// </remarks>
-internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
-    NpgsqlBatchBuffers buffers, ObjectPool<NpgsqlBatchBuffers> pool) : IOutboxReadBatch
+internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction,
+    OutboxMessageBatch messages, IOutboxDispatchSession session, ObjectPool<OutboxMessageBatch> batches)
+    : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>
 {
-    private readonly OutboxMessageBatch messages = buffers.Messages;
-    private bool _saveFailed;
-
-    // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same batch never runs.
-    internal const string CompleteSql = """
-        WITH updated AS (
-            UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
-            WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
-            RETURNING id
-        )
-        SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
-        """;
-    internal const string RetrySql = """
-        WITH updated AS (
-            UPDATE outbox.outbox_messages m
-            SET retry_count = r.count + 1, error = r.error,
-                next_retry_at = CASE WHEN r.count + 1 >= $5 THEN NULL ELSE clock_timestamp() + r.delay END,
-                failed_permanently_on_utc = CASE WHEN r.count + 1 >= $5 THEN clock_timestamp() ELSE NULL END
-            FROM unnest($1::uuid[], $2::integer[], $3::text[], $4::interval[]) AS r(id, count, error, delay)
-            WHERE m.id = r.id AND m.processed_on_utc IS NULL
-            RETURNING m.id
-        )
-        SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
-        """;
-
     private const int Open = 0, Finished = 1, Disposed = 2;
     private int _state;
 
-    /// <summary>Empty once disposed: the pooled buffers may already belong to the next batch.</summary>
-    public IReadOnlyList<OutboxStoredMessage> Messages => Volatile.Read(ref _state) == Disposed ? [] : messages;
+    /// <summary>Set when the save failed midway, so a held connection is not reused.</summary>
+    internal bool Faulted { get; private set; }
+
+    public IReadOnlyList<OutboxStoredMessage> Messages => this;
+
+    /// <summary>Zero once disposed: the pooled buffers may already belong to the next batch.</summary>
+    public int Count => Volatile.Read(ref _state) == Disposed ? 0 : messages.Count;
+
+    public OutboxStoredMessage this[int index]
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) == Disposed, this);
+            return messages[index];
+        }
+    }
+
+    public IEnumerator<OutboxStoredMessage> GetEnumerator()
+    {
+        for (var i = 0; i < Count; i++) yield return this[i];
+    }
+
+    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
     /// <summary>For failure tests only: never use it to replace or reconnect the owning session.</summary>
-    internal NpgsqlConnection Connection => buffers.Connection!;
+    internal NpgsqlConnection Connection => connection;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
@@ -61,16 +62,24 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
         }
         RequireOwned(confirmed.Span, failures.Span);
 
-        _saveFailed = true;
+        var save = session.RentSave();
         try
         {
-            await buffers.SaveAsync(transaction, confirmed, failures, retryIntervals, ct);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, retryIntervals);
+            await command.EnsurePreparedAsync(ct);
+            await command.ExecuteNonQueryAsync(ct);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DivisionByZero)
         {
             ThrowHelper.ThrowInvalidOperationException("An outbox outcome did not update its row, so the batch was rolled back.", ex);
         }
-        _saveFailed = false;
+        catch
+        {
+            Faulted = true;
+            throw;
+        }
+        // Runs only after the round trip finished, so no value is cleared while Npgsql still writes it.
+        finally { session.ReturnSave(save); }
         return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
     }
 
@@ -83,43 +92,65 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlTransaction transaction,
         var total = confirmed.Length + failures.Length;
         if (total == 0) return;
         var size = total + messages.Count;
-        Guid[]? rented = null;
-        var scratch = size <= StackScratchGuids ? stackalloc Guid[StackScratchGuids] : (rented = ArrayPool<Guid>.Shared.Rent(size));
-        try
+        using var rental = size <= StackScratchGuids ? new SpanOwner<Guid>(stackalloc Guid[size]) : new SpanOwner<Guid>(size);
+        var scratch = rental.Span;
+        var outcomes = scratch[..total];
+        confirmed.CopyTo(outcomes);
+        for (var i = 0; i < failures.Length; i++) outcomes[confirmed.Length + i] = failures[i].Id;
+        outcomes.Sort();
+        var owned = scratch.Slice(total, messages.Count);
+        for (var i = 0; i < owned.Length; i++) owned[i] = messages[i].Id;
+        owned.Sort();
+        var position = 0;
+        for (var i = 0; i < outcomes.Length; i++)
         {
-            var outcomes = scratch[..total];
-            confirmed.CopyTo(outcomes);
-            for (var i = 0; i < failures.Length; i++) outcomes[confirmed.Length + i] = failures[i].Id;
-            outcomes.Sort();
-            var owned = scratch.Slice(total, messages.Count);
-            for (var i = 0; i < owned.Length; i++) owned[i] = messages[i].Id;
-            owned.Sort();
-            var position = 0;
-            for (var i = 0; i < outcomes.Length; i++)
-            {
-                if (i > 0 && outcomes[i] == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
-                while (position < owned.Length && owned[position].CompareTo(outcomes[i]) < 0) position++;
-                if (position == owned.Length || owned[position] != outcomes[i]) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
-            }
+            if (i > 0 && outcomes[i] == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
+            while (position < owned.Length && owned[position].CompareTo(outcomes[i]) < 0) position++;
+            if (position == owned.Length || owned[position] != outcomes[i]) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
         }
-        finally { if (rented is not null) ArrayPool<Guid>.Shared.Return(rented); }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _state, Disposed) == Disposed) return;
+        try { await EndAsync(connection, transaction, session, !Faulted); }
+        finally { batches.Return(messages); }
+    }
+
+    /// <summary>Ends the transaction and gives the connection back; a connection whose rollback failed is not reused.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask EndAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        IOutboxDispatchSession session, bool reusable)
+    {
         try
         {
-            // Rolls back unless the COMMIT above already ended the transaction.
-            await transaction.DisposeAsync();
+            // Rolls back unless a COMMIT already ended the transaction.
+            if (transaction is not null) await transaction.DisposeAsync();
         }
-        finally
+        catch
         {
-            // A failed save may leave the connection mid-statement, so the slot is dropped (connection closed), not reused.
-            // The pool also drops a slot whose connection broke.
-            if (_saveFailed) buffers.Dispose();
-            else pool.Return(buffers);
+            reusable = false;
+            throw;
         }
+        finally { await session.ReleaseAsync(connection, reusable); }
     }
+}
+
+/// <summary>What a read that found no rows returns: it holds nothing, so one instance serves every empty read.</summary>
+internal sealed class EmptyOutboxReadBatch : IOutboxReadBatch
+{
+    internal static readonly EmptyOutboxReadBatch Instance = new();
+
+    public IReadOnlyList<OutboxStoredMessage> Messages => [];
+
+    /// <summary>Saves nothing and returns zero outcomes; any outcome is rejected, since no message belongs to this batch.</summary>
+    public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+        TimeSpan[] retryIntervals, CancellationToken ct = default)
+    {
+        if (!confirmed.IsEmpty || !failures.IsEmpty) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
+        return default;
+    }
+
+    public ValueTask DisposeAsync() => default;
 }

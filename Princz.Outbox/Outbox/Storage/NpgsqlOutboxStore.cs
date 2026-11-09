@@ -3,58 +3,62 @@ using Microsoft.EntityFrameworkCore;
 using System.Buffers;
 using System.Data;
 using System.Runtime.CompilerServices;
+using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
+using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Outbox.Storage;
 
-/// <summary>A data-source-scoped PostgreSQL outbox store. The caller owns the data source.</summary>
-public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposable
+/// <summary>
+/// What both PostgreSQL outbox stores share: the SQL, the administrative calls and the dispatch read. The two differ only in
+/// where a batch's connection and commands come from: <see cref="NpgsqlPooledOutboxStore"/> rents a pooled connection per
+/// batch, <see cref="NpgsqlLaneOutboxStore"/> keeps a few open ones. The caller owns the data source.
+/// </summary>
+public abstract class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposable
 {
     private readonly NpgsqlDataSource? _dataSource;
     private readonly Func<DbContext>? _createContext;
+    // The context's connection, never opened: each batch opens a clone of it.
+    private NpgsqlConnection? _template;
     private int _disposed;
 
-    public NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
+    private protected NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
         _dataSource = dataSource ?? ThrowHelper.ThrowArgumentNullException<NpgsqlDataSource>(nameof(dataSource));
 
     /// <summary>
-    /// Every batch and administrative call gets its own context from a singleton factory, so one store serves concurrent
-    /// batches. Factory-created contexts keep their provider configuration; business contexts are never enlisted.
+    /// Connections are cloned from a context of the singleton factory, so one store serves concurrent batches.
+    /// Factory-created contexts keep their provider configuration; business contexts are never enlisted.
     /// </summary>
-    internal NpgsqlOutboxStore(Func<DbContext> createContext) => _createContext = createContext;
+    private protected NpgsqlOutboxStore(Func<DbContext> createContext) => _createContext = createContext;
 
-    /// <summary>A connection and whatever must be disposed to give it back: the pooled connection itself, or its context.</summary>
-    internal readonly struct ConnectionLease(NpgsqlConnection connection, IAsyncDisposable owner) : IAsyncDisposable, IDisposable
-    {
-        internal NpgsqlConnection Connection => connection;
-        public ValueTask DisposeAsync() => owner?.DisposeAsync() ?? ValueTask.CompletedTask;
-        // Both owners (NpgsqlConnection, DbContext) are also IDisposable; a slot drops its lease synchronously.
-        public void Dispose() => (owner as IDisposable)?.Dispose();
-    }
-
+    /// <summary>An open connection the caller disposes, which gives it back to its pool.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<ConnectionLease> OpenAsync(CancellationToken ct)
+    private protected async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
-        if (_dataSource is not null)
-        {
-            var pooled = await _dataSource.OpenConnectionAsync(ct);
-            return new ConnectionLease(pooled, pooled);
-        }
-        var context = _createContext!();
+        if (_dataSource is not null) return await _dataSource.OpenConnectionAsync(ct);
+        // A clone keeps the context's data source and credentials, so a batch holds only a connection, not a whole context.
+        // The template is taken once, before any context opens it, so its connection string still carries its password.
+        var connection = (NpgsqlConnection)((ICloneable)(_template ??= await CreateTemplateAsync())).Clone();
         try
         {
-            var connection = context.Database.GetDbConnection() as NpgsqlConnection
-                ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
-            // The context opened it, so disposing the context closes it.
-            await context.Database.OpenConnectionAsync(ct);
-            return new ConnectionLease(connection, context);
+            await connection.OpenAsync(ct);
+            return connection;
         }
         catch
         {
-            await context.DisposeAsync();
+            await connection.DisposeAsync();
             throw;
         }
+    }
+
+    private async ValueTask<NpgsqlConnection> CreateTemplateAsync()
+    {
+        await using var context = _createContext!();
+        var original = context.Database.GetDbConnection() as NpgsqlConnection
+            ?? ThrowHelper.ThrowNotSupportedException<NpgsqlConnection>("The outbox store requires a PostgreSQL DbContext.");
+        // ponytail: a race builds two templates and keeps one; both are unopened, so the extra one needs no dispose.
+        return (NpgsqlConnection)((ICloneable)original).Clone();
     }
 
     internal const string ReadSql = """
@@ -64,52 +68,60 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
           AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
         ORDER BY occurred_on_utc, id LIMIT $1 FOR UPDATE SKIP LOCKED
         """;
-    // Dispatch slots outlive their batch: a warm store reuses the slot's open connection, prepared commands and buffers.
-    private readonly Microsoft.Extensions.ObjectPool.ObjectPool<NpgsqlBatchBuffers> _buffers = NpgsqlBatchBuffers.CreatePool();
+    // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
+    private readonly ObjectPool<OutboxMessageBatch> _batches = NpgsqlCommandPool.Create(static () => new OutboxMessageBatch(capacity: 1, reusable: true));
+
+    /// <summary>An open connection for one batch and the session that lends its commands and takes it back.</summary>
+    private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-        NpgsqlOutboxReadBatch? owner = null;
+        var (connection, session) = await AcquireAsync(ct);
         NpgsqlTransaction? transaction = null;
-        NpgsqlBatchBuffers? slot = null;
+        OutboxMessageBatch? messages = null;
         try
         {
-            slot = _buffers.Get();
-            // A retained slot whose connection broke while idle is dropped; a fresh one opens its own connection.
-            while (slot.Connection is not null && !slot.IsUsable)
+            transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            var read = session.RentRead();
+            try
             {
-                slot.Dispose();
-                slot = _buffers.Get();
+                var command = read.Bind(connection, transaction, batchSize);
+                await command.EnsurePreparedAsync(ct);
+                await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+                if (await reader.ReadAsync(ct))
+                {
+                    // Buffers are rented only once a row arrives, so an empty read rents none.
+                    messages = _batches.Get();
+                    messages.Lease(batchSize);
+                    await ReadMessagesAsync(reader, messages, ct, onRow: true);
+                }
             }
-            if (slot.Connection is null) slot.Attach(await OpenAsync(ct));
-            transaction = await slot.Connection!.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-            await slot.ReadAsync(transaction, batchSize, ct);
-            owner = new NpgsqlOutboxReadBatch(transaction, slot, _buffers);
-            // With nothing to publish, the slot goes straight back to the pool for the next read.
-            if (slot.Messages.Count == 0) await owner.DisposeAsync();
-            return owner;
+            finally { session.ReturnRead(read); }
         }
         catch
         {
-            if (owner is not null) await owner.DisposeAsync();
-            else
-            {
-                // A failed or canceled read may leave the connection mid-statement, so the slot is dropped, not pooled.
-                try { if (transaction is not null) await transaction.DisposeAsync(); }
-                finally { slot?.Dispose(); }
-            }
+            // The read may have stopped mid-statement, so the connection is not reused.
+            try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
+            finally { if (messages is not null) _batches.Return(messages); }
             throw;
         }
+        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, session, _batches);
+        // Nothing to publish: the connection goes straight back for the next read, and every empty read shares one batch.
+        await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
+        return EmptyOutboxReadBatch.Instance;
     }
 
-    /// <summary>Reads id, type id, retry count, content length and content, in that order.</summary>
+    /// <summary>
+    /// Reads id, type id, retry count, content length and content, in that order. <paramref name="onRow"/> says the reader is
+    /// already on the first row.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
+    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false)
     {
-        while (await reader.ReadAsync(ct))
+        for (var more = onRow || await reader.ReadAsync(ct); more; more = await reader.ReadAsync(ct))
         {
             var id = reader.GetGuid(0);
             var typeId = reader.GetInt32(1);
@@ -127,62 +139,73 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
-        ConnectionLease lease = default;
-        try
-        {
-            lease = await OpenAsync(ct);
-            await using var command = lease.Connection.CreateCommand();
-            command.CommandText = """
-                SELECT id, type_id, retry_count, error, failed_permanently_on_utc
-                FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
-                ORDER BY failed_permanently_on_utc, id LIMIT $1
-                """;
-            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit });
-            var items = new List<OutboxDeadLetter>();
-            await using var reader = await command.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                items.Add(new OutboxDeadLetter(reader.GetGuid(0), reader.GetInt32(1), reader.GetInt32(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetDateTime(4)));
-            return items;
-        }
-        finally { await lease.DisposeAsync(); }
+        await using var connection = await OpenAsync(ct);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT id, type_id, retry_count, error, failed_permanently_on_utc
+            FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
+            ORDER BY failed_permanently_on_utc, id LIMIT $1
+            """;
+        command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit });
+        var items = new List<OutboxDeadLetter>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            items.Add(new OutboxDeadLetter(reader.GetGuid(0), reader.GetInt32(1), reader.GetInt32(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetDateTime(4)));
+        return items;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default)
     {
         ThrowIfDisposed();
-        ConnectionLease lease = default;
-        try
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
+        await using (var durable = connection.CreateCommand())
         {
-            lease = await OpenAsync(ct);
-            await using var transaction = await lease.Connection.BeginTransactionAsync(ct);
-            // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
-            await using (var durable = lease.Connection.CreateCommand())
-            {
-                durable.CommandText = "SET LOCAL synchronous_commit = on";
-                await durable.ExecuteNonQueryAsync(ct);
-            }
-            await using var command = lease.Connection.CreateCommand();
-            command.CommandText = """
-                UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
-                    failed_permanently_on_utc = NULL
-                WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
-                """;
-            command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
-            var replayed = await command.ExecuteNonQueryAsync(ct);
-            await transaction.CommitAsync(ct);
-            return replayed;
+            durable.CommandText = "SET LOCAL synchronous_commit = on";
+            await durable.ExecuteNonQueryAsync(ct);
         }
-        finally { await lease.DisposeAsync(); }
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
+                failed_permanently_on_utc = NULL
+            WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+            """;
+        command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
+        var replayed = await command.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+        return replayed;
     }
 
-    /// <summary>Closes the connections of the retained dispatch slots; slots still in use close when their batch ends.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        await using var connection = await OpenAsync(ct);
+        await using var command = connection.CreateCommand();
+        // Same predicate as IX_outbox_messages_pending, whose first column is occurred_on_utc, so this is one index probe.
+        command.CommandText = """
+            SELECT min(occurred_on_utc) FROM outbox.outbox_messages
+            WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+            """;
+        return await command.ExecuteScalarAsync(ct) is DateTime oldest ? oldest : null;
+    }
+
+    /// <summary>Disposes the retained message batches and whatever the mode retains. Ones rented by running batches are disposed when they come back.</summary>
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        (_buffers as IDisposable)?.Dispose();
+        DisposeRetained();
+        (_batches as IDisposable)?.Dispose();
+        _template?.Dispose();
     }
+
+    /// <summary>Disposes the commands or connections this mode keeps between batches.</summary>
+    private protected abstract void DisposeRetained();
+
+    private protected bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public ValueTask DisposeAsync()
     {
@@ -190,5 +213,16 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         return ValueTask.CompletedTask;
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(IsDisposed, this);
+}
+
+/// <summary>Where one batch's commands come from and where its connection goes when the batch ends.</summary>
+internal interface IOutboxDispatchSession
+{
+    NpgsqlOutboxReadCommand RentRead();
+    void ReturnRead(NpgsqlOutboxReadCommand read);
+    NpgsqlOutboxSaveCommand RentSave();
+    void ReturnSave(NpgsqlOutboxSaveCommand save);
+    /// <summary>Takes the connection back after the transaction ended. <paramref name="reusable"/> is false after a failed read or save.</summary>
+    ValueTask ReleaseAsync(NpgsqlConnection connection, bool reusable);
 }

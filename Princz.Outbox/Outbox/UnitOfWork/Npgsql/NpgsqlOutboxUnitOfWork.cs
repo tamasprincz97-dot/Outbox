@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Npgsql;
@@ -14,7 +13,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         IOutboxSerializer serializer,
-        IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider,
         IOutboxNotifier? notifier = null) : INpgsqlOutboxUnitOfWork
@@ -26,6 +24,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
         internal bool CommitWithInsert { get; init; }
 
+        /// <summary>Writes the rows with binary COPY instead of a batch of inserts.</summary>
+        internal bool UseBinaryCopy { get; init; }
+
         public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
         public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
 
@@ -36,6 +37,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
+            var id = OutboxEventId.Of(message);
             var timestamp = timeProvider.GetUtcNow();
             var offset = bufferWriter.WrittenCount;
 
@@ -44,7 +46,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             var size = bufferWriter.WrittenCount - offset;
 
             _outboxMessages.Add(new OutboxContentMetadata(
-                messageId: messageIdGenerator.GenerateNewMessageId(timestamp),
+                messageId: id,
                 timeStamp: timestamp,
                 typeId: MessageTypeHelper.GetIdFromType<T>(),
                 offset: offset,
@@ -60,7 +62,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 _lifetime.BeginCommit();
                 try
                 {
-                    if (_outboxMessages.Count > 0)
+                    if (_outboxMessages.Count > 0 && UseBinaryCopy)
+                        await WriteCopyAsync(connection, _outboxMessages, bufferWriter.WrittenMemory, ct);
+                    else if (_outboxMessages.Count > 0)
                     {
                         ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
                         await using var batch = connection.CreateBatch();
@@ -93,8 +97,27 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             }
             finally { _lifetime.Operation.Release(); }
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+        /// <summary>Writes the rows with binary COPY; each row's payload is its slice of <paramref name="content"/>.</summary>
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        internal static async ValueTask WriteCopyAsync<TRows>(NpgsqlConnection connection, TRows rows, ReadOnlyMemory<byte> content,
+            CancellationToken ct) where TRows : IReadOnlyList<OutboxContentMetadata>
+        {
+            await using var importer = await connection.BeginBinaryImportAsync(
+                "COPY outbox.outbox_messages (id, occurred_on_utc, type_id, content) FROM STDIN (FORMAT BINARY)", ct);
+            for (var index = 0; index < rows.Count; index++)
+            {
+                var message = rows[index];
+                await importer.StartRowAsync(ct);
+                await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
+                await importer.WriteAsync(message.TimeStamp, NpgsqlDbType.TimestampTz, ct);
+                await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
+                await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
+            }
+            await importer.CompleteAsync(ct);
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask DisposeAsync()
         {
             await _lifetime.Operation.WaitAsync();

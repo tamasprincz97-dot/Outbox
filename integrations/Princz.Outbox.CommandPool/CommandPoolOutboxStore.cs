@@ -17,7 +17,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
     private readonly PreparedCommandPool<CompleteSlot> _complete;
     private readonly PreparedCommandPool<RetrySlot> _retry;
     private readonly PreparedCommandPool<RenewSlot> _renew;
-    private readonly NpgsqlOutboxStore _administration;
+    private readonly NpgsqlPooledOutboxStore _administration;
     private int _disposed;
 
     public CommandPoolOutboxStore(NpgsqlDataSource dataSource, CommandPoolOutboxStoreOptions? options = null)
@@ -47,7 +47,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
         _complete = new(dataSource, () => new CompleteSlot(maxCapacity), PoolOptions());
         _retry = new(dataSource, () => new RetrySlot(maxCapacity), PoolOptions());
         _renew = new(dataSource, static () => new RenewSlot(), PoolOptions());
-        _administration = new NpgsqlOutboxStore(dataSource);
+        _administration = new NpgsqlPooledOutboxStore(dataSource);
     }
 
     /// <summary>Currently idle prepared connections owned by this adapter, for diagnostics.</summary>
@@ -173,6 +173,12 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
     {
         ThrowIfDisposed();
         return _administration.ReplayAsync(id, ct);
+    }
+
+    public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        return _administration.GetOldestPendingAsync(ct);
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

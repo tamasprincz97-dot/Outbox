@@ -3,7 +3,6 @@ using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
@@ -14,10 +13,9 @@ namespace Outbox.Tuning;
 // Benchmark-only: the two-trip control and one-trip experiment use the same factory,
 // exact core metadata pool/lifetime, serialization and batch-command construction.
 internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSerializer serializer,
-    IOutboxMessageIdGenerator ids, bool oneTrip)
+    bool oneTrip)
 {
-    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers =
-        new DefaultObjectPool<NpgsqlArrayWriteBuffer>(new NpgsqlArrayWriteBufferPolicy());
+    private readonly ObjectPool<NpgsqlArrayWriteBuffer> _buffers = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer());
 
     internal async ValueTask<IOutboxUnitOfWork> Create()
     {
@@ -28,7 +26,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
         {
             connection = await source.OpenConnectionAsync();
             transaction = await connection.BeginTransactionAsync();
-            return new Unit(connection, transaction, serializer, ids, writer, _buffers, oneTrip);
+            return new Unit(connection, transaction, serializer, writer, _buffers, oneTrip);
         }
         catch
         {
@@ -43,7 +41,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
     }
 
     private sealed class Unit(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        IOutboxSerializer serializer, IOutboxMessageIdGenerator ids, PoolingArrayBufferWriter<byte> writer,
+        IOutboxSerializer serializer, PoolingArrayBufferWriter<byte> writer,
         ObjectPool<NpgsqlArrayWriteBuffer> pool, bool oneTrip) : INpgsqlOutboxUnitOfWork
     {
         private readonly NpgsqlArrayWriteBuffer _buffer = pool.Get();
@@ -57,7 +55,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
             var now = TimeProvider.System.GetUtcNow();
             var offset = writer.WrittenCount;
             serializer.Serialize(message, writer);
-            _buffer.Add(ids.GenerateNewMessageId(now), now, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset);
+            _buffer.Add(OutboxEventId.Of(message), now, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset);
         }
 
         public async Task CommitAsync(CancellationToken ct = default)
@@ -74,9 +72,9 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                     }
                     else
                     {
-                        // The core buffer now owns this reusable batch itself, so the prototype only checks the count.
-                        await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
-                        if (_buffer.Insert.RecordsAffected != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
+                        // COMMIT adds no rows, so the affected count is the insert's in both shapes.
+                        var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
+                        if (inserted != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
                         if (!oneTrip) await transaction.CommitAsync(ct);
                     }
                     _lifetime.Committed(null, _buffer.Count > 0);

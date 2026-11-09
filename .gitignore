@@ -39,7 +39,6 @@
 .vs/*
 **/.vs/*
 **/Docker/postgres/Data/*
-**/Docker/Redis/*
 **/Docker/rabbitmq/*
 
 **/.postgres

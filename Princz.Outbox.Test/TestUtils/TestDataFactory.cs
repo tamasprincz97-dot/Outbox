@@ -1,7 +1,7 @@
-﻿using EFCore.BulkExtensions;
-using Princz.Outbox.Outbox.BackgroundService;
+﻿using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
@@ -30,7 +30,16 @@ namespace Princz.Outbox.Test.TestUtils
 
     public static class TestDataFactory
     {
-        public static readonly IOutboxSerializer JsonOutboxSerializer = new SystemTextJsonOutboxSerializer(OutboxJsonSerializerOptions!);
+        // Declared before the serializer that uses it: static fields initialize in declaration order.
+        public static readonly JsonSerializerOptions OutboxJsonSerializerOptions = new()
+        {
+            WriteIndented = false,
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            TypeInfoResolver = TestOutboxSerializerContext.Default
+        };
+
+        public static readonly IOutboxSerializer JsonOutboxSerializer = new SystemTextJsonOutboxSerializer(OutboxJsonSerializerOptions);
         public static readonly IOutboxSerializer MemoryPackOutboxSerializer = new MemoryPackOutboxSerializer();
 
         /// <summary>
@@ -80,66 +89,13 @@ namespace Princz.Outbox.Test.TestUtils
             };
         }
 
-        public static async Task<(List<Product> testEntities, List<ProductAddedEvent> testEvents)> CreateTestDataBulk(
-            IOutboxDbService<FirstMicroserviceDbContext> dbService,
-            int count = 100_000,
-            int batchSize = 10_000)
+        /// <summary>Saves products and their events' outbox rows in one transaction, through the EF Core unit of work.</summary>
+        public static async Task<(List<Product> testEntities, List<ProductAddedEvent> testEvents)> CreateTestData(IDbContextFactory<FirstMicroserviceDbContext> dbFactory, int count = 100)
         {
-            using var dbContext = dbService.CreateDbContext();
-            using var transaction = await dbContext.Database.BeginTransactionAsync();
-
-            var type = new OutboxMessageEntityType()
-            {
-                AssemblyQualifiedTypeName = typeof(ProductAddedEvent).AssemblyQualifiedName
-            };
-
-            dbContext.OutboxMessageTypes.Add(type);
-
-            await dbContext.SaveChangesAsync();
-
-            var objectType = MessageTypeHelper.GetTypeFromName(type.AssemblyQualifiedTypeName);
-
-            MessageTypeHelper.Add(id: type.Id, type: objectType);
-
-            List<Product> testEntities = new(count);
-            List<ProductAddedEvent> testEvents = new(count);
-            List<OutboxMessageEntity> testOutboxMessages = new(count);
-
-            for (int i = 0; i < count; i++)
-            {
-                var entity = TestDataFactory.CreateRandomTestEntity();
-                testEntities.Add(entity);
-            }
-
-            await dbContext.BulkInsertAsync(
-                testEntities,
-                new BulkConfig()
-                {
-                    BatchSize = batchSize,
-                    PreserveInsertOrder = false,
-                    SetOutputIdentity = true,
-                });
-
-            for (int i = 0; i < count; i++)
-            {
-                var testEvent = TestDataFactory.CreateTestEntityCreatedEvent(testEntities[i]);
-                testEvents.Add(testEvent);
-                var outboxMessage = dbService.CreateOutboxMessageObject(dbContext, testEvent);
-                testOutboxMessages.Add(outboxMessage);
-                dbContext.OutboxMessages.Add(outboxMessage);
-            }
-
-            await dbContext.BulkSaveChangesAsync();
-            await transaction.CommitAsync();
-
-            return (testEntities, testEvents);
-        }
-
-
-        public static async Task<(List<Product> testEntities, List<ProductAddedEvent> testEvents)> CreateTestData(IOutboxDbService<FirstMicroserviceDbContext> dbService, int count = 100)
-        {
-            using var dbContext = dbService.CreateDbContext();
-            using var transaction = await dbContext.Database.BeginTransactionAsync();
+            var dbContext = dbFactory.CreateDbContext();
+            // The unit of work owns the context and transaction: it saves, commits and disposes them.
+            await using var unitOfWork = new EFCoreOutboxUnitOfWork<FirstMicroserviceDbContext>(
+                dbContext, await dbContext.Database.BeginTransactionAsync(), JsonOutboxSerializer, TimeProvider.System);
 
             List<Product> testEntities = new(count);
             List<ProductAddedEvent> testEvents = new(count);
@@ -159,23 +115,13 @@ namespace Princz.Outbox.Test.TestUtils
             {
                 var testEvent = TestDataFactory.CreateTestEntityCreatedEvent(testEntities[i]);
                 testEvents.Add(testEvent);
-                var outboxMessage = dbService.AddOutboxMessage(dbContext, testEvent);
-
+                unitOfWork.AddOutboxMessage(testEvent);
             }
 
-            await dbContext.SaveChangesAsync();
-            await transaction.CommitAsync();
+            await unitOfWork.CommitAsync();
 
             return (testEntities, testEvents);
         }
-
-        public static readonly JsonSerializerOptions OutboxJsonSerializerOptions = new()
-        {
-            WriteIndented = false,
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-            TypeInfoResolver = TestOutboxSerializerContext.Default
-        };
 
 
         public static ServiceProvider BuildServiceProvider(TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory)

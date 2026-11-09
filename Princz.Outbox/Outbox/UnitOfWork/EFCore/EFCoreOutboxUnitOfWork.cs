@@ -1,7 +1,6 @@
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
@@ -16,7 +15,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IDbContextTransaction _dbTransaction;
         private readonly T _context;
         private readonly IOutboxSerializer _outboxSerializer;
-        private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
         private readonly TimeProvider _timeProvider;
 
         // State tracking
@@ -28,14 +26,12 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             T dbContext,
             IDbContextTransaction dbTransaction,
             IOutboxSerializer serializer,
-            IOutboxMessageIdGenerator idGenerator,
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null)
         {
             _context = dbContext;
             _dbTransaction = dbTransaction;
             _outboxSerializer = serializer;
-            _outboxMessageIdGenerator = idGenerator;
             _timeProvider = timeProvider;
             _notifier = notifier;
         }
@@ -52,7 +48,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         {
             return new OutboxMessageEntity()
             {
-                Id = _outboxMessageIdGenerator.GenerateNewMessageId(),
+                Id = OutboxEventId.Of(message),
                 OccurredOnUtc = _timeProvider.GetUtcNow().UtcDateTime,
                 TypeId = MessageTypeHelper.GetIdFromType<TK>(),
                 Content = _outboxSerializer.Serialize(message)

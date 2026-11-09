@@ -2,7 +2,7 @@
 
 Reference this project explicitly; the package ID is `Princz.Outbox.MessagePack`. This change does not publish a NuGet package.
 
-For direct RabbitMQ publishing, use `AddRabbitMqOutboxSerializer()`. It writes versioned MessagePack with LZ4 by default, supports public POCOs without attributes, and reads existing JSON using `JsonSerializerDefaults.Web`. Decoding uses MessagePack's untrusted-data security settings. Pass your original serializer as `legacySerializer` if existing rows use custom JSON options or another representation.
+For direct RabbitMQ publishing, use `AddRabbitMqOutboxSerializer()`. It writes versioned plain MessagePack by default (LZ4 is opt-in), supports public POCOs without attributes, and reads existing JSON using `JsonSerializerDefaults.Web`. Decoding uses MessagePack's untrusted-data security settings. Pass your original serializer as `legacySerializer` if existing rows use custom JSON options or another representation.
 
 ```csharp
 services.AddRabbitMqOutboxSerializer();
@@ -23,7 +23,7 @@ services.AddSingleton<IOutboxPublisher>(_ => publisher);
 // Register the remaining outbox services, then build the host.
 ```
 
-The publisher factory registration lets DI dispose it asynchronously; dispose it before the caller-owned connection. The caller also owns topology. If an application already selects its serializer through DI, pass that resolved instance to the publisher options using its existing asynchronous startup pattern. Set `useLz4: false` to write plain MessagePack. An explicit `AddSystemTextJsonSerializer(...)` or `AddMemoryPackSerializer()` before the helper wins; MemoryPack event types need their generated contracts.
+The publisher factory registration lets DI dispose it asynchronously; dispose it before the caller-owned connection. The caller also owns topology. If an application already selects its serializer through DI, pass that resolved instance to the publisher options using its existing asynchronous startup pattern. Compression is opt-in: with `useLz4: true`, LZ4 is applied per payload only when the serialized body is at least `lz4MinBytes` (default 1024). Plain is the default because high-entropy payloads measured slower compressed (8 KB: 3,207 msg/s plain against 2,438 with LZ4); turn LZ4 on for repetitive text. An explicit `AddSystemTextJsonSerializer(...)` or `AddMemoryPackSerializer()` before the helper wins; MemoryPack event types need their generated contracts.
 
 The RabbitMQ default uses MessagePack's built-in `SequencePool` with `ArrayPool<byte>.Shared` for scratch buffers. This avoids repeated large UTF-8 and decompression-buffer allocations while retaining more reusable memory. The sequence-object cache holds up to twice the processor count; the shared runtime array pool has its own retention and trimming policy. Explicit MessagePack options keep their supplied pool. The lower-level constructor and registration retain their existing defaults.
 

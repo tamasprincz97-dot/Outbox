@@ -51,7 +51,6 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
 
     [Theory]
     [InlineData(OutboxWriterMode.Compatibility)]
-    [InlineData(OutboxWriterMode.Prepared)]
     [InlineData(OutboxWriterMode.Array)]
     [InlineData(OutboxWriterMode.Copy)]
     public async Task RegisteredWriter_CommitsAndRollsBack(OutboxWriterMode mode)
@@ -115,7 +114,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var provider = Build(source, publisher);
         var id = await SaveAsync(provider);
         // The writer takes no ownership: another worker can read the row as soon as it commits, and its abandoned read costs nothing.
-        using (var other = new NpgsqlOutboxStore(source))
+        using (var other = new NpgsqlPooledOutboxStore(source))
         await using (var competing = await other.ReadBatchAsync(10))
             Assert.Equal(id, Assert.Single(competing.Messages).Id);
         await using var scope = provider.CreateAsyncScope();
@@ -141,7 +140,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
@@ -167,7 +166,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
 
         var first = await store.ReadBatchAsync(3);
         var stale = first.Messages;
@@ -195,27 +194,15 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var publisher = new Publisher(delay: 20);
-        await using var provider = Build(source, publisher, OutboxWriterMode.Prepared, o => o.ConcurrentBatches = 2);
+        // Two batches of two, each limited to two publishes. A third call in flight proves nothing caps them together;
+        // with a cap of two, every call would time out at the gate and fail.
+        var publisher = new Publisher(new Overlap(3));
+        await using var provider = Build(source, publisher, OutboxWriterMode.Compatibility, o => o.ConcurrentBatches = 2);
         var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(4, result.Acknowledged);
         Assert.Equal(4, publisher.Ids.Distinct().Count());
-        // Two batches of two, each limited to two publishes: nothing caps them together any more.
-        Assert.InRange(publisher.MaxActive, 1, 4);
         Assert.Equal(4, (await provider.GetRequiredService<OutboxPipeline>().DispatchAsync()).Acknowledged);
         Assert.Equal(8, publisher.Ids.Distinct().Count());
-    }
-
-    [Fact]
-    public void PublishAfterCommitRegistration_IsRejected()
-    {
-        using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        var services = new ServiceCollection();
-#pragma warning disable CS0618 // The retired mode is what this rejects.
-        var error = Assert.Throws<ArgumentException>(() => services.AddNpgsqlOutboxServices(source, OutboxWriterMode.PublishAfterCommit));
-#pragma warning restore CS0618
-        Assert.Equal("writerMode", error.ParamName);
-        Assert.Empty(services);
     }
 
     [Fact]
@@ -237,7 +224,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(id, Assert.Single(batch.Messages).Id);
     }
@@ -253,7 +240,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             for (var i = 0; i < 3; i++) unit.AddOutboxMessage(Message());
             await unit.CommitAsync();
         }
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(3, batch.Messages.Count);
     }
@@ -262,19 +249,64 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
     public async Task OverlappingBatches_RetryInterruptedRowsInIsolation()
     {
         await ResetAsync();
-        await using (var db = TestDbContextFactory.CreateDbContext())
+        await using (var seed = TestDbContextFactory.CreateDbContext())
         {
             for (var i = 0; i < 4; i++)
-                db.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
-            await db.SaveChangesAsync();
+                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
+            await seed.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var publisher = new InterruptedPublisher();
-        await using var provider = Build(source, publisher, OutboxWriterMode.Prepared, o => o.ConcurrentBatches = 2);
+        await using var provider = Build(source, publisher, OutboxWriterMode.Compatibility, o => o.ConcurrentBatches = 2);
         var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
         Assert.Equal(3, result.Acknowledged);
         Assert.Equal(1, result.Retried);
-        Assert.Equal(4, publisher.IsolatedCalls);
+        // Both batches were in flight together (the gate needs three calls), every row was interrupted once,
+        // and each was then republished through the isolating call, not the ordinary one.
+        Assert.Equal(4, publisher.Calls);
+        Assert.Equal(4, publisher.AloneCalls);
+        // Only the row that fails alone too spends a retry; the rows it interrupted complete without one.
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = (await db.OutboxMessages.ToListAsync()).OrderBy(m => m.Content[0]).ToList();
+        Assert.Equal(new[] { 1, 0, 0, 0 }, rows.Select(m => m.RetryCount));
+        Assert.Null(rows[0].ProcessedOnUtc);
+        Assert.All(rows.Skip(1), m => Assert.NotNull(m.ProcessedOnUtc));
+        Assert.All(rows, m => Assert.Null(m.FailedPermanentlyOnUtc));
+    }
+
+    /// <summary>A message the publisher held back and never sent is released without a retry, and is not an outage.</summary>
+    [Fact]
+    public async Task HeldBackMessages_AreReleasedWithoutARetryOrAnOutage()
+    {
+        await ResetAsync();
+        await using (var seed = TestDbContextFactory.CreateDbContext())
+        {
+            for (var i = 0; i < 3; i++)
+                seed.OutboxMessages.Add(new OutboxMessageEntity { Id = Guid.NewGuid(), TypeId = 1, Content = new byte[] { (byte)i }, OccurredOnUtc = DateTime.UtcNow });
+            await seed.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var provider = Build(source, new HeldBackPublisher(), OutboxWriterMode.Compatibility, o => o.OutboxProcessorBatchSize = 3);
+
+        var result = await provider.GetRequiredService<OutboxPipeline>().DispatchAsync();
+
+        Assert.Equal(new OutboxDispatchResult(3, 1, 0, 2, PublisherUnavailable: false), result);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+    }
+
+    /// <summary>Row 0 is sent; row 1 is held back; row 2 is interrupted and then held back on its isolated retry.</summary>
+    private sealed class HeldBackPublisher : IOutboxPublisher
+    {
+        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => message.Content.Span[0] switch
+        {
+            0 => ValueTask.CompletedTask,
+            1 => ValueTask.FromException(new OutboxPublishNotSentException("held back")),
+            _ => ValueTask.FromException(new OutboxPublishInterruptedException("closed channel")),
+        };
+
+        public ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+            ValueTask.FromException(new OutboxPublishNotSentException("held back"));
     }
 
     [Theory]
@@ -300,42 +332,51 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         Assert.Equal(commit ? 1 : 0, await db.OutboxMessages.CountAsync());
     }
 
-    private sealed class InterruptedPublisher : IOutboxPublisher
+    /// <summary>Holds every call until <paramref name="required"/> are in flight together; with fewer, the calls time out.</summary>
+    private sealed class Overlap(int required)
     {
-        private readonly ConcurrentDictionary<Guid, int> _attempts = new();
-        public int IsolatedCalls;
-        public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        private readonly TaskCompletionSource _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _entered;
+
+        public Task WaitAsync(CancellationToken ct)
         {
-            Interlocked.Increment(ref IsolatedCalls);
-            return PublishAsync(message, ct);
-        }
-        // Isolation now covers only same-batch siblings, so overlapping batches may retry at the same time.
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            var attempt = _attempts.AddOrUpdate(message.Id, 1, (_, previous) => previous + 1);
-            await Task.Delay(10, ct);
-            if (attempt == 1 || message.Content.Span[0] == 0) throw new OutboxPublishInterruptedException("closed channel");
+            if (Interlocked.Increment(ref _entered) == required) _reached.TrySetResult();
+            return _reached.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
         }
     }
 
-    private sealed class Publisher(int delay = 0) : IOutboxPublisher
+    private sealed class InterruptedPublisher : IOutboxPublisher
+    {
+        private readonly Overlap _overlap = new(3);
+        public int Calls;
+        public int AloneCalls;
+
+        // Both batches' first attempts are in flight together, and each is interrupted as if a shared channel closed.
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref Calls);
+            await _overlap.WaitAsync(ct);
+            throw new OutboxPublishInterruptedException("closed channel");
+        }
+
+        // Republished alone, only the first row fails again.
+        public async ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            Interlocked.Increment(ref AloneCalls);
+            await Task.Yield();
+            if (message.Content.Span[0] == 0) throw new OutboxPublishInterruptedException("closed channel");
+        }
+    }
+
+    private sealed class Publisher(Overlap? overlap = null) : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = new();
         public byte[]? Payload;
-        private int _active;
-        public int MaxActive;
         public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            var active = Interlocked.Increment(ref _active);
-            int previous;
-            do { previous = MaxActive; } while (active > previous && Interlocked.CompareExchange(ref MaxActive, active, previous) != previous);
-            try
-            {
-                if (delay > 0) await Task.Delay(delay, ct);
-                Payload = message.Content.ToArray();
-                Ids.Add(message.Id);
-            }
-            finally { Interlocked.Decrement(ref _active); }
+            if (overlap is not null) await overlap.WaitAsync(ct);
+            Payload = message.Content.ToArray();
+            Ids.Add(message.Id);
         }
     }
 }

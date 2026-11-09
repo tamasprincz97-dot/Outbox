@@ -22,7 +22,9 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
 /// <remarks>
 /// Concurrent publishes share a fixed set of channels, each awaiting its own confirmation; the caller
-/// bounds how many are in flight. The caller owns the connection and topology.
+/// bounds how many are in flight. A message closing a channel interrupts the others on it, so
+/// <see cref="PublishAloneAsync"/> holds back every other send of this publisher while it republishes one.
+/// The caller owns the connection and topology.
 /// Stored bytes must match the serializer or explicit ContentType; raw JSON consumers need raw-JSON configuration.
 /// This adapter does not produce MassTransit's transport envelope.
 /// </remarks>
@@ -42,7 +44,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private readonly object _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
+    // Sends in flight, counted under _gate.
     private int _active;
+    // Set while a message is republished alone: new sends wait for it, and _quiet completes once those in flight end.
+    private TaskCompletionSource? _isolation;
+    private TaskCompletionSource? _quiet;
     private bool _disposed;
     private Task? _disposeTask;
 
@@ -87,19 +93,111 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        lock (_gate)
+        while (true)
         {
-            // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
-            if (_disposed) OutboxThrowHelper.ThrowBrokerOutage("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher)));
-            _active++;
+            Task isolation;
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                if (_isolation is null)
+                {
+                    _active++;
+                    break;
+                }
+                isolation = _isolation.Task;
+            }
+            // A message is being republished alone; sending now could close its channel and fail it.
+            await WaitHeldBackAsync(isolation, ct);
         }
+        await SendAsync(message, ct);
+    }
+
+    /// <summary>
+    /// Waits until every send already in flight has finished and holds back new ones, so nothing else shares a channel
+    /// with this message and a failure is its own. Ordinary publishes are not limited outside this wait.
+    /// </summary>
+    /// <remarks>
+    /// ponytail: isolation is publisher-wide. One channel close interrupts sends from every batch on it, and each of those
+    /// then retries alone, one after another, each waiting for all other sends to finish, so throughput drops to about one
+    /// confirm round trip per interrupted message until they are done. Isolate per channel slot if that shows up.
+    /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        var isolation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task quiet;
+        while (true)
+        {
+            Task other;
+            lock (_gate)
+            {
+                ThrowIfDisposed();
+                if (_isolation is null)
+                {
+                    _isolation = isolation;
+                    _quiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (_active == 0) _quiet.TrySetResult();
+                    quiet = _quiet.Task;
+                    break;
+                }
+                other = _isolation.Task;
+            }
+            await WaitHeldBackAsync(other, ct);
+        }
+        try
+        {
+            await WaitHeldBackAsync(quiet, ct);
+            lock (_gate)
+            {
+                // Disposal may have started while nothing was in flight.
+                ThrowIfDisposed();
+                _active++;
+            }
+            await SendAsync(message, ct);
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                _isolation = null;
+                _quiet = null;
+            }
+            isolation.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// Waits while other sends hold the publisher. Reaching the deadline here means this message was never sent, so it is
+    /// neither charged nor an outage.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask WaitHeldBackAsync(Task other, CancellationToken ct)
+    {
+        try { await other.WaitAsync(ct); }
+        catch (OperationCanceledException ex)
+        {
+            throw new OutboxPublishNotSentException("Other sends held the publisher until the deadline.", ex);
+        }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
+        if (_disposed) OutboxThrowHelper.ThrowBrokerOutage("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher)));
+    }
+
+    /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendAsync(OutboxStoredMessage message, CancellationToken ct)
+    {
         try
         {
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
             if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct);
             var contentType = _contentType ?? _serializer?.GetContentType(message.Content.Span) ?? UnconfiguredContentType(message.Content.Span);
-            // Faults on broker nacks and mandatory returns. Memory stays owned by the dispatch batch until this await completes.
+            // Faults on broker nacks and mandatory returns (a return is reported as unavailable below). Memory stays owned by the dispatch batch until this await completes.
             await channel.SendAsync(_exchange, _routingKey, contentType, message.TypeId.ToString(CultureInfo.InvariantCulture),
                 message.Id, message.Content, ct);
         }
@@ -115,12 +213,21 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
                 OutboxThrowHelper.ThrowBrokerOutage("The RabbitMQ exchange is missing or not permitted.", ex);
             OutboxThrowHelper.ThrowPublishInterrupted("The RabbitMQ channel closed during publication.", ex);
         }
+        catch (PublishReturnException ex)
+        {
+            // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
+            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
+            throw new OutboxPublisherUnavailableException("The broker returned the message as unroutable.", ex);
+        }
         finally
         {
             lock (_gate)
             {
-                _active--;
-                if (_disposed && _active == 0) _drained.TrySetResult();
+                if (--_active == 0)
+                {
+                    if (_disposed) _drained.TrySetResult();
+                    _quiet?.TrySetResult();
+                }
             }
         }
     }

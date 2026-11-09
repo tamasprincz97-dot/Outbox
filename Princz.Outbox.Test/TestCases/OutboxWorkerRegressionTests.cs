@@ -39,6 +39,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         }
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
+        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => inner.GetOldestPendingAsync(ct);
     }
 
     private sealed class DiagnosticLoggerProvider : ILoggerProvider
@@ -106,7 +107,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         var observed = new ObservedStore(store);
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(observed);
@@ -186,7 +187,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         var observed = new ObservedStore(store, read => interruptOutageWithWorkerErrors && read is 3 or 4);
         var publisher = new OutagePublisher(failures: 2);
         var clock = new WorkerClock();

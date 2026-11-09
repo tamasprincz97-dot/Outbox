@@ -12,11 +12,10 @@ namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers
         private readonly IDbContextFactory<SecondMicroserviceDbContext> _secondMicroserviceDbContextFactory;
 
         public TestEntityCreatedEventInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             IDbContextFactory<SecondMicroserviceDbContext> secondMicroserviceDbContextFactory,
             ILogger<TestEntityCreatedEventInboxConsumer> logger)
-            : base(inboxService, inboxRepository, logger)
+            : base(inboxRepository, logger)
         {
             _secondMicroserviceDbContextFactory = secondMicroserviceDbContextFactory;
         }

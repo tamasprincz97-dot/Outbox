@@ -4,7 +4,6 @@ using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -18,7 +17,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     private DbContextOptions<FirstMicroserviceDbContext> CreateOptions(params IInterceptor[] additionalInterceptors)
     {
         var interceptor = new OutboxSaveChangesInterceptor(
-            TestDataFactory.JsonOutboxSerializer, TimeProvider.System, new CysharpUlidMessageIdGenerator());
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
         return new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
             .UseNpgsql(TestDbContextFactory.ConnectionString)
             .AddInterceptors(interceptor)

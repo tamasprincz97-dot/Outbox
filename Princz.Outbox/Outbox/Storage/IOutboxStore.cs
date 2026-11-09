@@ -10,6 +10,9 @@ public interface IOutboxStore
     ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default);
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
+    /// <summary>When the oldest message that is neither processed nor dead-lettered was written; null when there is none.
+    /// Messages waiting for a retry count as pending.</summary>
+    ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default);
 }
 
 /// <summary>

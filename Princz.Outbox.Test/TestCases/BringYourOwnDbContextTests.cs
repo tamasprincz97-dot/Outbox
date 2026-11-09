@@ -4,8 +4,8 @@ using Princz.Outbox.Inbox;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils;
@@ -77,10 +77,10 @@ namespace Princz.Outbox.Test.TestCases
             });
             await using var sp = services.BuildServiceProvider();
 
-            var dbService = sp.GetRequiredService<IOutboxDbService<BringYourOwnDbContext>>();
+            var dbFactory = sp.GetRequiredService<IDbContextFactory<BringYourOwnDbContext>>();
 
             // Isolate from other tests sharing this container.
-            using (var truncate = dbService.CreateDbContext())
+            using (var truncate = dbFactory.CreateDbContext())
             {
                 await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             }
@@ -88,12 +88,15 @@ namespace Princz.Outbox.Test.TestCases
             var entity = TestDataFactory.CreateRandomTestEntity();
             var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
 
-            // Act — write via the DbService through the bring-your-own context.
+            // Act — write via the EF Core unit of work through the bring-your-own context.
             OutboxMessageEntity written;
-            using (var writeContext = dbService.CreateDbContext())
+            var writeContext = dbFactory.CreateDbContext();
+            await using (var unitOfWork = new EFCoreOutboxUnitOfWork<BringYourOwnDbContext>(writeContext,
+                await writeContext.Database.BeginTransactionAsync(), TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
             {
-                written = dbService.AddOutboxMessage(writeContext, evt);
-                await writeContext.SaveChangesAsync();
+                unitOfWork.AddOutboxMessage(evt);
+                written = writeContext.OutboxMessages.Local.Single();
+                await unitOfWork.CommitAsync();
             }
 
             // Act — read back through the scoped store, which runs on its own factory-created context.
@@ -114,7 +117,7 @@ namespace Princz.Outbox.Test.TestCases
                 Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default, [TimeSpan.FromMinutes(1)]));
             }
 
-            using var verify = dbService.CreateDbContext();
+            using var verify = dbFactory.CreateDbContext();
             var row = await verify.OutboxMessages.SingleAsync(m => m.Id == written.Id);
             Assert.NotNull(row.ProcessedOnUtc);
             Assert.Equal(0, row.RetryCount);
@@ -255,8 +258,7 @@ namespace Princz.Outbox.Test.TestCases
             // concrete OutboxDbContext, so a BYO context silently wrote ZERO outbox rows on SaveChanges.
             var interceptor = new OutboxSaveChangesInterceptor(
                 TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System,
-                new CysharpUlidMessageIdGenerator());
+                TimeProvider.System);
 
             BringYourOwnDbContext CreateContextWithInterceptor()
             {

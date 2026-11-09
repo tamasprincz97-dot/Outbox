@@ -35,13 +35,13 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var dbContext = dbFactory.CreateDbContext();
 
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
-            await TestDataFactory.CreateTestData(dbService, count: 1);
+            await TestDataFactory.CreateTestData(dbFactory, count: 1);
 
             var options = Options.Create(new OutboxOptions
             {
@@ -77,7 +77,7 @@ namespace Princz.Outbox.Test.TestCases
             }
 
             // Assert — re-query with a fresh context for clean state
-            using var verifyContext = dbService.CreateDbContext();
+            using var verifyContext = dbFactory.CreateDbContext();
             var message = await verifyContext.OutboxMessages.SingleAsync(ct);
 
             Assert.NotNull(message.FailedPermanentlyOnUtc);
@@ -93,13 +93,13 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var setupContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var setupContext = dbFactory.CreateDbContext();
 
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
-            await TestDataFactory.CreateTestData(dbService, count: 20);
+            await TestDataFactory.CreateTestData(dbFactory, count: 20);
 
             var harness = services.GetRequiredService<ITestHarness>();
             await harness.Start();
@@ -123,7 +123,7 @@ namespace Princz.Outbox.Test.TestCases
                 Assert.Equal(20, publishedCount);
 
                 // Verify all rows have been marked processed
-                using var verifyContext = dbService.CreateDbContext();
+                using var verifyContext = dbFactory.CreateDbContext();
                 var messages = await verifyContext.OutboxMessages.ToListAsync(ct);
                 Assert.Equal(20, messages.Count);
                 Assert.True(messages.All(m => m.ProcessedOnUtc != null),
@@ -144,8 +144,8 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var dbContext = dbFactory.CreateDbContext();
 
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
@@ -155,17 +155,11 @@ namespace Princz.Outbox.Test.TestCases
             dbContext.Products.Add(dummyProduct);
             await dbContext.SaveChangesAsync();
 
-            // Use AddOutboxMessage once to register the type and get a valid TypeId
             var baseEvent = TestDataFactory.CreateTestEntityCreatedEvent(dummyProduct);
-            dbService.AddOutboxMessage(dbContext, baseEvent);
-            await dbContext.SaveChangesAsync();
 
-            // Retrieve the TypeId that was registered
+            // Retrieve the TypeId the fixture seeded
             var registeredType = await dbContext.OutboxMessageTypes.FirstAsync();
             int typeId = registeredType.Id;
-
-            // Now truncate the outbox messages (the registration inserted one row); start clean
-            await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             dbContext.ChangeTracker.Clear();
 
             // Define 5 timestamps in deliberately shuffled insertion order
@@ -218,7 +212,7 @@ namespace Princz.Outbox.Test.TestCases
 
                 for (int i = 0; i < 5; i++)
                 {
-                    using var verifyContext = dbService.CreateDbContext();
+                    using var verifyContext = dbFactory.CreateDbContext();
                     await using var store = CreateStore();
 
                     // Obtain publish endpoint from the test harness bus
@@ -252,9 +246,9 @@ namespace Princz.Outbox.Test.TestCases
         // Private helpers
         // ---------------------------------------------------------------------------
 
-        private NpgsqlOutboxStore CreateStore()
+        private NpgsqlPooledOutboxStore CreateStore()
         {
-            return new NpgsqlOutboxStore(TestDbContextFactory.CreateDbContext);
+            return new NpgsqlPooledOutboxStore(TestDbContextFactory.CreateDbContext);
         }
 
         private sealed class RecordingPublisher : IOutboxPublisher

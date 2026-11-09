@@ -38,20 +38,12 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
             return strategy.RetriesOnFailure ? strategy.ExecuteAsync(attempt, ct) : attempt(ct);
         }
 
-        public Task<bool> TryAddAsync(string messageId, string consumerType, CancellationToken ct = default)
-            => InsertAsync(messageId, consumerType, ct);
-
         private async Task<bool> InsertAsync(string messageId, string consumerType, CancellationToken ct)
             => await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
                 VALUES ({messageId}, {consumerType}, {DateTime.UtcNow})
                 ON CONFLICT (message_id, consumer_type) DO NOTHING
                 """, ct) > 0;
-
-        public Task RemoveAsync(string messageId, string consumerType, CancellationToken ct = default) =>
-            dbContext.InboxMessages
-                .Where(m => m.MessageId == messageId && m.ConsumerType == consumerType)
-                .ExecuteDeleteAsync(ct);
 
         public void Dispose()
         {

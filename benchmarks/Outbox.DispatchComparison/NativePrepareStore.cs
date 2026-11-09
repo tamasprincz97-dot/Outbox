@@ -14,7 +14,7 @@ namespace Outbox.DispatchComparison;
 /// </summary>
 internal sealed class NativePrepareStore(NpgsqlDataSource source, bool explicitlyPrepare) : IOutboxStore, IAsyncDisposable
 {
-    private readonly NpgsqlOutboxStore _administration = new(source);
+    private readonly NpgsqlPooledOutboxStore _administration = new(source);
     private readonly CoreCommandPool _claim = new(() =>
     {
         var command = new NpgsqlCommand(NpgsqlOutboxStore.ClaimSql);
@@ -76,6 +76,7 @@ internal sealed class NativePrepareStore(NpgsqlDataSource source, bool explicitl
     public ValueTask<int> RenewAsync(string token, TimeSpan duration, CancellationToken ct = default) => _administration.RenewAsync(token, duration, ct);
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => _administration.GetDeadLettersAsync(limit, ct);
     public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => _administration.ReplayAsync(id, ct);
+    public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => _administration.GetOldestPendingAsync(ct);
     public ValueTask<int> ReleaseAsync(ReadOnlyMemory<Guid> ids, string token, CancellationToken ct = default) => _administration.ReleaseAsync(ids, token, ct);
     public ValueTask DisposeAsync() { _claim.Dispose(); _complete.Dispose(); return _administration.DisposeAsync(); }
 }

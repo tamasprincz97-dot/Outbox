@@ -15,7 +15,8 @@ namespace Princz.Outbox.Inbox
     {
         public void Configure(EntityTypeBuilder<InboxMessageEntity> builder)
         {
-            builder.ToTable("inbox_messages", "outbox");
+            builder.ToTable("inbox_messages", "outbox",
+                t => t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'"));
             builder.HasKey(e => new { e.MessageId, e.ConsumerType });
             builder.Property(e => e.MessageId).HasColumnName("message_id").HasColumnType("text").IsRequired();
             builder.Property(e => e.ConsumerType).HasColumnName("consumer_type").HasColumnType("text").IsRequired();

@@ -31,6 +31,27 @@ namespace Princz.Outbox.Telemetry
         /// <summary>How long one batch held its connection and row locks, from before the connection was opened until it was returned.</summary>
         public static readonly Histogram<double> OutboxTransactionDuration = Meter.CreateHistogram<double>("outbox.transaction_duration", "ms");
 
+        private static double s_oldestPendingAgeSeconds;
+
+        /// <summary>The cached value the gauge reports. The worker refreshes it; the gauge never queries the database.</summary>
+        internal static double OldestPendingAgeSeconds
+        {
+            get => Volatile.Read(ref s_oldestPendingAgeSeconds);
+            set => Volatile.Write(ref s_oldestPendingAgeSeconds, value);
+        }
+
+        /// <summary>
+        /// Age of the oldest message not yet processed or dead-lettered, in seconds; 0 when nothing is pending. Rate counters
+        /// go quiet when the relay is stuck, but this keeps growing. The worker refreshes it at most every 5 seconds.
+        /// Instrument name: <c>outbox.oldest_pending_age</c>.
+        /// </summary>
+        public static readonly ObservableGauge<double> OldestPendingAge =
+            Meter.CreateObservableGauge(
+                "outbox.oldest_pending_age",
+                static () => OldestPendingAgeSeconds,
+                unit: "s",
+                description: "Age of the oldest pending outbox message, from a value the worker caches.");
+
         /// <summary>
         /// Number of outbox messages successfully published to the message broker.
         /// Instrument name: <c>outbox.messages_published</c>.
@@ -62,6 +83,17 @@ namespace Princz.Outbox.Telemetry
                 description: "Dispatch attempts that found the broker unavailable and spent no retries.");
 
         /// <summary>
+        /// Number of outbox rows released because this process has no type registered for their type id, tagged with
+        /// <c>outbox.type_id</c>. Expected briefly during a rolling deploy; alert when it keeps rising, because no running
+        /// version can publish those rows. Instrument name: <c>outbox.unknown_type</c>.
+        /// </summary>
+        public static readonly Counter<long> UnknownTypes =
+            Meter.CreateCounter<long>(
+                "outbox.unknown_type",
+                unit: "messages",
+                description: "Outbox rows released without a retry because this process does not know their type id.");
+
+        /// <summary>
         /// Number of outbox messages that have permanently failed (max retries exhausted).
         /// Instrument name: <c>outbox.messages_failed_permanently</c>.
         /// </summary>
@@ -73,34 +105,13 @@ namespace Princz.Outbox.Telemetry
 
         /// <summary>
         /// Number of inbox messages suppressed as duplicates.
-        /// Counts both Redis fast-path hits and durable DB dedup hits.
         /// Instrument name: <c>inbox.duplicates_detected</c>.
         /// </summary>
         public static readonly Counter<long> InboxDuplicatesDetected =
             Meter.CreateCounter<long>(
                 "inbox.duplicates_detected",
                 unit: "messages",
-                description: "Inbox messages suppressed as duplicates (both Redis cache and DB dedup).");
-
-        /// <summary>
-        /// Duration of outbox unprocessed-message query execution in milliseconds.
-        /// Instrument name: <c>outbox.query_unprocessed_duration</c>.
-        /// </summary>
-        public static readonly Histogram<double> OutboxQueryUnprocessedDuration =
-            Meter.CreateHistogram<double>(
-                "outbox.query_unprocessed_duration",
-                unit: "ms",
-                description: "Duration of the query that fetches unprocessed outbox messages.");
-
-        /// <summary>
-        /// Duration of the inbox Redis duplicate check in milliseconds.
-        /// Instrument name: <c>inbox.redis_check_duration</c>.
-        /// </summary>
-        public static readonly Histogram<double> InboxRedisCheckDuration =
-            Meter.CreateHistogram<double>(
-                "inbox.redis_check_duration",
-                unit: "ms",
-                description: "Duration of the inbox Redis fast-path duplicate check.");
+                description: "Inbox messages suppressed as duplicates by the database dedup marker.");
 
         /// <summary>
         /// Duration of the inbox message handler execution in milliseconds.
@@ -111,16 +122,6 @@ namespace Princz.Outbox.Telemetry
                 "inbox.handler_duration",
                 unit: "ms",
                 description: "Duration of the inbox consumer message handler.");
-
-        /// <summary>
-        /// Duration of the inbox Redis mark-as-processed operation in milliseconds.
-        /// Instrument name: <c>inbox.redis_mark_duration</c>.
-        /// </summary>
-        public static readonly Histogram<double> InboxRedisMarkDuration =
-            Meter.CreateHistogram<double>(
-                "inbox.redis_mark_duration",
-                unit: "ms",
-                description: "Duration of the inbox Redis mark-as-processed cache update.");
     }
 }
 

@@ -1,6 +1,8 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Logging;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Telemetry;
 using Princz.Outbox.Outbox.Options;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
@@ -14,12 +16,13 @@ internal sealed class OutboxBackgroundService(
     ILogger<OutboxBackgroundService> logger,
     OutboxNotifier notifier,
     OutboxPipeline pipeline,
-    TimeProvider? timeProvider = null) : Microsoft.Extensions.Hosting.BackgroundService
+    TimeProvider? timeProvider = null,
+    IOutboxStore? store = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private int _totalIterations;
-    private int _totalProcessedMessages;
+    private long _totalIterations;
+    private long _totalProcessedMessages;
     private int _consecutiveOutages;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -91,6 +94,29 @@ internal sealed class OutboxBackgroundService(
     {
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds), _timeProvider);
         while (await timer.WaitForNextTickAsync(ct))
+        {
             notifier.SignalNewMessages();
+            await RefreshOldestPendingAgeAsync(ct);
+        }
+    }
+
+    private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
+    private DateTimeOffset _oldestPendingRefreshedAt = DateTimeOffset.MinValue;
+
+    /// <summary>Feeds the outbox.oldest_pending_age gauge with one cheap query, at most every 5 seconds.</summary>
+    internal async Task RefreshOldestPendingAgeAsync(CancellationToken ct)
+    {
+        if (store is null) return;
+        var now = _timeProvider.GetUtcNow();
+        if (now - _oldestPendingRefreshedAt < OldestPendingRefreshInterval) return;
+        _oldestPendingRefreshedAt = now;
+        try
+        {
+            var oldest = await store.GetOldestPendingAsync(ct);
+            OutboxInstrumentation.OldestPendingAgeSeconds =
+                oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
+        }
+        // ponytail: a failed refresh keeps the last value and is not logged; the drain hits the same database and logs it.
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
     }
 }

@@ -104,40 +104,4 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
         await using var verify = TestDbContextFactory.CreateDbContext();
         Assert.Equal(content, (await verify.OutboxMessages.SingleAsync(m => m.Id == id)).Content);
     }
-
-    [Fact]
-    public async Task LegacyReader_DifferentDataSources_NeverReturnsAnotherDatabaseRows()
-    {
-        var other = new TestDbInDockerFixture();
-        await other.InitializeAsync();
-        OutboxDbMethods.DrainPool();
-        try
-        {
-            await using (var db = TestDbContextFactory.CreateDbContext())
-            {
-                await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
-                db.OutboxMessages.Add(new OutboxMessageEntity
-                {
-                    Id = Guid.NewGuid(), TypeId = 1, OccurredOnUtc = DateTime.UtcNow, Content = [1, 2, 3]
-                });
-                await db.SaveChangesAsync();
-            }
-
-            await using var sourceA = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            await using var sourceB = NpgsqlDataSource.Create(other.TestDbInDocker.TestDbContextFactory.ConnectionString);
-            using (var first = await OutboxDbMethods.QueryUnprocessedOutboxMessages(sourceA, 10, CancellationToken.None))
-            {
-                foreach (var message in first.GetArrayWithActualContent()) message.Dispose();
-                Assert.Equal(1, first.ActualCount);
-            }
-            using var second = await OutboxDbMethods.QueryUnprocessedOutboxMessages(sourceB, 10, CancellationToken.None);
-            foreach (var message in second.GetArrayWithActualContent()) message.Dispose();
-            Assert.Equal(0, second.ActualCount);
-        }
-        finally
-        {
-            OutboxDbMethods.DrainPool();
-            await other.DisposeAsync();
-        }
-    }
 }

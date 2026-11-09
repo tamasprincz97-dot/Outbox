@@ -2,7 +2,6 @@
 using Bogus;
 using CommunityToolkit.HighPerformance.Buffers;
 using DotNext.Buffers;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Utils;
 using MemoryPack;
@@ -21,13 +20,12 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.Serializer
 
         public byte[] _manualBuffer = new byte[1024];
 
-        public static readonly ByteAetherUlidMessageIdGenerator _byteAetherGenerator = new ByteAetherUlidMessageIdGenerator();
 
         public static int Index;
 
         private static readonly Faker<ProductAddedEvent> _eventFaker = new Faker<ProductAddedEvent>()
             .RuleFor(x => x.Id, f => ++Index)
-            .RuleFor(x => x.OutboxMessageId, f => _byteAetherGenerator.GenerateNewMessageId())
+            .RuleFor(x => x.OutboxMessageId, f => Guid.CreateVersion7())
             .RuleFor(x => x.Name, f => f.Random.String2(256))
             .RuleFor(x => x.CreationDate, f => DateTime.UtcNow);
 

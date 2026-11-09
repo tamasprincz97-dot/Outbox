@@ -1,0 +1,73 @@
+// Validating benchmarks:
+// ***** BenchmarkRunner: Start   *****
+// ***** Found 10 benchmark(s) in total *****
+// ***** Building 1 exe(s) in Parallel: Start   *****
+// ***** Done, took 00:00:00 (0.05 sec)   *****
+// Found 10 benchmarks:
+//   ScheduleOutboxMessageRetriesBenchmark.FreshPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPreparedNoReset: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPreparedLaneConnection: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+//   ScheduleOutboxMessageRetriesBenchmark.Pinned: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+//   ScheduleOutboxMessageRetriesBenchmark.FreshPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=4]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=4]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPreparedNoReset: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=4]
+//   ScheduleOutboxMessageRetriesBenchmark.PooledPreparedLaneConnection: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=4]
+//   ScheduleOutboxMessageRetriesBenchmark.Pinned: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=4]
+
+Setup power plan (GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c FriendlyName: High performance)
+// Generate Exception: System.NotSupportedException: Found more than one matching project file for Princz.Outbox.Benchmark in C:\Users\tamas\source\repos\Outbox-alloc and its subfolders: 'C:\Users\tamas\source\repos\Outbox-alloc\Princz.Outbox.Benchmark\Princz.Outbox.Benchmark.csproj','C:\Users\tamas\source\repos\Outbox-alloc\artifacts\leased-baseline\Princz.Outbox.Benchmark\Princz.Outbox.Benchmark.csproj'. Benchmark project names needs to be unique.
+   at BenchmarkDotNet.Toolchains.CsProj.CsProjGenerator.GetProjectFilePath(Type benchmarkTarget, ILogger logger)
+   at BenchmarkDotNet.Toolchains.CsProj.CsProjGenerator.GenerateProject(BuildPartition buildPartition, ArtifactsPaths artifactsPaths, ILogger logger)
+   at BenchmarkDotNet.Toolchains.GeneratorBase.GenerateProject(BuildPartition buildPartition, ILogger logger, String rootArtifactsFolderPath)
+
+// BenchmarkDotNet has failed to build the auto-generated boilerplate code.
+// It can be found in C:\Users\tamas\source\repos\Outbox-alloc\Princz.Outbox.Benchmark\bin\Release\net10.0\Princz.Outbox.Benchmark-Job-RDOIMT-1
+// Please follow the troubleshooting guide: https://benchmarkdotnet.org/articles/guides/troubleshooting.html
+
+// ** Remained 0 (0.0%) benchmark(s) to run. Estimated finish 2026-11-08 17:11 (0h 0m from now) **
+Successfully reverted power plan (GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c FriendlyName: High performance)
+// ***** BenchmarkRunner: Finish  *****
+
+// * Export *
+  BenchmarkDotNet.Artifacts\results\Princz.Outbox.Benchmark.Outbox.OutboxDatabase.ScheduleOutboxMessageRetriesBenchmark-report.csv
+  BenchmarkDotNet.Artifacts\results\Princz.Outbox.Benchmark.Outbox.OutboxDatabase.ScheduleOutboxMessageRetriesBenchmark-report-github.md
+  BenchmarkDotNet.Artifacts\results\Princz.Outbox.Benchmark.Outbox.OutboxDatabase.ScheduleOutboxMessageRetriesBenchmark-report.html
+  BenchmarkDotNet.Artifacts\results\Princz.Outbox.Benchmark.Outbox.OutboxDatabase.ScheduleOutboxMessageRetriesBenchmark-report.asciidoc
+
+// * Detailed results *
+ScheduleOutboxMessageRetriesBenchmark.FreshPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+Runtime = ; GC = 
+There are not any results runs
+
+// * Summary *
+
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9711/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 10.0.302
+  [Host] : .NET 10.0.10 (10.0.10, 10.0.1026.32716), X64 RyuJIT x86-64-v4
+
+Server=True  IterationCount=15  WarmupCount=3  
+
+| Method        | Concurrency | Mean | Error |
+|-------------- |------------ |-----:|------:|
+| FreshPrepared | 1           |   NA |    NA |
+
+Benchmarks with issues:
+  ScheduleOutboxMessageRetriesBenchmark.FreshPrepared: Job-RDOIMT(Server=True, IterationCount=15, WarmupCount=3) [Concurrency=1]
+
+// * Legends *
+  Concurrency : Value of the 'Concurrency' parameter
+  Mean        : Arithmetic mean of all measurements
+  Error       : Half of 99.9% confidence interval
+  1 ns        : 1 Nanosecond (0.000000001 sec)
+
+// * Diagnostic Output - MemoryDiagnoser *
+
+
+// ***** BenchmarkRunner: End *****
+Run time: 00:00:00 (0.18 sec), executed benchmarks: 0
+
+Global total time: 00:00:00 (0.59 sec), executed benchmarks: 0
+// * Artifacts cleanup *
+Artifacts cleanup is finished

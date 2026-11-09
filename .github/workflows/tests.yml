@@ -19,7 +19,7 @@ jobs:
         run: |
           dotnet build Princz.Outbox.sln -c Release
           dotnet build benchmarks/Outbox.Tuning -c Release
-      - name: Test with disposable PostgreSQL, Redis and RabbitMQ
+      - name: Test with disposable PostgreSQL and RabbitMQ
         run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --logger trx --results-directory artifacts/tests
       - uses: actions/upload-artifact@v4
         if: always()

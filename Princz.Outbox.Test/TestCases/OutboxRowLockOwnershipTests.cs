@@ -65,7 +65,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
             FROM rows r WHERE m.id = r.id
             """);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using var first = await store.ReadBatchAsync(2);
         var started = Stopwatch.GetTimestamp();
         await using var second = await store.ReadBatchAsync(10);
@@ -85,7 +85,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(2);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         var held = await store.ReadBatchAsync(10);
         Assert.Equal(2, held.Messages.Count);
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
@@ -101,7 +101,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(3);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
             var saved = await batch.SaveAsync(new[] { ids[0] }, new[] { new OutboxRetry(ids[1], 0, "boom") }, OneRetry);
@@ -118,7 +118,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default, OneRetry));
@@ -141,7 +141,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         try
         {
             await using var source = Source();
-            using var store = new NpgsqlOutboxStore(source);
+            using var store = new NpgsqlPooledOutboxStore(source);
             await using (var batch = await store.ReadBatchAsync(10))
             {
                 // Only the second row's update is suppressed, so the first one's would commit without the guard.
@@ -166,7 +166,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
             """);
         var publisher = new CountingPublisher();
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         try
         {
             var error = await Assert.ThrowsAsync<PostgresException>(async () => await Dispatcher(store, publisher).DispatchAsync());
@@ -188,7 +188,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         await using (var abort = new NpgsqlCommand("SELECT 1 / 0", ((NpgsqlOutboxReadBatch)batch).Connection))
             await Assert.ThrowsAsync<PostgresException>(() => abort.ExecuteNonQueryAsync());
@@ -202,7 +202,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using (var lost = await store.ReadBatchAsync(10))
         {
             await SqlAsync($"SELECT pg_terminate_backend({((NpgsqlOutboxReadBatch)lost).Connection.ProcessID}, 5000)");
@@ -218,7 +218,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(1);
         await using var source = Source(maxPool: 1);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = new NpgsqlPooledOutboxStore(source);
         await using (var blocker = await source.OpenConnectionAsync())
         {
             // Holds the only connection, so a read waits in the pool until its token fires.

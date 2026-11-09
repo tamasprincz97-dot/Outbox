@@ -173,14 +173,13 @@ internal static class Program
         }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
-        foreach (var writer in new[] { OutboxWriterMode.Compatibility, OutboxWriterMode.Prepared, OutboxWriterMode.Array, OutboxWriterMode.Copy })
+        foreach (var writer in new[] { OutboxWriterMode.Compatibility, OutboxWriterMode.Array, OutboxWriterMode.Copy })
             yield return new($"writer-{writer}-b{batch}", Writer: writer, Batch: batch);
         if (stage is "all" or "dispatch")
         {
             foreach (var batch in new[] { 16, 64, 256 }) yield return new($"batch-{batch}", Batch: batch);
             foreach (var p in new[] { 4, 16, 32, 64 }) yield return new($"parallel-{p}", Parallelism: p);
             foreach (var channels in new[] { 1, 8 }) yield return new($"channels-{channels}", Parallelism: 32, Channels: channels);
-            yield return new("prepared-p32", Writer: OutboxWriterMode.Prepared, Parallelism: 32);
             yield return new("async-commit", Parallelism: 32, AsyncCommit: true);
             yield return new("overlap-1", Parallelism: 32, WorkBatches: 2);
             yield return new("overlap-2", Parallelism: 32, WorkBatches: 2, ConcurrentBatches: 2);
@@ -195,7 +194,6 @@ internal static class Program
             foreach (var batch in new[] { 1, 100 })
             {
                 yield return new($"baseline-b{batch}", Batch: batch);
-                yield return new($"prepared-b{batch}", Writer: OutboxWriterMode.Prepared, Batch: batch, Parallelism: 32);
                 yield return new($"array-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32);
             }
             yield return new("group-baseline", WorkBatches: 4);

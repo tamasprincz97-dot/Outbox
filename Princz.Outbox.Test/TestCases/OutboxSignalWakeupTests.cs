@@ -27,12 +27,12 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            using var dbContext = dbService.CreateDbContext();
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            using var dbContext = dbFactory.CreateDbContext();
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
-            var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 1);
+            var (_, _) = await TestDataFactory.CreateTestData(dbFactory, count: 1);
 
             // Build a dedicated service provider with a 1-hour timer so the periodic tick never fires
             var services2 = new ServiceCollection();

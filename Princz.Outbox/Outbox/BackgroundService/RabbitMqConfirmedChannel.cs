@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using DotNext.Threading;
 using RabbitMQ.Client;
@@ -26,6 +25,8 @@ internal sealed class RabbitMqConfirmedChannel
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
     private readonly AsyncExclusiveLock _send = new();
     private ShutdownEventArgs? _closed;
+    // Every sequence number up to here has been settled by a multiple-ack, so the next one starts after it.
+    private ulong _settledThrough;
 
     internal RabbitMqConfirmedChannel(IChannel channel)
     {
@@ -108,16 +109,18 @@ internal sealed class RabbitMqConfirmedChannel
             if (!multiple)
             {
                 if (_pending.Remove(tag, out var single)) Finish(single, nack);
+                // Keeps the next multiple-ack's walk short after a run of in-order single acks.
+                if (tag == _settledThrough + 1) _settledThrough = tag;
                 return;
             }
 
-            // Confirms arrive in order, so a multiple-ack covers every pending sequence number up to its tag.
-            foreach (var (sequence, waiter) in _pending)
+            // Confirms arrive in order, so a multiple-ack covers every pending sequence number up to its tag. Each number is
+            // visited by one multiple-ack at most; numbers already settled singly or disarmed are simply absent.
+            for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
             {
-                if (sequence > tag) continue;
-                _pending.Remove(sequence);
-                Finish(waiter, nack);
+                if (_pending.Remove(sequence, out var waiter)) Finish(waiter, nack);
             }
+            if (tag > _settledThrough) _settledThrough = tag;
         }
     }
 
@@ -165,10 +168,6 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner) : IValueTaskSource
     {
-        private const int MessageIdLength = 36;
-        /// <summary>Mirrors the client's publisher source: an activity listener for that name also listens to this one.</summary>
-        private static readonly System.Diagnostics.ActivitySource PublisherTracing = new("RabbitMQ.Client.Publisher");
-        private readonly string _messageId = new('\0', MessageIdLength);
         private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
         private CancellationTokenRegistration _cancellation;
         private int _owners;
@@ -190,29 +189,13 @@ internal sealed class RabbitMqConfirmedChannel
             Sequence = sequence;
             Id = id;
             Properties.ContentType = contentType;
-            Properties.MessageId = MessageIdText(id);
+            // A fresh string per message: the client, a logger or a tracing listener may keep it after the confirm.
+            Properties.MessageId = id.ToString("D");
             Properties.Type = type;
             Properties.Headers?.Clear();
             Returned = null;
             _settled = 0;
             _owners = 2;
-        }
-
-        /// <summary>
-        /// The AMQP client takes the message id only as a string. Ids are unique, so a string pool would never hit; instead each
-        /// waiter rewrites its own 36-character string in place. Only the client's frame writer reads it, before the confirm
-        /// that ends the waiter's use, unless publisher tracing is on: the client then keeps it as an activity tag.
-        /// </summary>
-        /// <remarks>
-        /// ponytail: overwriting a string breaks its immutability contract; safe only while nothing else holds this
-        /// instance. With a listener on the client's publisher source, every message gets a fresh string instead.
-        /// </remarks>
-        private string MessageIdText(Guid id)
-        {
-            if (PublisherTracing.HasListeners()) return id.ToString("D");
-            var text = MemoryMarshal.CreateSpan(ref MemoryMarshal.GetReference(_messageId.AsSpan()), MessageIdLength);
-            id.TryFormat(text, out _, "D");
-            return _messageId;
         }
 
         internal ValueTask WaitAsync(CancellationToken ct)

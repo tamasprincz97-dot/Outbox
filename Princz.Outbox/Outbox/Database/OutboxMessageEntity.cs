@@ -24,16 +24,15 @@ namespace Princz.Outbox.Outbox.Database
         {
             builder.HasKey(e => e.Id);
 
-            builder.Property(e => e.Id)
-                .HasColumnName("id")
-                .ValueGeneratedNever();
-
-            builder.ToTable("outbox_messages", "outbox");
+            // Backstop for every writer, raw SQL included: an empty id would collide with every other empty id.
+            builder.ToTable("outbox_messages", "outbox",
+                t => t.HasCheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'"));
 
             builder.Property(e => e.Id)
                 .HasColumnName("id")
                 .HasColumnType("uuid")
-                .HasColumnOrder(0);
+                .HasColumnOrder(0)
+                .ValueGeneratedNever();
 
             builder.Property(e => e.OccurredOnUtc)
                 .HasColumnName("occurred_on_utc")

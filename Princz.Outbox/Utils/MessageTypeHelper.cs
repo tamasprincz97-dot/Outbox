@@ -1,5 +1,4 @@
-﻿using CommunityToolkit.Diagnostics;
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 
@@ -7,21 +6,8 @@ namespace Princz.Outbox.Utils
 {
     public static class MessageTypeHelper
     {
-        // Bidirectional caching
-        private static readonly ConcurrentDictionary<Type, string> _typeToNameCache = new();
-        private static readonly ConcurrentDictionary<string, Type> _nameToTypeCache = new(StringComparer.Ordinal);
-
         private static readonly ConcurrentDictionary<Type, int> _typeToIdCache = new();
         private static readonly ConcurrentDictionary<int, Type> _IdToTypeCache = new();
-
-        /// <summary>
-        /// Gets the assembly-qualified name for a type (cached for performance)
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static string GetNameFromType<T>()
-        {
-            return _typeToNameCache.GetOrAdd(typeof(T), static type => type.AssemblyQualifiedName!);
-        }
 
         /// <summary>
         /// Gets the id inside the lookup table for a type (cached for performance)
@@ -47,59 +33,10 @@ namespace Princz.Outbox.Utils
             _IdToTypeCache.TryAdd(id, type);
         }
 
-        /// <summary>
-        /// Gets the assembly-qualified name for a type (non-generic version)
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static string GetNameFromType(Type type)
+        /// <summary>Resolves a type from its id, or returns false when this process has none registered for it.</summary>
+        public static bool TryGetTypeFromId(int id, [NotNullWhen(true)] out Type? type)
         {
-            return _typeToNameCache.GetOrAdd(type, static t => t.AssemblyQualifiedName!);
-        }
-
-        /// <summary>
-        /// Resolves a type from its assembly-qualified name (cached for performance)
-        /// </summary>
-        public static Type GetTypeFromName(string typeName)
-        {
-            return _nameToTypeCache.GetOrAdd(typeName, static name =>
-            {
-                var type = Type.GetType(name, throwOnError: false);
-                if (type == null)
-                {
-                    ThrowHelper.ThrowInvalidOperationException(
-                        $"Unable to resolve type '{name}'. Ensure the assembly is loaded.");
-                }
-                return type;
-            });
-        }
-
-        /// <summary>
-        /// Resolves a type from its assembly-qualified name (cached for performance)
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static Type GetTypeFromId(int id)
-        {
-            return _IdToTypeCache[id];
-        }
-
-        /// <summary>
-        /// Tries to resolve a type from its name without throwing
-        /// </summary>
-        public static bool TryGetTypeFromName(string typeName, [NotNullWhen(true)] out Type? type)
-        {
-            if (_nameToTypeCache.TryGetValue(typeName, out type))
-            {
-                return true;
-            }
-
-            type = Type.GetType(typeName, throwOnError: false);
-            if (type != null)
-            {
-                _nameToTypeCache.TryAdd(typeName, type);
-                return true;
-            }
-
-            return false;
+            return _IdToTypeCache.TryGetValue(id, out type);
         }
 
         /// <summary>
@@ -107,8 +44,6 @@ namespace Princz.Outbox.Utils
         /// </summary>
         public static void ClearCache()
         {
-            _typeToNameCache.Clear();
-            _nameToTypeCache.Clear();
             _typeToIdCache.Clear();
             _IdToTypeCache.Clear();
         }

@@ -1,6 +1,5 @@
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Cleanup;
-using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestUtils;
@@ -25,14 +24,14 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = sp.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
+            var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
-            using var setupContext = dbService.CreateDbContext();
+            using var setupContext = dbFactory.CreateDbContext();
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products CASCADE");
 
             // Create 10 messages and process them
-            var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 10);
+            var (_, _) = await TestDataFactory.CreateTestData(dbFactory, count: 10);
 
             var harness = sp.GetRequiredService<ITestHarness>();
             await harness.Start();
@@ -42,10 +41,10 @@ namespace Princz.Outbox.Test.TestCases
             await outboxProcessor.DispatchAsync(CancellationToken.None);
 
             // Insert 5 more messages that remain unprocessed
-            var (_, _) = await TestDataFactory.CreateTestData(dbService, count: 5);
+            var (_, _) = await TestDataFactory.CreateTestData(dbFactory, count: 5);
 
             // Backdate ProcessedOnUtc on the first 10 to exceed retention cutoff
-            using var backdateContext = dbService.CreateDbContext();
+            using var backdateContext = dbFactory.CreateDbContext();
             var cutoff = DateTime.UtcNow.AddDays(-8);
             await backdateContext.Database.ExecuteSqlRawAsync(
                 "UPDATE outbox.outbox_messages SET processed_on_utc = {0} WHERE processed_on_utc IS NOT NULL",
@@ -71,7 +70,7 @@ namespace Princz.Outbox.Test.TestCases
             await cleanup.CleanupAsync(CancellationToken.None);
 
             // Assert — only 5 unprocessed messages remain
-            using var assertContext = dbService.CreateDbContext();
+            using var assertContext = dbFactory.CreateDbContext();
             var remaining = await assertContext.OutboxMessages.CountAsync();
             Assert.Equal(5, remaining);
 
@@ -85,9 +84,9 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = sp.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
+            var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
-            using var setupContext = dbService.CreateDbContext();
+            using var setupContext = dbFactory.CreateDbContext();
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.inbox_messages");
 
             var pastCutoff = DateTime.UtcNow.AddDays(-8);
@@ -121,7 +120,7 @@ namespace Princz.Outbox.Test.TestCases
             await cleanup.CleanupAsync(CancellationToken.None);
 
             // Assert — only 1 inbox_messages row remains (the recent one)
-            using var assertContext = dbService.CreateDbContext();
+            using var assertContext = dbFactory.CreateDbContext();
             var remaining = await assertContext.InboxMessages.CountAsync();
             Assert.Equal(1, remaining);
         }

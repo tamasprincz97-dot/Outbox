@@ -51,7 +51,7 @@ internal static class ComparisonProgram
         var seen = new HashSet<Guid>(batchSize);
         var token = applicationName + "/owner";
         await Seed(admin, expectedIds, payload);
-        await using var core = new NpgsqlOutboxStore(source);
+        await using var core = new NpgsqlPooledOutboxStore(source);
         using var incremental = new IncrementalClaimReader(source);
         var checks = await Checks(admin, source, core, incremental, expectedIds, payload, token);
         await using var broker = publishMode == "rabbitmq" ? await Broker.Create(payload, expectedSet) : null;

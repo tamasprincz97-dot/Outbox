@@ -12,7 +12,6 @@ using Npgsql;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 
 namespace Princz.Outbox.Outbox.BackgroundService
 {
@@ -38,18 +37,19 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// <c>modelBuilder.AddOutboxEntities()</c>) and its <see cref="IDbContextFactory{TContext}"/>.
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
         /// </summary>
-        public static void AddOutboxServices<T>(this IServiceCollection services) where T : DbContext, IOutboxDbContext
+        /// <param name="services">The service collection.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads.</param>
+        public static void AddOutboxServices<T>(this IServiceCollection services,
+            OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled) where T : DbContext, IOutboxDbContext
         {
-            services.TryAddSingleton<OutboxNotifier>();
-            services.TryAddSingleton<IOutboxNotifier>(sp => sp.GetRequiredService<OutboxNotifier>());
-            services.TryAddSingleton<IOutboxDbService<T>, OutboxDbService<T>>();
-
-            // A fresh DbContext per batch from the singleton factory gives each batch's transaction a dedicated connection,
-            // independent of any application-layer DbContext, and lets one store and dispatcher serve every batch.
+            // Connections cloned from a context of the singleton factory are independent of any application-layer DbContext,
+            // and let one store and dispatcher serve every batch.
             services.TryAddSingleton<IOutboxStore>(sp =>
             {
                 var factory = sp.GetRequiredService<IDbContextFactory<T>>();
-                return new NpgsqlOutboxStore(factory.CreateDbContext);
+                return connections == OutboxDispatchConnections.Lanes
+                    ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp))
+                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext);
             });
             services.AddOutboxDispatcher();
         }
@@ -66,38 +66,40 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected, and a replay still waits for the disk.
         /// </param>
         /// <param name="singleDispatcher">Retired, because row locks already let several workers run safely. Passing <c>true</c> throws.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads; see <see cref="OutboxDispatchConnections"/>.</param>
         /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
-        /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set, or <paramref name="writerMode"/> is the retired publish-after-commit mode.</exception>
+        /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
-            bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
-            => AddNpgsqlOutboxServices(services, dataSource, OutboxWriterMode.Compatibility, useArrayInsert, useBinaryCopy, dispatchDataSource, singleDispatcher);
+            bool useArrayInsert = false, bool useBinaryCopy = false, NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false,
+            OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled)
+            => AddNpgsqlOutboxServices(services, dataSource, OutboxWriterMode.Compatibility, useArrayInsert, useBinaryCopy, dispatchDataSource, singleDispatcher, connections);
 
         /// <summary>Selects an explicit producer mode while preserving the original registration overload.</summary>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             OutboxWriterMode writerMode, bool useArrayInsert = false, bool useBinaryCopy = false,
-            NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false)
+            NpgsqlDataSource? dispatchDataSource = null, bool singleDispatcher = false,
+            OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled)
         {
             ArgumentNullException.ThrowIfNull(dataSource);
             if (!Enum.IsDefined(writerMode) || (useArrayInsert && useBinaryCopy) ||
                 (writerMode != OutboxWriterMode.Compatibility && (useArrayInsert || useBinaryCopy)))
                 ThrowHelper.ThrowArgumentException(null, "Select one writer using writerMode or the compatibility flags.");
-#pragma warning disable CS0618 // Rejecting the retired mode has to name it.
-            if (writerMode == OutboxWriterMode.PublishAfterCommit)
-                ThrowHelper.ThrowArgumentException(nameof(writerMode), "Publish-after-commit needed persisted leases and has been removed. Select OutboxWriterMode.Array.");
-#pragma warning restore CS0618
             if (singleDispatcher)
                 ThrowHelper.ThrowArgumentException(nameof(singleDispatcher), "Single-dispatcher mode has been removed. Row locks let several workers run safely, so remove this argument and set ConcurrentBatches as needed.");
             if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
                 ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
-            services.TryAddSingleton<IOutboxMessageIdGenerator, CysharpUlidMessageIdGenerator>();
-            services.TryAddSingleton<IOutboxStore>(_ => new NpgsqlOutboxStore(dispatchDataSource ?? dataSource));
+            services.TryAddSingleton<IOutboxStore>(sp => connections == OutboxDispatchConnections.Lanes
+                ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
+                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp => new NpgsqlOutboxUnitOfWorkProvider(dataSource,
-                sp.GetRequiredService<IOutboxSerializer>(), sp.GetRequiredService<IOutboxMessageIdGenerator>(),
+                sp.GetRequiredService<IOutboxSerializer>(),
                 sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), useArrayInsert, useBinaryCopy,
                 writerMode, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.CommitWithInsert));
             services.AddOutboxDispatcher();
         }
+
+        private static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches;
 
         /// <summary>Registers dispatch over the application's selected <see cref="IOutboxStore"/>.</summary>
         public static void AddOutboxDispatcher(this IServiceCollection services)

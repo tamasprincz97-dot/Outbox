@@ -10,7 +10,6 @@ using Princz.Outbox.Inbox.Repository.Npgsql;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
-using RedLockNet;
 using Npgsql;
 using Xunit;
 
@@ -18,6 +17,21 @@ namespace Princz.Outbox.Test.TestCases;
 
 public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
+    [Fact]
+    public async Task EmptyMessageId_FailsTheDelivery_InsteadOfDeduplicatingOnIt()
+    {
+        var message = CreateMessage() with { OutboxMessageId = Guid.Empty };
+        await using var repository = await CreateRepositoryAsync(directNpgsql: true);
+        var handled = false;
+        var consumer = new TestConsumer(repository.Repository, _ => { handled = true; return Task.CompletedTask; });
+
+        await Assert.ThrowsAsync<ArgumentException>(() => consumer.Consume(CreateContext(message)));
+
+        Assert.False(handled);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty.ToString()));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -104,7 +118,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task CompletedDelivery_IsDeduplicatedByDatabaseWithoutRedis(bool directNpgsql)
+    public async Task CompletedDelivery_IsDeduplicatedByDatabase(bool directNpgsql)
     {
         var message = CreateMessage();
         var calls = 0;
@@ -181,7 +195,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task DatabaseOnlyRegistration_ProcessesAndDeduplicatesWithoutRedis(bool directNpgsql)
+    public async Task Registration_ProcessesAndDeduplicates(bool directNpgsql)
     {
         var services = new ServiceCollection();
         await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -200,12 +214,11 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         {
             await using var scope = provider.CreateAsyncScope();
             var repository = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
-            var cache = scope.ServiceProvider.GetRequiredService<IInboxService>();
             await new TestConsumer(repository, _ =>
             {
                 calls++;
                 return Task.CompletedTask;
-            }, cache).Consume(CreateContext(message));
+            }).Consume(CreateContext(message));
         }
         Assert.Equal(1, calls);
     }
@@ -354,39 +367,15 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
     }
 
-    [Fact]
-    public async Task CompletedHandler_ReleasesDatabaseConnectionBeforeOptionalCacheUpdate()
-    {
-        var connectionString = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { MaxPoolSize = 1 }.ConnectionString;
-        await using var dataSource = NpgsqlDataSource.Create(connectionString);
-        using var firstRepository = new NpgsqlInboxRepository(dataSource);
-        using var secondRepository = new NpgsqlInboxRepository(dataSource);
-        var cache = new BlockingCompletionCache();
-        var consume = new TestConsumer(firstRepository, _ => Task.CompletedTask, cache).Consume(CreateContext(CreateMessage()));
-        await cache.MarkEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        try
-        {
-            // Cache latency must not occupy the only database pool slot after commit.
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-            Assert.True(await secondRepository.TryAddAsync(Guid.NewGuid().ToString(), "cache-independent", cancellation.Token));
-        }
-        finally
-        {
-            cache.ReleaseMark.TrySetResult();
-            await consume.WaitAsync(TimeSpan.FromSeconds(10));
-        }
-    }
-
-    private async Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)
+    private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)
     {
         if (!directNpgsql)
-            return new(new EFCoreInboxRepository<FirstMicroserviceDbContext>(TestDbContextFactory.CreateDbContext()));
-        var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
-        await connection.OpenAsync();
-        return new(new NpgsqlInboxRepository(connection, null), connection);
+            return Task.FromResult(new RepositoryLease(new EFCoreInboxRepository<FirstMicroserviceDbContext>(TestDbContextFactory.CreateDbContext())));
+        var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        return Task.FromResult(new RepositoryLease(new NpgsqlInboxRepository(dataSource), dataSource));
     }
 
-    private sealed class RepositoryLease(IInboxRepository repository, NpgsqlConnection? connection = null) : IAsyncDisposable
+    private sealed class RepositoryLease(IInboxRepository repository, NpgsqlDataSource? dataSource = null) : IAsyncDisposable
     {
         public IInboxRepository Repository => repository;
         public async ValueTask DisposeAsync()
@@ -395,8 +384,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
                 await asyncDisposable.DisposeAsync();
             else if (repository is IDisposable disposable)
                 disposable.Dispose();
-            if (connection is not null)
-                await connection.DisposeAsync();
+            if (dataSource is not null)
+                await dataSource.DisposeAsync();
         }
     }
 
@@ -426,36 +415,15 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         };
     }
 
-    private sealed class TestConsumer(IInboxRepository repository, Func<ProductAddedEvent, Task> handler, IInboxService? cache = null)
-        : InboxConsumer<ProductAddedEvent>(cache ?? new NoCache(), repository, NullLogger<InboxConsumer<ProductAddedEvent>>.Instance)
+    private sealed class TestConsumer(IInboxRepository repository, Func<ProductAddedEvent, Task> handler)
+        : InboxConsumer<ProductAddedEvent>(repository, NullLogger<InboxConsumer<ProductAddedEvent>>.Instance)
     {
         protected override Task ConsumeMessage(ProductAddedEvent message) => handler(message);
     }
 
     private sealed class SessionConsumer(IInboxRepository repository, Func<IInboxProcessingSession, Task> handler)
-        : InboxConsumer<ProductAddedEvent>(new NoCache(), repository, NullLogger<InboxConsumer<ProductAddedEvent>>.Instance)
+        : InboxConsumer<ProductAddedEvent>(repository, NullLogger<InboxConsumer<ProductAddedEvent>>.Instance)
     {
         protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct) => handler(session);
-    }
-
-    private sealed class NoCache : IInboxService
-    {
-        public ValueTask<bool> IsMessageAlreadyProcessed(string type, string messageId, CancellationToken ct = default) => ValueTask.FromResult(false);
-        public Task<IRedLock> LockMessageForProcessing(string messageId) => Task.FromResult<IRedLock>(null!);
-        public ValueTask<bool> MarkMessageAsProcessed(string type, string messageId, CancellationToken ct = default) => ValueTask.FromResult(false);
-    }
-
-    private sealed class BlockingCompletionCache : IInboxService
-    {
-        public TaskCompletionSource MarkEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public TaskCompletionSource ReleaseMark { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public ValueTask<bool> IsMessageAlreadyProcessed(string type, string messageId, CancellationToken ct = default) => ValueTask.FromResult(false);
-        public Task<IRedLock> LockMessageForProcessing(string messageId) => Task.FromResult<IRedLock>(null!);
-        public async ValueTask<bool> MarkMessageAsProcessed(string type, string messageId, CancellationToken ct = default)
-        {
-            MarkEntered.SetResult();
-            await ReleaseMark.Task;
-            return true;
-        }
     }
 }

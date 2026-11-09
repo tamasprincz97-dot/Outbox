@@ -1,7 +1,5 @@
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -18,9 +16,9 @@ namespace Princz.Outbox.Test.TestCases
         {
         }
 
-        private async Task TruncateTablesAsync(IOutboxDbService<FirstMicroserviceDbContext> dbService)
+        private async Task TruncateTablesAsync(IDbContextFactory<FirstMicroserviceDbContext> dbFactory)
         {
-            using var dbContext = dbService.CreateDbContext();
+            using var dbContext = dbFactory.CreateDbContext();
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
             await dbContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products CASCADE");
         }
@@ -29,8 +27,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             var interceptor = new OutboxSaveChangesInterceptor(
                 TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System,
-                new CysharpUlidMessageIdGenerator());
+                TimeProvider.System);
 
             var options = new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
                 .UseNpgsql($"{TestDbContextFactory.ConnectionString};Application Name=UnitTest.OutboxSaveChangesInterceptor")
@@ -52,63 +49,12 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public async Task AddOutboxMessage_MoreThan16Messages_DoesNotThrow()
-        {
-            // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            await TruncateTablesAsync(dbService);
-
-            // Act
-            using var dbContext = dbService.CreateDbContext();
-            using var tx = await dbContext.Database.BeginTransactionAsync();
-
-            for (int i = 0; i < 20; i++)
-            {
-                var entity = TestDataFactory.CreateRandomTestEntity();
-                var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
-                dbService.AddOutboxMessage(dbContext, evt);
-            }
-
-            await dbContext.SaveChangesAsync();
-            await tx.CommitAsync();
-
-            // Assert
-            var count = await dbContext.OutboxMessages.CountAsync();
-            Assert.Equal(20, count);
-        }
-
-        [Fact]
-        public async Task AddOutboxMessage_ExactlyOneMessage_DoesNotThrow()
-        {
-            // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            await TruncateTablesAsync(dbService);
-
-            // Act
-            using var dbContext = dbService.CreateDbContext();
-            using var tx = await dbContext.Database.BeginTransactionAsync();
-
-            var entity = TestDataFactory.CreateRandomTestEntity();
-            var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
-            dbService.AddOutboxMessage(dbContext, evt);
-
-            await dbContext.SaveChangesAsync();
-            await tx.CommitAsync();
-
-            // Assert
-            var count = await dbContext.OutboxMessages.CountAsync();
-            Assert.Equal(1, count);
-        }
-
-        [Fact]
         public async Task OutboxSaveChangesInterceptor_SyncSaveChanges_WritesPendingMessage()
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            await TruncateTablesAsync(dbService);
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            await TruncateTablesAsync(dbFactory);
 
             using var dbContext = CreateDbContextWithOutboxInterceptor();
             dbContext.Products.Add(TestDataFactory.CreateRandomTestEntity());
@@ -120,7 +66,7 @@ namespace Princz.Outbox.Test.TestCases
 #pragma warning restore CA1849, S6966
 
             // Assert
-            using var assertContext = dbService.CreateDbContext();
+            using var assertContext = dbFactory.CreateDbContext();
             var count = await assertContext.OutboxMessages.CountAsync();
             Assert.Equal(1, count);
         }
@@ -130,8 +76,8 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            await TruncateTablesAsync(dbService);
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            await TruncateTablesAsync(dbFactory);
 
             using var dbContext = CreateDbContextWithOutboxInterceptor();
             dbContext.Products.Add(TestDataFactory.CreateRandomTestEntity());
@@ -143,7 +89,7 @@ namespace Princz.Outbox.Test.TestCases
             await dbContext.SaveChangesAsync();
 
             // Assert
-            using var assertContext = dbService.CreateDbContext();
+            using var assertContext = dbFactory.CreateDbContext();
             var count = await assertContext.OutboxMessages.CountAsync();
             Assert.Equal(1, count);
         }
@@ -165,11 +111,11 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
-            var dbService = services.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
-            await TruncateTablesAsync(dbService);
+            var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+            await TruncateTablesAsync(dbFactory);
 
             const int duplicateProductId = 123456;
-            using (var seedContext = dbService.CreateDbContext())
+            using (var seedContext = dbFactory.CreateDbContext())
             {
                 seedContext.Products.Add(new Product { Id = duplicateProductId, Name = "existing" });
                 await seedContext.SaveChangesAsync();
@@ -193,7 +139,7 @@ namespace Princz.Outbox.Test.TestCases
             }
 
             // Assert
-            using var assertContext = dbService.CreateDbContext();
+            using var assertContext = dbFactory.CreateDbContext();
             var count = await assertContext.OutboxMessages.CountAsync();
             Assert.Equal(1, count);
         }

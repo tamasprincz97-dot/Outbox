@@ -41,7 +41,10 @@ namespace Princz.Outbox.Migrations
                     b.HasIndex("ProcessedOnUtc")
                         .HasDatabaseName("IX_inbox_messages_processed");
 
-                    b.ToTable("inbox_messages", "outbox");
+                    b.ToTable("inbox_messages", "outbox", t =>
+                        {
+                            t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'");
+                        });
                 });
 
             modelBuilder.Entity("Princz.Outbox.Outbox.Database.OutboxMessageEntity", b =>
@@ -105,7 +108,10 @@ namespace Princz.Outbox.Migrations
                         .HasDatabaseName("IX_outbox_messages_pending")
                         .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL");
 
-                    b.ToTable("outbox_messages", "outbox");
+                    b.ToTable("outbox_messages", "outbox", t =>
+                        {
+                            t.HasCheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+                        });
                 });
 
             modelBuilder.Entity("Princz.Outbox.Outbox.Database.OutboxMessageEntityType", b =>

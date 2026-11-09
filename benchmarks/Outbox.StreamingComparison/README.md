@@ -1,6 +1,6 @@
 # Incremental Npgsql reading comparison
 
-This standalone benchmark compares the actual current `NpgsqlOutboxStore.ClaimAsync`
+This standalone benchmark compares the then-current `NpgsqlOutboxStore.ClaimAsync` (since removed)
 with a benchmark-only `IAsyncEnumerable<OutboxLeasedMessage>` reader. It does not
 replace the production store or change the public storage contract.
 

@@ -1,0 +1,126 @@
+using MassTransit;
+using MassTransit.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using Princz.Outbox.EFCore;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
+using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
+using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>A message keeps one id end to end: the event's id is the row id, the transport id and the inbox key.</summary>
+public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+{
+    public static TheoryData<string> Writers => ["compatibility", "array", "copy", "efcore"];
+
+    private static ProductAddedEvent Message(Guid id) =>
+        new() { Id = 1, Name = "identity", CreationDate = DateTime.UtcNow, OutboxMessageId = id };
+
+    private async Task<IOutboxUnitOfWork> CreateUnitOfWorkAsync(string writer, NpgsqlDataSource source) => writer switch
+    {
+        "array" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
+            writerMode: OutboxWriterMode.Array).CreateUnitOfWork(),
+        "copy" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
+            writerMode: OutboxWriterMode.Copy).CreateUnitOfWork(),
+        "efcore" => await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWork(),
+        _ => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWork(),
+    };
+
+    private async Task<bool> RowExistsAsync(Guid id)
+    {
+        await using var context = TestDbContextFactory.CreateDbContext();
+        return await context.OutboxMessages.AnyAsync(m => m.Id == id);
+    }
+
+    [Theory]
+    [MemberData(nameof(Writers))]
+    public async Task Writer_RejectsAnEventWithoutAnId(string writer)
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var unit = await CreateUnitOfWorkAsync(writer, source);
+
+        Assert.Throws<ArgumentException>(() => unit.AddOutboxMessage(Message(Guid.Empty)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Writers))]
+    public async Task Writer_UsesTheEventIdAsTheRowId(string writer)
+    {
+        var id = Guid.CreateVersion7();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using (var unit = await CreateUnitOfWorkAsync(writer, source))
+        {
+            unit.AddOutboxMessage(Message(id));
+            await unit.CommitAsync();
+        }
+
+        Assert.True(await RowExistsAsync(id));
+    }
+
+    [Fact]
+    public void Interceptor_RejectsAnEventWithoutAnId()
+    {
+        Assert.Throws<ArgumentException>(() => OutboxSaveChangesInterceptor.AddPendingMessage(Message(Guid.Empty)));
+        using var context = TestDbContextFactory.CreateDbContext();
+        Assert.Throws<ArgumentException>(() => OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(Guid.Empty)));
+    }
+
+    [Fact]
+    public async Task Interceptor_FailedSaveThenRetry_KeepsTheEventId()
+    {
+        var productId = Random.Shared.Next(1_000_000, int.MaxValue);
+        await using (var seed = TestDbContextFactory.CreateDbContext())
+        {
+            seed.Products.Add(new Product { Id = productId, Name = "existing" });
+            await seed.SaveChangesAsync();
+        }
+        var options = new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
+            .Options;
+        await using var context = new FirstMicroserviceDbContext(options);
+        var duplicate = new Product { Id = productId, Name = "duplicate" };
+        context.Products.Add(duplicate);
+        var id = Guid.CreateVersion7();
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(id));
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => context.SaveChangesAsync());
+        context.Entry(duplicate).State = EntityState.Detached;
+        // The retry writes a new entity, but with the id read when the message was added.
+        await context.SaveChangesAsync();
+
+        Assert.True(await RowExistsAsync(id));
+    }
+
+    [Fact]
+    public async Task MassTransitPublisher_SendsTheRowIdAsTheMessageId()
+    {
+        var services = new ServiceCollection();
+        services.AddMassTransitTestHarness(c => c.SetTestTimeouts(TimeSpan.FromSeconds(10)));
+        await using var provider = services.BuildServiceProvider();
+        var harness = provider.GetRequiredService<ITestHarness>();
+        await harness.Start();
+        try
+        {
+            var id = Guid.CreateVersion7();
+            var content = TestDataFactory.JsonOutboxSerializer.Serialize(Message(id));
+            var publisher = new MassTransitOutboxPublisher(harness.Bus, TestDataFactory.JsonOutboxSerializer);
+
+            await publisher.PublishAsync(new OutboxStoredMessage(id, TestDataFactory.ProductAddedEventTypeId, content, 0));
+
+            var published = harness.Published.Select<ProductAddedEvent>().Single();
+            Assert.Equal(id, published.Context.MessageId);
+        }
+        finally { await harness.Stop(); }
+    }
+}

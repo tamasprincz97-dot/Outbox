@@ -140,7 +140,8 @@ public sealed class OutboxDrainAndMetricsTests
     [InlineData(99, 0, 0, false, false)]
     [InlineData(1, 1, 0, false, true)]
     [InlineData(1, 0, 1, false, true)]
-    [InlineData(1, 0, 0, true, true)]
+    // An outage is the worker's to wait out, so it does not ask for another read.
+    [InlineData(1, 0, 0, true, false)]
     public void MayHaveMore_StopsOnlyOnAPartialCleanBatch(int acquired, int released, int retried, bool unavailable, bool expected)
     {
         var result = new OutboxDispatchResult(acquired, 0, retried, released, unavailable);
@@ -221,6 +222,34 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Fact]
+    public async Task UnknownType_IsCountedAndReleasedWithoutARetry_AndLeavesNoWorkBehind()
+    {
+        using var unknown = new Measured("outbox.unknown_type");
+        var store = new Store(2);
+        var dispatcher = new OutboxDispatcher(store, new Publisher { UnknownTypeId = 987654 }, Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal(new OutboxDispatchResult(2, 0, 0, 0, false), result);
+        Assert.False(OutboxPipeline.MayHaveMore(result, new OutboxOptions().OutboxProcessorBatchSize));
+        Assert.Equal(2, unknown.Total);
+        var batch = Assert.Single(store.Batches);
+        Assert.Empty(batch.Confirmed!);
+        Assert.Empty(batch.Failures!);
+    }
+
+    [Fact]
+    public void MassTransitPublisher_ThrowsUnknownType_ForAnUnregisteredTypeId()
+    {
+        var publisher = new MassTransitOutboxPublisher(null!, null!);
+        var message = new OutboxStoredMessage(Guid.NewGuid(), 987654, new byte[8], 0);
+
+        var error = Assert.Throws<OutboxUnknownMessageTypeException>(() => { _ = publisher.PublishAsync(message); });
+
+        Assert.Equal(987654, error.TypeId);
+    }
+
+    [Fact]
     public async Task FailedSave_Throws_RecordsARollback_AndCountsNothingAsRetried()
     {
         using var rollback = new Measured("outbox.rollback_duration");
@@ -275,12 +304,14 @@ public sealed class OutboxDrainAndMetricsTests
         private int _published;
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
+        public int? UnknownTypeId { get; init; }
         public int Published => Volatile.Read(ref _published);
 
         public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var position = Interlocked.Increment(ref _position);
             if (Fail) throw new InvalidOperationException("rejected");
+            if (UnknownTypeId is { } typeId) throw new OutboxUnknownMessageTypeException(typeId);
             if (Hold is not null) await Hold(position);
             await Task.Yield();
             Interlocked.Increment(ref _published);
@@ -337,5 +368,6 @@ public sealed class OutboxDrainAndMetricsTests
 
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => ValueTask.FromResult<DateTime?>(null);
     }
 }
