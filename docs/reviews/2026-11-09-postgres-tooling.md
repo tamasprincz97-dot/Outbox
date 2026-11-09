@@ -176,7 +176,7 @@ Both rewrites need about 2x the table's disk space and are not MVCC-safe. Neithe
 
 1. **Short-transaction lease claim (pgmq `vt`).** pgmq claims rows with `FOR UPDATE SKIP LOCKED` and then `UPDATE vt = now()+lease` in one short transaction, and the consumer works outside that transaction.
    - Trade-off: one extra non-HOT UPDATE per message (a dead tuple plus WAL), in exchange for never pinning xmin during a broker stall. The cost is redelivery after the lease expires.
-   - Commit `e361bc6` just dropped the lease columns, so **measure before reversing that**. This is experiment E10 (section 6).
+   - Commit `e361bc6` just dropped the lease columns, so **measure before reversing that**. This is experiment E11 (section 6; E10 became the pooled-vs-lanes run).
 2. **Partition-drop retention.** pgmq uses pg_partman for this. We would use **native** declarative range partitioning on `occurred_on_utc`, opt-in, with no extension. Cleanup becomes `DETACH`/`DROP PARTITION` instead of batched DELETE plus VACUUM. The catch: the PK must include `occurred_on_utc`. Prototype it; do not ship it yet.
 3. **Throttled NOTIFY as a wake-up hint (pgmq `enable_notify_insert`).** Keep polling as the source of truth and use NOTIFY only to cut latency.
    - Do **not** copy pgmq's single shared throttle row. Every insert updates it, which may serialize producers (not measured).
@@ -210,7 +210,7 @@ Unlogged queues are out of scope, because an outbox needs durability.
 4. **Make cache state explicit.** Add a pg_prewarm warm-start step and record warm or cold state in the results.
 5. **Plan capture.** Save `EXPLAIN (ANALYZE, BUFFERS, SETTINGS, FORMAT JSON)` for each hot statement at small and large backlog, clean and bloated. Review them in standalone pev2.
 6. **Wait-state polling.** Add `pg_stat_activity` polling to the contention experiments (`idle in transaction` time, `age(backend_xmin)`, wait events).
-7. **E10, lease claim versus claim held during publish.** Three variants:
+7. **E11, lease claim versus claim held during publish.** Three variants:
    - (a) vt/lease claim in a short transaction;
    - (b) the current claim held open during publish;
    - (c) variant (b) with a 30 s broker stall.

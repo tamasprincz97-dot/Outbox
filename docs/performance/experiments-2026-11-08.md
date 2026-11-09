@@ -192,13 +192,14 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 | Experiment | Verdict | Library change |
 |---|---|---|
 | E1 retry index | Scan of waiting rows confirmed (about 7x throughput loss at 200k waiting rows); coalesce key fixes it but starves due retries; two-stream smoke looks good, confirmatory run did not complete | Not yet. Re-run the two-stream arm with 5 reps including 200k |
-| E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Bounded, not urgent.** The 300 s rerun (2026-11-09) shows PublishBatchTimeout caps the pin at one timeout (about 6,000 xids) and dead tuples stay bounded. Commit-before-publish (E10 lease claim) stays the structural fix |
+| E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Bounded, not urgent.** The 300 s rerun (2026-11-09) shows PublishBatchTimeout caps the pin at one timeout (about 6,000 xids) and dead tuples stay bounded. Commit-before-publish (E11 lease claim) stays the structural fix |
 | E3 parallelism | p16 doubles throughput over p4 with about the same p99; above 32 the gains get small and the tail grows | **Yes, done** (uncommitted). Default parallelism 16 |
 | E4 delete on complete | 512 B: 35 to 47% less WAL and no cleanup cost; 8 KiB: removes cleanup stalls, but the drain is 12% slower | **Opt-in** when ProcessedRetention = 0; not the default |
 | E5 autovacuum | Full run did not complete; autovacuum never fired in the smoke run | None. Re-run |
 | E6 open-loop latency | Bimodal tail of 0.25 to 2 s, likely WAL or checkpoint I/O (not tested); closed-loop measurement hides it | None. Measure more |
 | E7 LISTEN/NOTIFY | p50 2.5 s to 4.5 ms for about 6 ms/s of CPU while messages flow | **Opt-in**, after adding reconnect |
 | E8 large-payload alloc | Dispatch allocates about 0.02x the payload, not 2x; no GCs | None |
+| E10 pooled vs lanes (2026-11-09) | End to end on localhost, Lanes is no faster (read p50 ranges overlap, drain msg/s equal); with ConcurrentBatches 4 it recovers 3x slower after a backend kill or a server restart | **Keep Pooled as the default**; Lanes stays opt-in |
 
 ## Caveats
 
@@ -249,7 +250,7 @@ Baselines: xmin age max 5 to 6, no idle-in-transaction time, commit p99 23 to 35
 
 **Reading.** The horizon is pinned for at most one `PublishBatchTimeout` at a time, never for the whole stall. Each stuck claim transaction rolls back after 30 s, and the next one stays open for 30 s again, so the xmin age saw-tooths up to about 6,000 xids (30 s x 200 xid/s) and VACUUM keeps up between the teeth. Late-stall dead tuples are about an eighth of the early peak. Each timeout republishes its in-flight batch, which gives the 21 duplicates per run. ConcurrentBatches 4 recovers about 3x faster (6.8 s vs 22.8 s) at the cost of roughly double the producer commit p99 during the stall (still within budget).
 
-**Verdict.** **No stopgap needed for the vacuum horizon at default settings.** `PublishBatchTimeout` already bounds the damage to one timeout's worth of xids, and a lower timeout shrinks it in proportion. Committing the claim before publishing (a lease claim, E10) is still the structural fix: it removes the 30 s idle-in-transaction window and the duplicates' cause, but it is no longer urgent. This supersedes the stopgap line for E2 in the summary below. Files: `benchmarks/Experiments/e2-broker-stall/results/stall300/` (`results.md`, `runs.csv`, `timeseries.csv`).
+**Verdict.** **No stopgap needed for the vacuum horizon at default settings.** `PublishBatchTimeout` already bounds the damage to one timeout's worth of xids, and a lower timeout shrinks it in proportion. Committing the claim before publishing (a lease claim, E11) is still the structural fix: it removes the 30 s idle-in-transaction window and the duplicates' cause, but it is no longer urgent. This supersedes the stopgap line for E2 in the summary below. Files: `benchmarks/Experiments/e2-broker-stall/results/stall300/` (`results.md`, `runs.csv`, `timeseries.csv`).
 
 ## E9: INCLUDE payload, split payload/state, stored payload sizes (2026-11-09)
 
@@ -287,3 +288,24 @@ MessagePack+LZ4 payloads are stored larger than plain MessagePack after pglz (1,
 - **INCLUDE: rejected**, for both variants. The row lock rules out the index-only scan, and the covering index only adds size, WAL and tail latency.
 - **Split: not adopted for now.** It wins only for WAL on completion and for dead tuples, for payloads stored inline. Delete-on-complete (E4) already removes the payload rewrite on completion without a schema change. With delete-on-complete, only retries would still copy the payload, and retries are rare once they have their own lane.
 - Revisit the split only if inline-payload bloat shows up with delete-on-complete enabled. The cheaper next step is a one-table arm with `ALTER TABLE ... SET (toast_tuple_target = 128)`, which compresses or moves small payloads out of line.
+
+## E10: Pooled vs lane dispatch connections, end to end (2026-11-09)
+
+**Question.** Should the default `OutboxDispatchConnections` change from Pooled to Lanes? The decision rule was fixed in the harness before the run: switch only if the warm drain is not slower, read p50 is lower with non-overlapping ranges, and after each fault Lanes loses nothing, charges no more retries and recovers within 2x Pooled.
+
+**Setup.** `dotnet run -c Release --project benchmarks/Experiments/e10-pooled-vs-lanes -- --reps 5`, 25 min. Arms Pooled and Lanes, each with ConcurrentBatches 1 and 4; batch 100, library defaults otherwise (parallelism 16). Dispatch on its own data source with `UseOutboxDispatchSettings(cb, mode)`, the real store wrapped in a timing decorator, real RabbitMQ with confirms (Testcontainers), a consumer matching every received id against the ids the run sent. Phases per process: P1 warm drain of 20,000 x 512 B, P2 open-loop trickle at 100 msg/s for 20 s, P3 45 s idle then a 1,000-message burst, P4 `pg_terminate_backend` of every dispatch session then a burst, P5 `docker restart` of PostgreSQL then a burst. 5 fresh processes per arm, shuffled (seed 42). Built from `4d5934b` plus the uncommitted harness.
+
+| arm | P1 msg/s | P1 read p50 ms | P2 e2e p99 ms | P4 recovery s | P4 store exceptions | P5 recovery s | P5 store exceptions |
+|---|---|---|---|---|---|---|---|
+| pooled cb1 | 12,103 [10,406-13,344] | 0.76 [0.74-0.79] | 20.38 [19.97-36.75] | 2.09 [2.09-2.10] | 1 | 0.08 [0.08-0.08] | 1 |
+| lanes cb1 | 13,061 [12,244-13,969] | 0.76 [0.72-0.81] | 20.33 [20.14-20.44] | 2.10 [2.08-2.12] | 2 | 0.08 [0.07-0.08] | 1 |
+| pooled cb4 | 40,196 [38,067-42,312] | 1.04 [0.99-1.07] | 20.17 [20.06-20.43] | 2.05 [2.04-2.06] | 1 | 0.67 [0.04-0.67] | 1-3 |
+| lanes cb4 | 40,609 [36,859-41,379] | 0.98 [0.97-1.04] | 20.38 [20.17-20.50] | 6.07 [6.06-6.08] | 4 | 5.62 [5.55-5.65] | 4-5 |
+
+In every run of every arm: nothing lost, no foreign or duplicate deliveries, no retries charged, nothing left pending. P2 e2e latency includes the ~10 ms scheduling floor of the open-loop producer on Windows; commit-to-receive p50 was about 1 ms in every arm. P3 (idle 45 s, then a burst) showed no cold-start penalty in either mode: first read about 1 ms, recovery 0.03 to 0.07 s.
+
+**Reading.** On localhost the lane store's prepared-statement and no-reset savings do not show end to end: the read p50 ranges overlap at both ConcurrentBatches values and drain throughput is the same. After a fault, each held lane is a dead connection that fails one dispatch tick before it is dropped, and each failed tick costs the error delay (about 2 s). With ConcurrentBatches 4 that is 4 failed ticks and about 6 s to recover, against one failed tick and 2 s for Pooled, whose pool discards all its broken idle connections at once. With ConcurrentBatches 1 the two modes recover alike.
+
+**Verdict.** **Keep Pooled as the default; Lanes stays opt-in.** Clause 1b is "insufficient" (no read advantage) and clause 2c fails for ConcurrentBatches 4 in both fault phases. If Lanes is to become attractive, it first needs to drop every idle lane when one lane fails with a broken connection, so recovery costs one tick like Pooled; and a test against a remote server, where a round trip saved per batch is worth more than on localhost. Files: `benchmarks/Experiments/e10-pooled-vs-lanes/results/` (`results.md`, `runs.csv`, `timeseries.csv`, `statements.csv`, `relations.csv`).
+
+The lease-claim experiment (claim in a short transaction instead of holding it during publish), previously called E10 in the tooling review, is now E11.
