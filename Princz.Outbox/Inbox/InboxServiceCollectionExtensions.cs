@@ -15,6 +15,8 @@ namespace Princz.Outbox.Inbox
         /// Registers durable inbox processing with a scoped <see cref="OutboxDbContext"/>.
         /// A context that implements <see cref="IOutboxDbContext"/> without deriving from
         /// <see cref="OutboxDbContext"/> must use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/>.
+        /// The repository shares the scope's context, so a failed attempt clears that context's change tracker, including
+        /// entities the caller tracked; use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
         /// </summary>
         public static void AddInboxServices(this IServiceCollection services)
         {

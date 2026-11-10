@@ -7,9 +7,10 @@ public enum OutboxDispatchConnections
     Pooled,
     /// <summary>
     /// One held connection per lane, <see cref="Options.OutboxOptions.ConcurrentBatches"/> lanes (<see cref="NpgsqlLaneOutboxStore"/>).
-    /// Faster reads in microbenchmarks; keeps those connections open while the application runs. End to end against a local
+    /// Keeps those connections open while the application runs. End to end against a local
     /// server it measured no faster than <see cref="Pooled"/>, and it recovers from a server restart or killed backends as
-    /// fast: the first broken lane drops all idle ones, so one dispatch tick fails, not one per lane (experiment E10).
+    /// fast: the first broken lane drops all idle ones, so one dispatch tick fails, not one per lane (experiment E10). That also
+    /// clears the data source's pool, so use a dedicated dispatch data source, not the one business writes use.
     /// </summary>
     Lanes,
 }

@@ -10,7 +10,7 @@ namespace Princz.Outbox.Outbox.Cleanup
 {
     /// <summary>
     /// Background service that periodically purges old outbox and inbox records through the registered
-    /// <see cref="IOutboxRetention"/>. Run frequency: OutboxProcessorFrequencySeconds * 60 (check every ~1 min by default).
+    /// <see cref="IOutboxRetention"/>. Run frequency: OutboxProcessorFrequencySeconds * 60 (~5 min by default).
     /// </summary>
     public sealed class OutboxCleanupService(
         IOutboxRetention retention,

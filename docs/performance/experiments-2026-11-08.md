@@ -160,7 +160,7 @@ Files: `benchmarks/Experiments/e6-open-loop-latency/results/20261108-204819/` (1
 
 There were no missing or duplicate messages. Poll latency is spread evenly from 0 to 5 s, and notify latency forms a single tight peak.
 
-**Verdict.** **Make it opt-in, and keep polling as the safety net.** It cuts p50 about 550x. The extra cost is about 6 ms/s of CPU while messages are flowing, and idle CPU shows no measurable difference. Before shipping, add LISTEN reconnect (with a wake-up signal after reconnecting) and measure the cost of NOTIFY under high write throughput. The trigger currently fires once per INSERT statement.
+**Verdict.** **Make it opt-in, and keep polling as the safety net.** It moves p50 from 2.5 s (half the 5 s poll) to 4.5 ms. The extra cost is about 6 ms/s of CPU while messages are flowing, and idle CPU shows no measurable difference. Before shipping, add LISTEN reconnect (with a wake-up signal after reconnecting) and measure the cost of NOTIFY under high write throughput. The trigger currently fires once per INSERT statement.
 
 Files: `benchmarks/Experiments/e7-listen-notify/results/`.
 
@@ -193,10 +193,10 @@ Files: `benchmarks/Experiments/e8-large-payload-alloc/results/e8-20261108-211134
 |---|---|---|
 | E1 retry index | Scan of waiting rows confirmed (about 7x throughput loss at 200k waiting rows); coalesce key fixes it but starves due retries; two-stream smoke looks good, confirmatory run did not complete | Not yet. Re-run the two-stream arm with 5 reps including 200k |
 | E2 broker stall | The claim transaction stays open for up to PublishBatchTimeout and pins the vacuum horizon for the whole database | **Bounded, not urgent.** The 300 s rerun (2026-11-09) shows PublishBatchTimeout caps the pin at one timeout (about 6,000 xids) and dead tuples stay bounded. Commit-before-publish (E11 lease claim) stays the structural fix |
-| E3 parallelism | p16 doubles throughput over p4 with about the same p99; above 32 the gains get small and the tail grows | **Yes, done** (uncommitted). Default parallelism 16 |
-| E4 delete on complete | 512 B: 35 to 47% less WAL and no cleanup cost; 8 KiB: removes cleanup stalls, but the drain is 12% slower | **Opt-in** when ProcessedRetention = 0; not the default |
+| E3 parallelism | p16 doubles throughput over p4, confirm p99 0.85 -> 1.21 ms on localhost; above 32 the gains get small and the tail grows | **Yes, done** (uncommitted). Default parallelism 16 |
+| E4 delete on complete | 512 B: 35 to 47% less WAL and no cleanup cost; 8 KiB: removes cleanup stalls; the drain looked 12% slower, within noise (3 runs, 45 s) | **Opt-in** when ProcessedRetention = 0; not the default |
 | E5 autovacuum | Full run did not complete; autovacuum never fired in the smoke run | None. Re-run |
-| E6 open-loop latency | Bimodal tail of 0.25 to 2 s, likely WAL or checkpoint I/O (not tested); closed-loop measurement hides it | None. Measure more |
+| E6 open-loop latency | Bimodal tail of 0.25 to 2 s, likely WAL or checkpoint I/O (not tested) | None. Measure more |
 | E7 LISTEN/NOTIFY | p50 2.5 s to 4.5 ms for about 6 ms/s of CPU while messages flow | **Opt-in**, after adding reconnect |
 | E8 large-payload alloc | Dispatch allocates about 0.02x the payload, not 2x; no GCs | None |
 | E10 pooled vs lanes (2026-11-09) | End to end on localhost, Lanes is no faster (read p50 ranges overlap, drain msg/s equal). With ConcurrentBatches 4 it first recovered 3x slower after a fault; after the lane store learned to drop every idle lane when one breaks, it recovers like Pooled (re-run) | **Keep Pooled as the default**; Lanes stays opt-in, now with no recovery penalty |
@@ -247,6 +247,8 @@ Files: smoke summary in the session scratchpad (`e1smoke/summary.md`), not in th
 | cb4 stall 300 s | 5,994 [5,991-5,997] | 29.95 | 5,990 -> 763 [398-823] | 16 -> 0 | 54.81 [23.77-56.61] (106) | 6.84 [6.83-7.83] | 21 [21-23] |
 
 Baselines: xmin age max 5 to 6, no idle-in-transaction time, commit p99 23 to 35 ms. Every arm passed every budget line in 5 of 5 runs (horizon <= 7,500 xids, dead tuples bounded, producer p99 <= 3x baseline). No producer failures, nothing shed, no retries charged; 8 outages logged per stalled run.
+
+Commit p99 values here are bounded below by the ~15.6 ms `Task.Delay(1)` pacer on Windows, so they are not comparable absolutes.
 
 **Reading.** The horizon is pinned for at most one `PublishBatchTimeout` at a time, never for the whole stall. Each stuck claim transaction rolls back after 30 s, and the next one stays open for 30 s again, so the xmin age saw-tooths up to about 6,000 xids (30 s x 200 xid/s) and VACUUM keeps up between the teeth. Late-stall dead tuples are about an eighth of the early peak. Each timeout republishes its in-flight batch, which gives the 21 duplicates per run. ConcurrentBatches 4 recovers about 3x faster (6.8 s vs 22.8 s) at the cost of roughly double the producer commit p99 during the stall (still within budget).
 
@@ -302,7 +304,7 @@ MessagePack+LZ4 payloads are stored larger than plain MessagePack after pglz (1,
 | pooled cb4 | 40,196 [38,067-42,312] | 1.04 [0.99-1.07] | 20.17 [20.06-20.43] | 2.05 [2.04-2.06] | 1 | 0.67 [0.04-0.67] | 1-3 |
 | lanes cb4 | 40,609 [36,859-41,379] | 0.98 [0.97-1.04] | 20.38 [20.17-20.50] | 6.07 [6.06-6.08] | 4 | 5.62 [5.55-5.65] | 4-5 |
 
-In every run of every arm: nothing lost, no foreign or duplicate deliveries, no retries charged, nothing left pending. P2 e2e latency includes the ~10 ms scheduling floor of the open-loop producer on Windows; commit-to-receive p50 was about 1 ms in every arm. P3 (idle 45 s, then a burst) showed no cold-start penalty in either mode: first read about 1 ms, recovery 0.03 to 0.07 s.
+In every run of every arm: nothing lost, no foreign or duplicate deliveries, no retries charged, nothing left pending. P2 e2e p99 is bounded below by the ~15.6 ms `Task.Delay(1)` pacer on Windows, so it is not a comparable absolute. P2 e2e latency includes the ~10 ms scheduling floor of the open-loop producer on Windows; commit-to-receive p50 was about 1 ms in every arm. P3 (idle 45 s, then a burst) showed no cold-start penalty in either mode: first read about 1 ms, recovery 0.03 to 0.07 s.
 
 **Reading.** On localhost the lane store's prepared-statement and no-reset savings do not show end to end: the read p50 ranges overlap at both ConcurrentBatches values and drain throughput is the same. After a fault, each held lane is a dead connection that fails one dispatch tick before it is dropped, and each failed tick costs the error delay (about 2 s). With ConcurrentBatches 4 that is 4 failed ticks and about 6 s to recover, against one failed tick and 2 s for Pooled, whose pool discards all its broken idle connections at once. With ConcurrentBatches 1 the two modes recover alike.
 

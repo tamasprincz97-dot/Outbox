@@ -42,7 +42,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
         /// </summary>
         /// <param name="services">The service collection.</param>
-        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane. Lanes clears its data source's pool when a lane breaks,
+        /// so give it a dedicated dispatch data source rather than the business one.</param>
         public static void AddOutboxServices<T>(this IServiceCollection services,
             OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled) where T : DbContext, IOutboxDbContext
         {
@@ -72,7 +73,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected, and a replay still waits for the disk.
         /// </param>
         /// <param name="singleDispatcher">Retired, because row locks already let several workers run safely. Passing <c>true</c> throws.</param>
-        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads; see <see cref="OutboxDispatchConnections"/>.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane; see <see cref="OutboxDispatchConnections"/>. Lanes clears its
+        /// data source's pool when a lane breaks, so use it with a dedicated <paramref name="dispatchDataSource"/>.</param>
         /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
         /// <exception cref="ArgumentException"><paramref name="singleDispatcher"/> is set.</exception>
         public static void AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,

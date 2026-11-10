@@ -1,5 +1,7 @@
 # Agent review handoff: Outbox reliability and performance
 
+> **Historical.** A dated snapshot; paths, commits and results are stale. Current state: [README](../../README.md) and [release notes](../performance/release-notes.md).
+
 Prepared on 2026-10-31 for an independent agent reviewing the feature branch.
 
 ## Review target

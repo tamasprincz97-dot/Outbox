@@ -10,7 +10,23 @@ The outbox has two table layouts and an optional partitioned mode. All three cho
 
 ## Choosing a layout
 
-**E12 results are pending.** The experiment that decides the default and the per-size advice (`benchmarks/Experiments/e12-split-layout`, design §7) is built but has not been run on the timed server yet. Until it has, SingleTable stays the default and the rest of this section is the expected trade-off, not a measurement. When E12 runs, its `results.md` applies these rules mechanically and this section takes its verdicts:
+**E12 core results (2026-11-10, [write-up](performance/experiments-2026-11-10-e12.md); 99 of 126 runs, stopped early):**
+
+| WAL per message, median | 256 B | 1 KiB | 4 KiB JSON | 64 KiB | M |
+|---|---:|---:|---:|---:|---:|
+| SingleTable, MarkProcessed (`L1-U`) | 1,157 | 2,719 | 3,290 | 71,643 | 2,252 |
+| SingleTable, fillfactor 50 (`L1-UF`) | 1,102 | 2,588 | 3,214 | 71,462 | 2,180 |
+| SingleTable, DeleteMessage (`L1-D`) | 662 | 1,452 | 1,744 | 76,480 | 1,406 |
+| Split, MarkProcessed (`S-U`) | 992 | 1,766 | 2,043 | 71,105 | 1,699 |
+| Split, DeleteState (`S-DS`) | 810 | 1,585 | 1,857 | 70,920 | 1,518 |
+
+- **SingleTable stays the default.** At profile M Split writes about 22% less WAL than the better SingleTable arm; the rule needs 25%. Drain, claim p99 and size pass.
+- **Split is recommended for 1-4 KiB payloads with MarkProcessed or retries** (32-36% less WAL). At 256 B and 64 KiB it gains about 10% and 0%: use SingleTable. Without a need for history, SingleTable with DeleteMessage is the cheapest below 64 KiB.
+- **DeleteState** saves 10.6% over MarkProcessed under Split (15% required): not recommended over MarkProcessed, but it is the cheapest way to keep history.
+- **fillfactor 50** saves 2-5% and roughly doubles the heap: not recommended. `toast_tuple_target = 128` (`L1-T`) wrote 59% more WAL: rejected.
+- Caveats: no per-record WAL breakdown (pg_walinspect missing), retention ran only about twice per run, and the producer committed 10 messages at a time (realistic: 1-5).
+
+The rules E12 applied, fixed before the data:
 
 - **Default switch:** Split becomes the default only if, at profile M (80% 500 B, 18% 4 KB, 2% 64 KB) with MarkProcessed, it writes at least 25% less WAL per message than the better of SingleTable and SingleTable with `fillfactor = 50` (non-overlapping ranges over three runs), drains at 0.95x or better, has claim p99 at most 1.2x, ends no larger, and is no more than 10% worse on WAL at 256 B.
 - **Per payload size and completion mode:** Split is recommended where it wins WAL by at least 25%; SingleTable (or SingleTable with DeleteMessage) where Split loses or lands within 10%; "either" in between.
@@ -26,7 +42,7 @@ The outbox has two table layouts and an optional partitioned mode. All three cho
 | Claim order | id (enqueue time) | id (enqueue time) |
 | Processed history without a processed time | no | `DeleteState`: the record stays, the state row goes |
 
-Expected: Split pays off for larger payloads with MarkProcessed or retries, where SingleTable rewrites wide rows; SingleTable with DeleteMessage stays the cheapest at small payloads. E12 replaces "expected" with numbers.
+Measured (E12): Split pays off at 1-4 KiB with MarkProcessed or retries, where SingleTable rewrites wide inline rows; at 64 KiB the payload is TOASTed and written once either way, and SingleTable with DeleteMessage stays the cheapest when no history is kept.
 
 **Switching.** There is no conversion: a layout (and partitioning) is chosen when the database is created. To change it, create a new database with the other migration set, point new producers at it, and drain the old one with a dispatcher of the old layout until it is empty.
 
@@ -37,7 +53,7 @@ Expected: Split pays off for larger payloads with MarkProcessed or retries, wher
 
 **Per-table tuning.** Autovacuum targets the churn table: `outbox_message_state` under Split, `outbox_messages` under SingleTable. `outbox_message_records` changes only by insert and retention, so its defaults rarely need tuning. Fillfactor below 100 on the churn table leaves room for same-page (HOT) updates; E12's `L1-UF` (SingleTable, 50) and `S-UF` (state, 70) arms price it.
 
-**A two-partition table (pending / processed).** Some implementations partition the outbox `BY LIST ((processed_on_utc IS NULL))`, so completion moves a row to a processed partition. The library does not ship it. E12's `L1-LP` arm measures it with the library's SQL unchanged (PostgreSQL 17 accepts the DDL; the parent has no primary key, each partition has its own). Completion then becomes a cross-partition move, and a concurrent claim can fail with SQLSTATE 40001 "tuple to be locked was already moved to another partition". The fixed rule: it is documented as an alternative only if it shows no such failure at ConcurrentBatches 8, writes at least 15% less WAL per message than both SingleTable and Split with DeleteState, and keeps claim p99 within 1.1x of Split with DeleteState; otherwise this section records it as measured and rejected. Result: pending.
+**A two-partition table (pending / processed).** Some implementations partition the outbox `BY LIST ((processed_on_utc IS NULL))`, so completion moves a row to a processed partition. The library does not ship it. E12's `L1-LP` arm measures it with the library's SQL unchanged (PostgreSQL 17 accepts the DDL; the parent has no primary key, each partition has its own). Completion then becomes a cross-partition move, and a concurrent claim can fail with SQLSTATE 40001 "tuple to be locked was already moved to another partition". The fixed rule: it is documented as an alternative only if it shows no such failure at ConcurrentBatches 8, writes at least 15% less WAL per message than both SingleTable and Split with DeleteState, and keeps claim p99 within 1.1x of Split with DeleteState; otherwise this section records it as measured and rejected. Result: not measured; the L1-LP cells were not in E12's core run.
 
 ## Physical schema (both layouts)
 
@@ -60,7 +76,7 @@ Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). Dead
 
 Every message id is a ULID or UUIDv7, so its first 48 bits are its enqueue time in milliseconds. With partitioning, the outbox tables are `PARTITION BY RANGE (id)` with bounds built from times, and retention drops whole partitions instead of deleting rows: no per-row WAL, no dead tuples, no vacuum of purged pages. The primary key stays `(id)` and rows never move. Under Split, records and state get identical bounds. The inbox is not partitioned.
 
-**Measured verdict: pending.** E12's `-P` arms decide it; until they run, partitioning is opt-in and unmeasured on this codebase, so do not enable it without a reason. The rule, fixed before the data: partitioning is recommended for a layout only if, at profile M with MarkProcessed, it writes at least 20% less WAL per message (non-overlapping) or ends at least 30% smaller with 30% less autovacuum time, drains at 0.95x or better, and keeps claim p99 and insert p99 during maintenance within 1.2x, with no maintenance stall above 50 ms at p99. E12 also sets the `MaxPartitions` default (the largest of 14, 25 or 38 partitions whose claim p99 stays within 1.3x with LockManager waits under 5%) and decides whether the `SET LOCAL plan_cache_mode` prefix stays.
+**Measured verdict: pending.** E12's `-P` arms decide it, and they were not in the core run of 2026-11-10; until they run, partitioning is opt-in and unmeasured on this codebase, so do not enable it without a reason. The rule, fixed before the data: partitioning is recommended for a layout only if, at profile M with MarkProcessed, it writes at least 20% less WAL per message (non-overlapping) or ends at least 30% smaller with 30% less autovacuum time, drains at 0.95x or better, and keeps claim p99 and insert p99 during maintenance within 1.2x, with no maintenance stall above 50 ms at p99. E12 also sets the `MaxPartitions` default (the largest of 14, 25 or 38 partitions whose claim p99 stays within 1.3x with LockManager waits under 5%) and decides whether the `SET LOCAL plan_cache_mode` prefix stays.
 
 ### Turning it on
 
@@ -120,4 +136,4 @@ The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 parti
 
 ## E12
 
-`benchmarks/Experiments/e12-split-layout` (README there) runs every arm through the real registrations against a fresh database per cell and writes `results.md` with the rules above applied mechanically. `--smoke` checks the pipeline in about a minute; `--profile standard` (default) is about 5 hours; `--profile full` is design §7's matrix with its longer windows. Results: pending.
+`benchmarks/Experiments/e12-split-layout` (README there) runs every arm through the real registrations against a fresh database per cell and writes `results.md` with the rules above applied mechanically. `--smoke` checks the pipeline in about a minute; `--profile standard` (default) is about 5 hours; `--profile full` is design §7's matrix with its longer windows. Core results (layouts and completion modes, 2026-11-10): [experiments-2026-11-10-e12.md](performance/experiments-2026-11-10-e12.md). Partitioning, lz4, N11 and L1-LP: pending.

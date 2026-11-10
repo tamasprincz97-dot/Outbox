@@ -1,5 +1,7 @@
 # Handover: dispatch simplification, Npgsql reuse and benchmarks (2026-11-07/08)
 
+> **Historical.** A dated snapshot; paths, commits and results are stale. Current state: [README](../../README.md) and [release notes](release-notes.md).
+
 This document lets another person or agent continue the work without the original conversation. It records what was done, why, what failed and was reverted, what was measured, and what is still open. The measured numbers and the benchmark code are in [benchmark-results-2026-11-08.md](benchmark-results-2026-11-08.md).
 
 ## 1. Where things are

@@ -1,6 +1,6 @@
 // E10: pooled vs lane dispatch connections, end to end. Should the default OutboxDispatchConnections change from Pooled to Lanes?
 // Pooled (NpgsqlPooledOutboxStore) rents a pooled connection per batch; Lanes (NpgsqlLaneOutboxStore) holds ConcurrentBatches + 1
-// open connections with statements prepared once. Microbenchmarks showed reads 24-30% faster for Lanes; this checks the real
+// open connections with statements prepared once. A withdrawn microbenchmark claimed Lanes reads 24-30% faster; this checks the real
 // OutboxBackgroundService + RabbitMqOutboxPublisher (confirms) end to end and under connection faults.
 //
 // Decision rule, fixed before the data: switch the default to Lanes only if (1) warm drain msg/s is not worse (ranges overlap or

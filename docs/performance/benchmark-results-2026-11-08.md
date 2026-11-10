@@ -1,5 +1,7 @@
 # Benchmark results, 2026-11-07/08
 
+> **Historical (2026-11-10 review).** Sections 1-3 are ShortRun or scratch benchmarks that are not in the repository, and sections 4, 4b and 7 time a ~1.2 ms read with one call per iteration; their conclusions are inconclusive. The benchmarks behind sections 4-6 were deleted in 1189479, so nothing can be rerun.
+
 This document covers every benchmark run while simplifying the dispatch path on `perf/dispatch-allocations`. For each one it explains the question, shows the code that answers it, gives the full numbers, and says what was decided.
 
 ## Environment
@@ -25,6 +27,8 @@ Column meanings:
 ---
 
 ## 1. Scratch space for `RequireOwned`
+
+*ShortRun, inconclusive: the code is not in the repository.*
 
 **Question.** When a batch saves, `NpgsqlOutboxReadBatch.RequireOwned` checks that every outcome belongs to the batch and that no message has two outcomes. It sorts two Guid lists and merges them. Is renting that scratch space from `ArrayPool` slower than taking it from the stack, and does `[SkipLocalsInit]` (skipping the zeroing of the stack buffer) help?
 
@@ -83,7 +87,7 @@ void Check(Span<Guid> scratch, int total)
 
 - Nothing allocates in any variant, because a warm `ArrayPool` rental is free.
 - The time is almost all spent in the two sorts: about 20 ns per message. That is noise next to the database round trip that follows, which takes about a millisecond.
-- The stack saves about 150 ns per 100-message batch, roughly 1.5 ns per message. The pool baseline varied by ±0.8 µs in this run, so treat the 7% as approximate.
+- No measurable difference between the stack and the pool: the pool baseline's error (±0.8 µs) is larger than the gap. The stackalloc is kept because it is free.
 - `SkipLocalsInit` adds almost nothing on top.
 
 **Decision.** `RequireOwned` uses up to 4 KB of stack, enough for a 100-message batch, and rents from the pool above that. `[module: SkipLocalsInit]` is on for the library (with `AllowUnsafeBlocks`), and the one `stackalloc` fully writes its buffer before reading it. Making the limit configurable was not worth it, because larger batches already fall back to the pool on their own.
@@ -91,6 +95,8 @@ void Check(Span<Guid> scratch, int total)
 ---
 
 ## 2. Payload layout, span access only
+
+*ShortRun, inconclusive: the code is not in the repository.*
 
 **Question.** All payloads of a batch currently live in one pooled byte array (the "slab"), and each message records an offset and a length into it. Would a fixed-size buffer per message (`[InlineArray]`) be faster if the user promised that every message is smaller than X KB?
 
@@ -165,6 +171,8 @@ public int Inline1K()
 
 ## 3. InlineArray handed out as `ReadOnlyMemory`
 
+*ShortRun, inconclusive: the code is not in the repository.*
+
 **Question.** The two InlineArray restrictions can be worked around:
 
 - **The size must be fixed at compile time.** Make the buffer a type parameter and view it as bytes, so one class serves 1 KB, 4 KB and any other size.
@@ -234,7 +242,7 @@ Setup also checks that the `Memory` returns the bytes written and that pinning w
 
 **What it means.**
 
-- **64 B payloads:** inline is about 9% faster, roughly 0.5 ns per message.
+- **64 B payloads:** inline looked about 9% faster (roughly 0.5 ns per message); not reproducible, since the benchmark is not in the repository.
 - **256 B:** the same.
 - **1 KB:** inline is 7–15% slower. Each message sits in its own object, so the copies stop being contiguous, and the wasted reserved space spoils cache use.
 - Reading through a custom `MemoryManager` is also an interface call per message, while an array-backed `Memory` takes a fast path.
@@ -244,6 +252,8 @@ Setup also checks that the `Memory` returns the bytes written and that pinning w
 ---
 
 ## 4. DataAccessModesBenchmark (100 000 rows)
+
+*Inconclusive (historical): one call per iteration; the same method measured 7.71, 6.53 and 7.23 KB across runs.*
 
 **Question.** How does the production read compare with the older read implementations in the repository: EF raw SQL, EF LINQ, a plain Npgsql command, a prepared command, and the pooling variants built on `PooledArray` and `PooledOutboxMessageStructDto`?
 
@@ -372,10 +382,7 @@ Every variant now runs the dispatch read's SQL (production `WHERE`, `ORDER BY oc
   - The shared-buffer struct DTO (V4–V6) comes next at 7.6 KB, and it can't carry messages across the publish `await`.
   - A `PooledArray` per row (V2–V3, `PooledOutboxMessageDto`) costs 12.8–13.1 KB.
   - Plain and prepared commands that allocate a `byte[]` per row cost 27.8 KB.
-- **Verdict: no pooling technique beats the slab under identical SQL.** The slab ties on time and wins on allocation. The production read stays as it is.
-
-
-The same table is saved in `Princz.Outbox.Benchmark/Results/DataAccessModesBenchmark.md`, together with the run from the initial commit.
+- **Verdict: no pooling technique was measurably better than the slab under identical SQL.** The allocation differences are inside the run-to-run spread of the same method (6.53 to 7.71 KB). The production read stays as it is.
 
 ---
 
@@ -410,6 +417,8 @@ Source: `Princz.Outbox.Benchmark/Benchmarks/Utils/MessageIdGeneratorBenchmark.cs
 **What it means.** ByteAether is 18% slower on the path the writers use, and equal without a timestamp. Most of the cost of the no-timestamp overloads is reading the clock. ByteAether's configured non-cryptographic random source does not make it faster.
 
 **Decision.** Cysharp stays registered.
+
+**Superseded.** ByteAether was chosen in 1189479 (time-ordered ids via `OutboxMessageIds.New()`), and `MessageIdGeneratorBenchmark.cs` was deleted there. `GuidBenchmark.Shipped` now benchmarks the shipped generator.
 
 ---
 
@@ -495,6 +504,8 @@ How slots are kept and dropped:
 - A failed or canceled read, or a failed save, drops the slot and closes its connection.
 - When a slot comes back, the pool policy keeps it only if its connection is still open.
 - The pool is a `DisposableObjectPool`, so disposing the store closes the idle slots.
+
+*Inconclusive: two separate single-launch runs with one call per iteration; the −6% and the +27 KB are inside the run-to-run spread.*
 
 **Results.** Same `DataAccessModesBenchmark.CurrentStoreReadBatch`, 100 000 rows.
 

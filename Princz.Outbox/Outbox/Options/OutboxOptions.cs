@@ -65,6 +65,7 @@ namespace Princz.Outbox.Outbox.Options
         /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
         /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
         /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
+        /// During a broker stall the open transaction holds back vacuum database-wide for this long, so keep it short on busy databases.
         /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 

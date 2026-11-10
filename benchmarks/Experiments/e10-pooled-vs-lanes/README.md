@@ -5,7 +5,7 @@ Question: should the default `OutboxDispatchConnections` change from `Pooled` to
 - `Pooled` (`NpgsqlPooledOutboxStore`) rents a pooled connection per batch.
 - `Lanes` (`NpgsqlLaneOutboxStore`) holds `ConcurrentBatches + 1` open connections with statements prepared once.
 
-Microbenchmarks measured Lanes reads 24-30% faster. This experiment checks the claim end to end, through the real
+Microbenchmarks claimed Lanes reads 24-30% faster (withdrawn: the arms ran unequal invocation counts). This experiment checks end to end, through the real
 `OutboxBackgroundService` and `RabbitMqOutboxPublisher` with confirms, and under connection faults.
 
 ## Decision rule (fixed before the data)
