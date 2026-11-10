@@ -38,7 +38,7 @@ public sealed record OutboxPartitioning
 
     /// <summary>
     /// Upper bound on live partitions (estimated by the validator, checked at run time). Each claim locks every partition and
-    /// its indexes. Default 48 until E12 sets it.
+    /// its indexes. Default 48; not measured yet.
     /// </summary>
     public int MaxPartitions { get; init; } = 48;
 

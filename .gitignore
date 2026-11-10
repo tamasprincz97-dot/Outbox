@@ -67,3 +67,4 @@ benchmarks/Experiments/*/results*/**/reads.csv
 benchmarks/Experiments/*/results*/**/timeseries.csv
 benchmarks/Experiments/*/results*/**/plans/
 benchmarks/Experiments/*/results*/**/raw/
+graphify-out/

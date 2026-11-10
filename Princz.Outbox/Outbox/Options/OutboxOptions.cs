@@ -27,7 +27,7 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>
         /// Maximum number of messages one batch publishes concurrently. Default: 16.
         /// Measured in experiment E3 (docs/performance/experiments-2026-11-08.md): 16 published 2.0x the messages per second of 4,
-        /// with confirm p99 about the same (1.2 ms against 0.85 ms). Duplicates after a broker stall grow with this value
+        /// with confirm p99 at 1.2 ms against 0.85 ms. Duplicates after a broker stall grow with this value
         /// (median 16 at 16, 8 at 4), and above 32 the throughput gain is small while the p99.9 tail grows.
         /// Overlapping batches do not share this limit; see <see cref="ConcurrentBatches"/>.
         /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.

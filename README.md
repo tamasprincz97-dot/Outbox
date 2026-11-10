@@ -143,10 +143,9 @@ stalled broker, up to `ConcurrentBatches` transactions per instance stay open fo
 `outbox.transaction_duration` histogram (from connection open to return) when it nears that
 limit, since a longer value means a batch is stuck past its deadlines.
 
-Upgrading from the lease-based dispatcher: stop every old worker, then apply the migrations and
-start new ones. The `DropLegacyLeaseColumns` migration removes the `locked_by` and `leased_until`
-columns, so an old worker cannot run against the new schema. Rows an old worker was publishing
-when it stopped are dispatched again at once; delivery is at least once.
+There is no upgrade path from the lease-based dispatcher: let the old workers drain the outbox,
+stop them, then drop the `outbox` schema and apply the current migrations. An old worker cannot
+run against the new schema.
 
 A publisher reports each message as an `OutboxPublishResult`, and throws only for bugs and
 cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces the configured

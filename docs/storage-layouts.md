@@ -70,7 +70,7 @@ Measured (E12): Split pays off at 1-4 KiB with MarkProcessed or retries, where S
 | `DeleteMessage` | both | deletes the message (both tables under Split) | nothing left to purge |
 | `DeleteState` | Split only | deletes the state row; the record stays as history, `processed_on_utc` is never set | records without a state row whose id time is before the cutoff |
 
-Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. Under `DeleteState` the tables hold no processed count: use the `outbox.messages_*` counters. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter.
+Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. Under `DeleteState` the tables hold no processed count: use the `outbox.messages_*` counters. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter. Under Split with plain tables, choose the mode once per database: after a switch to or from `DeleteState`, retention never removes the rows the other mode left behind, so empty the outbox before switching.
 
 ## Partitioning by id
 

@@ -13,7 +13,7 @@ namespace Princz.Outbox.Outbox.Storage;
 /// <remarks>
 /// Built for a data source configured with <see cref="NpgsqlOutboxDataSourceExtensions.UseOutboxDispatchSettings"/>: with
 /// <c>No Reset On Close</c> a returned connection skips Npgsql's session reset, which otherwise costs every batch a round trip.
-/// <see cref="NpgsqlLaneOutboxStore"/> reads faster by keeping its connections open instead.
+/// <see cref="NpgsqlLaneOutboxStore"/> keeps its connections open instead; E10 measured no end-to-end read difference on localhost.
 /// </remarks>
 public sealed class NpgsqlPooledOutboxStore : NpgsqlOutboxStore, IOutboxDispatchSession
 {
