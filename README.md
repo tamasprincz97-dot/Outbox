@@ -288,7 +288,9 @@ For new direct RabbitMQ setups, reference the optional
 rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
 so each stored row gets the matching content type. Explicit JSON and MemoryPack
 registrations remain supported; the first serializer registration wins. MemoryPack
-requires generated event contracts. See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
+requires generated event contracts. Payload formats: MemoryPack, MessagePack (Standard or the .NET-only Native
+resolver), and either of them with Zstandard level 3 and a trained dictionary through the optional
+[Zstd integration](integrations/Princz.Outbox.Zstd/README.md). See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
 
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the

@@ -33,4 +33,12 @@ New rows store the format and the compression in the row itself: `content_format
 
 The MassTransit publisher deserializes the stored representation and sends its normal transport envelope. The direct RabbitMQ publisher sends the stored representation itself; its consumers must use the matching decoder. The publisher sets each message's headers from its row: new MessagePack rows are sent as `content-type: application/x-msgpack`, with `content-encoding: x-msgpack-lz4blockarray` when compressed. Passing `Serializer` maps custom formats (1000 and above). Omit an explicit `ContentType` override when several representations are present.
 
+## Resolver: Standard or Native
+
+`resolver: MessagePackOutboxResolver.Standard` (the default) writes with the options' resolver (`StandardResolver`, with its source-generated formatters, unless you pass options) and stores `content_format = 2`, `content-type: application/x-msgpack`: any MessagePack reader decodes it.
+
+`resolver: MessagePackOutboxResolver.Native` puts `NativeGuidResolver`, `NativeDecimalResolver` and `NativeDateTimeResolver` ahead of that resolver. Guid, decimal and DateTime are written as their .NET memory layout, which is smaller and faster, but the output is .NET-only and little-endian-only: a reader in another language, or on a big-endian machine, cannot decode it. Rows store `content_format = 5` (`MessagePackNative`) and are sent as `content-type: application/x-msgpack-native`, so a reader knows which resolver to use. Every `MessagePackOutboxSerializer` reads both formats, whatever it writes.
+
+For Zstandard with a trained dictionary over either resolver (or MemoryPack), see the [Zstd integration](../Princz.Outbox.Zstd/README.md).
+
 See [options and migration details](../../docs/performance/options.md). Compression is workload dependent; measure both real payloads and high-entropy data before selecting it.

@@ -23,6 +23,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Princz.Outbox\Princz.Outbox.csproj" />
     <ProjectReference Include="../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
+    <ProjectReference Include="../integrations/Princz.Outbox.Zstd/Princz.Outbox.Zstd.csproj" />
     <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

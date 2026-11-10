@@ -85,6 +85,13 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
 - New `InboxConsumer<T>.ConsumerId` (virtual): a stable FNV-1a hash of the consumer's full type name. Renaming or moving the class changes it; override it to keep the id across a rename or to resolve a hash collision between two consumers of one message.
 - Both inbox repositories run one pooled, prepared insert with typed uuid/integer parameters.
 
+## Payload formats
+
+- New `OutboxContentFormat.MessagePackNative = 5` (`application/x-msgpack-native`) and `MessagePackOutboxResolver { Standard, Native }` on `MessagePackOutboxSerializer`, `CreateRabbitMqDefault` and both registration helpers. Native output is .NET-only and little-endian-only. Every MessagePack serializer reads both formats.
+- New `OutboxContentEncoding.ZstdDictionary = 2` (`content-encoding: x-zstd-dictionary`) and the optional `integrations/Princz.Outbox.Zstd` project (`ZstdDictionaryOutboxSerializer`, `ZstdOutboxDictionaries.Train`, `AddZstdDictionaryOutboxSerializer`): zstd level 3 with a trained dictionary over MemoryPack or either MessagePack resolver; the frame's dictionary id selects the dictionary on read, an unregistered id throws `InvalidDataException`.
+- New `OutboxContentTypes.TryGetFormat(contentType)` and `TryGetEncoding(contentEncoding)` for direct RabbitMQ consumers.
+- Breaking (only for exhaustive switches): the two enums gain members. No schema change.
+
 # 1.2.0-preview.1
 
 Local preview only; no package is published by this change.

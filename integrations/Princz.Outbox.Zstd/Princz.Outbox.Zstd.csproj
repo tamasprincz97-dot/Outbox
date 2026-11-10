@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><PackageId>Princz.Outbox.Zstd</PackageId><Version>1.2.0-preview.1</Version></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" /><PackageReference Include="ZstdSharp.Port" /><PackageReference Include="Microsoft.Extensions.ObjectPool" /></ItemGroup>
+</Project>
