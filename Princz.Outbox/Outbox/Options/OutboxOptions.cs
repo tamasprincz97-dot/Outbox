@@ -198,6 +198,15 @@ namespace Princz.Outbox.Outbox.Options
                 return ValidateOptionsResult.Fail(
                     $"{nameof(OutboxOptions.InboxRetentionDuration)} must be at least {nameof(OutboxOptions.FailedRetentionDuration)}, the window in which dead letters can be replayed.");
 
+            // PeriodicTimer, Task.Delay and CancelAfter accept at most uint.MaxValue - 1 milliseconds (about 49.7 days). A longer
+            // value would fail later, inside the worker.
+            var longestTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+            if (options.PollInterval > longestTimer || options.CleanupInterval > longestTimer || options.RetryPollInterval > longestTimer
+                || options.BatchReadTimeout > longestTimer || options.PublishBatchTimeout > longestTimer)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.PollInterval)}, {nameof(OutboxOptions.CleanupInterval)}, {nameof(OutboxOptions.RetryPollInterval)}, " +
+                    $"{nameof(OutboxOptions.BatchReadTimeout)} and {nameof(OutboxOptions.PublishBatchTimeout)} must each be at most {longestTimer.TotalDays:0.#} days.");
+
             return ValidateOptionsResult.Success;
         }
     }

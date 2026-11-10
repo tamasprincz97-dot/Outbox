@@ -15,6 +15,15 @@ public class OutboxOptionsValidatorTests
     public void Defaults_AreValid() => Assert.True(Validator.Validate(null, new OutboxOptions()).Succeeded);
 
     [Fact]
+    public void IntervalLongerThanATimerAccepts_IsRejected()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromDays(50) });
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.PollInterval), result.FailureMessage);
+        Assert.True(Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromDays(49) }).Succeeded);
+    }
+
+    [Fact]
     public void NegativeMaxIdClockSkew_IsRejected_AndZeroIsAllowed()
     {
         var result = Validator.Validate(null, new OutboxOptions { MaxIdClockSkew = TimeSpan.FromSeconds(-1) });
@@ -129,7 +138,7 @@ public class OutboxOptionsValidatorTests
     }
 
     [Fact]
-    public void AddOutboxListenNotify_ReplacesTheNotifier_AndMakesTheWritersNotify()
+    public async Task AddOutboxListenNotify_ReplacesTheNotifier_AndMakesTheWritersNotify()
     {
         using var source = NpgsqlDataSource.Create("Host=unused");
         var services = new ServiceCollection();
@@ -137,7 +146,7 @@ public class OutboxOptionsValidatorTests
         services.AddOutboxProcessorBackgroundService()
             .AddOutboxListenNotify(source, "orders_outbox")
             .AddOutboxDispatcher();
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
 
         var notifier = Assert.IsType<NpgsqlOutboxNotifier>(provider.GetRequiredService<IOutboxNotifier>());
         Assert.Equal("orders_outbox", notifier.Channel);

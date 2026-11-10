@@ -11,6 +11,10 @@ using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
+    /// <summary>
+    /// Writes outbox messages on the caller's transaction. It owns what it is given: disposing it disposes
+    /// <paramref name="connection"/> and <paramref name="bufferWriter"/>.
+    /// </summary>
     public sealed class NpgsqlOutboxUnitOfWork(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,

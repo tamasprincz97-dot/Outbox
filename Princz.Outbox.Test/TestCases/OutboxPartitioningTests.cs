@@ -199,7 +199,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     }
 
     [Fact]
-    public void AddOutboxPartitioning_SetsPartitioningOnTheStoresOfBothPaths_WithDetachTimeoutFromPublishBatchTimeout()
+    public async Task AddOutboxPartitioning_SetsPartitioningOnTheStoresOfBothPaths_WithDetachTimeoutFromPublishBatchTimeout()
     {
         using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         foreach (var connections in new[] { OutboxDispatchConnections.Pooled, OutboxDispatchConnections.Lanes })
@@ -210,7 +210,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             npgsql.Configure<OutboxOptions>(o => o.PublishBatchTimeout = TimeSpan.FromMinutes(3));
             npgsql.AddNpgsqlOutboxServices(source, connections: connections);
             npgsql.AddOutboxPartitioning(TimeSpan.FromHours(12), ahead: 4);
-            using var sp = npgsql.BuildServiceProvider();
+            await using var sp = npgsql.BuildServiceProvider();
             var store = Assert.IsAssignableFrom<NpgsqlOutboxStore>(sp.GetRequiredService<IOutboxStore>());
             Assert.Equal(TimeSpan.FromHours(12), store.Partitioning!.Interval);
             Assert.Equal(4, store.Partitioning.Ahead);
@@ -222,7 +222,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             ef.AddDbContextFactory<OutboxDbContext>(b => b.UseNpgsql(TestDbContextFactory.ConnectionString));
             ef.AddOutboxPartitioning();
             ef.AddOutboxServices<OutboxDbContext>(connections);
-            using var efSp = ef.BuildServiceProvider();
+            await using var efSp = ef.BuildServiceProvider();
             var efStore = Assert.IsAssignableFrom<NpgsqlOutboxStore>(efSp.GetRequiredService<IOutboxStore>());
             Assert.Equal(TimeSpan.FromDays(1), efStore.Partitioning!.Interval);
             Assert.Equal(TimeSpan.FromMinutes(2), efStore.Partitioning.DetachTimeout);

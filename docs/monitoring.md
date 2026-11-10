@@ -8,6 +8,9 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.unknown_type` (counter): rows this process released without spending a retry because it does not know their type id. They stay pending for a process (for example a newer version) that knows the type.
 - `outbox.dead_letters` (gauge): dead-lettered rows still stored, refreshed by the same query as the oldest-pending age (an index-only count over the dead-letter index). Alert when it rises; replay or let retention remove them.
 - `outbox.messages_enqueued` and `outbox.messages_published` (counters): inflow and outflow. A gap that keeps widening means dispatch is falling behind.
+- `outbox.messages_retried` (counter): messages scheduled for another attempt after a failed publish. A steady rate means some messages keep failing; they end in `outbox.dead_letters` when their attempts run out.
+- `outbox.publisher_outages` (counter): dispatch attempts that found the broker unavailable and spent no retry. While it rises the broker is unreachable and dispatch waits up to 30 seconds between attempts.
+- `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
 - Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` no processed row exists, and under `DeleteState` (Split) a processed message is a record without a state row and no processed time is stored.

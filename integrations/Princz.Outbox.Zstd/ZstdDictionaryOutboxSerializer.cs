@@ -114,10 +114,15 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
     {
         if (encoding != OutboxContentEncoding.ZstdDictionary) return _inner.Deserialize(data, type, format, encoding);
         var id = ZstdOutboxDictionaries.FrameDictionaryId(data);
-        var pool = Array.Find(_decompressors, entry => entry.Id == id).Pool
-            ?? throw new InvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
+        var index = 0; // a loop, not Array.Find: its closure would allocate for every message read
+        while (index < _decompressors.Length && _decompressors[index].Id != id) index++;
+        if (index == _decompressors.Length)
+            throw new InvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
                 "Register every dictionary that still has rows or messages in flight as a previous dictionary.");
-        var size = Decompressor.GetDecompressedSize(data);
+        var pool = _decompressors[index].Pool;
+        ulong size;
+        try { size = Decompressor.GetDecompressedSize(data); }
+        catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
         if (size > (ulong)_maxDecompressedBytes)
             throw new InvalidDataException($"The zstd frame declares {size} decompressed bytes; the limit is {_maxDecompressedBytes}.");
         var buffer = ArrayPool<byte>.Shared.Rent((int)size);

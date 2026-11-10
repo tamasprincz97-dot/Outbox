@@ -16,7 +16,7 @@ public sealed class OutboxOldestPendingAgeTests
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 8, 12, 0, 0, TimeSpan.Zero));
         var store = new OldestStore { Oldest = clock.Now.UtcDateTime.AddSeconds(-42) };
-        using var services = new ServiceCollection().BuildServiceProvider();
+        await using var services = new ServiceCollection().BuildServiceProvider();
         var options = Microsoft.Extensions.Options.Options.Create(new OutboxOptions());
         using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, new OutboxNotifier(),
             new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options), clock, store);
@@ -42,7 +42,7 @@ public sealed class OutboxOldestPendingAgeTests
     {
         var clock = new ManualClock(new DateTimeOffset(2026, 11, 9, 12, 0, 0, TimeSpan.Zero));
         var store = new OldestStore { Oldest = clock.Now.UtcDateTime, DeadLetters = 7 };
-        using var services = new ServiceCollection().BuildServiceProvider();
+        await using var services = new ServiceCollection().BuildServiceProvider();
         var options = Microsoft.Extensions.Options.Options.Create(new OutboxOptions());
         using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, new OutboxNotifier(),
             new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options), clock, store);

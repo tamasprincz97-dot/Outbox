@@ -19,8 +19,8 @@ namespace Princz.Outbox.Utils
         /// <summary>
         /// Gets the id inside the lookup table for a type (non-generic version, cached for performance)
         /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         /// <exception cref="InvalidOperationException">The type is not registered.</exception>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static int GetIdFromType(Type type)
         {
             return _typeToIdCache.TryGetValue(type, out var id) ? id : ThrowNotRegistered(type);

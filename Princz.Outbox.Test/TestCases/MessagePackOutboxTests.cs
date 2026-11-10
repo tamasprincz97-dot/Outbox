@@ -39,11 +39,11 @@ public class MessagePackOutboxTests
     }
 
     [Fact]
-    public void RabbitMqDefault_SupportsPlainPocosAndJsonRowsAcrossSerializationOverloads()
+    public async Task RabbitMqDefault_SupportsPlainPocosAndJsonRowsAcrossSerializationOverloads()
     {
         var services = new ServiceCollection();
         services.AddRabbitMqOutboxSerializer();
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var serializer = provider.GetRequiredService<IOutboxSerializer>();
         Assert.IsType<MessagePackOutboxSerializer>(serializer);
         Assert.Equal(MessagePack, serializer.Format);
@@ -66,13 +66,13 @@ public class MessagePackOutboxTests
     }
 
     [Fact]
-    public void RabbitMqDefault_RespectsExplicitJsonAndFirstRegistrationWins()
+    public async Task RabbitMqDefault_RespectsExplicitJsonAndFirstRegistrationWins()
     {
         var services = new ServiceCollection();
         services.AddSystemTextJsonSerializer(new JsonSerializerOptions());
         services.AddRabbitMqOutboxSerializer();
         services.AddRabbitMqOutboxSerializer();
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         Assert.IsType<SystemTextJsonOutboxSerializer>(provider.GetRequiredService<IOutboxSerializer>());
         Assert.Single(services.Where(service => service.ServiceType == typeof(IOutboxSerializer)));
     }

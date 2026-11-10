@@ -34,13 +34,13 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     [Fact]
-    public void ProducerAndStore_DefaultRegistrationDoesNotRequireExplicitOptionsConfiguration()
+    public async Task ProducerAndStore_DefaultRegistrationDoesNotRequireExplicitOptionsConfiguration()
     {
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
         services.AddNpgsqlOutboxServices(source);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         Assert.NotNull(provider.GetRequiredService<IOutboxUnitOfWorkProvider>());
         Assert.NotNull(provider.GetRequiredService<IOutboxStore>());
         Assert.Equal(100, provider.GetRequiredService<IOptions<OutboxOptions>>().Value.BatchSize);
@@ -51,7 +51,7 @@ public class OutboxRegistrationCompatibilityTests
     [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
     [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
     [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
-    public void DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
+    public async Task DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
     {
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
         var services = new ServiceCollection();
@@ -59,7 +59,7 @@ public class OutboxRegistrationCompatibilityTests
         services.AddNpgsqlOutboxServices(source, connections: connections);
         // After the store registration: the opt-in is read when the store is built.
         if (deleteOnComplete) services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
         Assert.Equal(deleteOnComplete ? OutboxCompletion.DeleteMessage : OutboxCompletion.MarkProcessed, store.Completion);
@@ -99,7 +99,7 @@ public class OutboxRegistrationCompatibilityTests
     [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
     [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
     [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
-    public void DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
+    public async Task DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
     {
         var services = new ServiceCollection();
         services.AddLogging();
@@ -107,7 +107,7 @@ public class OutboxRegistrationCompatibilityTests
         services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(
             new TestDbContextFactory<FirstMicroserviceDbContext>("Host=localhost;Database=unused;Username=unused"));
         services.AddOutboxServices<FirstMicroserviceDbContext>(connections);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
         Assert.Equal(deleteOnComplete ? OutboxCompletion.DeleteMessage : OutboxCompletion.MarkProcessed, store.Completion);
@@ -124,14 +124,14 @@ public class OutboxRegistrationCompatibilityTests
     [Theory]
     [InlineData(OutboxDispatchConnections.Pooled)]
     [InlineData(OutboxDispatchConnections.Lanes)]
-    public void NpgsqlPath_WithTheLayoutMarker_GivesTheStoreWriterAndRetentionTheSplitStatements(OutboxDispatchConnections connections)
+    public async Task NpgsqlPath_WithTheLayoutMarker_GivesTheStoreWriterAndRetentionTheSplitStatements(OutboxDispatchConnections connections)
     {
         using var source = NpgsqlDataSource.Create(Unused);
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
         services.AddNpgsqlOutboxServices(source, connections: connections);
         services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var store = provider.GetRequiredService<IOutboxStore>();
         Assert.Same(OutboxLayoutSql.Split, SqlOf(store, "Sql"));
         Assert.Same(OutboxLayoutSql.Split, SqlOf(provider.GetRequiredService<IOutboxUnitOfWorkProvider>(), "_sql"));
@@ -139,21 +139,21 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     [Fact]
-    public void EfPath_WithASplitContext_IsSplitWithoutAMarker()
+    public async Task EfPath_WithASplitContext_IsSplitWithoutAMarker()
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(
             new TestDbContextFactory<FirstMicroserviceDbContext>(Unused, implementation: typeof(SplitTestDbContext)));
         services.AddOutboxServices<FirstMicroserviceDbContext>();
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         var store = provider.GetRequiredService<IOutboxStore>();
         Assert.Same(OutboxLayoutSql.Split, SqlOf(store, "Sql"));
         Assert.Same(store, provider.GetRequiredService<IOutboxRetention>());
     }
 
     [Fact]
-    public void CleanupService_ResolvesOnTheNpgsqlOnlyPath()
+    public async Task CleanupService_ResolvesOnTheNpgsqlOnlyPath()
     {
         using var source = NpgsqlDataSource.Create(Unused);
         var services = new ServiceCollection();
@@ -161,12 +161,12 @@ public class OutboxRegistrationCompatibilityTests
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
         services.AddNpgsqlOutboxServices(source);
         services.AddOutboxCleanupService();
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         Assert.Single(provider.GetServices<IHostedService>().OfType<OutboxCleanupService>());
     }
 
     [Fact]
-    public void CustomStoreAndRetention_RegisteredFirst_Win()
+    public async Task CustomStoreAndRetention_RegisteredFirst_Win()
     {
         using var source = NpgsqlDataSource.Create(Unused);
         var custom = new CustomStore();
@@ -176,7 +176,7 @@ public class OutboxRegistrationCompatibilityTests
         services.AddSingleton<IOutboxRetention>(custom);
         services.AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
-        using var provider = services.BuildServiceProvider();
+        await using var provider = services.BuildServiceProvider();
         Assert.Same(custom, provider.GetRequiredService<IOutboxStore>());
         Assert.Same(custom, provider.GetRequiredService<IOutboxRetention>());
     }
