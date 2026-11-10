@@ -18,13 +18,6 @@ namespace Princz.Outbox.Outbox.Options
         public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromMinutes(5);
 
         /// <summary>
-        /// When set, the writers that <c>AddNpgsqlOutboxServices</c> builds send <c>NOTIFY</c> on this channel with every commit
-        /// that saved messages, for an <see cref="BackgroundService.NpgsqlOutboxNotifier"/> listening in a dispatcher process.
-        /// Default: null (no NOTIFY). <c>AddOutboxListenNotify</c> sets it.
-        /// </summary>
-        public string? NotifyChannel { get; set; }
-
-        /// <summary>
         /// Maximum number of messages one batch publishes concurrently. Default: 16.
         /// Measured in experiment E3 (docs/performance/experiments-2026-11-08.md): 16 published 2.0x the messages per second of 4,
         /// with confirm p99 at 1.2 ms against 0.85 ms. Duplicates after a broker stall grow with this value
@@ -167,9 +160,6 @@ namespace Princz.Outbox.Outbox.Options
 
             if (options.PublishParallelism <= 0)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.");
-
-            if (options.NotifyChannel is { } channel && !BackgroundService.NpgsqlOutboxNotifier.IsValidChannel(channel))
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.NotifyChannel)} must be a lowercase identifier ([a-z_][a-z0-9_]*) of at most 63 characters.");
 
             if (options.BatchReadTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.BatchReadTimeout)} must be positive.");

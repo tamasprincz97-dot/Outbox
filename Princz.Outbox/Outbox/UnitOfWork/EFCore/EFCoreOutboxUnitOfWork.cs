@@ -23,7 +23,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly OutboxWriterLifetime _lifetime = new();
         private readonly IOutboxNotifier? _notifier;
         private int _messages;
-        private readonly string? _notifySql;
 
         public EFCoreOutboxUnitOfWork(
             T dbContext,
@@ -32,10 +31,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null,
             TimeSpan? maxIdClockSkew = null,
-            TimeSpan? maxIdAge = null,
-            string? notifySql = null)
+            TimeSpan? maxIdAge = null)
         {
-            _notifySql = notifySql;
             _context = dbContext;
             _dbTransaction = dbTransaction;
             _outboxSerializer = serializer;
@@ -78,8 +75,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
                 try
                 {
                     await _context.SaveChangesAsync(ct);
-                    // Delivered to listeners at commit; one round trip more than the commit alone.
-                    if (_notifySql is not null && _messages > 0) await _context.Database.ExecuteSqlRawAsync(_notifySql, ct);
                     await _dbTransaction.CommitAsync(ct);
                     _lifetime.Committed(_notifier, _messages);
                 }

@@ -69,5 +69,11 @@ namespace Princz.Outbox.Logging
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox LISTEN connection on channel {Channel} failed; the worker polls until it reconnects in {Delay}")]
         internal static partial void LogListenFailed(ILogger logger, Exception exception, string channel, TimeSpan delay);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox NOTIFY on channel {Channel} failed; the listeners find the committed messages at their next poll")]
+        internal static partial void LogNotifyFailed(ILogger logger, Exception exception, string channel);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox WAL watcher on publication {Publication} failed; the worker polls until it reconnects in {Delay}")]
+        internal static partial void LogWalWatchFailed(ILogger logger, Exception exception, string publication, TimeSpan delay);
     }
 }

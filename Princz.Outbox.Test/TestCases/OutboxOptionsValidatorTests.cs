@@ -75,12 +75,11 @@ public class OutboxOptionsValidatorTests
     }
 
     [Fact]
-    public void Defaults_PollEveryFiveSeconds_CleanEveryFiveMinutes_AndNotifyNobody()
+    public void Defaults_PollEveryFiveSeconds_AndCleanEveryFiveMinutes()
     {
         var options = new OutboxOptions();
         Assert.Equal(TimeSpan.FromSeconds(5), options.PollInterval);
         Assert.Equal(TimeSpan.FromMinutes(5), options.CleanupInterval);
-        Assert.Null(options.NotifyChannel);
         Assert.Equal(100, options.BatchSize);
         Assert.Equal(16, options.PublishParallelism);
     }
@@ -132,13 +131,11 @@ public class OutboxOptionsValidatorTests
     [InlineData("", false)]
     public void NotifyChannel_MustBeALowercaseIdentifier(string channel, bool valid)
     {
-        var result = Validator.Validate(null, new OutboxOptions { NotifyChannel = channel });
-        Assert.Equal(valid, result.Succeeded);
-        if (!valid) Assert.Contains(nameof(OutboxOptions.NotifyChannel), result.FailureMessage);
+        Assert.Equal(valid, NpgsqlOutboxNotifier.IsValidChannel(channel));
     }
 
     [Fact]
-    public async Task AddOutboxListenNotify_ReplacesTheNotifier_AndMakesTheWritersNotify()
+    public async Task AddOutboxListenNotify_ReplacesTheNotifier()
     {
         using var source = NpgsqlDataSource.Create("Host=unused");
         var services = new ServiceCollection();
@@ -150,7 +147,6 @@ public class OutboxOptionsValidatorTests
 
         var notifier = Assert.IsType<NpgsqlOutboxNotifier>(provider.GetRequiredService<IOutboxNotifier>());
         Assert.Equal("orders_outbox", notifier.Channel);
-        Assert.Equal("orders_outbox", provider.GetRequiredService<IOptions<OutboxOptions>>().Value.NotifyChannel);
         Assert.Throws<ArgumentException>(() => new ServiceCollection().AddOutboxListenNotify(source, "Bad Channel"));
     }
 

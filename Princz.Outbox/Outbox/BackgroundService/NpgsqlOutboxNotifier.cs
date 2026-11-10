@@ -9,10 +9,14 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 
 /// <summary>
 /// Wakes the worker through PostgreSQL LISTEN/NOTIFY, so a dispatcher in another process than the producers wakes within
-/// milliseconds of their commit instead of at its next poll. Opt in with <c>AddOutboxListenNotify</c>; the producers'
-/// Npgsql and EF writers then send <c>NOTIFY</c> in their transaction (delivered at commit) on <see cref="Channel"/>.
+/// milliseconds of their commit instead of at its next poll. Opt in with <c>AddOutboxListenNotify</c> in the producer and
+/// the dispatcher processes. A producer's signal, raised after its commit, is sent as <c>NOTIFY</c> on <see cref="Channel"/>.
 /// </summary>
 /// <remarks>
+/// The NOTIFY is not part of the producer's transaction: PostgreSQL makes every notifying transaction take one
+/// cluster-wide lock for the length of its commit, which serialises the producers' commits (experiment E13). Instead one
+/// background sender runs it on a pooled connection, and one NOTIFY covers every signal since the previous one. A failed
+/// NOTIFY is logged and costs latency only, because the rows are committed and the listeners poll.
 /// The first <see cref="WaitAsync"/> opens one dedicated connection, held for the notifier's life, so a producer-only process
 /// never opens it. A dropped connection is reopened with a growing delay (1 s doubling to 30 s); meanwhile the worker's poll
 /// carries on, and every (re)connect signals once, so messages committed while nobody listened are drained. Local signals
@@ -32,13 +36,20 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     private readonly TimeProvider _timeProvider;
     private readonly CancellationTokenSource _stop = new();
     private readonly Lock _gate = new();
+    // Signals not yet sent as NOTIFY: any number of them before the sender's next round make one NOTIFY.
+    private readonly OutboxNotifier _unsent = new();
+    private readonly string _notifySql;
     private Task? _listening;
+    private Task? _sending;
     private int _connections;
 
     public NpgsqlOutboxNotifier(NpgsqlDataSource dataSource, string channel = DefaultChannel, ILogger? logger = null, TimeProvider? timeProvider = null)
     {
         ArgumentNullException.ThrowIfNull(dataSource);
         Channel = ValidateChannel(channel);
+        // A lowercase identifier, so it needs no escaping. The NOTIFY carries nothing worth a WAL flush, so its commit does
+        // not wait for one.
+        _notifySql = $"SELECT set_config('synchronous_commit', 'off', true), pg_notify('{Channel}', '')";
         _dataSource = dataSource;
         _logger = logger ?? NullLogger.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -50,7 +61,16 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     /// <summary>How many times the LISTEN connection has been established (tests).</summary>
     internal int Connections => Volatile.Read(ref _connections);
 
-    public void SignalNewMessages() => _local.SignalNewMessages();
+    public void SignalNewMessages()
+    {
+        _local.SignalNewMessages();
+        _unsent.SignalNewMessages();
+        if (_sending is null)
+            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token));
+    }
+
+    /// <summary>Wakes the local waiter only, so a worker's poll does not wake every other dispatcher.</summary>
+    public void Wake() => _local.SignalNewMessages();
 
     public ValueTask WaitAsync(CancellationToken ct)
     {
@@ -58,9 +78,6 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
             lock (_gate) _listening ??= ListenAsync(_stop.Token);
         return _local.WaitAsync(ct);
     }
-
-    /// <summary>The statement a writer adds to its transaction to wake listeners on <paramref name="channel"/>.</summary>
-    internal static string NotifySql(string channel) => $"NOTIFY \"{ValidateChannel(channel)}\"";
 
     internal static string ValidateChannel(string channel)
     {
@@ -112,22 +129,45 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
         }
     }
 
-    /// <summary>Stops listening and waits until the connection is closed.</summary>
-    public async ValueTask DisposeAsync()
+    private async Task SendAsync(CancellationToken ct)
     {
-        if (Stop() is { } listening) await listening;
+        while (true)
+        {
+            try
+            {
+                await _unsent.WaitAsync(ct);
+                await using var notify = _dataSource.CreateCommand(_notifySql);
+                await notify.ExecuteNonQueryAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+            catch (Exception ex)
+            {
+                OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
+                // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
+                try { await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, ct); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
     }
 
-    /// <summary>Stops listening; the connection closes in the background.</summary>
+    /// <summary>Stops listening and sending, and waits until the connections are released.</summary>
+    public async ValueTask DisposeAsync()
+    {
+        var (listening, sending) = Stop();
+        if (listening is not null) await listening;
+        if (sending is not null) await sending;
+    }
+
+    /// <summary>Stops listening and sending; the connections are released in the background.</summary>
     public void Dispose() => Stop();
 
-    private Task? Stop()
+    private (Task? Listening, Task? Sending) Stop()
     {
         lock (_gate)
         {
-            if (_stop.IsCancellationRequested) return null;
+            if (_stop.IsCancellationRequested) return default;
             _stop.Cancel();
-            return _listening;
+            return (_listening, _sending);
         }
     }
 }

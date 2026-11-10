@@ -15,7 +15,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IOutboxNotifier? _notifier;
         private readonly TimeSpan? _maxIdClockSkew;
         private readonly TimeSpan? _maxIdAge;
-        private readonly string? _notifySql;
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
@@ -23,10 +22,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null,
             TimeSpan? maxIdClockSkew = null,
-            TimeSpan? maxIdAge = null,
-            string? notifyChannel = null)
+            TimeSpan? maxIdAge = null)
         {
-            _notifySql = notifyChannel is null ? null : NpgsqlOutboxNotifier.NotifySql(notifyChannel);
             _dbFactory = dbFactory;
             _serializer = serializer;
             _timeProvider = timeProvider;
@@ -43,7 +40,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             {
                 var transaction = await context.Database.BeginTransactionAsync(ct);
                 return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
-                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge, _notifySql);
+                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge);
             }
             catch
             {

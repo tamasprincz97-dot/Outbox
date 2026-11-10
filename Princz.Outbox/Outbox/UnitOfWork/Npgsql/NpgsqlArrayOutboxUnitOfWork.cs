@@ -35,7 +35,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     internal NpgsqlArrayOutboxUnitOfWork(NpgsqlConnection connection, NpgsqlTransaction transaction,
         IOutboxSerializer serializer, BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider, IOutboxNotifier? notifier, ObjectPool<NpgsqlArrayWriteBuffer>? pool, OutboxLayoutSql sql,
-        TimeSpan? maxIdClockSkew = null, TimeSpan? maxIdAge = null, string? notifySql = null)
+        TimeSpan? maxIdClockSkew = null, TimeSpan? maxIdAge = null)
     {
         _connection = connection;
         _transaction = transaction;
@@ -46,8 +46,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _pool = pool;
         _maxIdClockSkew = maxIdClockSkew ?? Options.OutboxOptions.DefaultMaxIdClockSkew;
         _maxIdAge = maxIdAge;
-        // The pool, when given, builds buffers for the same layout and NOTIFY.
-        _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer(sql, notifySql);
+        // The pool, when given, builds buffers for the same layout.
+        _buffer = pool?.Get() ?? new NpgsqlArrayWriteBuffer(sql);
     }
 
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent

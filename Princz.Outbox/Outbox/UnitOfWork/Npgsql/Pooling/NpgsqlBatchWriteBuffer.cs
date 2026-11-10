@@ -16,7 +16,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 /// A prepared batch command keeps its statement when it moves to another connection and fails there with 26000
 /// (NpgsqlCommandReuseTests), so every commit builds fresh batch commands around the same parameters.
 /// </remarks>
-internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notifySql) : IPooledResettable
+internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledResettable
 {
     private readonly NpgsqlBatch _batch = new();
     private readonly List<Insert> _inserts = [];
@@ -77,7 +77,6 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notify
             insert.Content.TypedValue = content.Slice(row.Offset, row.Size);
             commands.Add(insert.Command);
         }
-        if (notifySql is not null) commands.Add(new NpgsqlBatchCommand(notifySql));
         if (end) commands.Add(new NpgsqlBatchCommand("COMMIT"));
         _batch.Connection = connection;
         _batch.Transaction = transaction;

@@ -62,6 +62,33 @@ public sealed class OutboxOldestPendingAgeTests
         Assert.Equal(1, store.Calls);
     }
 
+    [Fact]
+    public async Task Worker_WakesItself_WithoutSignalingAsAProducer()
+    {
+        // A producer's signal may leave the process (NOTIFY); the worker's startup and poll wake-ups must not.
+        var notifier = new CountingNotifier();
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var options = Microsoft.Extensions.Options.Options.Create(new OutboxOptions { PollInterval = TimeSpan.FromMilliseconds(20) });
+        using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, notifier,
+            new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options));
+
+        await worker.StartAsync(default);
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (Volatile.Read(ref notifier.Wakes) < 2) await Task.Delay(10, patience.Token);
+        await worker.StopAsync(default);
+
+        Assert.Equal(0, notifier.Signals);
+    }
+
+    private sealed class CountingNotifier : IOutboxNotifier
+    {
+        public int Signals;
+        public int Wakes;
+        public void SignalNewMessages() => Interlocked.Increment(ref Signals);
+        public void Wake() => Interlocked.Increment(ref Wakes);
+        public ValueTask WaitAsync(CancellationToken ct) => new(Task.Delay(Timeout.Infinite, ct));
+    }
+
     private sealed class ManualClock(DateTimeOffset now) : TimeProvider
     {
         public DateTimeOffset Now { get; set; } = now;

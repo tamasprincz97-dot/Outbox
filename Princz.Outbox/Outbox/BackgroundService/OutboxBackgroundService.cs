@@ -30,7 +30,7 @@ internal sealed class OutboxBackgroundService(
     {
         OutboxLogger.LogStarting(logger);
         _ = PollAsync(stoppingToken); // ends only when the host stops
-        notifier.SignalNewMessages(); // drain any backlog left from before startup
+        notifier.Wake(); // drain any backlog left from before startup
         var consecutiveErrors = 0;
         try
         {
@@ -47,7 +47,7 @@ internal sealed class OutboxBackgroundService(
                     OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
                     // A stop cancels the delay, which ends the loop below.
                     await Task.Delay(GetErrorDelay(consecutiveErrors), _timeProvider, stoppingToken);
-                    notifier.SignalNewMessages(); // drain again without waiting for the poll
+                    notifier.Wake(); // drain again without waiting for the poll
                 }
             }
         }
@@ -99,7 +99,7 @@ internal sealed class OutboxBackgroundService(
         using var timer = new PeriodicTimer(_options.PollInterval, _timeProvider);
         while (await timer.WaitForNextTickAsync(ct))
         {
-            notifier.SignalNewMessages();
+            notifier.Wake();
             await RefreshOldestPendingAgeAsync(ct);
         }
     }

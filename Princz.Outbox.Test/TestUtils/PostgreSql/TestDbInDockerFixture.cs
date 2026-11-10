@@ -13,11 +13,14 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
         {
             await ParallelTestHelper.ConcurrentDockerContainersSemaphore.WaitAsync();
 
-            TestDbInDocker = new();
+            TestDbInDocker = new(Configure);
             await TestDbInDocker.InitializeAsync();
 
             await CreateDatabaseAsync();
         }
+
+        /// <summary>Server settings a derived fixture needs, such as wal_level.</summary>
+        protected virtual Testcontainers.PostgreSql.PostgreSqlBuilder Configure(Testcontainers.PostgreSql.PostgreSqlBuilder builder) => builder;
 
         public async Task DisposeAsync()
         {

@@ -36,13 +36,14 @@ namespace Princz.Outbox.Outbox.BackgroundService
 
         /// <summary>
         /// Wakes the dispatcher through PostgreSQL LISTEN/NOTIFY (<see cref="NpgsqlOutboxNotifier"/>), for a dispatcher that
-        /// runs in another process than the producers. Replaces the in-process notifier and sets
-        /// <see cref="OutboxOptions.NotifyChannel"/>, so the Npgsql writers registered here send NOTIFY at commit; call it in
-        /// the producer processes too (they never open the LISTEN connection), or set that option there. The worker keeps
-        /// polling (<see cref="OutboxOptions.PollInterval"/>) as the fallback while the LISTEN connection is down.
+        /// runs in another process than the producers. Replaces the in-process notifier. Call it in the producer processes
+        /// too: after a commit their writers signal the notifier, which sends one NOTIFY for all commits since its previous
+        /// one, outside the producers' transactions (a producer-only process never opens the LISTEN connection). The worker
+        /// keeps polling (<see cref="OutboxOptions.PollInterval"/>) as the fallback while a connection is down.
         /// </summary>
         /// <param name="services">The service collection.</param>
-        /// <param name="listenDataSource">Opens the one LISTEN connection the dispatcher holds. The caller owns it.</param>
+        /// <param name="listenDataSource">Opens the one LISTEN connection the dispatcher holds, and sends the producers' NOTIFY
+        /// on a pooled connection. The caller owns it.</param>
         /// <param name="channel">The notify channel: a lowercase identifier.</param>
         public static IServiceCollection AddOutboxListenNotify(this IServiceCollection services, NpgsqlDataSource listenDataSource,
             string channel = NpgsqlOutboxNotifier.DefaultChannel)
@@ -51,7 +52,28 @@ namespace Princz.Outbox.Outbox.BackgroundService
             NpgsqlOutboxNotifier.ValidateChannel(channel);
             services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(sp => new NpgsqlOutboxNotifier(listenDataSource, channel,
                 sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxNotifier>(), Clock(sp))));
-            services.AddOptions<OutboxOptions>().Configure(o => o.NotifyChannel = channel);
+            return services;
+        }
+
+        /// <summary>
+        /// Wakes the dispatcher by watching PostgreSQL's write-ahead log (<see cref="NpgsqlWalOutboxNotifier"/>), for a
+        /// dispatcher that runs in another process than the producers. Replaces the registered notifier. The producers need
+        /// no change and send nothing. Remove the call to go back
+        /// to in-process signals; the worker keeps polling (<see cref="OutboxOptions.PollInterval"/>) either way.
+        /// </summary>
+        /// <param name="services">The service collection.</param>
+        /// <param name="connectionString">Opens the one replication connection the dispatcher holds: a direct connection
+        /// (not through a transaction pooler), as a role with <c>REPLICATION</c>, to a server with <c>wal_level = logical</c>.</param>
+        /// <param name="publication">The publication on the outbox table, created when missing: a lowercase identifier.</param>
+        public static IServiceCollection AddOutboxWalWatcher(this IServiceCollection services, string connectionString,
+            string publication = NpgsqlWalOutboxNotifier.DefaultPublication)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(connectionString);
+            NpgsqlWalOutboxNotifier.ValidatePublication(publication);
+            // The store knows the layout of an EF model; without one, the registered layout applies.
+            services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(sp => new NpgsqlWalOutboxNotifier(connectionString,
+                (sp.GetService<IOutboxStore>() as NpgsqlOutboxStore)?.Layout ?? Layout(sp), publication,
+                sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlWalOutboxNotifier>(), Clock(sp))));
             return services;
         }
 
@@ -112,7 +134,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
                 return new NpgsqlOutboxUnitOfWorkProvider(dataSource, sp.GetRequiredService<IOutboxSerializer>(),
                     sp.GetRequiredService<TimeProvider>(), sp.GetRequiredService<IOutboxNotifier>(), writerMode,
-                    options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge, options.NotifyChannel);
+                    options.CommitWithInsert, Layout(sp), options.MaxIdClockSkew, options.MaxIdAge);
             });
             AddRetention(services);
             return services.AddOutboxDispatcher();

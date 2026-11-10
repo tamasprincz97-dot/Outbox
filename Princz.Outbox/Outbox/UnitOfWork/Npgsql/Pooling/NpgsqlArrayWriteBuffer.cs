@@ -10,12 +10,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 /// The Array writer's value lists and its insert command, pooled per provider. It holds a connection only while a unit of
 /// work commits; <see cref="NpgsqlPreparation"/> prepares the bound command on that connection.
 /// </summary>
-internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql, string? notifySql = null) : IPooledResettable
+internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledResettable
 {
-    // The layout's UNNEST insert, and the NOTIFY when listeners are woken: one multi-statement command either way, also
-    // with the COMMIT.
-    private readonly string _insertSql = notifySql is null ? sql.InsertUnnest : $"{sql.InsertUnnest};\n{notifySql}";
-
     private readonly List<Guid> _ids = new(16);
     private readonly List<int> _types = new(16);
     private readonly List<short> _encodings = new(16);
@@ -71,7 +67,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql, string? notify
     {
         foreach (var (offset, length) in _positions)
             _contents.Add(content.Slice(offset, length));
-        _bound = end ? _insertAndEnd ??= Create($"{_insertSql};\nCOMMIT") : _insert ??= Create(_insertSql);
+        _bound = end ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT") : _insert ??= Create(sql.InsertUnnest);
         ((NpgsqlParameter<short>)_bound.Parameters[FormatParameter]).TypedValue = (short)format;
         return _bound.Bind(connection, transaction);
     }

@@ -159,27 +159,29 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Throws<InvalidOperationException>(() => unit.AddOutboxMessage(Message(2)));
     }
 
-    private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source, OutboxWriterMode mode, string? notifyChannel = null) =>
-        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: mode, layout: Layout, notifyChannel: notifyChannel);
+    private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source, OutboxWriterMode mode, IOutboxNotifier? notifier = null) =>
+        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier, writerMode: mode, layout: Layout);
 
     [Theory]
     [InlineData("batch")]
     [InlineData("array")]
     [InlineData("copy")]
     [InlineData("ef")]
-    public async Task Writer_WithNotifyChannel_WakesAListenerInAnotherProcess_OnlyAtCommit(string writer)
+    public async Task Writer_WithListenNotify_WakesAListenerInAnotherProcess_OnlyAfterCommit(string writer)
     {
         await ResetAsync();
         var channel = "outbox_" + Guid.NewGuid().ToString("N");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        // The producers' process has its own notifier; it never waits, so it never listens.
+        await using var producers = new NpgsqlOutboxNotifier(source, channel);
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         // The first wait opens the LISTEN connection, which signals once it listens.
         await listener.WaitAsync(patience.Token);
         IOutboxUnitOfWorkProvider provider = writer == "ef"
             ? new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifyChannel: channel)
-            : Provider(source, writer switch { "batch" => OutboxWriterMode.Batch, "array" => OutboxWriterMode.Array, _ => OutboxWriterMode.Copy }, channel);
+                TimeProvider.System, producers)
+            : Provider(source, writer switch { "batch" => OutboxWriterMode.Batch, "array" => OutboxWriterMode.Array, _ => OutboxWriterMode.Copy }, producers);
         var woken = listener.WaitAsync(patience.Token).AsTask();
 
         await using (var rolledBack = await provider.CreateUnitOfWorkAsync())
@@ -198,15 +200,16 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Interceptor_WithNotifyChannel_WakesAListenerInAnotherProcess_OnlyAtCommit(bool explicitTransaction)
+    public async Task Interceptor_WithNotifier_WakesAListenerInAnotherProcess_OnlyAfterCommit(bool explicitTransaction)
     {
         await ResetAsync();
         var channel = "outbox_" + Guid.NewGuid().ToString("N");
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        await using var producers = new NpgsqlOutboxNotifier(source, channel);
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await listener.WaitAsync(patience.Token);
-        var interceptor = new EFCore.OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifyChannel: channel);
+        var interceptor = new EFCore.OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: producers);
         await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
         var woken = listener.WaitAsync(patience.Token).AsTask();
 
@@ -234,6 +237,45 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             }
         }
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Notifier_SendsFewNotifiesForManySignals_AndNoneForAWake()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var raw = await source.OpenConnectionAsync();
+        var heard = 0;
+        raw.Notification += (_, _) => Interlocked.Increment(ref heard);
+        await using (var listen = new NpgsqlCommand($"LISTEN \"{channel}\"", raw))
+            await listen.ExecuteNonQueryAsync();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var pump = Task.Run(async () =>
+        {
+            try { while (true) await raw.WaitAsync(patience.Token); }
+            catch (OperationCanceledException) { }
+        });
+        try
+        {
+            await using var producers = new NpgsqlOutboxNotifier(source, channel);
+
+            // The worker's own wake-ups (startup, poll, error retry) stay in the process.
+            for (var i = 0; i < 100; i++) producers.Wake();
+            await producers.WaitAsync(patience.Token);
+            await Task.Delay(300);
+            Assert.Equal(0, Volatile.Read(ref heard));
+
+            for (var i = 0; i < 1000; i++) producers.SignalNewMessages();
+            while (Volatile.Read(ref heard) == 0) await Task.Delay(20, patience.Token);
+            await Task.Delay(300);
+            // Signals that arrive while a NOTIFY is on its way share the next one.
+            Assert.InRange(Volatile.Read(ref heard), 1, 3);
+        }
+        finally
+        {
+            await patience.CancelAsync();
+            await pump;
+        }
     }
 
     [Fact]

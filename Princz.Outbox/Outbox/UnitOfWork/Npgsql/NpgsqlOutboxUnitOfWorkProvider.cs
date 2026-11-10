@@ -12,9 +12,8 @@ using Princz.Outbox.Outbox.Storage;
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
     /// <remarks>
-    /// A row's id is its event's <see cref="Interface.IOutboxEvent.OutboxMessageId"/>. With a notify channel, every commit that
-    /// saved messages also sends <c>NOTIFY</c> on it in its transaction, for an <see cref="NpgsqlOutboxNotifier"/> in the
-    /// dispatcher process.
+    /// A row's id is its event's <see cref="Interface.IOutboxEvent.OutboxMessageId"/>. After a commit that saved messages the
+    /// unit of work signals the notifier; nothing is added to its transaction.
     /// </remarks>
     public sealed class NpgsqlOutboxUnitOfWorkProvider(
         NpgsqlDataSource dataSource,
@@ -25,23 +24,20 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         bool commitWithInsert = false,
         OutboxStorageLayout layout = OutboxStorageLayout.SingleTable,
         TimeSpan? maxIdClockSkew = null,
-        TimeSpan? maxIdAge = null,
-        string? notifyChannel = null) : IOutboxUnitOfWorkProvider
+        TimeSpan? maxIdAge = null) : IOutboxUnitOfWorkProvider
     {
         // A static instance per layout; an undefined layout throws here, when the provider is built.
         private readonly OutboxLayoutSql _sql = OutboxLayoutSql.For(layout);
-        private readonly string? _notifySql = NotifySqlOf(notifyChannel);
         // Checked once here rather than on every unit of work.
         private readonly OutboxWriterMode _mode = SelectMode(writerMode, commitWithInsert);
         // Both built at once: a pool creates nothing until first rented, so the unused one costs only itself.
-        private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout), NotifySqlOf(notifyChannel));
-        private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout), NotifySqlOf(notifyChannel));
+        private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout));
+        private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout));
 
-        private static string? NotifySqlOf(string? channel) => channel is null ? null : NpgsqlOutboxNotifier.NotifySql(channel);
-        private static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql, string? notifySql) =>
-            NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql, notifySql));
-        private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql, string? notifySql) =>
-            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql, notifySql));
+        private static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql) =>
+            NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql));
+        private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql) =>
+            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql));
 
         private static OutboxWriterMode SelectMode(OutboxWriterMode writerMode, bool commitWithInsert)
         {
@@ -68,7 +64,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 return new NpgsqlOutboxUnitOfWork(connection, transaction, outboxSerializer,
                     bufferWriter, timeProvider, notifier, maxIdClockSkew, maxIdAge)
                 {
-                    CommitWithInsert = commitWithInsert, UseBinaryCopy = _mode == OutboxWriterMode.Copy, Sql = _sql, NotifySql = _notifySql,
+                    CommitWithInsert = commitWithInsert, UseBinaryCopy = _mode == OutboxWriterMode.Copy, Sql = _sql,
                     Buffers = _mode == OutboxWriterMode.Batch ? _batchBuffers : null,
                 };
             }

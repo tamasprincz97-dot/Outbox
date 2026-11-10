@@ -46,9 +46,6 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         /// <summary>The provider's pooled batches (Batch mode); without one, each commit builds and disposes its own.</summary>
         internal ObjectPool<NpgsqlBatchWriteBuffer>? Buffers { get; init; }
 
-        /// <summary>The NOTIFY sent in the transaction when listeners are woken through PostgreSQL; null otherwise.</summary>
-        internal string? NotifySql { get; init; }
-
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
@@ -79,17 +76,10 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 try
                 {
                     if (_outboxMessages.Count > 0 && UseBinaryCopy)
-                    {
                         await WriteCopyAsync(connection, Sql, serializer.Format, _outboxMessages, bufferWriter.WrittenMemory, ct);
-                        if (NotifySql is not null)
-                        {
-                            await using var notify = new NpgsqlCommand(NotifySql, connection, transaction);
-                            await notify.ExecuteNonQueryAsync(ct);
-                        }
-                    }
                     else if (_outboxMessages.Count > 0)
                     {
-                        var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql, NotifySql);
+                        var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql);
                         try
                         {
                             var batch = buffer.Bind(connection, transaction, _outboxMessages, bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);

@@ -15,7 +15,7 @@ namespace Princz.Outbox.EFCore
     /// Register via optionsBuilder.AddInterceptors(...). Prefer the context-bound overloads
     /// when an async flow uses more than one DbContext.
     /// </summary>
-    public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor
+    public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor, IDbTransactionInterceptor
     {
         // Nodes are immutable so additions in a child ExecutionContext cannot mutate its parent.
         // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
@@ -26,21 +26,21 @@ namespace Princz.Outbox.EFCore
         private readonly TimeProvider _timeProvider;
         private readonly TimeSpan _maxIdClockSkew;
         private readonly TimeSpan? _maxIdAge;
-        private readonly string? _notifySql;
+        private readonly Outbox.BackgroundService.IOutboxNotifier? _notifier;
 
         /// <param name="serializer">Serializes the pending messages at save.</param>
         /// <param name="timeProvider">The clock the id check (<see cref="Outbox.Options.OutboxOptions.MaxIdClockSkew"/>) uses.</param>
         /// <param name="maxIdClockSkew">Defaults to <see cref="Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
         /// <param name="maxIdAge">See <see cref="Outbox.Options.OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
-        /// <param name="notifyChannel">
-        /// Sends <c>NOTIFY</c> on this channel after a save that added messages (see <see cref="Outbox.Options.OutboxOptions.NotifyChannel"/>):
-        /// inside the context's current transaction, so it is delivered at its commit; without one, right after EF's own
-        /// commit, where a failed NOTIFY is ignored because the rows are saved and the poll still finds them.
+        /// <param name="notifier">
+        /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
+        /// transaction started through the context commits. A transaction that is committed outside EF (an enlisted
+        /// <c>DbTransaction</c>, a <c>TransactionScope</c>) gives no signal, so its messages wait for the worker's poll.
         /// </param>
         public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
-            TimeSpan? maxIdAge = null, string? notifyChannel = null)
+            TimeSpan? maxIdAge = null, Outbox.BackgroundService.IOutboxNotifier? notifier = null)
         {
-            _notifySql = notifyChannel is null ? null : Outbox.BackgroundService.NpgsqlOutboxNotifier.NotifySql(notifyChannel);
+            _notifier = notifier;
             _serializer = serializer;
             _timeProvider = timeProvider;
             _maxIdClockSkew = maxIdClockSkew ?? Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew;
@@ -115,25 +115,51 @@ namespace Princz.Outbox.EFCore
 
         public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
         {
-            if (FinishSave(eventData.Context, succeeded: true) > 0 && _notifySql is not null)
-            {
-                var database = eventData.Context!.Database;
-                if (database.CurrentTransaction is not null) database.ExecuteSqlRaw(_notifySql);
-                else try { database.ExecuteSqlRaw(_notifySql); } catch (Exception) { }
-            }
+            SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
             return result;
         }
 
-        public override async ValueTask<int> SavedChangesAsync(
+        public override ValueTask<int> SavedChangesAsync(
             SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
         {
-            if (FinishSave(eventData.Context, succeeded: true) > 0 && _notifySql is not null)
+            SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
+            return ValueTask.FromResult(result);
+        }
+
+        public void TransactionCommitted(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData) =>
+            SignalIfSavedIn(eventData);
+
+        public Task TransactionCommittedAsync(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            SignalIfSavedIn(eventData);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Signals now when EF committed the save itself; inside a transaction, when that transaction commits.</summary>
+        private void SignalOrDefer(DbContext? context, int saved)
+        {
+            if (saved == 0 || _notifier is null) return;
+            if (context!.Database.CurrentTransaction is not { } transaction) Signal();
+            else if (Contexts.TryGetValue(context, out var state))
+                lock (state) state.SavedIn = transaction.TransactionId;
+        }
+
+        private void SignalIfSavedIn(TransactionEndEventData eventData)
+        {
+            if (_notifier is null || eventData.Context is not { } context || !Contexts.TryGetValue(context, out var state)) return;
+            lock (state)
             {
-                var database = eventData.Context!.Database;
-                if (database.CurrentTransaction is not null) await database.ExecuteSqlRawAsync(_notifySql, cancellationToken);
-                else try { await database.ExecuteSqlRawAsync(_notifySql, cancellationToken); } catch (Exception) { }
+                if (state.SavedIn != eventData.TransactionId) return;
+                state.SavedIn = null;
             }
-            return result;
+            Signal();
+        }
+
+        private void Signal()
+        {
+            // The rows are committed, so a notifier that throws must not fail the save; the poll still finds them.
+            try { _notifier!.SignalNewMessages(); } catch (Exception) { }
         }
 
         public override void SaveChangesFailed(DbContextErrorEventData eventData) =>
@@ -276,6 +302,8 @@ namespace Princz.Outbox.EFCore
             private DbContextId _contextId = contextId;
             public List<PendingMessage> Pending { get; } = [];
             public SaveAttempt? Attempt { get; set; }
+            /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
+            public Guid? SavedIn { get; set; }
 
             public void ResetForLease(DbContextId currentContextId)
             {
@@ -289,6 +317,7 @@ namespace Princz.Outbox.EFCore
                         pending.Release(attempt);
                 Pending.Clear();
                 Attempt = null;
+                SavedIn = null;
                 _contextId = currentContextId;
             }
         }
