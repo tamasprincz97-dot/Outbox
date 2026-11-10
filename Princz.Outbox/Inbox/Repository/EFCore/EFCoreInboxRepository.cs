@@ -69,8 +69,8 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 await transaction.CommitAsync(ct);
                 _committed = true;
             }
-            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
             public async ValueTask DisposeAsync()
             {
                 if (_disposed)

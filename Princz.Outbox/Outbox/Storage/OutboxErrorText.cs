@@ -23,6 +23,7 @@ internal static class OutboxErrorText
     {
         var text = error.Replace("\0", string.Empty);
         if (text.Length > MaxLength) text = text[..MaxLength];
-        return Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text));
+        // Only text with a surrogate can hold an unpaired one; the round trip replaces those with U+FFFD.
+        return text.AsSpan().ContainsAnyInRange('\uD800', '\uDFFF') ? Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)) : text;
     }
 }

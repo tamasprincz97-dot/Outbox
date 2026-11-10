@@ -46,19 +46,14 @@ namespace Princz.Outbox.Inbox
                     var handlerSw = Stopwatch.GetTimestamp();
                     try
                     {
+                        // On failure, session disposal rolls back the marker and enlisted business writes.
+                        // A crash has the same database outcome when the connection closes. MassTransit logs the fault.
                         await ConsumeMessage(context.Message, session, attemptCt);
                         await session.CommitAsync(attemptCt);
-                        OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
                     }
-                    catch (Exception ex)
+                    finally
                     {
-                        var demistifiedException = ex.Demystify();
-                        OutboxLogger.LogConsumeFailed(_logger, demistifiedException);
                         OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
-
-                        // Session disposal rolls back the marker and enlisted business writes.
-                        // A crash has the same database outcome when the connection closes.
-                        throw;
                     }
                 }, ct);
             }

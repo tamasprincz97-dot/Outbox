@@ -26,7 +26,7 @@ public class OutboxRegistrationCompatibilityTests
     {
         Assert.NotNull(typeof(OutboxDispatcher).GetConstructor([
             typeof(IOutboxStore), typeof(IOutboxPublisher), typeof(IOptions<OutboxOptions>), typeof(ILogger<OutboxDispatcher>), typeof(TimeProvider)]));
-        Assert.NotNull(typeof(ServiceCollectionExtensions).GetMethod(nameof(ServiceCollectionExtensions.AddNpgsqlOutboxServices), [
+        Assert.NotNull(typeof(OutboxServiceCollectionExtensions).GetMethod(nameof(OutboxServiceCollectionExtensions.AddNpgsqlOutboxServices), [
             typeof(IServiceCollection), typeof(NpgsqlDataSource), typeof(bool), typeof(bool), typeof(NpgsqlDataSource), typeof(bool),
             typeof(OutboxDispatchConnections)]));
         Assert.NotNull(typeof(NpgsqlPooledOutboxStore).GetConstructor([typeof(NpgsqlDataSource)]));

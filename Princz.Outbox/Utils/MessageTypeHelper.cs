@@ -1,6 +1,7 @@
 ﻿using System.Collections.Concurrent;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using CommunityToolkit.Diagnostics;
 
 namespace Princz.Outbox.Utils
 {
@@ -13,19 +14,20 @@ namespace Princz.Outbox.Utils
         /// Gets the id inside the lookup table for a type (cached for performance)
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static int GetIdFromType<T>()
-        {
-            return _typeToIdCache[typeof(T)];
-        }
+        public static int GetIdFromType<T>() => GetIdFromType(typeof(T));
 
         /// <summary>
         /// Gets the id inside the lookup table for a type (non-generic version, cached for performance)
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        /// <exception cref="InvalidOperationException">The type is not registered.</exception>
         public static int GetIdFromType(Type type)
         {
-            return _typeToIdCache[type];
+            return _typeToIdCache.TryGetValue(type, out var id) ? id : ThrowNotRegistered(type);
         }
+
+        private static int ThrowNotRegistered(Type type) =>
+            ThrowHelper.ThrowInvalidOperationException<int>($"Type {type.FullName} is not registered; call MessageTypeHelper.Add(id, typeof({type.Name})).");
 
         public static void Add(int id, Type type)
         {

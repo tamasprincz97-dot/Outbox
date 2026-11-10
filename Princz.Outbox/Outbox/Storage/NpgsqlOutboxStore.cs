@@ -82,13 +82,13 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// are the same in every mode. <see cref="OutboxCompletion.DeleteState"/> needs <see cref="OutboxStorageLayout.Split"/>
     /// (the first save or purge throws otherwise). Set once, when the store is built. Default MarkProcessed.
     /// </summary>
-    public OutboxCompletion Completion { get; init; }
+    public OutboxCompletion Completion { get => _completion; init => _completion = value; }
 
     /// <summary>
     /// The table layout this store reads, saves and purges; it must match the schema. Set once, when the store is built.
     /// Default <see cref="OutboxStorageLayout.SingleTable"/>.
     /// </summary>
-    public OutboxStorageLayout Layout { get; init; }
+    public OutboxStorageLayout Layout { get => _layout; init => _layout = value; }
 
     /// <summary>
     /// Partition maintenance for tables made partitioned by <see cref="OutboxPartitioning.EnableSql"/>; null (the default) for
@@ -96,13 +96,31 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <see cref="PurgeAsync(DateTime, DateTime, DateTime, int, CancellationToken)"/> creates and drops partitions. Set once,
     /// when the store is built; it must match the schema, or PurgeAsync throws.
     /// </summary>
-    public OutboxPartitioning? Partitioning { get; init; }
+    public OutboxPartitioning? Partitioning { get => _partitioning; init => _partitioning = value; }
 
     /// <summary>The clock partition maintenance creates partitions by. Default <see cref="TimeProvider.System"/>.</summary>
-    public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+    public TimeProvider TimeProvider { get => _timeProvider; init => _timeProvider = value; }
 
     /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
-    public ILogger? Logger { get; init; }
+    public ILogger? Logger { get => _logger; init => _logger = value; }
+
+    private OutboxCompletion _completion;
+    private OutboxStorageLayout _layout;
+    private OutboxPartitioning? _partitioning;
+    private TimeProvider _timeProvider = TimeProvider.System;
+    private ILogger? _logger;
+
+    /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
+    internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
+        TimeProvider timeProvider, ILogger? logger)
+    {
+        _completion = completion;
+        _layout = layout;
+        _partitioning = partitioning;
+        _timeProvider = timeProvider;
+        _logger = logger;
+        return this;
+    }
 
     // Whether the tables are partitioned, detected once (OutboxPartitioning.Mode).
     private int _mode;
@@ -365,6 +383,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = upper });
             command.Parameters.Add(after = new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty });
         }
+        // One DELETE re-executed per batch: prepare once per call.
+        await command.PrepareAsync(ct);
         int total = 0, deleted;
         do
         {

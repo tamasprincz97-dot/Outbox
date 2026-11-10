@@ -20,7 +20,7 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// </remarks>
 internal sealed class RabbitMqConfirmedChannel
 {
-    private readonly object _gate = new();
+    private readonly System.Threading.Lock _gate = new();
     private readonly Dictionary<ulong, ConfirmWaiter> _pending = new();
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.

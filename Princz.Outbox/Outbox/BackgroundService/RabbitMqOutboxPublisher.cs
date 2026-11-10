@@ -55,7 +55,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private readonly ConcurrentDictionary<int, CachedString> _routingKeys = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
     // Sends in flight, counted under _gate.
@@ -76,8 +76,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         _contentType = options.ContentType;
         _serializer = options.Serializer;
     }
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public static async ValueTask<RabbitMqOutboxPublisher> CreateAsync(IConnection connection,
         RabbitMqOutboxPublisherOptions options, CancellationToken ct = default)
     {

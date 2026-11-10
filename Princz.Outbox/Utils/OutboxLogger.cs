@@ -8,7 +8,7 @@ namespace Princz.Outbox.Logging
         internal static readonly Func<ILogger, Guid, IDisposable?> BeginMessageScope =
             LoggerMessage.DefineScope<Guid>("OutboxMessageId: {OutboxMessageId}");
 
-        [LoggerMessage(Level = LogLevel.Warning, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
+        [LoggerMessage(Level = LogLevel.Debug, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
         internal static partial void LogInboxDuplicateMessage(ILogger logger, string messageId);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService starting...")]
@@ -30,9 +30,6 @@ namespace Princz.Outbox.Logging
         [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]
         internal static partial void LogPublisherRecovered(ILogger logger, int count);
 
-
-        [LoggerMessage(Level = LogLevel.Error, Message = "Unexpected error while consuming message")]
-        internal static partial void LogConsumeFailed(ILogger logger, Exception exception);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}")]
         internal static partial void LogPublishFailed(ILogger logger, Exception exception, Guid messageId);

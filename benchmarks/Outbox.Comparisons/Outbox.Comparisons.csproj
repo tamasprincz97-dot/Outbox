@@ -16,6 +16,7 @@
     <PackageReference Include="WolverineFx.Postgresql" Version="6.59.1" />
     <PackageReference Include="WolverineFx.RabbitMQ" Version="6.59.1" />
     <PackageReference Include="MassTransit.EntityFrameworkCore" Version="8.5.7" />
+    <PackageReference Include="MassTransit.RabbitMQ" Version="8.5.7" />
     <PackageReference Include="MemoryPack" Version="1.21.4" />
     <PackageReference Include="MessagePack" Version="3.1.12" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.2" />

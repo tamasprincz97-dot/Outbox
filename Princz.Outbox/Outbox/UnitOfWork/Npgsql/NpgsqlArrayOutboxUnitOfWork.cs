@@ -81,8 +81,8 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         }
         finally { _lifetime.Operation.Release(); }
     }
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DisposeAsync()
     {
         await _lifetime.Operation.WaitAsync();

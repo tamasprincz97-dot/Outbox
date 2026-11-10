@@ -11,10 +11,9 @@ namespace Princz.Outbox.Inbox.Repository.Npgsql;
 /// Direct Npgsql processing sessions. Each operation or session opens a connection from the data source and returns it to
 /// Npgsql's pool on disposal.
 /// </summary>
-internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
+internal sealed class NpgsqlInboxRepository : IInboxRepository
 {
     private readonly NpgsqlDataSource _dataSource;
-    private bool _disposed;
 
     private const string InsertSql = """
         INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
@@ -26,7 +25,6 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
 
     public async Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         var connection = await _dataSource.OpenConnectionAsync(ct);
         NpgsqlTransaction? transaction = null;
         try
@@ -64,8 +62,6 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
         return command;
     }
 
-    public void Dispose() => _disposed = true;
-
     private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession
     {
         private bool _disposed;
@@ -81,8 +77,8 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository, IDisposable
             await transaction.CommitAsync(ct);
             _committed = true;
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask DisposeAsync()
         {
             if (_disposed)

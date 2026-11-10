@@ -17,7 +17,7 @@ using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
 namespace Princz.Outbox.Outbox.BackgroundService
 {
-    public static class ServiceCollectionExtensions
+    public static class OutboxServiceCollectionExtensions
     {
         /// <summary>
         /// Registers the outbox background processor: the fresh-lane drain and the retry lane
@@ -52,17 +52,9 @@ namespace Princz.Outbox.Outbox.BackgroundService
             {
                 var factory = sp.GetRequiredService<IDbContextFactory<T>>();
                 var layout = ModelLayout(sp, factory);
-                return connections == OutboxDispatchConnections.Lanes
+                return Configure(connections == OutboxDispatchConnections.Lanes
                     ? new NpgsqlLaneOutboxStore(factory.CreateDbContext, Lanes(sp))
-                    {
-                        Completion = Completion(sp, layout), Layout = layout,
-                        Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
-                    }
-                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext)
-                    {
-                        Completion = Completion(sp, layout), Layout = layout,
-                        Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
-                    };
+                    : new NpgsqlPooledOutboxStore(factory.CreateDbContext), sp, layout);
             });
             AddRetention(services);
             services.AddOutboxDispatcher();
@@ -103,17 +95,9 @@ namespace Princz.Outbox.Outbox.BackgroundService
             if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
                 ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
             services.TryAddSingleton(TimeProvider.System);
-            services.TryAddSingleton<IOutboxStore>(sp => connections == OutboxDispatchConnections.Lanes
+            services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
                 ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
-                {
-                    Completion = Completion(sp, Layout(sp)), Layout = Layout(sp),
-                    Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
-                }
-                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource)
-                {
-                    Completion = Completion(sp, Layout(sp)), Layout = Layout(sp),
-                    Partitioning = Partitioning(sp), TimeProvider = Clock(sp), Logger = StoreLogger(sp),
-                });
+                : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource), sp, Layout(sp)));
             services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp =>
             {
                 var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;
@@ -221,6 +205,9 @@ namespace Princz.Outbox.Outbox.BackgroundService
             sp.GetService<OutboxPartitioningMarker>()?.Value.WithDetachTimeout(sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
 
         private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
+
+        private static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout) =>
+            store.Configure(Completion(sp, layout), layout, Partitioning(sp), Clock(sp), StoreLogger(sp));
 
         private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();
 

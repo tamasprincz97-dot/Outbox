@@ -31,8 +31,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             _maxIdClockSkew = maxIdClockSkew;
             _maxIdAge = maxIdAge;
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
         {
             var context = await _dbFactory.CreateDbContextAsync();

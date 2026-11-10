@@ -20,12 +20,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ben.Demystifier" />
     <PackageReference Include="ByteAether.Ulid" />
     <PackageReference Include="CommunityToolkit.Diagnostics" />
     <PackageReference Include="DotNext" />
     <PackageReference Include="DotNext.Threading" />
-    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="MassTransit" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="MemoryPack" />
     <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
@@ -36,7 +35,6 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.Extensions.ObjectPool" />
-    <PackageReference Include="Polly.Core" />
   </ItemGroup>
 
   <ItemGroup>

@@ -9,7 +9,7 @@ using Npgsql;
 
 namespace Princz.Outbox.Inbox
 {
-    public static class ServiceCollectionExtensions
+    public static class InboxServiceCollectionExtensions
     {
         /// <summary>
         /// Registers durable inbox processing with a scoped <see cref="OutboxDbContext"/>.
@@ -41,7 +41,6 @@ namespace Princz.Outbox.Inbox
         /// </summary>
         public static void AddNpgsqlInboxServices(this IServiceCollection services, NpgsqlDataSource dataSource)
         {
-            services.TryAddSingleton(dataSource);
             // An explicitly supplied source is this repository's storage boundary. Another
             // subsystem may already have registered a different source for its own work.
             services.TryAddScoped<IInboxRepository>(_ => new NpgsqlInboxRepository(dataSource));

@@ -15,7 +15,6 @@ Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-
 - `Princz.Outbox` — the library
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
-- `Princz.Outbox.SampleApplication` — sample host
 
 ## Build
 
