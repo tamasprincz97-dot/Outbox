@@ -276,7 +276,7 @@ internal static class Program
                 lock (seen) duplicate = !seen.Add(id);
                 if (duplicate) Interlocked.Increment(ref duplicates);
                 await using (var insert = inboxSource.CreateCommand(
-                    "INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc) VALUES ($1, 'e2', now()) ON CONFLICT (message_id, consumer_type) DO NOTHING"))
+                    "INSERT INTO outbox.inbox_messages (message_id, consumer_id) VALUES ($1::uuid, 1) ON CONFLICT (message_id, consumer_id) DO NOTHING"))
                 {
                     insert.Parameters.Add(new NpgsqlParameter<string> { TypedValue = id });
                     await insert.ExecuteNonQueryAsync();

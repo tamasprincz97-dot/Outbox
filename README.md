@@ -178,10 +178,16 @@ Override `ConsumeMessage(T message, IInboxProcessingSession session, Cancellatio
 for atomic business writes. EF handlers use `session.DbContext`; direct Npgsql handlers
 enlist commands in `session.Transaction` on its connection. The consumer saves and
 commits the marker and enlisted business writes together. Handlers must not commit or
-dispose that transaction/context themselves. The older handler override remains
-supported; unrelated connections and external effects require their own idempotency.
-Custom inbox repositories must implement `BeginProcessingAsync`; the default fails
-explicitly instead of committing a marker before processing.
+dispose that transaction/context themselves. Unrelated connections and external effects
+require their own idempotency. `AddInboxServices()` (no type argument) shares the scope's
+`OutboxDbContext` with the handler, and a failed attempt clears its change tracker; use
+`AddInboxServices<TContext>()` for a dedicated context.
+
+The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
+32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so
+messages still inside the inbox retention window would be processed again; two consumers
+of one message whose names collide would share markers. Override `ConsumerId` with a fixed
+value in either case.
 
 With a retrying EF execution strategy such as `EnableRetryOnFailure()`, `InboxConsumer`
 runs the claim, handler and commit as one retriable unit. A transient failure can therefore

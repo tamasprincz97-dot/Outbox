@@ -27,7 +27,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             public static readonly List<int> ReceivedIds = new();
             public static void Reset() { lock (ReceivedIds) ReceivedIds.Clear(); }
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 lock (ReceivedIds) ReceivedIds.Add(message.Id);
                 return Task.CompletedTask;

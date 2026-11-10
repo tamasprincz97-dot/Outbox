@@ -77,6 +77,14 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
 - Breaking: `OutboxMessageEntity.NextRetryAt` is `DateTime?` (UTC), like the other timestamps; the migrations' snapshots are updated (the column is unchanged).
 - Breaking (serialization): `SystemTextJsonOutboxSerializer`'s buffer path builds its writer options from the `JsonSerializerOptions` (encoder, indentation, max depth) with a writer pool per instance, so it writes the same bytes as the array path.
 
+## Inbox
+
+- Breaking (schema): `inbox_messages` keys on `message_id uuid` (CHECK not the empty uuid) and `consumer_id integer` instead of two text columns; `processed_on_utc` defaults to `clock_timestamp()` and the inserts no longer send it. The initial migrations and `outbox.sql` / `outbox-split.sql` are regenerated in place; recreate the database.
+- Breaking: `IInboxRepository.BeginProcessingAsync(Guid messageId, int consumerId, ct)` replaces the string overload and has no default body. `InboxMessageEntity` has `Guid MessageId` and `int ConsumerId` (no `ConsumerType`).
+- Breaking: `InboxConsumer<T>.ConsumeMessage(T, IInboxProcessingSession, CancellationToken)` is abstract; the one-argument overload is removed.
+- New `InboxConsumer<T>.ConsumerId` (virtual): a stable FNV-1a hash of the consumer's full type name. Renaming or moving the class changes it; override it to keep the id across a rename or to resolve a hash collision between two consumers of one message.
+- Both inbox repositories run one pooled, prepared insert with typed uuid/integer parameters.
+
 # 1.2.0-preview.1
 
 Local preview only; no package is published by this change.

@@ -19,14 +19,14 @@ namespace Princz.Outbox.Migrations.Split
                 schema: "outbox",
                 columns: table => new
                 {
-                    processed_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: false),
-                    message_id = table.Column<string>(type: "text", nullable: false),
-                    consumer_type = table.Column<string>(type: "text", nullable: false)
+                    processed_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: false, defaultValueSql: "clock_timestamp()"),
+                    message_id = table.Column<Guid>(type: "uuid", nullable: false),
+                    consumer_id = table.Column<int>(type: "integer", nullable: false)
                 },
                 constraints: table =>
                 {
-                    table.PrimaryKey("PK_inbox_messages", x => new { x.message_id, x.consumer_type });
-                    table.CheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'");
+                    table.PrimaryKey("PK_inbox_messages", x => new { x.message_id, x.consumer_id });
+                    table.CheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'::uuid");
                 });
 
             migrationBuilder.CreateTable(

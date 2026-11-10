@@ -29,7 +29,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -43,7 +43,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -57,7 +57,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -73,7 +73,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 var attempt = Interlocked.Increment(ref CallCount);
                 if (attempt == 1)
@@ -130,9 +130,9 @@ namespace Princz.Outbox.Test.TestCases
 
             // Assert — exactly one dedup record in DB
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(CountingInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }
@@ -174,17 +174,12 @@ namespace Princz.Outbox.Test.TestCases
 
             using var dbContext = TestDbContextFactory.CreateDbContext();
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString())
-                .Select(x => x.ConsumerType)
+                .Where(x => x.MessageId == outboxMessageId)
+                .Select(x => x.ConsumerId)
                 .OrderBy(x => x)
                 .ToListAsync();
 
-            Assert.Equal(
-                [
-                    typeof(FirstProductAddedInboxConsumer).FullName!,
-                    typeof(SecondProductAddedInboxConsumer).FullName!,
-                ],
-                rows);
+            Assert.Equal(new[] { InboxConsumerId.Of(typeof(FirstProductAddedInboxConsumer)), InboxConsumerId.Of(typeof(SecondProductAddedInboxConsumer)) }.Order(), rows);
         }
 
         [Fact]
@@ -227,9 +222,9 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(1, CountingInboxConsumer.CallCount);
 
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(CountingInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }
@@ -267,9 +262,9 @@ namespace Princz.Outbox.Test.TestCases
 
             // Assert — exactly one durable dedup row remains, from the successful attempt.
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(FailOnceInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(FailOnceInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }

@@ -275,6 +275,7 @@ internal static class ProcessComparison
 internal static class InboxComparison
 {
     private const string Consumer = "comparison-consumer";
+    private const int PrinczConsumerId = 1;
 
     internal static async Task Run(int samples, int iterations, string root)
     {
@@ -313,11 +314,11 @@ internal static class InboxComparison
         [
             ("Princz-repository", "outbox.inbox_messages", async id =>
             {
-                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                await using var session = await repository.BeginProcessingAsync(id, PrinczConsumerId);
                 Program.Assert(session is not null, "Princz: first delivery rejected"); await session!.CommitAsync();
             }, async id =>
             {
-                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                await using var session = await repository.BeginProcessingAsync(id, PrinczConsumerId);
                 Program.Assert(session is null, "Princz: duplicate accepted");
             }),
             ("EricksonLopez-checker", "erickson.messages_idempotency", id => Check(db, idempotency, id, expected: true), id => Check(db, idempotency, id, expected: false)),
