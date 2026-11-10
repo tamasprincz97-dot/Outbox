@@ -6,6 +6,9 @@ on:
     branches: [main]
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -27,7 +30,7 @@ jobs:
           dotnet build Princz.Outbox.sln -c Release
           dotnet build benchmarks/Outbox.Tuning -c Release
       - name: Test with disposable PostgreSQL and RabbitMQ
-        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

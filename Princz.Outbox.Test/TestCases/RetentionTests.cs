@@ -34,7 +34,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task CleanupService_DeletesProcessedRowsPastRetention_LeavesRecentRows(bool npgsqlPath)
         {
             // Arrange
-            var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
             using var setupContext = dbFactory.CreateDbContext();
@@ -103,7 +103,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task CleanupService_DeletesInboxRowsPastRetention()
         {
             // Arrange
-            var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
             using var setupContext = dbFactory.CreateDbContext();
@@ -157,4 +157,52 @@ public sealed class SplitRetentionTests(LayoutDatabases databases) : RetentionTe
 
 [CollectionDefinition(SingleTableRetentionTests.Name)]
 public sealed class RetentionTestsCollection : ICollectionFixture<LayoutDatabases>;
+
+/// <summary>The hosted loop, without a database: a failing purge is logged, the next tick runs again and a stop ends it.</summary>
+public sealed class OutboxCleanupServiceLoopTests
+{
+    private sealed class ThrowingRetention : IOutboxRetention
+    {
+        private int _calls;
+        internal TaskCompletionSource SecondCall { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore,
+            int batchSize, CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _calls) == 2) SecondCall.TrySetResult();
+            return ValueTask.FromException<OutboxPurged>(new InvalidOperationException("purge failed"));
+        }
+    }
+
+    /// <summary>Ticks only when the test fires the one timer the service creates.</summary>
+    private sealed class TickClock : TimeProvider
+    {
+        internal TaskCompletionSource<Action> Timer { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Timer.TrySetResult(() => callback(state));
+            return new NoTimer();
+        }
+        private sealed class NoTimer : ITimer
+        {
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+            public void Dispose() { }
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public async Task FailingPurge_RunsAgainOnTheNextTick_AndStopEndsTheLoop()
+    {
+        var retention = new ThrowingRetention();
+        var clock = new TickClock();
+        using var cleanup = new OutboxCleanupService(retention, Options.Create(new OutboxOptions()), clock,
+            NullLogger<OutboxCleanupService>.Instance);
+        await cleanup.StartAsync(CancellationToken.None);
+        var tick = await clock.Timer.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        tick();
+        await retention.SecondCall.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await cleanup.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(cleanup.ExecuteTask!.IsCompleted);
+    }
+}
 }

@@ -82,7 +82,7 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.False(drain.IsCompleted);
         release.SetResult();
 
-        Assert.Equal(20, (await drain).Result.Acknowledged);
+        Assert.Equal(20, (await drain.AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Result.Acknowledged);
     }
 
     [Fact]

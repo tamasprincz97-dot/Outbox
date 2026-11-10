@@ -1,4 +1,4 @@
-using Princz.Outbox.Serialization;
+﻿using Princz.Outbox.Serialization;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -109,7 +109,12 @@ public sealed class OutboxDispatcherAllocationTests
     /// sources: outcome arrays and state machines are pooled, so nothing grows with the message count.
     /// Everything runs synchronously on this thread.
     /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
     [Fact]
+#endif
     public async Task WarmSequentialDispatch_AllocatesOnlyItsTimeLimits()
     {
         var store = new ReusableStore(100);

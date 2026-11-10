@@ -63,7 +63,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
             Assert.Empty(batch.Messages);
         }
         finally { publisher.Release.TrySetResult(); }
-        Assert.Equal(1, (await dispatch).Acknowledged);
+        Assert.Equal(1, (await dispatch.WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
     }
 
     [Fact]
@@ -100,7 +100,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
             Assert.Empty(competing.Messages);
         }
         finally { publisher.Release.TrySetResult(); }
-        Assert.Equal(1, (await task).Acknowledged);
+        Assert.Equal(1, (await task.WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
     }
 
     [Fact]
@@ -301,7 +301,6 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         finally { publisher.Release.TrySetResult(); }
         var result = await dispatch.WaitAsync(TimeSpan.FromSeconds(15));
         Assert.Equal(100, result.Acknowledged);
-        Assert.Equal(100, result.Acknowledged);
     }
 
     private sealed class GatheringPublisher(int target) : IOutboxPublisher
@@ -392,6 +391,26 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
             Assert.Null(m.ProcessedOnUtc);
             Assert.Equal(0, m.RetryCount);
         });
+    }
+
+    [Fact]
+    public async Task BlockedRead_ThrowsTimeoutAfterBatchReadTimeout_AndGivesTheConnectionBack()
+    {
+        await SeedAsync(1);
+        // One connection: the read after the timeout succeeds only if the timed-out read gave it back.
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
+        using var store = PooledStore(source);
+        var dispatcher = new OutboxDispatcher(store, new DelegatePublisher(static _ => null), Options.Create(new OutboxOptions
+        {
+            OutboxProcessorBatchSize = 10, BatchReadTimeout = TimeSpan.FromSeconds(1)
+        }), NullLogger<OutboxDispatcher>.Instance);
+        await using (var locker = TestDbContextFactory.CreateDbContext())
+        {
+            await using var transaction = await locker.Database.BeginTransactionAsync();
+            await locker.Database.ExecuteSqlRawAsync($"LOCK TABLE {Tables.State} IN ACCESS EXCLUSIVE MODE");
+            await Assert.ThrowsAsync<TimeoutException>(async () => await dispatcher.DispatchAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)));
+        }
+        Assert.Equal(1, (await dispatcher.DispatchAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
     }
 
     private sealed class DelegatePublisher(Func<OutboxStoredMessage, Exception?> outcome) : IOutboxPublisher

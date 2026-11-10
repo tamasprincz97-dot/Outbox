@@ -92,7 +92,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await db.SaveChangesAsync();
     }
 
-    private async Task WaitForProcessedAsync(int count, OutboxBackgroundService worker)
+    private async Task WaitForProcessedAsync(int count, Microsoft.Extensions.Hosting.BackgroundService worker)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
         while (!timeout.IsCancellationRequested)
@@ -143,7 +143,8 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         finally { await worker.StopAsync(CancellationToken.None); await harness.Stop(); }
     }
 
-    private sealed class OutagePublisher(int failures) : IOutboxPublisher
+    // A due batch has no fresh success to prove the broker down, so only a broker-wide failure is an outage there.
+    private sealed class OutagePublisher(int failures, bool independentOfMessage = false) : IOutboxPublisher
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
@@ -151,7 +152,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         {
             var call = Interlocked.Increment(ref _calls);
             return call <= failures
-                ? ValueTask.FromException(new OutboxPublisherUnavailableException("broker down"))
+                ? ValueTask.FromException(new OutboxPublisherUnavailableException("broker down") { IndependentOfMessage = independentOfMessage })
                 : ValueTask.CompletedTask;
         }
     }
@@ -184,17 +185,75 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         }
     }
 
+    private sealed class BlockingAfterFirstPublisher : IOutboxPublisher
+    {
+        private int _calls;
+        internal TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            if (Interlocked.Increment(ref _calls) == 1) return;
+            Blocked.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+        }
+    }
+
+    [Fact]
+    public async Task HostStop_DuringPublish_SavesTheConfirmedOutcomeWithinTheGracePeriod()
+    {
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
+        await AddMessagesAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        var publisher = new BlockingAfterFirstPublisher();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IOutboxStore>(store);
+        services.AddSingleton<IOutboxPublisher>(publisher);
+        services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxStorageLayout(TestLayout.Current);
+        services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+        services.AddOutboxProcessorBackgroundService();
+        services.Configure<OutboxOptions>(o =>
+        {
+            o.OutboxProcessorFrequencySeconds = 3600;
+            o.OutboxProcessorBatchSize = 10;
+            o.OutboxProcessorMaxParalleism = 1;
+        });
+        await using var provider = services.BuildServiceProvider();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(CancellationToken.None);
+        try { await publisher.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { await worker.StopAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)); }
+
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        var rows = await verify.OutboxMessages.AsNoTracking().OrderBy(m => m.Id).ToListAsync();
+        Assert.NotNull(rows[0].ProcessedOnUtc);
+        Assert.Null(rows[1].ProcessedOnUtc);
+        Assert.Equal(0, rows[1].RetryCount);
+        Assert.Null(rows[1].NextRetryAt);
+    }
+
+    [Fact]
+    public void Backoff_CapsAt30Seconds()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(30), OutboxBackgroundService.GetErrorDelay(100));
+        Assert.Equal(TimeSpan.FromSeconds(30), OutboxBackgroundService.GetPublisherOutageDelay(100));
+    }
+
+    // retryLane runs OutboxRetryService over one due row; the worker-error interruption applies to the fresh lane only.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff(bool interruptOutageWithWorkerErrors)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task HostedWorker_UsesRegisteredClockForRecoveryPollAndBrokerBackoff(bool interruptOutageWithWorkerErrors, bool retryLane)
     {
         await using (var db = TestDbContextFactory.CreateDbContext())
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
         var observed = new ObservedStore(store, read => interruptOutageWithWorkerErrors && read is 3 or 4);
-        var publisher = new OutagePublisher(failures: 2);
+        var publisher = new OutagePublisher(failures: 2, independentOfMessage: retryLane);
         var clock = new WorkerClock();
         var services = new ServiceCollection();
         services.AddLogging();
@@ -205,16 +264,30 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();
-        services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
+        services.Configure<OutboxOptions>(o =>
+        {
+            o.OutboxProcessorFrequencySeconds = 3600;
+            o.RetryPollInterval = TimeSpan.FromHours(1);
+        });
         await using var provider = services.BuildServiceProvider();
-        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        var hosted = provider.GetServices<IHostedService>();
+        Microsoft.Extensions.Hosting.BackgroundService worker = retryLane
+            ? hosted.OfType<OutboxRetryService>().Single()
+            : hosted.OfType<OutboxBackgroundService>().Single();
+        var retryCount = retryLane ? 1 : 0;
         await worker.StartAsync(CancellationToken.None);
         try
         {
             var poll = await clock.NextTimerAsync();
             Assert.Equal(TimeSpan.FromHours(1), poll.Period);
-            await observed.Idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!retryLane) await observed.Idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await AddMessagesAsync(1);
+            if (retryLane)
+            {
+                await using var db = TestDbContextFactory.CreateDbContext();
+                await db.Database.ExecuteSqlRawAsync(
+                    $"UPDATE {TestLayout.Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 second'");
+            }
             Assert.Equal(0, publisher.Calls);
             poll.Fire();
 
@@ -244,7 +317,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         }
         finally { await worker.StopAsync(CancellationToken.None); }
         await using var verify = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
+        Assert.Equal(retryCount, (await verify.OutboxMessages.SingleAsync()).RetryCount);
     }
 
     [Fact]

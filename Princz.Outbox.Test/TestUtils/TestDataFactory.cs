@@ -124,7 +124,8 @@ namespace Princz.Outbox.Test.TestUtils
         }
 
 
-        public static ServiceProvider BuildServiceProvider(TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory)
+        public static ServiceProvider BuildServiceProvider(TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory,
+            Action<OutboxOptions>? configure = null)
         {
             var serviceCollection = new ServiceCollection();
 
@@ -134,12 +135,13 @@ namespace Princz.Outbox.Test.TestUtils
             serviceCollection.AddSystemTextJsonSerializer(OutboxJsonSerializerOptions);
             serviceCollection.AddSingleton(TimeProvider.System);
 
-            // OutboxOptions — must be non-zero or AcquireLeaseAsync runs LIMIT 0.
+            // OutboxOptions: the batch size must be non-zero or the read claims LIMIT 0.
             serviceCollection.Configure<OutboxOptions>(opts =>
             {
                 opts.OutboxProcessorBatchSize = 100;
                 opts.OutboxProcessorFrequencySeconds = 5;
                 opts.OutboxProcessorMaxParalleism = 4;
+                configure?.Invoke(opts);
             });
 
             // Second microservice config

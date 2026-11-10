@@ -32,7 +32,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task PoisonMessage_ExhaustsRetries_IsDeadLettered()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
 
@@ -91,7 +91,8 @@ namespace Princz.Outbox.Test.TestCases
         public async Task MultiInstanceProcessor_NoDoublePublish()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            // Batches of 5 for 20 rows: both dispatchers keep claiming until the table is drained, so they contend.
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory, o => o.OutboxProcessorBatchSize = 5);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var setupContext = dbFactory.CreateDbContext();
 
@@ -113,9 +114,11 @@ namespace Princz.Outbox.Test.TestCases
                 var proc2 = scope2.ServiceProvider.GetRequiredService<OutboxDispatcher>();
 
                 var ct = CancellationToken.None;
-                await Task.WhenAll(
-                    proc1.DispatchAsync(ct).AsTask(),
-                    proc2.DispatchAsync(ct).AsTask());
+                static async Task Drain(OutboxDispatcher dispatcher, CancellationToken ct)
+                {
+                    while ((await dispatcher.DispatchAsync(ct)).Acquired > 0) { }
+                }
+                await Task.WhenAll(Drain(proc1, ct), Drain(proc2, ct)).WaitAsync(TimeSpan.FromSeconds(30));
 
                 // Assert — exactly 20 publishes, no duplicates
                 var publishedCount = harness.Published.Count();
@@ -142,7 +145,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task FifoOrdering_MessagesProcessedInIdTimeOrder()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
 

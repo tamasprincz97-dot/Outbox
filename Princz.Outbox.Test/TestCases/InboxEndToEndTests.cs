@@ -38,7 +38,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task InboxConsumer_EndToEnd_ThroughMassTransitHarness()
         {
             // Arrange
-            var sp = BuildInboxServiceProvider(cfg => cfg.AddConsumer<E2EInboxConsumer>());
+            await using var sp = BuildInboxServiceProvider(cfg => cfg.AddConsumer<E2EInboxConsumer>());
 
             E2EInboxConsumer.Reset();
 
@@ -64,8 +64,10 @@ namespace Princz.Outbox.Test.TestCases
 
                 Assert.Equal(3, publishedCount.Acknowledged);
 
-                // Wait for all consumers to finish processing
-                await harness.InactivityTask;
+                // Wait until the consumer has finished each message.
+                var consumer = harness.GetConsumerHarness<E2EInboxConsumer>();
+                foreach (var e in events)
+                    Assert.True(await consumer.Consumed.Any<ProductAddedEvent>(x => x.Context.Message.Id == e.Id));
 
                 // Assert — all 3 messages received exactly once by E2EInboxConsumer
                 int receivedCount;

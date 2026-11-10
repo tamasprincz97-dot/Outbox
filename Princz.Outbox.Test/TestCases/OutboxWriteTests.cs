@@ -46,7 +46,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task OutboxSaveChangesInterceptor_SyncSaveChanges_WritesPendingMessage()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             await TruncateTablesAsync(dbFactory);
 
@@ -69,7 +69,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task OutboxSaveChangesInterceptor_NonGenericOverload_WritesPendingMessage()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             await TruncateTablesAsync(dbFactory);
 
@@ -104,7 +104,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task OutboxSaveChangesInterceptor_FailedSave_RetainsPendingMessageForRetry()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             await TruncateTablesAsync(dbFactory);
 

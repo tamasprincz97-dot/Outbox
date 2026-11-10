@@ -7,8 +7,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
     /// Abstract base class for a DB in a docker container.
     /// </summary>
     /// <remarks>
-    /// A new Postgres container is created for every test, with a clean DB. 
-    /// Therefore there's no need to clean up data in DB tables.
+    /// One container per fixture, shared by the tests that use it, so each test truncates the tables it reads.
     /// </remarks>
     public abstract class DbInDocker : IAsyncLifetime
     {
@@ -17,7 +16,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
 
         protected DbInDocker(Func<PostgreSqlBuilder, PostgreSqlBuilder>? additionalPostgreSqlBuilder = null)
         {
-            var postgreSqlBuilder = new PostgreSqlBuilder().WithImage("postgres:17-alpine");
+            var postgreSqlBuilder = new PostgreSqlBuilder().WithImage("postgres:17.11-alpine");
 
             if (additionalPostgreSqlBuilder != null)
                 postgreSqlBuilder = additionalPostgreSqlBuilder(postgreSqlBuilder);

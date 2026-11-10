@@ -24,7 +24,7 @@ namespace Princz.Outbox.Test.TestCases;
 
 public sealed class RabbitMqPublisherFixture : IAsyncLifetime
 {
-    private readonly RabbitMqContainer _container = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+    private readonly RabbitMqContainer _container = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
     public string ConnectionString => _container.GetConnectionString();
     public Task InitializeAsync() => _container.StartAsync();
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();
@@ -551,7 +551,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task OversizedRowOnASharedChannel_SpendsOnlyItsOwnRetry()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -588,7 +588,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task IsolatedRetry_IsNotChargedWhenAnotherBatchClosesTheSharedChannel()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -657,7 +657,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task SendHeldBackUntilTheDeadline_ReportsNotSent()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -689,7 +689,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ExchangeDeletedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -730,7 +730,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ConnectionClosedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -768,7 +768,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingBinding_EveryMessageReturned_PausesWithoutSpendingRetries_ButALoneReturnIsCharged()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -808,7 +808,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingExchange_PausesWithoutSpendingRetriesAndResumesOnceDeclared()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -844,27 +844,46 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
     [Fact]
     public async Task StoppedBroker_BothPublishersReportAnOutageAndSpendNoRetries()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         var uri = new Uri(broker.GetConnectionString());
-        var bus = Bus.Factory.CreateUsingRabbitMq(cfg => cfg.Host(uri));
+        var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
+        {
+            cfg.Host(uri);
+            cfg.ReceiveEndpoint("outage-arrival", e => e.Handler<ProductAddedEvent>(_ => { arrived.TrySetResult(); return Task.CompletedTask; }));
+        });
         await bus.StartAsync();
         await using var connection = await new ConnectionFactory { Uri = uri }.CreateConnectionAsync();
-        await using var direct = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = "unused" });
+        var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        await using var direct = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName });
         try
         {
-            await broker.StopAsync();
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var serializer = new SystemTextJsonOutboxSerializer(TestDataFactory.OutboxJsonSerializerOptions);
-            foreach (IOutboxPublisher publisher in new IOutboxPublisher[] { direct, new MassTransitOutboxPublisher(bus, serializer) })
+            var publishers = new IOutboxPublisher[] { direct, new MassTransitOutboxPublisher(bus, serializer) };
+            OutboxDispatcher Dispatcher(IOutboxPublisher publisher) => new(store, publisher, Options.Create(new OutboxOptions
+            {
+                PublishBatchTimeout = TimeSpan.FromSeconds(2), RetryIntervals = [TimeSpan.Zero]
+            }), NullLogger<OutboxDispatcher>.Instance);
+
+            // While the broker runs, both publishers deliver over the real transport.
+            foreach (var publisher in publishers)
             {
                 await SeedAsync();
-                var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
-                {
-                    PublishBatchTimeout = TimeSpan.FromSeconds(2), RetryIntervals = [TimeSpan.Zero]
-                }), NullLogger<OutboxDispatcher>.Instance);
-                var result = await dispatcher.DispatchAsync();
+                Assert.Equal(1, (await Dispatcher(publisher).DispatchAsync()).Acknowledged);
+            }
+            Assert.NotNull(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
+            await arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await reader.DisposeAsync();
+
+            await broker.StopAsync();
+            foreach (var publisher in publishers)
+            {
+                await SeedAsync();
+                var result = await Dispatcher(publisher).DispatchAsync();
                 Assert.True(result.PublisherUnavailable, publisher.GetType().Name);
                 Assert.Equal(0, result.Retried);
                 await using var db = TestDbContextFactory.CreateDbContext();

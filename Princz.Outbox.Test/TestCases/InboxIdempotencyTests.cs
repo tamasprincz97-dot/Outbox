@@ -1,4 +1,4 @@
-using Princz.Outbox.Inbox;
+﻿using Princz.Outbox.Inbox;
 using Princz.Outbox.Inbox.Repository;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -163,7 +163,10 @@ namespace Princz.Outbox.Test.TestCases
 
             // Act
             await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
+            Assert.True(await harness.GetConsumerHarness<FirstProductAddedInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
+            Assert.True(await harness.GetConsumerHarness<SecondProductAddedInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
 
             // Assert
             Assert.Equal(1, FirstProductAddedInboxConsumer.CallCount);
@@ -205,7 +208,8 @@ namespace Princz.Outbox.Test.TestCases
 
             // Act — first delivery
             await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
+            Assert.True(await harness.GetConsumerHarness<CountingInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
 
             // Assert — handler ran once after first delivery
             Assert.Equal(1, CountingInboxConsumer.CallCount);
@@ -214,9 +218,8 @@ namespace Princz.Outbox.Test.TestCases
             using var duplicates = ListenForDuplicates();
             await harness.Bus.Publish(evt);
 
-            // Deterministically wait until the redelivery is detected as a duplicate. The previous
-            // approach re-awaited the already-completed InactivityTask, which returned instantly and
-            // let the assertion pass before the second delivery was even consumed (false confidence).
+            // Wait until the redelivery is detected as a duplicate; the first delivery's Consumed record
+            // would already match, so it cannot tell the second one apart.
             var detected = await duplicates.WaitForAtLeastAsync(1, TimeSpan.FromSeconds(15));
             Assert.True(detected, "Expected the redelivery to be detected and rejected as a duplicate.");
 

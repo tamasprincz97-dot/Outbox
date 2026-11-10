@@ -119,6 +119,42 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.Equal(1, (await store.GetDeadLettersAsync(10)).Count);
     }
 
+    // Pins today's semantics: N intervals = N attempts. Failure k waits intervals[k-1]; the Nth failure dead-letters,
+    // so the last interval is never waited.
+    [Fact]
+    public async Task Retry_WaitsTheIntervalOfEachCount_AndTheLastFailureDeadLetters()
+    {
+        var id = (await SeedAsync(1))[0];
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        TimeSpan[] intervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10), TimeSpan.FromHours(1)];
+        for (var attempt = 0; attempt < intervals.Length; attempt++)
+        {
+            await using (var batch = await store.ReadBatchAsync(1, attempt == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due))
+            {
+                var message = Assert.Single(batch.Messages);
+                Assert.Equal(attempt, message.RetryCount);
+                Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, message.RetryCount, "failed") }, intervals)).Retried);
+            }
+            await using var db = TestDbContextFactory.CreateDbContext();
+            var row = await db.OutboxMessages.AsNoTracking().SingleAsync();
+            Assert.Equal(attempt + 1, row.RetryCount);
+            if (attempt == intervals.Length - 1)
+            {
+                Assert.Null(row.NextRetryAt);
+                Assert.NotNull(row.FailedPermanentlyOnUtc);
+                break;
+            }
+            var wait = await db.Database.SqlQueryRaw<double>(
+                $"SELECT EXTRACT(EPOCH FROM next_retry_at - now())::float8 AS \"Value\" FROM {Tables.State}").SingleAsync();
+            Assert.InRange(wait, intervals[attempt].TotalSeconds - 5, intervals[attempt].TotalSeconds + 5);
+            Assert.Null(row.FailedPermanentlyOnUtc);
+            // Make it due without spending a retry.
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second'");
+        }
+        Assert.Equal(id, Assert.Single(await store.GetDeadLettersAsync(10)).Id);
+    }
+
     [Fact]
     public async Task Lanes_ClaimOnlyTheirOwnRows_EvenBehindOlderRetries()
     {

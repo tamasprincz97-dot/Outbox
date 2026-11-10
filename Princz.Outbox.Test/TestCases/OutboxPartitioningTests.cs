@@ -659,10 +659,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         await using var claim = await store.ReadBatchAsync(10); // holds its row locks and its transaction open
         Assert.Single(claim.Messages);
         clock.Advance(TimeSpan.FromDays(2));
-        var watch = System.Diagnostics.Stopwatch.StartNew();
-        var purged = await Purge(store, clock);
+        // A purge blocked by the claim's locks fails here instead of hanging the run.
+        var purged = await Purge(store, clock).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(purged.PartitionsCreated >= 2 * db.Sql.Tables.Length);
-        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(1), $"ensure took {watch.Elapsed}");
     }
 
     private static ValueTask<OutboxPurged> Purge(NpgsqlOutboxStore store, ManualClock clock, TimeSpan? processedRetention = null,

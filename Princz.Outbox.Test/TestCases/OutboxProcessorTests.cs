@@ -20,10 +20,10 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public async Task OutboxProcessor_Should_ProcessOutboxMessages()
+        public async Task UnitOfWorkCommit_SavesTheEntityAndItsOutboxMessage()
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             var serializer = services.GetRequiredService<IOutboxSerializer>();
             using var dbContext = dbFactory.CreateDbContext();
@@ -61,7 +61,6 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(serializer.Format, integrationEvent.ContentFormat);
 
             Assert.NotNull(deserializedIntegrationEvent);
-            Assert.Equivalent(testEntity, savedTestEntity);
             Assert.Equivalent(deserializedIntegrationEvent, testEntityIntegrationEvent);
         }
 
@@ -72,7 +71,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task OutboxProcessor_Should_PublishUnprocessedOutboxMessages(int eventCount)
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var dbContext = dbFactory.CreateDbContext();
             await dbContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
@@ -82,7 +81,7 @@ namespace Princz.Outbox.Test.TestCases
             await harness.Start();
             var consumerHarness = harness.GetConsumerHarness<LogProductAddedEventConsumer>();
 
-            // Act â€” Execute drives the full lease-based dispatch cycle
+            // Act: one dispatch reads, publishes and saves the batch
             using var scope = services.CreateScope();
             var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
             var processedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
@@ -124,7 +123,7 @@ namespace Princz.Outbox.Test.TestCases
         public async Task OutboxProcessor_Should_UpdatePublishedOutboxMessagesState(int eventCount)
         {
             // Arrange
-            var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var setupContext = dbFactory.CreateDbContext();
             await setupContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);

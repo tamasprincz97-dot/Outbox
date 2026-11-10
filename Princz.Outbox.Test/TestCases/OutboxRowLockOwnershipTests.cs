@@ -71,7 +71,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         using var store = PooledStore(source);
         await using var first = await store.ReadBatchAsync(2);
         var started = Stopwatch.GetTimestamp();
-        await using var second = await store.ReadBatchAsync(10);
+        await using var second = await store.ReadBatchAsync(10).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5), "SKIP LOCKED must not wait for the first batch");
         Assert.Equal(2, first.Messages.Count);
         Assert.Equal(2, second.Messages.Count);
