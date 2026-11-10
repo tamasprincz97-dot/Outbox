@@ -318,10 +318,47 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     }
 
     [Fact]
+    public async Task RecoveredConnection_PublishesAgainOnEveryChannel()
+    {
+        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        await broker.StartAsync();
+        try
+        {
+            var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            await using var connection = await new ConnectionFactory
+            {
+                Uri = new Uri(broker.GetConnectionString()), NetworkRecoveryInterval = TimeSpan.FromMilliseconds(200)
+            }.CreateConnectionAsync();
+            connection.RecoverySucceededAsync += (_, _) => { recovered.TrySetResult(); return Task.CompletedTask; };
+            var setup = await connection.CreateChannelAsync();
+            var queue = await setup.QueueDeclareAsync($"outbox-recovery-{Guid.NewGuid():N}", durable: true, exclusive: false, autoDelete: false);
+            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 2 });
+            for (var i = 0; i < 2; i++) // uses both channels before the drop
+                Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+
+            // The broker closes the connection; the client recovers it and reopens the same channel objects, whose publish
+            // sequence numbers start again.
+            Assert.Equal(0L, (await broker.ExecAsync(["rabbitmqctl", "close_all_connections", "recovery test"])).ExitCode);
+            await recovered.Task.WaitAsync(TimeSpan.FromSeconds(30));
+
+            for (var i = 0; i < 4; i++)
+                Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+        }
+        finally
+        {
+            await broker.DisposeAsync();
+        }
+
+        static OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+    }
+
+    [Fact]
     public async Task ReplacedChannels_DoNotAccumulateOnARecoveringConnection()
     {
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
-        var recorded = (System.Collections.ICollection)connection.GetType().GetField("_channels", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(connection)!;
+        var recorded = (System.Collections.ICollection)(connection.GetType().GetField("_channels", BindingFlags.Instance | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("RabbitMQ.Client no longer has AutorecoveringConnection._channels; update this test.")).GetValue(connection)!;
         var exchange = $"outbox-leak-{Guid.NewGuid():N}";
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });

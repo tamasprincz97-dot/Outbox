@@ -41,6 +41,12 @@ internal sealed class RabbitMqConfirmedChannel
 
     internal IChannel Channel { get; }
 
+    /// <summary>
+    /// False once the channel has shut down, even after connection recovery reopens it: the reopened channel numbers its
+    /// publishes from 1 again, and this object's confirm state belongs to the old numbering. The publisher replaces it.
+    /// </summary>
+    internal bool IsOpen => Volatile.Read(ref _closed) is null && Channel.IsOpen;
+
     internal static CreateChannelOptions Options => new(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: false);
 
     /// <summary>Completes when the broker confirms this message. Memory and properties must stay valid until then.</summary>

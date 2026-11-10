@@ -208,7 +208,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         {
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
-            if (channel is not { Channel.IsOpen: true })
+            if (channel is not { IsOpen: true })
             {
                 // No message was involved; the slot stays empty and the next attempt tries again.
                 channel = await ReplaceClosedChannelAsync(slot, ct);
@@ -268,7 +268,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         try
         {
             var closed = slot.Current;
-            if (closed is { Channel.IsOpen: true }) return closed;
+            if (closed is { IsOpen: true }) return closed;
             slot.Current = null;
             // Other callers may still hold this channel. Aborting leaves them the close reason, unlike
             // disposing, and is what removes a closed channel from the connection's recovery list.
