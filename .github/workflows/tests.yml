@@ -36,3 +36,23 @@ jobs:
         with:
           name: regression-results-${{ matrix.layout }}
           path: artifacts/tests/${{ matrix.layout }}/
+  # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged.
+  benchmarks-dry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run every benchmark once
+        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError

@@ -109,22 +109,31 @@ class CompareResultsTests(unittest.TestCase):
         self.assertEqual(0, self.compare(self.write("now", run_rows(rate=100.0)), self.write("base", run_rows())))
         self.assertNotIn("::warning::", self.output)
         with open(self.report, encoding="utf-8") as f:
-            self.assertIn("0.10x | 1.00x", f.read())
+            report = f.read()
+        self.assertIn("| Princz | 512 | 100 | 100 | 100-100 |", report)
+        self.assertNotIn("vs others", report)
 
-    def test_variant_rows_of_another_library_stay_out_of_the_median(self):
+    def test_read_and_complete_are_reported_as_one_rate(self):
         lanes = run_rows()
-        lanes["endtoend"] = rows("Princz") + rows("Wolverine", rate=1000.0) + rows("Wolverine-asynccommit", rate=9000.0) \
-            + rows("Wolverine-native", rate=9000.0) + rows("Wolverine-native-asynccommit", rate=9000.0)
+        lanes["read"] = rows("Princz", rate=3000.0)
+        lanes["complete"] = rows("Princz", rate=1500.0)
         self.compare(self.write("now", lanes))
         with open(self.report, encoding="utf-8") as f:
-            report = f.read()
-        self.assertIn("| Princz | 512 | 100 | 1,000 | 1,000-1,000 | 1.00x |", report)
-        self.assertIn("| Wolverine-native | 512 | 100 | 9,000 | 9,000-9,000 | 9.00x |", report)
+            self.assertIn("## read+complete", f.read())
+        with open(self.report, encoding="utf-8") as f:
+            self.assertIn("| Princz | 512 | 100 | 1,000 |", f.read())
 
     def test_regression_that_does_not_reproduce_passes(self):
         now = self.write("now", run_rows(allocated=13000.0))
         self.assertEqual(1, self.compare(now, self.write("base", run_rows())))
         self.assertEqual(0, self.compare(now, os.path.join(self.root, "base"), "--recheck", self.write("again", run_rows())))
+
+    def test_base_recheck_lowers_the_baseline_too(self):
+        now = self.write("now", run_rows(allocated=20000.0))
+        base = self.write("base", run_rows(allocated=20000.0))
+        base_again = self.write("base-again", run_rows(allocated=16000.0))
+        self.assertEqual(1, self.compare(now, base, "--recheck", self.write("again", run_rows(allocated=20000.0)),
+                                         "--baseline-recheck", base_again))
 
     def test_regression_that_reproduces_fails(self):
         now = self.write("now", run_rows(allocated=13000.0))

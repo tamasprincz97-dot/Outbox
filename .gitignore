@@ -60,3 +60,10 @@ Tests/IQR.Tests/TestsReport/**
 **/ad-hoc-coverage/**
 docker-compose.local.yml
 /Domain/MemoryPackLogs
+
+# Benchmark output: BenchmarkDotNet artifacts and raw experiment data (summaries are committed by hand)
+**/BenchmarkDotNet.Artifacts/
+benchmarks/Experiments/*/results*/**/reads.csv
+benchmarks/Experiments/*/results*/**/timeseries.csv
+benchmarks/Experiments/*/results*/**/plans/
+benchmarks/Experiments/*/results*/**/raw/

@@ -1,11 +1,12 @@
 ﻿using BenchmarkDotNet.Attributes;
 using MassTransit;
+using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Benchmark.Utils
 {
     [MemoryDiagnoser]
     [GcServer(true)]
-    [HideColumns("Job", "StdDev", "RatioSD")]
+    [HideColumns("Job", "RatioSD")]
     public class GuidBenchmark
     {
 
@@ -44,6 +45,10 @@ namespace Princz.Outbox.Benchmark.Utils
         {
             return ByteAether.Ulid.Ulid.New();
         }
+
+        // The generator the library ships (ByteAether, non-monotonic).
+        [Benchmark]
+        public Guid Shipped() => OutboxMessageIds.New();
 
         [Benchmark]
         public Guid NewIdGuid()

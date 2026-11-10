@@ -113,6 +113,15 @@ public abstract class OutboxDatabaseBenchmarkBase
         _dataSource = NpgsqlDataSource.Create(builder.ConnectionString);
         _noResetDataSource = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(builder.ConnectionString) { NoResetOnClose = true }.ConnectionString);
 
+        // The writes claim to measure the WAL flush, which a server without fsync or synchronous_commit does not do.
+        foreach (var setting in (string[])["fsync", "synchronous_commit"])
+        {
+            using var show = _dataSource.CreateCommand($"SHOW {setting}");
+            var value = show.ExecuteScalar() as string;
+            if (value != "on")
+                throw new InvalidOperationException($"The benchmark server has {setting} = {value}; fsync and synchronous_commit must both be on.");
+        }
+
         var ids = new List<Guid>();
         using (var connection = _dataSource.OpenConnection())
         using (var command = new NpgsqlCommand($"SELECT id FROM outbox.outbox_messages ORDER BY id LIMIT {Concurrency * BatchSize * Invocations}", connection))

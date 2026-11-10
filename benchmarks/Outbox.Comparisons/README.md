@@ -113,7 +113,7 @@ Facts behind this table, read from JasperFx/wolverine at tag `V6.59.1` and Jaspe
 - `MessageContext.PublishAsync` on an enlisted context runs one insert per envelope. Publishing before enlisting and then enlisting writes them through `StoreOutgoingAsync(DbTransaction, Envelope[])`, one round trip of one command holding one insert statement per row. `IMessageOutbox.StoreOutgoingAsync(IReadOnlyList<Envelope>, int)` is the only UNNEST path, and it opens its own connection.
 - `RecoverOutgoingMessagesCommand` loads rows with no lock and only then reassigns them, and these commands can overlap. Polling every 10, 50 and 100 ms sent duplicates here, though the source shows the race and not that it was the cause. Slower polling narrows it without closing it. No row measures this background agent, because each operation starts just after a poll, so its latency is the polling interval and subtracting that interval leaves nothing. Use `Wolverine-native-pass`.
 
-`is_reference` in `compare_results.py` keeps `Wolverine-native*` and `*-asynccommit` out of the "vs others" median, which would otherwise be mostly Wolverine rows and rows that gave up durability. Those rows still show their own ratio against that median.
+The CI report shows no ratio against another library: the rows do not give the same guarantees (the adapters publish one message at a time, MassTransit pays a 10 ms poll delay, and in `read` two adapters write a lease while Princz commits nothing). It reports `read+complete` as one rate instead, because the libraries split that work between the two calls differently. Treat any older "vs others" figure as non-comparable.
 
 `PrinczDispatcher-*` rows are called directly, so they have no wake-up delay. `*OneTrip` rows set `OutboxOptions.CommitWithInsert`, whose cost is described in [the options page](../../docs/performance/options.md).
 
@@ -145,7 +145,8 @@ Every wait is bounded. The counts have limits, also in `crash.json`: killing the
 On a pull request the base commit is measured first on the same runner, and `compare_results.py` compares the two runs:
 
 - **Invalid run:** a lane that did not finish fails the job.
-- **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when the commit is measured again. Each cell uses its lowest sample.
+- **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when both commits are measured again. Each cell on either side uses its lowest sample.
+- **Broken base:** if the base commit cannot be measured, the job fails unless the pull request carries the `benchmark-base-broken` label.
 - **Throughput:** this is reported beside the base commit's value and never fails the job or warns. Four local runs of identical code moved it too far for any useful rule, so measure repeat runs on GitHub's runners before adding one.
 
 Pushes to `main` and the weekly run report without comparing. The job summary and the `comparison-results-*` artifact hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
