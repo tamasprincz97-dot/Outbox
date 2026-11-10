@@ -63,7 +63,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
         /// </summary>
         /// <param name="services">The service collection.</param>
-        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane. Lanes clears its data source's pool when a lane breaks,
+        /// so give it a dedicated dispatch data source rather than the business one.</param>
         public static IServiceCollection AddOutboxServices<T>(this IServiceCollection services,
             OutboxDispatchConnections connections = OutboxDispatchConnections.Pooled) where T : DbContext, IOutboxDbContext
         {
@@ -91,7 +92,8 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// cannot exhaust the connections of business writes. Set <c>synchronous_commit=off</c> on it to stop outcome commits waiting for the disk.
         /// A PostgreSQL crash can then forget recent ones, which sends those messages again. Saved messages are unaffected, and a replay still waits for the disk.
         /// </param>
-        /// <param name="connections">Pooled per batch (the default), or held per lane for faster reads; see <see cref="OutboxDispatchConnections"/>.</param>
+        /// <param name="connections">Pooled per batch (the default), or held per lane; see <see cref="OutboxDispatchConnections"/>. Lanes clears its
+        /// data source's pool when a lane breaks, so use it with a dedicated <paramref name="dispatchDataSource"/>.</param>
         /// <exception cref="InvalidOperationException"><paramref name="dispatchDataSource"/> is given, but an <see cref="IOutboxStore"/> is already registered and would win.</exception>
         public static IServiceCollection AddNpgsqlOutboxServices(this IServiceCollection services, NpgsqlDataSource dataSource,
             OutboxWriterMode writerMode = OutboxWriterMode.Array, NpgsqlDataSource? dispatchDataSource = null,

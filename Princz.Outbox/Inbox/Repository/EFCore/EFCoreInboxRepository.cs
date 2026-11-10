@@ -78,8 +78,8 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 }
                 finally
                 {
-                    // Failed attempts must not replay rolled-back tracked business writes in a later
-                    // delivery or retry. The context may be the scope's shared one (AddInboxServices()).
+                    // Failed attempts must not replay rolled-back tracked business writes in a later delivery/retry.
+                    // The context may be the scope's shared one (AddInboxServices()), whose tracker is cleared too.
                     if (!_committed)
                         context.ChangeTracker.Clear();
                 }

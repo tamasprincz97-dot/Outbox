@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Reports one CI comparison run and checks it against the same run of the base commit.
 
-Usage: compare_results.py CURRENT_DIR OUTPUT_MD [--baseline BASELINE_DIR] [--recheck RECHECK_DIR]
+Usage: compare_results.py CURRENT_DIR OUTPUT_MD [--baseline BASELINE_DIR] [--recheck RECHECK_DIR] [--baseline-recheck DIR]
 
 Exit codes: 0 clean, 1 this repository's allocations regressed, 2 the current run is incomplete or invalid.
 
 A lane counts as complete only once the harness has written its environment.json, its last step. Allocation is the
 only gate, on each cell's lowest sample: a one-off buffer allocation only ever pushes a sample up. One cell still rose
 in all three samples on identical code (Princz producer 8192B/batch100, +46 KB/op), so a failure has to reproduce:
-the caller measures the commit again and passes that run as --recheck, and each cell keeps its lower reading.
+the caller measures both commits again and passes those runs as --recheck and --baseline-recheck, and each cell on
+either side keeps its lower reading, so a second chance helps neither side more than the other.
 
 Throughput is reported, not judged. Four runs of identical code moved a library's throughput relative to the others
 by a factor of 0.13 to 7.6, and a rule strict enough to stop false alarms missed a planted 3x slowdown.
@@ -34,13 +35,6 @@ RETIRED_LEASE_ROWS = {
 def is_ours(lane, library):
     # The publisher lane compares two of this repository's own publishers.
     return lane == "publishers" or library.startswith("Princz")
-
-
-def is_reference(lane, library):
-    # MassTransit's publisher is mostly MassTransit, so it is the reference for the direct publisher.
-    # The median takes one row per other library, the one the base commit also measures. Wolverine's extra native rows
-    # would outvote the other libraries, and an asynccommit row gives up durability the other rows keep.
-    return not library.startswith(("Princz", "RabbitMQ.Client", "Wolverine-native")) and not library.endswith("-asynccommit")
 
 
 def load(root):
@@ -82,13 +76,23 @@ def name(key):
     return f"{key[0]}/{key[1]}/{key[2]}B/batch{key[3]}"
 
 
-def relative(cells, key):
-    """This cell's throughput over the median of the other libraries in the same cell, or None if there are none."""
-    lane, library, payload, batch = key
-    if is_reference(lane, library):
-        return None
-    others = [c["rate"] for k, c in cells.items() if k[0] == lane and k[2:] == (payload, batch) and is_reference(k[0], k[1])]
-    return cells[key]["rate"] / statistics.median(others) if others else None
+def read_complete(cells):
+    """Read plus complete as one rate per (library, payload, batch): a read only counts once its rows are completed, and the
+    libraries split the work between the two calls differently (some lease in the read, Princz commits only in the save)."""
+    combined = {}
+    for (lane, library, payload, batch), read in cells.items():
+        complete = cells.get(("complete", library, payload, batch)) if lane == "read" else None
+        if complete:
+            combined[(library, payload, batch)] = 1.0 / (1.0 / read["rate"] + 1.0 / complete["rate"])
+    return combined
+
+
+def keep_lower(cells, recheck):
+    """Each cell keeps the lower allocation of its run and the recheck run."""
+    if recheck and os.path.isdir(recheck):
+        for key, cell in load(recheck)[0].items():
+            if key in cells:
+                cells[key]["allocated"] = min(cells[key]["allocated"], cell["allocated"])
 
 
 def compare(current, baseline):
@@ -97,7 +101,6 @@ def compare(current, baseline):
     retired = Counter()
     for key in sorted(current):
         cell, old = current[key], baseline.get(key)
-        ratio = relative(current, key)
         change = ""
         if old is not None:
             diff = cell["allocated"] - old["allocated"]
@@ -105,7 +108,7 @@ def compare(current, baseline):
             if is_ours(key[0], key[1]):
                 if diff > max(ALLOCATION_LIMIT_BYTES, ALLOCATION_LIMIT_RATIO * old["allocated"]):
                     regressions.append(f"{name(key)}: allocations {old['allocated']:,.0f} -> {cell['allocated']:,.0f} B/op")
-        rows.append((key, cell, ratio, relative(baseline, key) if old is not None else None, change))
+        rows.append((key, cell, change))
     for key in sorted(baseline.keys() - current.keys()):
         if key[:2] in RETIRED_LEASE_ROWS:
             retired[key[:2]] += 1
@@ -114,11 +117,12 @@ def compare(current, baseline):
     return rows, regressions, warnings, retired
 
 
-def render(rows, regressions, warnings, retired, problems, has_baseline):
+def render(rows, regressions, warnings, retired, problems, has_baseline, combined=None):
     lines = ["# Outbox library comparison", ""]
     lines.append("Throughput and p95 are medians of each cell's samples on a shared runner, so compare within this report. "
                  "B/op is per transaction or batch, the lowest sample and then the highest. The lanes do not measure identical "
-                 "work: see each lane's `environment.json` and `benchmarks/Outbox.Comparisons/README.md`.")
+                 "work and the libraries do not give the same guarantees, so no ratio against another library is shown: see each lane's "
+                 "`environment.json` and `benchmarks/Outbox.Comparisons/README.md`.")
     lines.append("")
     if problems:
         lines += ["**The run is incomplete or invalid:**", ""] + [f"- {p}" for p in problems] + [""]
@@ -140,13 +144,16 @@ def render(rows, regressions, warnings, retired, problems, has_baseline):
         if not lane_rows:
             continue
         lines += [f"## {lane}", "",
-                  "| Library | JSON bytes | Batch | msg/s | min-max msg/s | vs others | on base | p95 ms | B/op low-high | low vs base |",
-                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
-        for (_, library, payload, batch), cell, ratio, old_ratio, change in lane_rows:
-            versus = "" if ratio is None else f"{ratio:.2f}x"
-            on_base = "" if old_ratio is None else f"{old_ratio:.2f}x"
+                  "| Library | JSON bytes | Batch | msg/s | min-max msg/s | p95 ms | B/op low-high | low vs base |",
+                  "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        for (_, library, payload, batch), cell, change in lane_rows:
             lines.append(f"| {library} | {payload} | {batch} | {cell['rate']:,.0f} | {cell['min']:,.0f}-{cell['max']:,.0f} | "
-                         f"{versus} | {on_base} | {cell['p95']:,.3f} | {cell['allocated']:,.0f}-{cell['allocated_max']:,.0f} | {change} |")
+                         f"{cell['p95']:,.3f} | {cell['allocated']:,.0f}-{cell['allocated_max']:,.0f} | {change} |")
+        lines.append("")
+    if combined:
+        lines += ["## read+complete", "", "One rate for reading and completing the same rows: 1 / (1/read + 1/complete).", "",
+                  "| Library | JSON bytes | Batch | msg/s |", "| --- | ---: | ---: | ---: |"]
+        lines += [f"| {library} | {payload} | {batch} | {rate:,.0f} |" for (library, payload, batch), rate in sorted(combined.items())]
         lines.append("")
     return "\n".join(lines)
 
@@ -157,18 +164,18 @@ def main():
     parser.add_argument("output")
     parser.add_argument("--baseline")
     parser.add_argument("--recheck")
+    parser.add_argument("--baseline-recheck")
     args = parser.parse_args()
 
     current, problems = load(args.current)
     # A base commit can predate a lane, so only cells present on both sides are compared.
     baseline = load(args.baseline)[0] if args.baseline and os.path.isdir(args.baseline) else {}
-    if args.recheck and not problems:
-        for key, cell in load(args.recheck)[0].items():
-            if key in current:
-                current[key]["allocated"] = min(current[key]["allocated"], cell["allocated"])
+    if not problems:
+        keep_lower(current, args.recheck)
+        keep_lower(baseline, args.baseline_recheck)
     rows, regressions, warnings, retired = ([], [], [], {}) if problems else compare(current, baseline)
     with open(args.output, "w", encoding="utf-8") as f:
-        f.write(render(rows, regressions, warnings, retired, problems, bool(baseline)))
+        f.write(render(rows, regressions, warnings, retired, problems, bool(baseline), None if problems else read_complete(current)))
     for problem in problems:
         print(f"::error::{problem}")
     for regression in regressions:

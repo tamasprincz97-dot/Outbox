@@ -9,8 +9,8 @@ namespace Princz.Outbox.Outbox.Storage;
 /// <summary>
 /// Keeps open connections, one per dispatch lane, each with its own read and save commands prepared once on it. A batch
 /// takes an idle lane (or opens a new one when none is idle) and gives it back when it is disposed, so a warm batch opens
-/// no connection, sends no session reset and prepares nothing. Reads measured 24-30% faster than
-/// <see cref="NpgsqlPooledOutboxStore"/>; saves cost the same.
+/// no connection, sends no session reset and prepares nothing. E10 measured no end-to-end read difference against
+/// <see cref="NpgsqlPooledOutboxStore"/> on localhost.
 /// </summary>
 /// <remarks>
 /// Commands never move to another connection: Npgsql keeps prepared statements per physical connection. At most

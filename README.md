@@ -6,7 +6,7 @@ New performance work: [selectable writers, optional versioned MessagePack (LZ4 o
 
 [Monitoring and troubleshooting](docs/monitoring.md): long transactions, dead tuples, lanes, pg_stat_statements, bloat.
 
-Feature review: [agent handoff, validation and review priorities](docs/reviews/2026-10-31-agent-review-handoff.md).
+Status and breaking changes: [release notes](docs/performance/release-notes.md). Dated handovers under `docs/` are historical.
 
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).
 
@@ -34,6 +34,19 @@ look like a duplicate of the first. Adding the same event twice fails the transa
 primary key. `IOutboxMessageIdGenerator` and the ULID generators were removed, along with the
 writer constructors that took one.
 
+## Register message types
+
+Every event type needs a stable integer id, stored in each row. Register each type once at startup, in every process
+that produces or dispatches it, before the first write or dispatch:
+
+```csharp
+MessageTypeHelper.Add(1, typeof(ProductAdded));
+MessageTypeHelper.Add(2, typeof(ProductRemoved));
+```
+
+The library never registers types itself: writing an unregistered type throws. Never reuse or change an id while rows
+of it may still exist.
+
 ## Guarantees, ordering, tracing and correlation
 
 - **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
@@ -42,7 +55,7 @@ writer constructors that took one.
 - **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and the same call, or `OutboxOptions.NotifyChannel`, in the producers, whose Npgsql and EF writers then send `NOTIFY` inside their transaction (delivered at commit; experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
 - **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
 - **Correlation.** An event implementing `IOutboxCorrelated` stores its `CorrelationId`, sent as the AMQP `correlation-id` (and MassTransit's `CorrelationId`). Use it for a business key that must survive trace sampling; leave it null otherwise.
-- **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. Which layout suits which payload size is decided by experiment E12, whose **results are pending**; until then SingleTable stays the default. Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](docs/storage-layouts.md).
+- **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. SingleTable stays the default: in experiment E12 Split wrote about 22% less WAL at a mixed payload profile, short of the 25% needed to switch, but 32-36% less at 1-4 KiB payloads, where Split is recommended ([results](docs/performance/experiments-2026-11-10-e12.md)). Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](docs/storage-layouts.md).
 
 ## Synchronization context
 
@@ -64,6 +77,9 @@ their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once 
 `EFCoreOutboxUnitOfWorkProvider` doesn't work with a retrying execution strategy such as
 `EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
 the strategy. Register a context without one for producing, or use the Npgsql writer.
+With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
+the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
+large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
 `SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
@@ -220,9 +236,9 @@ it only on a data source the dispatcher owns.
 
 Pass `connections: OutboxDispatchConnections.Lanes` (to `AddNpgsqlOutboxServices` or
 `AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` + 1 of them
-(the retry lane keeps one too), each with its statements prepared once (`NpgsqlLaneOutboxStore`). Reads measured 24-30% faster than
-the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled connection per batch on the
-settings above); saves cost the same. Pick `Lanes` when dispatch runs often and can keep its
+(the retry lane keeps one too), each with its statements prepared once (`NpgsqlLaneOutboxStore`). E10 measured no
+end-to-end read difference on localhost against the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled connection
+per batch on the settings above). Pick `Lanes` when dispatch runs often and can keep its
 connections; keep `Pooled` when idle connections are scarce, for example behind a pooler.
 With `Lanes`, `UseOutboxDispatchSettings(..., OutboxDispatchConnections.Lanes)` sets
 `Minimum Pool Size=0`, since the lanes already are the warm connections, and its keepalive
@@ -301,7 +317,7 @@ dispose the publisher before the connection.
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
 tracking. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
-publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 at about the same confirm p99, but a broker
+publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
 stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](docs/performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
 their own publish, except that a batch where nothing was confirmed and messages came back returned
@@ -322,7 +338,10 @@ when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` ro
 resolved once per type. This adapter uses raw bytes rather than
 MassTransit's envelope: configure compatible consumers, including raw JSON options
 when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
-existing normal MassTransit consumers.
+existing normal MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
+message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
+100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
+(`benchmarks/Outbox.Comparisons/results/publishers-final`).
 
 ## Performance choices and evidence
 
@@ -332,6 +351,25 @@ lists and command), `Batch` (one INSERT per message in one `NpgsqlBatch`, one SQ
 value a parameter; the batch, its commands and their typed parameters are pooled per provider,
 so a warm commit allocates no parameter object per message) or `Copy` (binary COPY). Select by
 workload measurements.
+
+## Payload formats
+
+Five stored payload formats are supported. Sizes are means of 2,000 messages per set relative to System.Text.Json
+(Mix: 60% small, 30% medium, 10% large events), from `benchmarks/Outbox.PayloadCodecs/results/sizes.md`; encode and
+decode times were not measured:
+
+| Format | Small | Mix |
+|---|---:|---:|
+| MemoryPack | 46% | 72% |
+| MessagePack | 50% | 60% |
+| MemoryPack + Zstd level 3, trained dictionary | 26% | 20% |
+| MessagePack native resolvers + Zstd3 dictionary | 26% | 18% |
+| MessagePack standard resolver + Zstd3 dictionary | 28% | 20% |
+
+The trained dictionary is what makes compression pay off on small messages (without one, Zstd does not shrink them), and
+with it no message in the sets crossed PostgreSQL's 2 KB TOAST threshold. Every reader of a compressed row needs the
+dictionary it was written with. Select MessagePack's resolver with `MessagePackOutboxResolver` and the dictionary
+formats with the [Zstd integration](integrations/Princz.Outbox.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
 
 The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
 uses the real source-pinned NuGet dependency. Build and test the local package with:
