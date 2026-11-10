@@ -119,33 +119,26 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         /// <paramref name="content"/>, stored with <paramref name="format"/> and the row's own encoding.
         /// </summary>
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        internal static async ValueTask WriteCopyAsync<TRows>(NpgsqlConnection connection, OutboxLayoutSql sql, OutboxContentFormat format,
-            TRows rows, ReadOnlyMemory<byte> content, CancellationToken ct) where TRows : IReadOnlyList<OutboxContentMetadata>
+        internal static async ValueTask WriteCopyAsync(NpgsqlConnection connection, OutboxLayoutSql sql, OutboxContentFormat format,
+            List<OutboxContentMetadata> rows, ReadOnlyMemory<byte> content, CancellationToken ct)
         {
             foreach (var target in sql.Copy)
             {
-                var columns = target.Columns;
                 await using var importer = await connection.BeginBinaryImportAsync(target.Sql, ct);
                 for (var index = 0; index < rows.Count; index++)
                 {
                     var message = rows[index];
                     await importer.StartRowAsync(ct);
-                    if ((columns & CopyColumns.Id) != 0) await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
-                    if ((columns & CopyColumns.TypeId) != 0) await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
-                    if ((columns & CopyColumns.Format) != 0) await importer.WriteAsync((short)format, NpgsqlDbType.Smallint, ct);
-                    if ((columns & CopyColumns.Encoding) != 0) await importer.WriteAsync((short)message.Encoding, NpgsqlDbType.Smallint, ct);
-                    if ((columns & CopyColumns.CorrelationId) != 0)
-                    {
-                        if (message.CorrelationId is { } correlationId) await importer.WriteAsync(correlationId, NpgsqlDbType.Uuid, ct);
-                        else await importer.WriteNullAsync(ct);
-                    }
-                    if ((columns & CopyColumns.TraceParent) != 0)
-                    {
-                        if (message.TraceParent is { } traceParent) await importer.WriteAsync(traceParent, NpgsqlDbType.Text, ct);
-                        else await importer.WriteNullAsync(ct);
-                    }
-                    if ((columns & CopyColumns.Content) != 0)
-                        await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
+                    await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
+                    if (target.Columns == CopyColumns.Id) continue;
+                    await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
+                    await importer.WriteAsync((short)format, NpgsqlDbType.Smallint, ct);
+                    await importer.WriteAsync((short)message.Encoding, NpgsqlDbType.Smallint, ct);
+                    if (message.CorrelationId is { } correlationId) await importer.WriteAsync(correlationId, NpgsqlDbType.Uuid, ct);
+                    else await importer.WriteNullAsync(ct);
+                    if (message.TraceParent is { } traceParent) await importer.WriteAsync(traceParent, NpgsqlDbType.Text, ct);
+                    else await importer.WriteNullAsync(ct);
+                    await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
                 }
                 await importer.CompleteAsync(ct);
             }

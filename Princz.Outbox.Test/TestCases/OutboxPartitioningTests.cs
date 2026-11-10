@@ -87,7 +87,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     {
         var sql = OutboxLayoutSql.For(layout);
         Assert.Contains("m.id = ANY(@retry_ids::uuid[])", sql.Retry, StringComparison.Ordinal);
-        foreach (var purge in new[] { sql.PurgeProcessed, sql.PurgeFailed, sql.PurgeHistory }.OfType<string>())
+        foreach (var purge in new[] { sql.PurgeProcessed, sql.PurgeFailed })
         {
             Assert.Contains("id > $4 AND", purge, StringComparison.Ordinal);
             Assert.Contains(", $3)", purge, StringComparison.Ordinal); // LEAST(id_upper_bound($1), $3)
@@ -297,10 +297,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         return parts;
     }
 
-    /// <summary>The valid completion modes of a layout (DeleteState is Split only).</summary>
-    internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) => layout == OutboxStorageLayout.Split
-        ? [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage, OutboxCompletion.DeleteState]
-        : [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage];
+    /// <summary>The completion modes; both layouts take both.</summary>
+    internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) => [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage];
 
     private static NpgsqlPooledOutboxStore Store(Db db, TimeProvider clock, OutboxPartitioning? partitioning = null, ILogger? logger = null,
         OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
@@ -429,10 +427,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
                 await due.SaveAsync(new[] { second }, ReadOnlyMemory<OutboxRetry>.Empty);
             }
         }
-        // MarkProcessed's completions are history; DeleteMessage removed its two messages; DeleteState (Split) removed only
-        // their state rows. SingleTable leaves ids 4 and 5 pending.
+        // MarkProcessed keeps its completions as history; DeleteMessage removed its two messages. Ids 4 and 5 stay pending.
         var split = db.Other is not null;
-        Assert.Equal(split ? 2 : 4, await CountAsync(db, db.Guard));
+        Assert.Equal(4, await CountAsync(db, db.Guard));
         if (split) Assert.Equal(4, await CountAsync(db, db.Other!));
         using (var store = Store(db, clock))
         {
@@ -442,16 +439,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             Assert.Equal(partitioned ? 0 : 2, purged.Processed);
             Assert.Equal(partitioned ? 1 : 0, purged.PartitionsDropped);
         }
-        if (split)
-        {
-            // DeleteState's history: the records without a state row, by id time.
-            using var store = Store(db, clock, completion: OutboxCompletion.DeleteState);
-            var purged = await store.PurgeAsync(DateTime.UtcNow.AddMinutes(1), DateTime.UtcNow.AddMinutes(1), DateTime.UtcNow, 100);
-            Assert.Equal(partitioned ? 0 : 2, purged.Processed);
-            Assert.Equal(partitioned ? 2 : 0, await CountAsync(db, db.Guard));
-            Assert.Equal(partitioned ? 4 : 0, await CountAsync(db, db.Other!));
-        }
-        else Assert.Equal(partitioned ? 4 : 2, await CountAsync(db, db.Guard));
+        Assert.Equal(partitioned ? 4 : 2, await CountAsync(db, db.Guard));
+        if (split) Assert.Equal(partitioned ? 4 : 2, await CountAsync(db, db.Other!));
     }
 
     private static ProductAddedEvent Message(DateTimeOffset at) => new()
@@ -676,15 +665,12 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     {
         { OutboxStorageLayout.SingleTable, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.SingleTable, OutboxCompletion.DeleteMessage },
         { OutboxStorageLayout.Split, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.Split, OutboxCompletion.DeleteMessage },
-        { OutboxStorageLayout.Split, OutboxCompletion.DeleteState },
     };
 
     [Theory]
     [MemberData(nameof(LayoutsAndCompletion))]
     public async Task Retention_DropsOnlyPartitionsRetentionWouldEmpty_AndRowPurgesOnlyInsideExpiredOnes(OutboxStorageLayout layout, OutboxCompletion completion)
     {
-        // Under DeleteState a processed message is a record without a state row.
-        var deleteState = completion == OutboxCompletion.DeleteState;
         var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 9);
         var t0 = DateTime.UtcNow;
         var h0 = new DateTime(t0.Year, t0.Month, t0.Day, t0.Hour, 0, 0, DateTimeKind.Utc);
@@ -696,8 +682,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         {
             var id = OutboxMessageIds.New(h0.AddHours(hour).AddMinutes(30));
             await InsertAsync(db, id);
-            if (deleteState && set == processed) await ExecuteAsync(db.Source, $"DELETE FROM outbox.{state} WHERE id = $1", id);
-            else if (set.Length > 0) await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET {set} WHERE id = $1", id);
+            if (set.Length > 0) await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET {set} WHERE id = $1", id);
             return id;
         }
         await RowAsync(-1, processed);                                                             // only processed: dropped
@@ -727,7 +712,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         foreach (var id in new[] { pending, unexpiredDeadLetter, waiting })
             Assert.Equal(1L, await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{state} WHERE id = $1", id));
         Assert.Equal(1L, await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{db.Other ?? state} WHERE id = $1", young));
-        foreach (var table in db.Sql.Tables) Assert.Equal(deleteState && table == state ? 3 : 4, await CountAsync(db, table));
+        foreach (var table in db.Sql.Tables) Assert.Equal(4, await CountAsync(db, table));
         if (db.Other is not null)
             Assert.Equal((await PartsAsync(db, state)).Select(x => x.Lo), (await PartsAsync(db, db.Other)).Select(x => x.Lo));
 

@@ -59,12 +59,6 @@ public sealed partial class OutboxLayoutSqlTests
         var sql = OutboxLayoutSql.For(layout);
         foreach (var completion in Enum.GetValues<OutboxCompletion>())
         {
-            if (completion == OutboxCompletion.DeleteState && layout == OutboxStorageLayout.SingleTable)
-            {
-                Assert.Null(sql.DeleteState);
-                Assert.Throws<ArgumentException>(() => sql.CompleteSql(completion));
-                continue;
-            }
             var command = new NpgsqlOutboxSaveCommand(sql, completion);
             foreach (var (complete, retry, statement) in new[] { (true, false, sql.CompleteSql(completion)), (false, true, sql.Retry) })
             {
@@ -86,21 +80,16 @@ public sealed partial class OutboxLayoutSqlTests
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void CopyTargets_FlagsMatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)
+    public void CopyTargets_MatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
-        (string Name, CopyColumns Flag)[] canonical =
-        [
-            ("id", CopyColumns.Id), ("type_id", CopyColumns.TypeId), ("content_format", CopyColumns.Format),
-            ("content_encoding", CopyColumns.Encoding), ("correlation_id", CopyColumns.CorrelationId),
-            ("traceparent", CopyColumns.TraceParent), ("content", CopyColumns.Content),
-        ];
+        string[] record = ["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "content"];
         var tables = new List<string>();
         foreach (var target in sql.Copy)
         {
             var match = Regex.Match(target.Sql, @"^COPY outbox\.(\w+) \(([^)]*)\) FROM STDIN \(FORMAT BINARY\)$");
             Assert.True(match.Success, target.Sql);
-            var expected = canonical.Where(c => target.Columns.HasFlag(c.Flag)).Select(c => c.Name);
+            string[] expected = target.Columns == CopyColumns.Record ? record : ["id"];
             Assert.Equal(expected, match.Groups[2].Value.Split(", "));
             tables.Add(match.Groups[1].Value);
         }

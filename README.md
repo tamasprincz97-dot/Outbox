@@ -118,13 +118,10 @@ By default (`OutboxCompletion.MarkProcessed`) a published message keeps its row,
 save instead, with the same count check and in the same commit. In experiment E4 that wrote
 35-47% less WAL at 512 B payloads, halved dead tuples and made cleanup almost free, because the
 payload is never rewritten. The cost is history: published messages leave no row to audit or
-query, and `ProcessedRetentionDuration` has no effect. Under the Split layout,
-`OutboxCompletion.DeleteState` deletes only the state row and keeps the immutable record as
-history (a record without a state row is processed) until its id time passes
-`ProcessedRetentionDuration`. Retries, dead letters and replay are the same in every mode, and
-inbox deduplication does not use outbox rows. It works with `AddOutboxServices<T>` and
-`AddNpgsqlOutboxServices` in both connection modes; a store you build yourself takes
-`Completion = ...`. `DeleteState` with `SingleTable` throws.
+query, and `ProcessedRetentionDuration` has no effect. Retries, dead letters and replay are the
+same in both modes, and inbox deduplication does not use outbox rows. It works with
+`AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection modes; a store you build
+yourself takes `Completion = ...`.
 
 The `outbox.oldest_pending_age` gauge reports the age of the oldest message that could be
 dispatched now: the oldest fresh one, or the retry due longest. Retries still waiting for their time do
@@ -372,19 +369,6 @@ with it no message in the sets crossed PostgreSQL's 2 KB TOAST threshold. Every 
 dictionary it was written with. Select MessagePack's resolver with `MessagePackOutboxResolver` and the dictionary
 formats with the [Zstd integration](integrations/Princz.Outbox.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
 
-The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
-uses the real source-pinned NuGet dependency. Build and test the local package with:
-
-```powershell
-./scripts/Build-CommandPoolPackage.ps1
-dotnet test integrations/Princz.Outbox.CommandPool/tests/Princz.Outbox.CommandPool.Tests.csproj `
-  -c Release "-p:CommandPoolFeed=$PWD/artifacts/local-packages"
-```
-
-The package output is ignored by Git. The default solution does not require the
-private dependency. CommandPool bounds retained prepared connections and releases
-readers before publishing. Its current API cannot attach to a caller-owned business
-transaction, so producer and inbox writes retain their existing transaction boundary.
 
 Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed
 owners can fit fixed worker slots; variable-length async batches need explicit memory

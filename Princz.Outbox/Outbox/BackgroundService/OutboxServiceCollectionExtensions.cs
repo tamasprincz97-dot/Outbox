@@ -126,30 +126,22 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed).
         /// DeleteMessage deletes the whole message: measured 35-47% less WAL at 512 B payloads under SingleTable and no payload
         /// rewrite, but no history of published messages, so <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no
-        /// effect. DeleteState (Split only) deletes the state row and keeps the record as history until retention. Retries,
-        /// dead letters and replay are the same in every mode, and inbox deduplication does not depend on outbox rows. Applies
-        /// to the store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either connection mode;
-        /// call it before or after them. DeleteState with a SingleTable layout throws here when the layout is already
-        /// registered, otherwise when the store is resolved. A store you build yourself takes
+        /// effect. Retries, dead letters and replay are the same in every mode, and inbox deduplication does not depend on
+        /// outbox rows. Applies to the store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either
+        /// connection mode; call it before or after them. A store you build yourself takes
         /// <see cref="NpgsqlOutboxStore.Completion"/> instead.
         /// </summary>
         public static IServiceCollection AddOutboxCompletion(this IServiceCollection services, OutboxCompletion completion)
         {
-            if (!Enum.IsDefined(completion)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(completion));
-            if (services.LastOrDefault(static d => d.ServiceType == typeof(LayoutMarker))?.ImplementationInstance is LayoutMarker layout)
-                OutboxLayoutSql.Validate(layout.Layout, completion);
+            OutboxLayoutSql.Validate(completion);
             services.TryAddSingleton(new CompletionMarker(completion));
             return services;
         }
 
         private sealed record CompletionMarker(OutboxCompletion Completion);
 
-        private static OutboxCompletion Completion(IServiceProvider sp, OutboxStorageLayout layout)
-        {
-            var completion = sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.MarkProcessed;
-            OutboxLayoutSql.Validate(layout, completion);
-            return completion;
-        }
+        private static OutboxCompletion Completion(IServiceProvider sp) =>
+            sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.MarkProcessed;
 
         /// <summary>
         /// Selects the table layout for the store, writer and retention that the outbox registrations build. Call before or
@@ -159,8 +151,6 @@ namespace Princz.Outbox.Outbox.BackgroundService
         public static IServiceCollection AddOutboxStorageLayout(this IServiceCollection services, OutboxStorageLayout layout)
         {
             if (!Enum.IsDefined(layout)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(layout));
-            if (services.LastOrDefault(static d => d.ServiceType == typeof(CompletionMarker))?.ImplementationInstance is CompletionMarker completion)
-                OutboxLayoutSql.Validate(layout, completion.Completion);
             services.TryAddSingleton(new LayoutMarker(layout));
             return services;
         }
@@ -194,6 +184,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
         /// <see cref="OutboxPartitioning.EnableSql"/> using the same <paramref name="interval"/>. Also sets
         /// <see cref="OutboxOptions.MaxIdAge"/> to 1 day when it is null, and validates the options against the partitioning.
         /// A store you build yourself takes <see cref="NpgsqlOutboxStore.Partitioning"/> instead.
+        /// Experimental: partitioning has no measured verdict yet (docs/storage-layouts.md).
         /// </summary>
         /// <param name="services">The service collection.</param>
         /// <param name="interval">Partition width. Default 1 day.</param>
@@ -218,7 +209,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
         private static TimeProvider Clock(IServiceProvider sp) => sp.GetService<TimeProvider>() ?? TimeProvider.System;
 
         private static NpgsqlOutboxStore Configure(NpgsqlOutboxStore store, IServiceProvider sp, OutboxStorageLayout layout) =>
-            store.Configure(Completion(sp, layout), layout, Partitioning(sp), Clock(sp), StoreLogger(sp));
+            store.Configure(Completion(sp), layout, Partitioning(sp), Clock(sp), StoreLogger(sp));
 
         private static ILogger? StoreLogger(IServiceProvider sp) => sp.GetService<ILoggerFactory>()?.CreateLogger<NpgsqlOutboxStore>();
 

@@ -71,7 +71,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     // no foreign keys. Split: the claim locks only state rows, inside a MATERIALIZED CTE over the state lane indexes, and
     // reads the immutable records unlocked. There is no foreign key between the tables: the writers insert a record and its
     // state row in one statement or transaction. Record rows are deleted only after their state row in the same statement
-    // (DeleteMessage, retention), or once they have none (DeleteState history), so every multi-table statement goes state,
+    // (DeleteMessage, retention), so every multi-table statement goes state,
     // then records, and there is no new deadlock edge. The statements live in OutboxLayoutSql.
 
     // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
@@ -79,8 +79,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 
     /// <summary>
     /// What a published message's save does (<see cref="OutboxCompletion"/>); retention follows it. Retries and dead letters
-    /// are the same in every mode. <see cref="OutboxCompletion.DeleteState"/> needs <see cref="OutboxStorageLayout.Split"/>
-    /// (the first save or purge throws otherwise). Set once, when the store is built. Default MarkProcessed.
+    /// are the same in every mode. Set once, when the store is built. Default MarkProcessed.
     /// </summary>
     public OutboxCompletion Completion { get => _completion; init => _completion = value; }
 
@@ -132,15 +131,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <summary>A save command in this store's layout and completion mode.</summary>
     private protected NpgsqlOutboxSaveCommand NewSave()
     {
-        OutboxLayoutSql.Validate(Layout, Completion);
-        return new(Sql, Completion, customPlans: Partitioning is not null && !GenericPlans);
+        OutboxLayoutSql.Validate(Completion);
+        return new(Sql, Completion, customPlans: Partitioning is not null);
     }
-
-    /// <summary>
-    /// E12's <c>-gen</c> arm only (design 4.12 rule 4): leaves out the save batch's <c>SET LOCAL plan_cache_mode</c> in
-    /// partitioned mode. Read when a save command is built, so set it before the first batch.
-    /// </summary>
-    internal bool GenericPlans { get; set; }
 
     /// <summary>An open connection for one batch and the session that lends its commands and takes it back.</summary>
     private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
@@ -269,7 +262,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     {
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
-        OutboxLayoutSql.Validate(Layout, Completion);
+        OutboxLayoutSql.Validate(Completion);
         await using var connection = await OpenAsync(ct);
         var sql = Sql;
         // Plain tables: the row purge has no upper id bound.
@@ -281,7 +274,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 processedBefore, failedBefore, Log, ct);
             (created, dropped, bound) = (maintained.Created, maintained.Dropped, maintained.PurgeBound);
         }
-        var processed = await PurgeAsync(connection, sql.PurgeProcessedSql(Completion), processedBefore, batchSize, bound, ct);
+        var processed = await PurgeAsync(connection, sql.PurgeProcessed, processedBefore, batchSize, bound, ct);
         var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound, ct);
         var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null, ct);
         return new OutboxPurged(processed, failed, inbox, created, dropped);

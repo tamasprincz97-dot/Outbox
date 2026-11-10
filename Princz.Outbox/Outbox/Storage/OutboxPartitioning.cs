@@ -123,7 +123,7 @@ public sealed record OutboxPartitioning
 
         -- True when every row of the table is one PurgeProcessed/PurgeFailed would delete now. The lane and dead-letter EXISTS use
         -- their partial indexes; the processed one has no index (REVISION 6) and reads the candidate partition's heap.
-        -- ponytail: one heap scan per expired candidate per cleanup cycle (never true under DeleteState); bound it by id range
+        -- ponytail: one heap scan per expired candidate per cleanup cycle; bound it by id range
         -- if E12 shows the cost.
         CREATE OR REPLACE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
         RETURNS boolean LANGUAGE plpgsql STABLE AS $fn$

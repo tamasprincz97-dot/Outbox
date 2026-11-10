@@ -65,35 +65,6 @@ public class OutboxRegistrationCompatibilityTests
         Assert.Equal(deleteOnComplete ? OutboxCompletion.DeleteMessage : OutboxCompletion.MarkProcessed, store.Completion);
     }
 
-    [Fact]
-    public void AddOutboxCompletion_DeleteState_RequiresSplit_AtRegistrationOrResolve()
-    {
-        // Layout registered first: the completion call throws.
-        var services = new ServiceCollection();
-        services.AddOutboxStorageLayout(OutboxStorageLayout.SingleTable);
-        Assert.Throws<ArgumentException>(() => services.AddOutboxCompletion(OutboxCompletion.DeleteState));
-        // Completion first: the layout call throws.
-        services = new ServiceCollection();
-        services.AddOutboxCompletion(OutboxCompletion.DeleteState);
-        Assert.Throws<ArgumentException>(() => services.AddOutboxStorageLayout(OutboxStorageLayout.SingleTable));
-        // No layout registered (SingleTable by default): the store throws when it is built.
-        using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
-        services = new ServiceCollection();
-        services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
-        services.AddOutboxCompletion(OutboxCompletion.DeleteState);
-        services.AddNpgsqlOutboxServices(source);
-        using (var provider = services.BuildServiceProvider())
-            Assert.Throws<ArgumentException>(() => provider.GetRequiredService<IOutboxStore>());
-        // Split: accepted.
-        services = new ServiceCollection();
-        services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
-        services.AddOutboxCompletion(OutboxCompletion.DeleteState);
-        services.AddOutboxStorageLayout(OutboxStorageLayout.Split);
-        services.AddNpgsqlOutboxServices(source);
-        using (var provider = services.BuildServiceProvider())
-            Assert.Equal(OutboxCompletion.DeleteState, ((NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>()).Completion);
-    }
-
     [Theory]
     [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), false)]
     [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]

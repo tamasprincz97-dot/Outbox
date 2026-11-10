@@ -200,7 +200,6 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
         {
             (sql.PurgeProcessed, sql.Tables[^1]), (sql.PurgeFailed, sql.Tables[^1]),
         };
-        if (sql.PurgeHistory is { } history) statements.Add((history, "outbox_message_records"));
         foreach (var (statement, table) in statements)
         {
             await using var connection = await db.OpenConnectionAsync();
@@ -245,51 +244,5 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
         Assert.Equal(2000L, await ScalarAsync<long>(db, $"SELECT count(*) FROM outbox.{state}"));
         foreach (var table in OutboxLayoutSql.For(layout).Tables)
             Assert.Equal(2000L, await ScalarAsync<long>(db, $"SELECT count(*) FROM outbox.{table} WHERE id IN (SELECT id FROM outbox.{state} WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL)"));
-    }
-
-    [Fact]
-    public async Task DeleteState_DeletesTheStateRow_KeepsTheRecordAsHistory_UntilRetention()
-    {
-        await using var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, migrate: true);
-        var sql = OutboxLayoutSql.Split;
-        var ids = Enumerable.Range(0, 3).Select(i => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMinutes(-10 + i))).ToArray();
-        foreach (var id in ids)
-            await using (var insert = db.CreateCommand(sql.Insert))
-            {
-                insert.Parameters.Add(new NpgsqlParameter { Value = id });
-                insert.Parameters.Add(new NpgsqlParameter { Value = TestDataFactory.ProductAddedEventTypeId });
-                insert.Parameters.Add(new NpgsqlParameter { Value = (short)OutboxContentFormat.Json });
-                insert.Parameters.Add(new NpgsqlParameter { Value = (short)OutboxContentEncoding.None });
-                insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Uuid, Value = DBNull.Value });
-                insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Text, Value = DBNull.Value });
-                insert.Parameters.Add(new NpgsqlParameter { Value = "{}"u8.ToArray() });
-                await insert.ExecuteNonQueryAsync();
-            }
-        using var store = new NpgsqlPooledOutboxStore(db) { Layout = OutboxStorageLayout.Split, Completion = OutboxCompletion.DeleteState };
-        await using (var batch = await store.ReadBatchAsync(2))
-            await batch.SaveAsync(ids[..2], default);
-        Assert.Equal([ids[2]], await StateIdsAsync());
-        Assert.Equal(3L, await ScalarAsync<long>(db, "SELECT count(*) FROM outbox.outbox_message_records"));
-        // The completed messages are not claimed again.
-        await using (var batch = await store.ReadBatchAsync(5))
-            Assert.Equal([ids[2]], batch.Messages.Select(m => m.Id));
-        Assert.Equal(OutboxMessageIds.GetTimestamp(ids[2]).UtcDateTime, (await store.GetBacklogAsync()).OldestPending);
-
-        // History is kept until its id time passes the cutoff; the pending message's record stays.
-        var early = await store.PurgeAsync(OutboxMessageIds.GetTimestamp(ids[0]).UtcDateTime, DateTime.UtcNow, DateTime.UtcNow.AddDays(-30), 1);
-        Assert.Equal(0, early.Processed);
-        var purged = await store.PurgeAsync(DateTime.UtcNow, DateTime.UtcNow, DateTime.UtcNow.AddDays(-30), 1);
-        Assert.Equal(2, purged.Processed);
-        Assert.Equal(1L, await ScalarAsync<long>(db, "SELECT count(*) FROM outbox.outbox_message_records"));
-        Assert.Equal([ids[2]], await StateIdsAsync());
-
-        async Task<List<Guid>> StateIdsAsync()
-        {
-            var found = new List<Guid>();
-            await using var command = db.CreateCommand("SELECT id FROM outbox.outbox_message_state");
-            await using var reader = await command.ExecuteReaderAsync();
-            while (await reader.ReadAsync()) found.Add(reader.GetGuid(0));
-            return found;
-        }
     }
 }

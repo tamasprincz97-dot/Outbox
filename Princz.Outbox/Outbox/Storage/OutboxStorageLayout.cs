@@ -24,10 +24,6 @@ public enum OutboxCompletion
     MarkProcessed = 0,
     /// <summary>Delete the whole message (both tables under Split). No processed history.</summary>
     DeleteMessage = 1,
-    /// <summary>Split only: delete the state row and keep the immutable record as processed history until retention.
-    /// "Processed" means a record without a state row. No processed time is stored (the id gives the creation time), so
-    /// retention keeps a record until its id time is older than <c>ProcessedRetentionDuration</c>.</summary>
-    DeleteState = 2,
 }
 
 /// <summary>
@@ -36,21 +32,21 @@ public enum OutboxCompletion
 /// <item>FreshRead/DueRead: $1 = limit; columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
 /// content_format smallint, content_encoding smallint, traceparent text NULL, correlation_id uuid NULL), the first seven never
 /// NULL; only state rows are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
-/// <item>Complete/DeleteMessage/DeleteState/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays
+/// <item>Complete/DeleteMessage/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays
 /// (a NULL delay dead-letters the row); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
 /// <item>Insert (one batch command per message, one text for every row): $1 id uuid, $2 type_id int, $3 content_format
 /// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea.
 /// InsertUnnest: @ids @types @encodings @traceparents @correlations @contents, and the scalar @format.</item>
 /// <item>Ordering: ids are time-ordered (ULID or UUIDv7, checked by every writer), so the fresh lane claims ORDER BY id and
 /// the due lane ORDER BY next_retry_at, id. No time column is stored: the enqueue time is <see cref="MessageTimeSql"/>.</item>
-/// <item>PurgeProcessed/PurgeFailed/PurgeHistory: $1 cutoff timestamptz, $2 limit int, $3 exclusive upper id bound uuid (all
+/// <item>PurgeProcessed/PurgeFailed: $1 cutoff timestamptz, $2 limit int, $3 exclusive upper id bound uuid (all
 /// ones when the tables are not partitioned; see <see cref="OutboxPartitioning"/>), $4 resume-after id uuid (the zero uuid
 /// first). They walk the primary key by id range (below <see cref="OutboxSchema.IdUpperBoundSql"/> of the cutoff: a message
 /// is processed or dead-lettered after its id time) in id order, and return one row (the id) per message deleted; the caller
 /// passes the largest as the next $4, so a purge run walks the rows it keeps once, not once per batch.</item>
 /// <item>Retry and the Split DeleteMessage carry a redundant <c>id = ANY(...)</c> qual, so a custom plan prunes partitions.</item>
 /// <item>No foreign keys: every statement that removes a message deletes both tables explicitly, state, then records. A record
-/// row is deleted only by a statement that first deleted or holds its state row, or (PurgeHistory) once it has none.</item>
+/// row is deleted only by a statement that first deleted or holds its state row.</item>
 /// </list>
 /// </summary>
 internal sealed class OutboxLayoutSql
@@ -60,8 +56,6 @@ internal sealed class OutboxLayoutSql
     internal required string DueRead { get; init; }
     internal required string Complete { get; init; }
     internal required string DeleteMessage { get; init; }
-    /// <summary>Split only (<see cref="OutboxCompletion.DeleteState"/>); null under SingleTable.</summary>
-    internal string? DeleteState { get; init; }
     internal required string Retry { get; init; }
     internal required string DeadLetters { get; init; }
     internal required string Replay { get; init; }
@@ -72,8 +66,6 @@ internal sealed class OutboxLayoutSql
     internal required CopyTarget[] Copy { get; init; }
     internal required string PurgeProcessed { get; init; }
     internal required string PurgeFailed { get; init; }
-    /// <summary>Split only: retention of <see cref="OutboxCompletion.DeleteState"/>'s history (records without a state row).</summary>
-    internal string? PurgeHistory { get; init; }
     /// <summary>Outbox-owned tables in insert order (tests, harness, TRUNCATE).</summary>
     internal required string[] Tables { get; init; }
 
@@ -234,14 +226,6 @@ internal sealed class OutboxLayoutSql
                 DELETE FROM outbox.outbox_message_records r USING deleted WHERE r.id = deleted.id AND r.id = ANY(@completed::uuid[]))
             SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
             """,
-        // OutboxCompletion.DeleteState: the record stays as processed history; processed_on_utc is never set.
-        DeleteState = """
-            WITH deleted AS (
-                DELETE FROM outbox.outbox_message_state
-                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
-                RETURNING id)
-            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
-            """,
         // The record is untouched, and on exhaustion it stays for replay.
         Retry = """
             WITH updated AS (
@@ -302,15 +286,6 @@ internal sealed class OutboxLayoutSql
         // cannot shorten the batch and end the keyset walk early.
         PurgeProcessed = SplitPurge("processed_on_utc"),
         PurgeFailed = SplitPurge("failed_permanently_on_utc"),
-        // DeleteState's history: records without a state row, by id time. FOR UPDATE OF r keeps two cleanups apart.
-        PurgeHistory = $"""
-            WITH picked AS MATERIALIZED (
-                SELECT r.id FROM outbox.outbox_message_records r
-                WHERE r.id > $4 AND r.id < LEAST({OutboxSchema.IdUpperBoundSql("$1")}, $3)
-                  AND NOT EXISTS (SELECT 1 FROM outbox.outbox_message_state s WHERE s.id = r.id)
-                ORDER BY r.id LIMIT $2 FOR UPDATE OF r SKIP LOCKED)
-            DELETE FROM outbox.outbox_message_records r USING picked WHERE r.id = picked.id RETURNING r.id
-            """,
         Tables = ["outbox_message_records", "outbox_message_state"],
     };
 
@@ -342,24 +317,13 @@ internal sealed class OutboxLayoutSql
     {
         OutboxCompletion.MarkProcessed => Complete,
         OutboxCompletion.DeleteMessage => DeleteMessage,
-        OutboxCompletion.DeleteState => DeleteState ?? ThrowHelper.ThrowArgumentException<string>(nameof(completion), DeleteStateError),
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(completion)),
     };
 
-    /// <summary>The retention statement of processed messages in one completion mode.</summary>
-    internal string PurgeProcessedSql(OutboxCompletion completion) =>
-        completion == OutboxCompletion.DeleteState
-            ? PurgeHistory ?? ThrowHelper.ThrowArgumentException<string>(nameof(completion), DeleteStateError)
-            : PurgeProcessed;
-
-    internal const string DeleteStateError = "OutboxCompletion.DeleteState requires OutboxStorageLayout.Split.";
-
-    /// <summary>Throws on a layout and completion mode that do not go together (DeleteState needs Split).</summary>
-    internal static void Validate(OutboxStorageLayout layout, OutboxCompletion completion)
+    /// <summary>Throws on a completion mode that is not defined.</summary>
+    internal static void Validate(OutboxCompletion completion)
     {
         if (!Enum.IsDefined(completion)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(completion));
-        if (completion == OutboxCompletion.DeleteState && layout != OutboxStorageLayout.Split)
-            ThrowHelper.ThrowArgumentException(nameof(completion), DeleteStateError);
     }
 
     /// <summary>
@@ -402,14 +366,14 @@ internal sealed class OutboxLayoutSql
     }
 }
 
-/// <summary>The columns one COPY target writes, always in this order: id, type_id, content_format, content_encoding,
-/// correlation_id, traceparent, content.</summary>
-[Flags]
+/// <summary>The columns one COPY target writes.</summary>
 internal enum CopyColumns : byte
 {
-    Id = 1, TypeId = 4, Content = 8, Format = 16, Encoding = 32, CorrelationId = 64, TraceParent = 128,
-    /// <summary>Every immutable column: the whole single-table row, or the Split record.</summary>
-    Record = Id | TypeId | Format | Encoding | CorrelationId | TraceParent | Content,
+    /// <summary>The id alone: the Split state row.</summary>
+    Id,
+    /// <summary>Every immutable column, in this order: id, type_id, content_format, content_encoding, correlation_id,
+    /// traceparent, content. The whole single-table row, or the Split record.</summary>
+    Record,
 }
 
 /// <summary>One binary COPY statement of a layout's writer and the columns it takes.</summary>

@@ -224,18 +224,12 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.Null(row.Error);
     }
 
-    // Every completion mode in every layout: the invalid pair (DeleteState on SingleTable) must throw instead.
+    // Every completion mode in every layout.
     [Theory]
     [InlineData(OutboxCompletion.MarkProcessed)]
     [InlineData(OutboxCompletion.DeleteMessage)]
-    [InlineData(OutboxCompletion.DeleteState)]
     public async Task Completion_UpdatesOrDeletesTheRow_AndRetriesAreUnchanged(OutboxCompletion completion)
     {
-        if (completion == OutboxCompletion.DeleteState && Layout == OutboxStorageLayout.SingleTable)
-        {
-            await DeleteState_OnSingleTable_ThrowsAtTheFirstSaveAndPurge();
-            return;
-        }
         var deleteOnComplete = completion != OutboxCompletion.MarkProcessed;
         var ids = await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -256,23 +250,10 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.Equal(1, rows[ids[1]].RetryCount);
         Assert.NotNull(rows[ids[1]].NextRetryAt);
         Assert.Null(rows[ids[1]].ProcessedOnUtc);
-        // DeleteState keeps every record as history; DeleteMessage removes the completed ones from both tables.
+        // DeleteMessage removes the completed messages from both tables.
         await db.Database.OpenConnectionAsync();
         await using var count = new NpgsqlCommand($"SELECT count(*) FROM {Tables.FirstInsert}", (NpgsqlConnection)db.Database.GetDbConnection());
-        Assert.Equal(completion == OutboxCompletion.DeleteState ? 3L : rows.Count, (long)(await count.ExecuteScalarAsync())!);
-    }
-
-    private async Task DeleteState_OnSingleTable_ThrowsAtTheFirstSaveAndPurge()
-    {
-        var ids = await SeedAsync(1);
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = CreateStore(source, OutboxCompletion.DeleteState);
-        await Assert.ThrowsAsync<ArgumentException>(async () =>
-        {
-            await using var batch = await store.ReadBatchAsync(1);
-            await batch.SaveAsync(ids, default);
-        });
-        await Assert.ThrowsAsync<ArgumentException>(async () => await store.PurgeAsync(DateTime.UtcNow, DateTime.UtcNow, DateTime.UtcNow, 10));
+        Assert.Equal((long)rows.Count, (long)(await count.ExecuteScalarAsync())!);
     }
 
     [Fact]
