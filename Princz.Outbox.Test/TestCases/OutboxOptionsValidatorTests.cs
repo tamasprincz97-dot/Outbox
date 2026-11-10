@@ -1,3 +1,7 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Options;
 using Xunit;
 
@@ -59,6 +63,86 @@ public class OutboxOptionsValidatorTests
 
         Assert.Equal(valid, result.Succeeded);
         if (!valid) Assert.Contains(nameof(OutboxOptions.ConcurrentBatches), result.FailureMessage);
+    }
+
+    [Fact]
+    public void Defaults_PollEveryFiveSeconds_CleanEveryFiveMinutes_AndNotifyNobody()
+    {
+        var options = new OutboxOptions();
+        Assert.Equal(TimeSpan.FromSeconds(5), options.PollInterval);
+        Assert.Equal(TimeSpan.FromMinutes(5), options.CleanupInterval);
+        Assert.Null(options.NotifyChannel);
+        Assert.Equal(100, options.BatchSize);
+        Assert.Equal(16, options.PublishParallelism);
+    }
+
+    [Fact]
+    public void SubSecondPollInterval_IsAllowed()
+        => Assert.True(Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromMilliseconds(100) }).Succeeded);
+
+    [Theory]
+    [InlineData(nameof(OutboxOptions.PollInterval), 0)]
+    [InlineData(nameof(OutboxOptions.PollInterval), -1)]
+    [InlineData(nameof(OutboxOptions.CleanupInterval), 0)]
+    [InlineData(nameof(OutboxOptions.CleanupInterval), -1)]
+    public void NonPositiveInterval_IsRejected(string option, int seconds)
+    {
+        var options = new OutboxOptions();
+        typeof(OutboxOptions).GetProperty(option)!.SetValue(options, TimeSpan.FromSeconds(seconds));
+
+        var result = Validator.Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be positive.", result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(0, nameof(OutboxOptions.BatchSize))]
+    [InlineData(OutboxOptions.MaxBatchSize + 1, nameof(OutboxOptions.BatchSize))]
+    public void BatchSize_IsBounded(int batchSize, string option)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { BatchSize = batchSize });
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be between 1 and {OutboxOptions.MaxBatchSize}.", result.FailureMessage);
+    }
+
+    [Fact]
+    public void NonPositivePublishParallelism_IsRejected()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { PublishParallelism = 0 });
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.", result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData("outbox", true)]
+    [InlineData("_orders_1", true)]
+    [InlineData("Outbox", false)]
+    [InlineData("1outbox", false)]
+    [InlineData("out-box", false)]
+    [InlineData("", false)]
+    public void NotifyChannel_MustBeALowercaseIdentifier(string channel, bool valid)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { NotifyChannel = channel });
+        Assert.Equal(valid, result.Succeeded);
+        if (!valid) Assert.Contains(nameof(OutboxOptions.NotifyChannel), result.FailureMessage);
+    }
+
+    [Fact]
+    public void AddOutboxListenNotify_ReplacesTheNotifier_AndMakesTheWritersNotify()
+    {
+        using var source = NpgsqlDataSource.Create("Host=unused");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddOutboxProcessorBackgroundService()
+            .AddOutboxListenNotify(source, "orders_outbox")
+            .AddOutboxDispatcher();
+        using var provider = services.BuildServiceProvider();
+
+        var notifier = Assert.IsType<NpgsqlOutboxNotifier>(provider.GetRequiredService<IOutboxNotifier>());
+        Assert.Equal("orders_outbox", notifier.Channel);
+        Assert.Equal("orders_outbox", provider.GetRequiredService<IOptions<OutboxOptions>>().Value.NotifyChannel);
+        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddOutboxListenNotify(source, "Bad Channel"));
     }
 
     [Fact]

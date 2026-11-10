@@ -248,9 +248,6 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         return replayed;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => (await GetBacklogAsync(ct)).OldestPending;
-
     /// <summary>The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
@@ -321,8 +318,8 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     }
 
     /// <summary>
-    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a half-partitioned Split schema, a DEFAULT partition, or
-    /// partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
+    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a half-partitioned Split schema, a DEFAULT partition,
+    /// a Split schema without its fresh index or with EF's linking foreign key, or partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
     /// newest partition is less than one Interval ahead.
     /// </summary>
     internal async Task CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct)
@@ -345,6 +342,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
             if (found.HasDefault)
                 ThrowHelper.ThrowInvalidOperationException("An outbox table has a DEFAULT partition, which partition maintenance does not support; drop it.");
+            if (Layout == OutboxStorageLayout.Split) await CheckSplitSchemaAsync(connection, ct);
             if (!found.Partitioned)
             {
                 if (Partitioning is not null)
@@ -358,6 +356,26 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             var headroom = (newest ?? DateTime.MinValue) - TimeProvider.GetUtcNow().UtcDateTime;
             if (newest is null || headroom < interval) OutboxLogger.LogPartitionHeadroomCritical(logger, newest is null ? TimeSpan.Zero : headroom, interval, newest);
         }
+    }
+
+    /// <summary>
+    /// Split needs <see cref="OutboxSchema.PostCreateSql"/>: without it the fresh claim walks the state primary key through all
+    /// history (no fresh index), and EF's linking foreign key stays. Both fail startup instead of degrading silently.
+    /// </summary>
+    private static async ValueTask CheckSplitSchemaAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT to_regclass('outbox."IX_outbox_message_state_fresh"') IS NULL,
+                   EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'FK_outbox_message_state_outbox_message_records_id')
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        bool missingIndex = reader.GetBoolean(0), foreignKey = reader.GetBoolean(1);
+        if (missingIndex || foreignKey)
+            ThrowHelper.ThrowInvalidOperationException(
+                $"The Split outbox schema is incomplete ({(missingIndex ? "IX_outbox_message_state_fresh is missing" : "")}{(missingIndex && foreignKey ? ", " : "")}" +
+                $"{(foreignKey ? "FK_outbox_message_state_outbox_message_records_id is present" : "")}). Run OutboxSchema.PostCreateSql(OutboxStorageLayout.Split) " +
+                "after EnsureCreated or your own migrations; the shipped migrations run it.");
     }
 
     /// <summary>

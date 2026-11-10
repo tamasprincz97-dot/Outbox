@@ -125,7 +125,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
 
     private static OutboxOptions ValidOptions() => new()
     {
-        OutboxProcessorFrequencySeconds = 1, // cleanup period 60 s
+        CleanupInterval = TimeSpan.FromSeconds(60),
         MaxIdClockSkew = TimeSpan.FromSeconds(5),
         MaxIdAge = TimeSpan.FromSeconds(30),
         ProcessedRetentionDuration = TimeSpan.FromSeconds(60),
@@ -147,7 +147,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromMilliseconds(15500) }, o));
         Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.Zero }, o));
         Assert.NotNull(OutboxPartitioning.Validate(p with { Ahead = 1 }, o));
-        // 2. Interval * Ahead >= skew + 2 cleanup periods: exactly 125 s passes, 124 fails
+        // 2. Interval * Ahead >= skew + 2 * CleanupInterval: exactly 125 s passes, 124 fails
         Assert.Null(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromSeconds(25), Ahead = 5, MaxPartitions = 100 }, o));
         Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromSeconds(31), Ahead = 4 }, o));
         Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdClockSkew = TimeSpan.FromSeconds(16))));
@@ -276,8 +276,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
 
     /// <summary>Inserts one message with exactly this id through the layout's insert statement (no writer checks).</summary>
     private static Task InsertAsync(Db db, Guid id) =>
-        ExecuteAsync(db.Source, db.Sql.InsertFor(OutboxContentFormat.Json, OutboxContentEncoding.None),
-            id, TestDataFactory.ProductAddedEventTypeId, "{}"u8.ToArray());
+        ExecuteAsync(db.Source, db.Sql.Insert, id, TestDataFactory.ProductAddedEventTypeId, (short)OutboxContentFormat.Json,
+            (short)OutboxContentEncoding.None, DBNull.Value, DBNull.Value, "{}"u8.ToArray());
 
     private sealed record Part(string Name, Guid Lo, Guid Hi, bool Attached, bool Pending)
     {
@@ -419,14 +419,14 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             await using (var batch = await store.ReadBatchAsync(2))
             {
                 Assert.Equal([first, second], batch.Messages.Select(m => m.Id));
-                await batch.SaveAsync(new[] { first }, new[] { new OutboxRetry(second, 0, "boom") }, [TimeSpan.Zero, TimeSpan.Zero]);
+                await batch.SaveAsync(new[] { first }, new[] { new OutboxRetry(second, 0, "boom", TimeSpan.Zero) });
             }
             await using (var due = await store.ReadBatchAsync(10, OutboxReadLane.Due))
             {
                 var retried = Assert.Single(due.Messages);
                 Assert.Equal(second, retried.Id);
                 Assert.Equal(1, retried.RetryCount);
-                await due.SaveAsync(new[] { second }, ReadOnlyMemory<OutboxRetry>.Empty, [TimeSpan.Zero, TimeSpan.Zero]);
+                await due.SaveAsync(new[] { second }, ReadOnlyMemory<OutboxRetry>.Empty);
             }
         }
         // MarkProcessed's completions are history; DeleteMessage removed its two messages; DeleteState (Split) removed only
@@ -478,10 +478,10 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
                 new OutboxContentColumnsTests.Factory<OutboxDbContext>(() => OutboxContentColumnsTests.CreateContext(db.Layout, db.ConnectionString)),
                 Serializer, clock, maxIdAge: maxIdAge),
             _ => new NpgsqlOutboxUnitOfWorkProvider(db.Source, Serializer, clock,
-                writerMode: writer == "array" ? OutboxWriterMode.Array : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Compatibility,
+                writerMode: writer == "array" ? OutboxWriterMode.Array : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch,
                 layout: db.Layout, maxIdAge: maxIdAge),
         };
-        await using var unit = await provider.CreateUnitOfWork();
+        await using var unit = await provider.CreateUnitOfWorkAsync();
         unit.AddOutboxMessage(message);
         await unit.CommitAsync();
     }
@@ -587,7 +587,6 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             retry.Parameters.Add(new NpgsqlParameter<int[]>("retry_counts", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = new int[ids.Count] });
             retry.Parameters.Add(new NpgsqlParameter<string[]>("retry_errors", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = ids.Select(_ => "x").ToArray() });
             retry.Parameters.Add(new NpgsqlParameter<TimeSpan[]>("retry_delays", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Interval) { TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() });
-            retry.Parameters.Add(new NpgsqlParameter<int>("max_retries", NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = 1000 });
             await retry.PrepareAsync();
             for (var i = 0; i < 6; i++) await retry.ExecuteNonQueryAsync();
             await using var locks = new NpgsqlCommand("""
@@ -940,6 +939,34 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             using var store = Store(half, clock);
             await Assert.ThrowsAsync<InvalidOperationException>(() => store.CheckSchemaAsync(true, logger, default));
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SchemaCheck_FailsOnASplitSchemaWithoutItsFreshIndexOrWithTheLinkingForeignKey(bool partitioned)
+    {
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, partitioned);
+        var logger = new ListLogger();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using (var store = Store(db, clock))
+            await store.CheckSchemaAsync(true, logger, default);
+
+        await ExecuteAsync(db.Source, "DROP INDEX outbox.\"IX_outbox_message_state_fresh\"");
+        using (var store = Store(db, clock))
+            Assert.Contains("IX_outbox_message_state_fresh", (await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.CheckSchemaAsync(true, logger, default))).Message);
+
+        await ExecuteAsync(db.Source, $"CREATE INDEX \"IX_outbox_message_state_fresh\" ON outbox.outbox_message_state (id) WHERE {OutboxSchema.FreshFilter}");
+        await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state ADD CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\" " +
+            "FOREIGN KEY (id) REFERENCES outbox.outbox_message_records (id)");
+        using (var store = Store(db, clock))
+            Assert.Contains("FK_outbox_message_state_outbox_message_records_id", (await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.CheckSchemaAsync(true, logger, default))).Message);
+
+        await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state DROP CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\"");
+        using (var store = Store(db, clock))
+            await store.CheckSchemaAsync(true, logger, default);
     }
 
     [Fact]

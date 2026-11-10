@@ -4,8 +4,25 @@ namespace Princz.Outbox.Outbox.Options
 {
     public sealed class OutboxOptions
     {
-        /// <summary>How often the outbox processor polls for new messages, in seconds. Default: 5.</summary>
-        public int OutboxProcessorFrequencySeconds { get; set; } = 5;
+        /// <summary>
+        /// How often the fresh-lane worker polls for new messages when no signal woke it. Default: 5 seconds; sub-second values
+        /// are allowed (an empty poll is one index probe). A commit in the same process, or through
+        /// <see cref="BackgroundService.NpgsqlOutboxNotifier"/> in another one, wakes the worker without waiting for the poll.
+        /// </summary>
+        public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+        /// <summary>
+        /// How often cleanup purges retained rows and maintains partitions. Default: 5 minutes. Partitioning needs its
+        /// partitions ahead (Interval × Ahead) to cover <see cref="MaxIdClockSkew"/> plus two of these.
+        /// </summary>
+        public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// When set, the writers that <c>AddNpgsqlOutboxServices</c> builds send <c>NOTIFY</c> on this channel with every commit
+        /// that saved messages, for an <see cref="BackgroundService.NpgsqlOutboxNotifier"/> listening in a dispatcher process.
+        /// Default: null (no NOTIFY). <c>AddOutboxListenNotify</c> sets it.
+        /// </summary>
+        public string? NotifyChannel { get; set; }
 
         /// <summary>
         /// Maximum number of messages one batch publishes concurrently. Default: 16.
@@ -18,23 +35,23 @@ namespace Princz.Outbox.Outbox.Options
         /// each of its messages still in flight. A batch with nothing confirmed counts as an outage and spends no retries.
         /// A closed channel republishes what was in flight on it.
         /// </summary>
-        public int OutboxProcessorMaxParalleism { get; set; } = 16;
+        public int PublishParallelism { get; set; } = 16;
 
         /// <summary>
         /// Number of messages read per processor cycle. Default: 100. Allowed: 1 to <see cref="MaxBatchSize"/>; 100 to 1000 is
         /// the useful range. A batch holds its row locks and connection until every message in it is published.
         /// </summary>
-        public int OutboxProcessorBatchSize { get; set; } = 100;
+        public int BatchSize { get; set; } = 100;
 
-        /// <summary>Upper bound for <see cref="OutboxProcessorBatchSize"/>, the same as the cleanup batch.</summary>
+        /// <summary>Upper bound for <see cref="BatchSize"/>, the same as the cleanup batch.</summary>
         public const int MaxBatchSize = 1000;
 
         /// <summary>
         /// Number of overlapping dispatch batches. Default: 1. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
         /// Each holds one database connection while it publishes, so the dispatch connection pool needs at
-        /// least this many connections. Each batch applies OutboxProcessorMaxParalleism on its own, so one pipeline can have up to
-        /// ConcurrentBatches × OutboxProcessorMaxParalleism publishes in flight. That bound is per pipeline: across a deployment it is
-        /// instances × ConcurrentBatches × OutboxProcessorMaxParalleism, and nothing caps that total.
+        /// least this many connections. Each batch applies PublishParallelism on its own, so one pipeline can have up to
+        /// ConcurrentBatches × PublishParallelism publishes in flight. That bound is per pipeline: across a deployment it is
+        /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
         /// A broker stall is classified per batch: a batch with nothing confirmed spends no retries, and a batch that had a confirmed
         /// publish charges a retry to its own messages still in flight.
         /// An interrupted message is republished through <see cref="BackgroundService.IOutboxPublisher.PublishAloneAsync"/>;
@@ -65,6 +82,7 @@ namespace Princz.Outbox.Outbox.Options
         /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
         /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
         /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
+        /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
         /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
@@ -75,11 +93,16 @@ namespace Princz.Outbox.Outbox.Options
         /// </summary>
         public TimeSpan RetryPollInterval { get; set; } = TimeSpan.FromSeconds(1);
 
-        /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>
+        /// <summary>
+        /// Retry delays. N entries allow N publish attempts in all, the first one included. After failed attempt k (k &lt; N) the
+        /// message waits entry k (1-based); when attempt N fails it is dead-lettered (failed_permanently_on_utc is set) at once, so
+        /// the last entry is never waited. The default allows 5 attempts with waits of 5 s, 30 s, 2 min and 10 min. One entry
+        /// means a single attempt and no retry.
+        /// </summary>
         public TimeSpan[] RetryIntervals { get; set; } = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
 
-        /// <summary>Max retries derived from RetryIntervals.Length. After this, failed_permanently_on_utc is set.</summary>
-        public int MaxRetries => RetryIntervals.Length;
+        /// <summary>Publish attempts before a message is dead-lettered, the first one included: <c>RetryIntervals.Length</c>.</summary>
+        public int MaxAttempts => RetryIntervals.Length;
 
         /// <summary>
         /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Has no effect with
@@ -122,9 +145,9 @@ namespace Princz.Outbox.Outbox.Options
     {
         public ValidateOptionsResult Validate(string? name, OutboxOptions options)
         {
-            if (options.OutboxProcessorBatchSize is < 1 or > OutboxOptions.MaxBatchSize)
+            if (options.BatchSize is < 1 or > OutboxOptions.MaxBatchSize)
                 return ValidateOptionsResult.Fail(
-                    $"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be between 1 and {OutboxOptions.MaxBatchSize}.");
+                    $"{nameof(OutboxOptions.BatchSize)} must be between 1 and {OutboxOptions.MaxBatchSize}.");
 
             if (options.ConcurrentBatches is < 1 or > OutboxOptions.MaxConcurrentBatches)
                 return ValidateOptionsResult.Fail(
@@ -136,11 +159,17 @@ namespace Princz.Outbox.Outbox.Options
             if (options.MaxIdAge <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.");
 
-            if (options.OutboxProcessorFrequencySeconds <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");
+            if (options.PollInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PollInterval)} must be positive.");
 
-            if (options.OutboxProcessorMaxParalleism <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorMaxParalleism)} must be greater than 0.");
+            if (options.CleanupInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.CleanupInterval)} must be positive.");
+
+            if (options.PublishParallelism <= 0)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.");
+
+            if (options.NotifyChannel is { } channel && !BackgroundService.NpgsqlOutboxNotifier.IsValidChannel(channel))
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.NotifyChannel)} must be a lowercase identifier ([a-z_][a-z0-9_]*) of at most 63 characters.");
 
             if (options.BatchReadTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.BatchReadTimeout)} must be positive.");

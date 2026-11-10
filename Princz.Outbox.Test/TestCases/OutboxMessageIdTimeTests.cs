@@ -83,14 +83,14 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxSplitDbContext>(
                     new OutboxContentColumnsTests.Factory<OutboxSplitDbContext>(
                         () => (OutboxSplitDbContext)OutboxContentColumnsTests.CreateContext(layout, connectionString)),
-                    serializer, clock).CreateUnitOfWork();
+                    serializer, clock).CreateUnitOfWorkAsync();
             case "ef":
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxDbContext>(
                     new OutboxContentColumnsTests.Factory<OutboxDbContext>(() => OutboxContentColumnsTests.CreateContext(layout, connectionString)),
-                    serializer, clock).CreateUnitOfWork();
+                    serializer, clock).CreateUnitOfWorkAsync();
             default:
-                var mode = writer == "array" ? OutboxWriterMode.Array : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Compatibility;
-                return await new NpgsqlOutboxUnitOfWorkProvider(source, serializer, clock, writerMode: mode, layout: layout).CreateUnitOfWork();
+                var mode = writer == "array" ? OutboxWriterMode.Array : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch;
+                return await new NpgsqlOutboxUnitOfWorkProvider(source, serializer, clock, writerMode: mode, layout: layout).CreateUnitOfWorkAsync();
         }
     }
 
@@ -185,7 +185,7 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
         services.AddNpgsqlOutboxServices(source);
         services.Configure<OutboxOptions>(o => o.MaxIdClockSkew = TimeSpan.FromMinutes(10));
         await using var provider = services.BuildServiceProvider();
-        await using (var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork())
+        await using (var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWorkAsync())
         {
             unit.AddOutboxMessage(Message(ahead));
             await unit.CommitAsync();
@@ -257,7 +257,7 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
         }
         var sorted = ids.OrderBy(OutboxMessageIds.GetTimestamp).ToArray();
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
-        Assert.Equal(OutboxMessageIds.GetTimestamp(sorted[0]).UtcDateTime, await store.GetOldestPendingAsync());
+        Assert.Equal(OutboxMessageIds.GetTimestamp(sorted[0]).UtcDateTime, (await store.GetBacklogAsync()).OldestPending);
 
         await using (var batch = await store.ReadBatchAsync(100))
             Assert.Equal(sorted, batch.Messages.Select(m => m.Id));
@@ -266,9 +266,9 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
         await using (var batch = await store.ReadBatchAsync(2))
         {
             Assert.Equal(sorted[..2], batch.Messages.Select(m => m.Id));
-            await batch.SaveAsync(new[] { sorted[0] }, new OutboxRetry[] { new(sorted[1], 0, "retry") }, [TimeSpan.Zero, TimeSpan.Zero]);
+            await batch.SaveAsync(new[] { sorted[0] }, new OutboxRetry[] { new(sorted[1], 0, "retry", TimeSpan.Zero) });
         }
-        Assert.Equal(OutboxMessageIds.GetTimestamp(sorted[1]).UtcDateTime, await store.GetOldestPendingAsync());
+        Assert.Equal(OutboxMessageIds.GetTimestamp(sorted[1]).UtcDateTime, (await store.GetBacklogAsync()).OldestPending);
         await using (var due = await store.ReadBatchAsync(10, OutboxReadLane.Due))
             Assert.Equal(new[] { sorted[1] }, due.Messages.Select(m => m.Id));
         await using (var fresh = await store.ReadBatchAsync(100))

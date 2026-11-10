@@ -91,7 +91,7 @@ namespace Princz.Outbox.Migrations
                         .HasColumnName("failed_permanently_on_utc")
                         .HasColumnOrder(3);
 
-                    b.Property<DateTimeOffset?>("NextRetryAt")
+                    b.Property<DateTime?>("NextRetryAt")
                         .HasColumnType("timestamptz")
                         .HasColumnName("next_retry_at")
                         .HasColumnOrder(2);

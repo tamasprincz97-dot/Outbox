@@ -31,7 +31,7 @@ public partial class Event : IOutboxEvent
     [Key(1)] public string Text { get; set; } = "";
 }
 
-internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
+internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Batch,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
     bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0);
 
@@ -173,7 +173,7 @@ internal static class Program
         }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
-        foreach (var writer in new[] { OutboxWriterMode.Compatibility, OutboxWriterMode.Array, OutboxWriterMode.Copy })
+        foreach (var writer in new[] { OutboxWriterMode.Batch, OutboxWriterMode.Array, OutboxWriterMode.Copy })
             yield return new($"writer-{writer}-b{batch}", Writer: writer, Batch: batch);
         if (stage is "all" or "dispatch")
         {
@@ -262,7 +262,7 @@ internal static class Program
         services.AddNpgsqlOutboxServices(source, dispatchDataSource: dispatchSource, writerMode: config.Writer);
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = config.Batch; o.OutboxProcessorMaxParalleism = config.Parallelism;
+            o.BatchSize = config.Batch; o.PublishParallelism = config.Parallelism;
             o.ConcurrentBatches = config.ConcurrentBatches;
         });
         await using var provider = services.BuildServiceProvider();
@@ -280,7 +280,7 @@ internal static class Program
             var saveStart = Stopwatch.GetTimestamp();
             for (var group = 0; group < config.WorkBatches; group++)
             {
-                await using var unit = await producer.CreateUnitOfWork();
+                await using var unit = await producer.CreateUnitOfWorkAsync();
                 foreach (var message in input)
                 {
                     message.OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();

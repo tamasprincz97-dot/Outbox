@@ -16,16 +16,17 @@ namespace Princz.Outbox.Inbox
         /// A context that implements <see cref="IOutboxDbContext"/> without deriving from
         /// <see cref="OutboxDbContext"/> must use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/>.
         /// </summary>
-        public static void AddInboxServices(this IServiceCollection services)
+        public static IServiceCollection AddInboxServices(this IServiceCollection services)
         {
             services.TryAddScoped<IInboxRepository>(sp =>
                 new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false));
+            return services;
         }
 
         /// <summary>
         /// Registers durable inbox processing through a dedicated factory-created context.
         /// </summary>
-        public static void AddInboxServices<TDbContext>(this IServiceCollection services)
+        public static IServiceCollection AddInboxServices<TDbContext>(this IServiceCollection services)
             where TDbContext : DbContext, IOutboxDbContext
         {
             services.TryAddScoped<IInboxRepository>(sp =>
@@ -33,17 +34,19 @@ namespace Princz.Outbox.Inbox
                 var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
                 return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext());
             });
+            return services;
         }
 
         /// <summary>
         /// Registers direct Npgsql inbox processing. Connections are held only for an operation
         /// or active processing session. The caller retains ownership of the data source.
         /// </summary>
-        public static void AddNpgsqlInboxServices(this IServiceCollection services, NpgsqlDataSource dataSource)
+        public static IServiceCollection AddNpgsqlInboxServices(this IServiceCollection services, NpgsqlDataSource dataSource)
         {
             // An explicitly supplied source is this repository's storage boundary. Another
             // subsystem may already have registered a different source for its own work.
             services.TryAddScoped<IInboxRepository>(_ => new NpgsqlInboxRepository(dataSource));
+            return services;
         }
     }
 }

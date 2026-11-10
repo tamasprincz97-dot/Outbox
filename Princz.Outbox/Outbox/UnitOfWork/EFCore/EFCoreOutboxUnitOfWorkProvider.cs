@@ -15,6 +15,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IOutboxNotifier? _notifier;
         private readonly TimeSpan? _maxIdClockSkew;
         private readonly TimeSpan? _maxIdAge;
+        private readonly string? _notifySql;
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
@@ -22,8 +23,10 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             TimeProvider timeProvider,
             IOutboxNotifier? notifier = null,
             TimeSpan? maxIdClockSkew = null,
-            TimeSpan? maxIdAge = null)
+            TimeSpan? maxIdAge = null,
+            string? notifyChannel = null)
         {
+            _notifySql = notifyChannel is null ? null : NpgsqlOutboxNotifier.NotifySql(notifyChannel);
             _dbFactory = dbFactory;
             _serializer = serializer;
             _timeProvider = timeProvider;
@@ -33,14 +36,14 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
+        public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWorkAsync(CancellationToken ct = default)
         {
-            var context = await _dbFactory.CreateDbContextAsync();
+            var context = await _dbFactory.CreateDbContextAsync(ct);
             try
             {
-                var transaction = await context.Database.BeginTransactionAsync();
+                var transaction = await context.Database.BeginTransactionAsync(ct);
                 return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
-                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge);
+                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge, _notifySql);
             }
             catch
             {

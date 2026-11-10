@@ -56,7 +56,7 @@ internal static class BrokerComparison
         rawConsumer.ReceivedAsync += async (_, delivery) => await received.Writer.WriteAsync(JsonSerializer.Deserialize<ComparisonMessage>(delivery.Body.Span, Program.Json)!);
         await rawReader.BasicConsumeAsync(RawQueue, autoAck: true, rawConsumer);
         await using var rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(rawConnection, new RabbitMqOutboxPublisherOptions { RoutingKey = RawQueue, ChannelCount = 4 });
-        OutboxDispatcher Dispatcher(IOutboxStore store, int batchSize, int parallelism) => new(store, rawPublisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize, OutboxProcessorMaxParalleism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
+        OutboxDispatcher Dispatcher(IOutboxStore store, int batchSize, int parallelism) => new(store, rawPublisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
         Adapter[] adapters =
         [
             new PrinczAdapter(db, name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),

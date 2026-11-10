@@ -153,7 +153,7 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 
         //    for (int i = 0; i < (TotalItems / BatchSize); i++)
         //    {
-        //        await using var unitOfWork = await _eFCoreOutboxUnitOfWorkProvider.CreateUnitOfWork();
+        //        await using var unitOfWork = await _eFCoreOutboxUnitOfWorkProvider.CreateUnitOfWorkAsync();
 
         //        for (int j = index; j < index + BatchSize; j++)
         //        {
@@ -172,7 +172,7 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 
         //    for (int i = 0; i < (TotalItems / BatchSize); i++)
         //    {
-        //        await using var unitOfWork = await _npgsqlOutboxUnitOfWorkProvider.CreateUnitOfWork();
+        //        await using var unitOfWork = await _npgsqlOutboxUnitOfWorkProvider.CreateUnitOfWorkAsync();
 
         //        for (int j = index; j < index + BatchSize; j++)
         //        {
@@ -191,7 +191,7 @@ namespace Princz.Outbox.Benchmark.Benchmarks.Outbox.OutboxMessageDbService
 
             for (int i = 0; i < (TotalItems / BatchSize); i++)
             {
-                await using var unitOfWork = await _npgsqlOutboxUnitOfWorkProvider.CreateUnitOfWork();
+                await using var unitOfWork = await _npgsqlOutboxUnitOfWorkProvider.CreateUnitOfWorkAsync();
 
                 for (int j = index; j < index + BatchSize; j++)
                 {

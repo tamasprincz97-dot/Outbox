@@ -22,8 +22,8 @@ namespace Princz.Outbox.Outbox.Database
         public DateTime? ProcessedOnUtc { get; set; }
         public string? Error { get; set; }
         public int RetryCount { get; set; }           // incremented on each failed publish attempt
-        public DateTimeOffset? NextRetryAt { get; set; }   // null = ready; set after failure
-        public DateTime? FailedPermanentlyOnUtc { get; set; }  // set after MaxRetries exhausted
+        public DateTime? NextRetryAt { get; set; }   // UTC; null = ready; set after failure
+        public DateTime? FailedPermanentlyOnUtc { get; set; }  // set when the last of OutboxOptions.MaxAttempts fails
     }
 
     /// <summary>

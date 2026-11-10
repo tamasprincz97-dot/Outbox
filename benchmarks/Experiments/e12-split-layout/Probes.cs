@@ -114,12 +114,12 @@ internal sealed class Ledger
 /// <summary>An in-process publisher that records every delivery and fails a fixed share of attempts (each attempt independently).</summary>
 internal sealed class FakePublisher(Ledger ledger, double failRate) : IOutboxPublisher
 {
-    public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         if (failRate > 0 && (uint)HashCode.Combine(message.Id, message.RetryCount) < failRate * uint.MaxValue)
             throw new InjectedFailure();
         ledger.Receive(message.Id);
-        return ValueTask.CompletedTask;
+        return default;
     }
 
     private sealed class InjectedFailure() : Exception("E12 injected publish failure");
@@ -183,7 +183,6 @@ internal sealed class TimedStore(NpgsqlOutboxStore inner, Rec rec) : IOutboxStor
 
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
     public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
-    public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => inner.GetOldestPendingAsync(ct);
     public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => inner.GetBacklogAsync(ct);
 
     public async ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore, int batchSize,
@@ -203,10 +202,10 @@ internal sealed class TimedStore(NpgsqlOutboxStore inner, Rec rec) : IOutboxStor
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-            TimeSpan[] retryIntervals, CancellationToken ct = default)
+            CancellationToken ct = default)
         {
             var start = Stopwatch.GetTimestamp();
-            try { return await batch.SaveAsync(confirmed, failures, retryIntervals, ct); }
+            try { return await batch.SaveAsync(confirmed, failures, ct); }
             catch (Exception ex)
             {
                 // The batch rolls back: its published messages are read and published again (duplicates the ledger explains).
@@ -263,7 +262,7 @@ internal sealed class Producer(IOutboxUnitOfWorkProvider units, Ledger ledger, R
         var start = Stopwatch.GetTimestamp();
         try
         {
-            await using var unit = await units.CreateUnitOfWork();
+            await using var unit = await units.CreateUnitOfWorkAsync();
             foreach (var e in events) unit.AddOutboxMessage(e);
             await unit.CommitAsync();
             var now = Stopwatch.GetTimestamp();

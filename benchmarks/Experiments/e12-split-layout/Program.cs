@@ -505,7 +505,7 @@ internal static class Program
                 var events = new E12Message[count];
                 for (var i = 0; i < count; i++) events[i] = new E12Message { OutboxMessageId = Guid.CreateVersion7(), Body = bodies[(written + i) % bodies.Length] };
                 foreach (var e in events) { ledger.Sent[e.OutboxMessageId] = Stopwatch.GetTimestamp(); drainIds.Add(e.OutboxMessageId); }
-                await using (var unit = await drainUnits.CreateUnitOfWork())
+                await using (var unit = await drainUnits.CreateUnitOfWorkAsync())
                 {
                     foreach (var e in events) unit.AddOutboxMessage(e);
                     await unit.CommitAsync();
@@ -598,7 +598,7 @@ internal static class Program
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning).AddProvider(new LogCounter(rec)));
         services.AddSingleton<IOutboxSerializer>(new RawSerializer(format));
         services.AddSingleton<IOutboxPublisher>(publisher);
-        var writer = c.Writer switch { "batch" => OutboxWriterMode.Compatibility, "copy" => OutboxWriterMode.Copy, _ => OutboxWriterMode.Array };
+        var writer = c.Writer switch { "batch" => OutboxWriterMode.Batch, "copy" => OutboxWriterMode.Copy, _ => OutboxWriterMode.Array };
         services.AddNpgsqlOutboxServices(producer, writer, dispatchDataSource: dispatch);
         services.AddOutboxStorageLayout(arm.Layout);
         services.AddOutboxCompletion(arm.Completion);
@@ -613,9 +613,9 @@ internal static class Program
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = 100;
+            o.BatchSize = 100;
             o.ConcurrentBatches = c.Cb;
-            o.OutboxProcessorFrequencySeconds = 1;
+            o.PollInterval = TimeSpan.FromSeconds(1);
             // design §7: RetryIntervals [1 s]; 4.12 -DL: [1 s] with MaxRetries 2, FailedRetention 300 s.
             o.RetryIntervals = arm.DeadLetters ? [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1)] : [TimeSpan.FromSeconds(1)];
             o.ProcessedRetentionDuration = Settings.ProcessedRetention;

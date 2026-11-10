@@ -1,7 +1,15 @@
 namespace Princz.Outbox.Outbox.BackgroundService;
 
-/// <summary>Coalesces local notifications after durable outbox commits.</summary>
+/// <summary>
+/// Wakes the fresh-lane worker. Producers signal after a durable commit; the worker waits. Signals coalesce: any number of
+/// them before a wait complete one wait. A missed signal costs latency only, because the worker also polls
+/// (<see cref="Options.OutboxOptions.PollInterval"/>).
+/// </summary>
 public interface IOutboxNotifier
 {
+    /// <summary>Signals that new messages may be ready. Must not throw or block; it runs after the producer's commit.</summary>
     void SignalNewMessages();
+
+    /// <summary>Completes when a signal arrived since the previous wait completed, or at once if one is pending.</summary>
+    ValueTask WaitAsync(CancellationToken ct);
 }

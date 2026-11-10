@@ -104,8 +104,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         while (true)
@@ -113,7 +113,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             Task isolation;
             lock (_gate)
             {
-                ThrowIfDisposed();
+                if (_disposed) return Disposed;
                 if (_isolation is null)
                 {
                     _active++;
@@ -122,9 +122,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
                 isolation = _isolation.Task;
             }
             // A message is being republished alone; sending now could close its channel and fail it.
-            await WaitHeldBackAsync(isolation, ct);
+            if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
         }
-        await SendAsync(message, ct);
+        return await SendAsync(message, ct);
     }
 
     /// <summary>
@@ -136,8 +136,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     /// then retries alone, one after another, each waiting for all other sends to finish, so throughput drops to about one
     /// confirm round trip per interrupted message until they are done. Isolate per channel slot if that shows up.
     /// </remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
         var isolation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -147,7 +147,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             Task other;
             lock (_gate)
             {
-                ThrowIfDisposed();
+                if (_disposed) return Disposed;
                 if (_isolation is null)
                 {
                     _isolation = isolation;
@@ -158,18 +158,18 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
                 }
                 other = _isolation.Task;
             }
-            await WaitHeldBackAsync(other, ct);
+            if (!await WaitHeldBackAsync(other, ct)) return OutboxPublishResult.NotSent;
         }
         try
         {
-            await WaitHeldBackAsync(quiet, ct);
+            if (!await WaitHeldBackAsync(quiet, ct)) return OutboxPublishResult.NotSent;
             lock (_gate)
             {
                 // Disposal may have started while nothing was in flight.
-                ThrowIfDisposed();
+                if (_disposed) return Disposed;
                 _active++;
             }
-            await SendAsync(message, ct);
+            return await SendAsync(message, ct);
         }
         finally
         {
@@ -183,58 +183,64 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     }
 
     /// <summary>
-    /// Waits while other sends hold the publisher. Reaching the deadline here means this message was never sent, so it is
-    /// neither charged nor an outage.
+    /// Waits while other sends hold the publisher. False at the deadline: this message was never sent, so it is neither
+    /// charged nor an outage.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask WaitHeldBackAsync(Task other, CancellationToken ct)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> WaitHeldBackAsync(Task other, CancellationToken ct)
     {
-        try { await other.WaitAsync(ct); }
-        catch (OperationCanceledException ex)
+        try
         {
-            throw new OutboxPublishNotSentException("Other sends held the publisher until the deadline.", ex);
+            await other.WaitAsync(ct);
+            return true;
         }
+        catch (OperationCanceledException) { return false; }
     }
 
-    private void ThrowIfDisposed()
-    {
-        // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
-        if (_disposed) OutboxThrowHelper.ThrowBrokerOutage("The publisher is disposed.", new ObjectDisposedException(nameof(RabbitMqOutboxPublisher)));
-    }
+    // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
+    private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
 
     /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask SendAsync(OutboxStoredMessage message, CancellationToken ct)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, CancellationToken ct)
     {
         try
         {
             var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
-            if (channel is not { Channel.IsOpen: true }) channel = await ReplaceClosedChannelAsync(slot, ct);
+            if (channel is not { Channel.IsOpen: true })
+            {
+                // No message was involved; the slot stays empty and the next attempt tries again.
+                channel = await ReplaceClosedChannelAsync(slot, ct);
+                if (channel is null) return OutboxPublishResult.Outage("A RabbitMQ channel could not be opened.");
+            }
             var contentType = _contentType ?? OutboxContentTypes.ContentType(message.Format)
                 ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
-            // Faults on broker nacks and mandatory returns (a return is reported as unavailable below). Memory stays owned by the dispatch batch until this await completes.
+            // Faults on broker nacks and mandatory returns, both classified below. Memory stays owned by the dispatch batch until this await completes.
             await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), contentType, OutboxContentTypes.ContentEncoding(message.Encoding),
                 message.TypeId.ToString(CultureInfo.InvariantCulture), message, ct);
+            return OutboxPublishResult.Published;
         }
+        // No message can be sent, whatever succeeded earlier, so this must not charge one.
         catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
         {
-            // No message can be sent, whatever succeeded earlier, so this must not charge one.
-            OutboxThrowHelper.ThrowBrokerOutage("The RabbitMQ connection is closed.", ex);
+            return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
         }
         catch (OperationInterruptedException ex)
         {
             // The exchange is fixed for this publisher, so these two replies mean no message can be sent.
-            if (ex.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused)
-                OutboxThrowHelper.ThrowBrokerOutage("The RabbitMQ exchange is missing or not permitted.", ex);
-            OutboxThrowHelper.ThrowPublishInterrupted("The RabbitMQ channel closed during publication.", ex);
+            return ex.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
+                ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
+                : OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
         }
+        // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
+        // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
         catch (PublishReturnException ex)
         {
-            // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
-            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
-            throw new OutboxPublisherUnavailableException("The broker returned the message as unroutable.", ex);
+            return OutboxPublishResult.Unavailable("The broker returned the message as unroutable. " + OutboxErrorText.Describe(ex));
         }
+        // A broker nack belongs to this message.
+        catch (PublishException ex) { return OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
         finally
         {
             lock (_gate)
@@ -251,9 +257,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey
         : _routingKeys.GetOrAdd(typeId, static (id, self) => self._routingKeyForType!(id) is { } key ? new CachedString(key) : self._routingKey, this);
 
-    /// <summary>A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel.</summary>
+    /// <summary>
+    /// A channel-level broker exception does not trigger connection recovery, so one caller replaces the channel. Null when no
+    /// channel could be opened.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<RabbitMqConfirmedChannel> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
+    private async ValueTask<RabbitMqConfirmedChannel?> ReplaceClosedChannelAsync(ChannelSlot slot, CancellationToken ct)
     {
         await slot.Replacing.WaitAsync(ct);
         try
@@ -269,11 +278,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
             slot.Current = channel;
             return channel;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // No message was involved; the slot stays empty and the next attempt tries again.
-            return OutboxThrowHelper.ThrowBrokerOutage<RabbitMqConfirmedChannel>("A RabbitMQ channel could not be opened.", ex);
-        }
+        catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
         finally { slot.Replacing.Release(); }
     }
 

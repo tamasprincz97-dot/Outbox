@@ -25,8 +25,8 @@ namespace Princz.Outbox.Test.TestCases
 
         /// <summary>
         /// T4 — A message that always fails publishing exhausts its retry budget and is dead-lettered.
-        /// After MaxRetries+1 Execute calls the message must have FailedPermanentlyOnUtc set and
-        /// ProcessedOnUtc still null.
+        /// Two intervals allow two attempts: after the first the row waits, after the second it is dead-lettered
+        /// (FailedPermanentlyOnUtc set, ProcessedOnUtc still null) and not read again.
         /// </summary>
         [Fact]
         public async Task PoisonMessage_ExhaustsRetries_IsDeadLettered()
@@ -43,11 +43,10 @@ namespace Princz.Outbox.Test.TestCases
 
             var options = Options.Create(new OutboxOptions
             {
-                OutboxProcessorBatchSize = 10,
-                OutboxProcessorFrequencySeconds = 60,
-                OutboxProcessorMaxParalleism = 1,
+                BatchSize = 10,
+                PollInterval = TimeSpan.FromSeconds(60),
+                PublishParallelism = 1,
                 RetryIntervals = [TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(1)],
-                // MaxRetries == 2
             });
 
             await using var store = CreateStore();
@@ -55,7 +54,7 @@ namespace Princz.Outbox.Test.TestCases
                 NullLogger<OutboxDispatcher>.Instance);
 
             var ct = CancellationToken.None;
-            int totalIterations = options.Value.MaxRetries + 1; // 3 iterations to exhaust 2 retries
+            int totalIterations = options.Value.MaxAttempts;
 
             // Act — each iteration: force next_retry_at to the past so the row is acquirable,
             // then run Execute; repeat until retry budget is exhausted.
@@ -66,7 +65,10 @@ namespace Princz.Outbox.Test.TestCases
                     $"UPDATE {Tables.State} SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
 
                 // The first attempt claims the fresh row; every later one finds it in the due lane.
-                await proc.DispatchAsync(i == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due, ct);
+                var result = await proc.DispatchAsync(i == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due, ct);
+                Assert.Equal(1, result.Retried);
+                using (var check = dbFactory.CreateDbContext())
+                    Assert.Equal(i == totalIterations - 1, (await check.OutboxMessages.SingleAsync(ct)).FailedPermanentlyOnUtc is not null);
 
                 // Clear the EF tracking cache so the next Execute sees fresh DB state
                 dbContext.ChangeTracker.Clear();
@@ -81,6 +83,10 @@ namespace Princz.Outbox.Test.TestCases
 
             Assert.NotNull(message.FailedPermanentlyOnUtc);
             Assert.Null(message.ProcessedOnUtc);
+            Assert.Equal(totalIterations, message.RetryCount);
+            await dbContext.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET next_retry_at = NOW() - INTERVAL '1 second' WHERE next_retry_at IS NOT NULL");
+            Assert.Equal(0, (await proc.DispatchAsync(OutboxReadLane.Due, ct)).Acquired);
         }
 
         /// <summary>
@@ -92,7 +98,7 @@ namespace Princz.Outbox.Test.TestCases
         {
             // Arrange
             // Batches of 5 for 20 rows: both dispatchers keep claiming until the table is drained, so they contend.
-            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory, o => o.OutboxProcessorBatchSize = 5);
+            await using var services = TestDataFactory.BuildServiceProvider(TestDbContextFactory, o => o.BatchSize = 5);
             var dbFactory = services.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
             using var setupContext = dbFactory.CreateDbContext();
 
@@ -202,9 +208,9 @@ namespace Princz.Outbox.Test.TestCases
             {
                 var options = Options.Create(new OutboxOptions
                 {
-                    OutboxProcessorBatchSize = 1,   // exactly one message per Execute call
-                    OutboxProcessorFrequencySeconds = 60,
-                    OutboxProcessorMaxParalleism = 1,
+                    BatchSize = 1,   // exactly one message per Execute call
+                    PollInterval = TimeSpan.FromSeconds(60),
+                    PublishParallelism = 1,
                 });
 
                 // Act — run Execute 5 times; after each call, record which message was just processed
@@ -255,17 +261,17 @@ namespace Princz.Outbox.Test.TestCases
         private sealed class RecordingPublisher : IOutboxPublisher
         {
             public List<Guid> PublishedOutboxMessageIds { get; } = [];
-            public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+            public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
             {
                 PublishedOutboxMessageIds.Add(message.Id);
-                return ValueTask.CompletedTask;
+                return default;
             }
         }
 
         private sealed class AlwaysFailingPublisher : IOutboxPublisher
         {
-            public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-                ValueTask.FromException(new InvalidOperationException("Test: poison message"));
+            public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+                new(OutboxPublishResult.Failed("Test: poison message"));
         }
     }
 

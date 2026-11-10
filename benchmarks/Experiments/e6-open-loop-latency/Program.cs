@@ -282,7 +282,7 @@ internal static class Program
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = Batch; o.OutboxProcessorMaxParalleism = Parallelism; o.ConcurrentBatches = ConcurrentBatches;
+            o.BatchSize = Batch; o.PublishParallelism = Parallelism; o.ConcurrentBatches = ConcurrentBatches;
         });
         await using var provider = services.BuildServiceProvider();
         var producer = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
@@ -298,7 +298,7 @@ internal static class Program
             try
             {
                 started[seq] = Stopwatch.GetTimestamp();
-                await using var unit = await producer.CreateUnitOfWork();
+                await using var unit = await producer.CreateUnitOfWorkAsync();
                 unit.AddOutboxMessage(new Event { OutboxMessageId = Guid.CreateVersion7(), Seq = seq, CreatedTicks = created[seq], Text = text });
                 await unit.CommitAsync();
                 committed[seq] = Stopwatch.GetTimestamp();
@@ -366,7 +366,7 @@ internal static class Program
                     var first = seq;
                     try
                     {
-                        await using var unit = await producer.CreateUnitOfWork();
+                        await using var unit = await producer.CreateUnitOfWorkAsync();
                         for (var b = 0; b < Batch; b++, seq++)
                         {
                             created[seq] = started[seq] = Stopwatch.GetTimestamp();

@@ -251,8 +251,8 @@ internal static class Program
             services.AddOutboxProcessorBackgroundService();
             services.Configure<OutboxOptions>(o =>
             {
-                o.OutboxProcessorBatchSize = 100;
-                o.OutboxProcessorMaxParalleism = parallelism;
+                o.BatchSize = 100;
+                o.PublishParallelism = parallelism;
                 o.ConcurrentBatches = concurrentBatches;
             });
             await using var provider = services.BuildServiceProvider();
@@ -285,7 +285,7 @@ internal static class Program
                         continue;
                     }
                     var n = Math.Min(due - k, 1000);
-                    await using (var unit = await unitOfWork.CreateUnitOfWork())
+                    await using (var unit = await unitOfWork.CreateUnitOfWorkAsync())
                     {
                         for (var i = 0L; i < n; i++)
                             unit.AddOutboxMessage(new Event { OutboxMessageId = Guid.CreateVersion7(), Due = t0 + (long)((k + i) * ticksPerMessage), Text = text });
@@ -358,7 +358,7 @@ internal static class Program
             // Backlog drain at full speed, with the window's dead tuples and garbage still in the table.
             phase = "drain";
             var drainWalStart = await Lsn(admin);
-            await using (var unit = await unitOfWork.CreateUnitOfWork())
+            await using (var unit = await unitOfWork.CreateUnitOfWorkAsync())
             {
                 var now = Stopwatch.GetTimestamp();
                 for (var i = 0; i < backlog; i++) unit.AddOutboxMessage(new Event { OutboxMessageId = Guid.CreateVersion7(), Due = now, Text = text });

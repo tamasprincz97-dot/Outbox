@@ -49,7 +49,7 @@ namespace Princz.Outbox.Migrations
                 {
                     id = table.Column<Guid>(type: "uuid", nullable: false),
                     processed_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
-                    next_retry_at = table.Column<DateTimeOffset>(type: "timestamptz", nullable: true),
+                    next_retry_at = table.Column<DateTime>(type: "timestamptz", nullable: true),
                     failed_permanently_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
                     type_id = table.Column<int>(type: "integer", nullable: false),
                     content_format = table.Column<short>(type: "smallint", nullable: false),

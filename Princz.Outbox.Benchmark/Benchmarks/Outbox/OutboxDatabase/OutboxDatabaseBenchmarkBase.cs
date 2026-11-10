@@ -3,6 +3,7 @@ using BenchmarkDotNet.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
+using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
@@ -127,7 +128,7 @@ public abstract class OutboxDatabaseBenchmarkBase
             var lane = Lanes[i] = new Lane
             {
                 Ids = own,
-                Failures = own.Select((id, n) => new OutboxRetry(id, n % 3, "broker unavailable")).ToArray(),
+                Failures = own.Select((id, n) => new OutboxRetry(id, n % 3, "broker unavailable", OutboxDispatcher.RetryAfter(n % 3, RetryIntervals))).ToArray(),
             };
             Random.Shared.NextBytes(lane.Payload);
             lane.Connection = _dataSource.OpenConnection();
@@ -239,7 +240,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         var save = Rent(commands, Saves, static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single), lane.Save);
         try
         {
-            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, RetryIntervals);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             await command.ExecuteNonQueryAsync();
         }

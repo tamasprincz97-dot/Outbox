@@ -15,7 +15,7 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 internal sealed class OutboxBackgroundService(
     IOptions<OutboxOptions> outboxOptions,
     ILogger<OutboxBackgroundService> logger,
-    OutboxNotifier notifier,
+    IOutboxNotifier notifier,
     OutboxPipeline pipeline,
     TimeProvider? timeProvider = null,
     IOutboxStore? store = null) : Microsoft.Extensions.Hosting.BackgroundService
@@ -96,7 +96,7 @@ internal sealed class OutboxBackgroundService(
 
     private async Task PollAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds), _timeProvider);
+        using var timer = new PeriodicTimer(_options.PollInterval, _timeProvider);
         while (await timer.WaitForNextTickAsync(ct))
         {
             notifier.SignalNewMessages();

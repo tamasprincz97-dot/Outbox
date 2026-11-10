@@ -83,7 +83,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
 
     private static async Task SaveAsync(IServiceProvider provider, int count)
     {
-        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork();
+        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWorkAsync();
         for (var i = 0; i < count; i++)
             unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
         await unit.CommitAsync();
@@ -111,7 +111,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
             Assert.Equal(3, batch.Messages.Count);
             var ids = batch.Messages.Select(m => m.Id).ToArray();
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 1), await batch.SaveAsync(ids[..1],
-                new OutboxRetry[] { new(ids[1], 0, "temporary") }, [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]));
+                new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
         }
 
         // Reading writes nothing and a released row is never touched, so only the two outcomes write.
@@ -127,7 +127,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
 
         var store = provider.GetRequiredService<IOutboxStore>();
         await using (var batch = await store.ReadBatchAsync(2))
-            Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default, [TimeSpan.FromMinutes(1)])).Completed);
+            Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default)).Completed);
 
         Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Main} on")], await WritesAsync());
     }
@@ -168,7 +168,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         await using (var batch = await store.ReadBatchAsync(1))
         {
             id = batch.Messages.Single().Id;
-            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal") }, [TimeSpan.FromMinutes(1)])).Retried);
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal", null) })).Retried);
         }
         Assert.Equal(1, await store.ReplayAsync(id));
 
@@ -193,10 +193,10 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = [];
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Ids.Add(message.Id);
-            return ValueTask.CompletedTask;
+            return default;
         }
     }
 }

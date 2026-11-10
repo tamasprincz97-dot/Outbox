@@ -254,22 +254,26 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
         var sql = OutboxLayoutSql.Split;
         var ids = Enumerable.Range(0, 3).Select(i => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMinutes(-10 + i))).ToArray();
         foreach (var id in ids)
-            await using (var insert = db.CreateCommand(sql.InsertFor(OutboxContentFormat.Json, OutboxContentEncoding.None)))
+            await using (var insert = db.CreateCommand(sql.Insert))
             {
                 insert.Parameters.Add(new NpgsqlParameter { Value = id });
                 insert.Parameters.Add(new NpgsqlParameter { Value = TestDataFactory.ProductAddedEventTypeId });
+                insert.Parameters.Add(new NpgsqlParameter { Value = (short)OutboxContentFormat.Json });
+                insert.Parameters.Add(new NpgsqlParameter { Value = (short)OutboxContentEncoding.None });
+                insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Uuid, Value = DBNull.Value });
+                insert.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Text, Value = DBNull.Value });
                 insert.Parameters.Add(new NpgsqlParameter { Value = "{}"u8.ToArray() });
                 await insert.ExecuteNonQueryAsync();
             }
         using var store = new NpgsqlPooledOutboxStore(db) { Layout = OutboxStorageLayout.Split, Completion = OutboxCompletion.DeleteState };
         await using (var batch = await store.ReadBatchAsync(2))
-            await batch.SaveAsync(ids[..2], default, [TimeSpan.Zero]);
+            await batch.SaveAsync(ids[..2], default);
         Assert.Equal([ids[2]], await StateIdsAsync());
         Assert.Equal(3L, await ScalarAsync<long>(db, "SELECT count(*) FROM outbox.outbox_message_records"));
         // The completed messages are not claimed again.
         await using (var batch = await store.ReadBatchAsync(5))
             Assert.Equal([ids[2]], batch.Messages.Select(m => m.Id));
-        Assert.Equal(OutboxMessageIds.GetTimestamp(ids[2]).UtcDateTime, await store.GetOldestPendingAsync());
+        Assert.Equal(OutboxMessageIds.GetTimestamp(ids[2]).UtcDateTime, (await store.GetBacklogAsync()).OldestPending);
 
         // History is kept until its id time passes the cutoff; the pending message's record stays.
         var early = await store.PurgeAsync(OutboxMessageIds.GetTimestamp(ids[0]).UtcDateTime, DateTime.UtcNow, DateTime.UtcNow.AddDays(-30), 1);

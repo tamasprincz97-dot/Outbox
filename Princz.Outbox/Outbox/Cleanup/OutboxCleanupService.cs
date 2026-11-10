@@ -10,7 +10,7 @@ namespace Princz.Outbox.Outbox.Cleanup
 {
     /// <summary>
     /// Background service that periodically purges old outbox and inbox records through the registered
-    /// <see cref="IOutboxRetention"/>. Run frequency: OutboxProcessorFrequencySeconds * 60 (check every ~1 min by default).
+    /// <see cref="IOutboxRetention"/>, at start and then every <see cref="OutboxOptions.CleanupInterval"/> (5 min by default).
     /// </summary>
     public sealed class OutboxCleanupService(
         IOutboxRetention retention,
@@ -29,7 +29,7 @@ namespace Princz.Outbox.Outbox.Cleanup
 
         protected override async Task ExecuteAsync(CancellationToken stoppingToken)
         {
-            using var timer = new PeriodicTimer(OutboxPartitioning.CleanupPeriod(_options), timeProvider);
+            using var timer = new PeriodicTimer(_options.CleanupInterval, timeProvider);
 
             // Once at start, so partitions exist (and expired ones go) before the first period passes.
             for (var first = true; first || await timer.WaitForNextTickAsync(stoppingToken); first = false)

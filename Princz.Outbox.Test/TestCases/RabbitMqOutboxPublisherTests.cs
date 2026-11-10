@@ -233,10 +233,9 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var connection = await new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = $"missing-{Guid.NewGuid():N}" });
-        var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
-        Assert.False(failure.IndependentOfMessage);
-        Assert.IsType<PublishReturnException>(failure.InnerException);
+        var failure = await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1, 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None));
+        Assert.Equal(OutboxPublishStatus.Unavailable, failure.Status);
+        Assert.Contains(typeof(PublishReturnException).FullName!, failure.Error);
     }
 
     [Fact]
@@ -249,14 +248,15 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         var message = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 7, 9 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
-        var failure = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () => await publisher.PublishAsync(message));
-        Assert.Contains("404", failure.ToString());
+        var failure = await publisher.PublishAsync(message);
+        Assert.Equal(OutboxPublishStatus.Outage, failure.Status);
+        Assert.Contains("404", failure.Error);
 
         await reader.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
         try
         {
             await reader.QueueBindAsync(queue.QueueName, exchange, "message");
-            await publisher.PublishAsync(message);
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(message)).Status);
             var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
             Assert.NotNull(delivered);
             Assert.Equal(message.Id.ToString("D"), delivered.BasicProperties.MessageId);
@@ -308,12 +308,13 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         OutboxStoredMessage Message() => new(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
-        await publisher.PublishAsync(Message());
-        var rejected = await Assert.ThrowsAsync<RabbitMQ.Client.Exceptions.PublishException>(async () => await publisher.PublishAsync(Message()));
-        Assert.False(rejected.IsReturn);
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+        var rejected = await publisher.PublishAsync(Message());
+        Assert.Equal(OutboxPublishStatus.Failed, rejected.Status);
+        Assert.Contains(typeof(RabbitMQ.Client.Exceptions.PublishException).FullName!, rejected.Error);
 
         Assert.NotNull(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
-        await publisher.PublishAsync(Message());
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
     }
 
     [Fact]
@@ -325,8 +326,8 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         for (var i = 0; i < 10; i++)
-            await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
+            Assert.Equal(OutboxPublishStatus.Outage,
+                (await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None))).Status);
         Assert.Equal(1, recorded.Count);
     }
 
@@ -341,11 +342,12 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         Assert.Equal(1, CountingConnection.Created(counting));
 
-        await Assert.ThrowsAsync<OutboxPublishInterruptedException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
+        Assert.Equal(OutboxPublishStatus.Interrupted,
+            (await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[OversizedBytes], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None))).Status);
 
-        await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
+        var results = await Task.WhenAll(Enumerable.Range(0, 64).Select(_ =>
             publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()));
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
         Assert.Equal(2, CountingConnection.Created(counting));
         Assert.Equal(64u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
     }
@@ -360,9 +362,9 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
             new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
         var publishes = Enumerable.Range(0, 200).Select(i => publisher.PublishAsync(new OutboxStoredMessage(
             Guid.NewGuid(), 1, i == 100 ? new byte[OversizedBytes] : new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()).ToArray();
-        var failures = await Task.WhenAll(publishes.Select(async publish => await Record.ExceptionAsync(() => publish)));
-        Assert.Contains(failures, failure => failure is not null);
-        Assert.All(failures, failure => Assert.True(failure is null or OutboxPublishInterruptedException, failure?.ToString()));
+        var results = await Task.WhenAll(publishes);
+        Assert.Contains(results, result => result.Status != OutboxPublishStatus.Published);
+        Assert.All(results, result => Assert.True(result.Status is OutboxPublishStatus.Published or OutboxPublishStatus.Interrupted, result.ToString()));
     }
 
     [Fact]
@@ -376,11 +378,10 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var publishes = Enumerable.Range(0, 128).Select(_ =>
             publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask()).ToArray();
         await publisher.DisposeAsync();
-        Assert.All(publishes, publish => Assert.True(publish.IsCompletedSuccessfully));
+        Assert.All(publishes, publish => Assert.Equal(OutboxPublishStatus.Published, publish.Result.Status));
         Assert.Equal(128u, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
-        var late = await Assert.ThrowsAsync<OutboxPublisherUnavailableException>(async () =>
-            await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)));
-        Assert.True(late.IndependentOfMessage);
+        var late = await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None));
+        Assert.Equal(OutboxPublishStatus.Outage, late.Status);
         Assert.True(connection.IsOpen);
     }
 
@@ -544,7 +545,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism) =>
         new(store, publisher, Options.Create(new OutboxOptions
         {
-            OutboxProcessorBatchSize = 100, OutboxProcessorMaxParalleism = parallelism,
+            BatchSize = 100, PublishParallelism = parallelism,
             PublishBatchTimeout = TimeSpan.FromSeconds(30), RetryIntervals = [TimeSpan.FromMinutes(1)]
         }), NullLogger<OutboxDispatcher>.Instance);
 
@@ -605,7 +606,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             using var storeB = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var options = Options.Create(new OutboxOptions
             {
-                OutboxProcessorBatchSize = 1, OutboxProcessorMaxParalleism = 1, PublishBatchTimeout = TimeSpan.FromSeconds(30),
+                BatchSize = 1, PublishParallelism = 1, PublishBatchTimeout = TimeSpan.FromSeconds(30),
                 RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero]
             });
             var retryingA = new RetriesWhileOtherBatchSends(publisher, gate);
@@ -642,14 +643,14 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     /// </summary>
     private sealed class RetriesWhileOtherBatchSends(IOutboxPublisher inner, OversizedGate gate) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            ValueTask.FromException(new OutboxPublishInterruptedException("The channel was closed by another batch."));
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+            new(OutboxPublishResult.Interrupted("The channel was closed by another batch."));
 
-        public async ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var retry = inner.PublishAloneAsync(message, ct);
             gate.Open();
-            await retry;
+            return await retry;
         }
     }
 
@@ -673,12 +674,12 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             var alone = publisher.PublishAloneAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).AsTask();
 
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-            await Assert.ThrowsAsync<OutboxPublishNotSentException>(async () =>
-                await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), deadline.Token));
+            Assert.Equal(OutboxPublishStatus.NotSent,
+                (await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), deadline.Token)).Status);
 
             gate.Open();
-            await Assert.ThrowsAsync<OutboxPublishInterruptedException>(() => oversized);
-            await alone;
+            Assert.Equal(OutboxPublishStatus.Interrupted, (await oversized).Status);
+            Assert.Equal(OutboxPublishStatus.Published, (await alone).Status);
             var delivered = await reader.BasicGetAsync(queue.QueueName, autoAck: true);
             Assert.Equal(new byte[] { 1 }, delivered!.Body.ToArray());
             Assert.Null(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
@@ -720,10 +721,11 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private sealed class DeleteExchangeAfterFirstPublish(IOutboxPublisher inner, IChannel admin, string exchange) : IOutboxPublisher
     {
         private int _calls;
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            await inner.PublishAsync(message, ct);
+            var result = await inner.PublishAsync(message, ct);
             if (Interlocked.Increment(ref _calls) == 1) await admin.ExchangeDeleteAsync(exchange, cancellationToken: ct);
+            return result;
         }
     }
 
@@ -758,10 +760,11 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     private sealed class CloseConnectionAfterFirstPublish(IOutboxPublisher inner, IConnection connection) : IOutboxPublisher
     {
         private int _calls;
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            await inner.PublishAsync(message, ct);
+            var result = await inner.PublishAsync(message, ct);
             if (Interlocked.Increment(ref _calls) == 1) await connection.CloseAsync(ct);
+            return result;
         }
     }
 
@@ -801,7 +804,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
 
     private sealed class ReturnOnlyThird(IOutboxPublisher bound, IOutboxPublisher unbound) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
             (message.Content.Span[0] == 3 ? unbound : bound).PublishAsync(message, ct);
     }
 

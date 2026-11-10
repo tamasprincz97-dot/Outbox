@@ -10,7 +10,7 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// <summary>
 /// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.
 /// A singleton dispatcher serves every cycle; only a dispatcher registered per batch (scoped MassTransit publishing) gets a
-/// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × OutboxProcessorMaxParalleism
+/// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
 public sealed class OutboxPipeline
@@ -82,7 +82,7 @@ public sealed class OutboxPipeline
             {
                 var result = await RunBatchAsync(OutboxReadLane.Fresh, ct);
                 lock (drainLock) total = Add(total, result);
-                return MayHaveMore(result, settings.OutboxProcessorBatchSize);
+                return MayHaveMore(result, settings.BatchSize);
             }
             catch (Exception ex)
             {

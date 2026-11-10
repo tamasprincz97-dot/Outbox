@@ -73,7 +73,6 @@ public sealed class OutboxOldestPendingAgeTests
         public DateTime? Oldest { get; set; }
         public int Calls { get; private set; }
         public long? DeadLetters { get; set; }
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) { Calls++; return ValueTask.FromResult(Oldest); }
         public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) { Calls++; return ValueTask.FromResult(new OutboxBacklog(Oldest, DeadLetters)); }
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();

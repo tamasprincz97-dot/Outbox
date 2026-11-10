@@ -148,7 +148,7 @@ internal static class Program
         }
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializer, TimeProvider.System,
             writerMode: writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Array);
-        return provider.CreateUnitOfWork;
+        return () => provider.CreateUnitOfWorkAsync();
     }
 
     private static async Task Commit(Func<ValueTask<IOutboxUnitOfWork>> factory, ProducerEvent[] messages)

@@ -50,22 +50,17 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-        TimeSpan[] retryIntervals, CancellationToken ct = default)
+        CancellationToken ct = default)
     {
         var state = Interlocked.CompareExchange(ref _state, Finished, Open);
         ObjectDisposedException.ThrowIf(state == Disposed, this);
         if (state != Open) ThrowHelper.ThrowInvalidOperationException("This outbox batch has already been saved, or its save failed. Dispose it and read again.");
-        if (!failures.IsEmpty)
-        {
-            ArgumentNullException.ThrowIfNull(retryIntervals);
-            ArgumentOutOfRangeException.ThrowIfZero(retryIntervals.Length);
-        }
         RequireOwned(confirmed.Span, failures.Span);
 
         var save = session.RentSave();
         try
         {
-            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, retryIntervals);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span);
             await command.EnsurePreparedAsync(ct);
             await command.ExecuteNonQueryAsync(ct);
         }
@@ -146,7 +141,7 @@ internal sealed class EmptyOutboxReadBatch : IOutboxReadBatch
 
     /// <summary>Saves nothing and returns zero outcomes; any outcome is rejected, since no message belongs to this batch.</summary>
     public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-        TimeSpan[] retryIntervals, CancellationToken ct = default)
+        CancellationToken ct = default)
     {
         if (!confirmed.IsEmpty || !failures.IsEmpty) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
         return default;

@@ -48,17 +48,17 @@ internal static class CrashComparison
         var serializer = new SystemTextJsonOutboxSerializer(Program.Json);
         var content = Program.CreateMessages(1, PayloadBytes)[0].Data;
 
-        var saved = new RecordingIds(); var seedProvider = new NpgsqlOutboxUnitOfWorkProvider(durable, serializer, TimeProvider.System, useBinaryCopy: true);
+        var saved = new RecordingIds(); var seedProvider = new NpgsqlOutboxUnitOfWorkProvider(durable, serializer, TimeProvider.System, writerMode: OutboxWriterMode.Copy);
         for (var seeded = 0; seeded < SeedRows; seeded += SeedChunk)
         {
-            await using var uow = await seedProvider.CreateUnitOfWork();
+            await using var uow = await seedProvider.CreateUnitOfWorkAsync();
             for (var i = 0; i < SeedChunk; i++) uow.AddOutboxMessage(new ComparisonMessage(saved.Next(), content));
             await uow.CommitAsync(); saved.CommitPending();
         }
 
         await using var store = new NpgsqlPooledOutboxStore(dispatch);
         var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore(store);
-        var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions { PublishParallelism = 64 }), NullLogger<OutboxDispatcher>.Instance);
         var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var stop = new CancellationTokenSource();
         async Task Loop(Func<Task> step)
@@ -69,7 +69,7 @@ internal static class CrashComparison
         var saving = !withSaver ? Task.CompletedTask : Task.Run(() => Loop(async () =>
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(durable, serializer, TimeProvider.System);
-            await using var uow = await provider.CreateUnitOfWork();
+            await using var uow = await provider.CreateUnitOfWorkAsync();
             uow.AddOutboxMessage(new ComparisonMessage(saved.Next(), content));
             // An id counts only once the commit has returned.
             await uow.CommitAsync(); saved.CommitPending();
@@ -195,7 +195,7 @@ internal static class CrashComparison
 
     private sealed class RecordingPublisher(ConcurrentQueue<Guid> handed) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return default; }
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return default; }
     }
 
     /// <summary>The real store. A completion counts as acknowledged only once SaveAsync, the commit, has returned.</summary>
@@ -208,16 +208,16 @@ internal static class CrashComparison
         public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new Batch(await inner.ReadBatchAsync(batchSize, lane, ct), this);
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => inner.GetOldestPendingAsync(ct);
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => inner.GetBacklogAsync(ct);
 
         private sealed class Batch(IOutboxReadBatch inner, RecordingStore owner) : IOutboxReadBatch
         {
             public IReadOnlyList<OutboxStoredMessage> Messages => inner.Messages;
-            public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct = default)
+            public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, CancellationToken ct = default)
             {
                 // Copied first: the dispatcher returns this pooled memory once the save completes. A throw records nothing.
                 var ids = confirmed.ToArray();
-                var outcomes = await inner.SaveAsync(confirmed, failures, retryIntervals, ct);
+                var outcomes = await inner.SaveAsync(confirmed, failures, ct);
                 foreach (var id in ids) owner._completed.Enqueue(id);
                 Interlocked.Add(ref owner._count, ids.Length);
                 return outcomes;

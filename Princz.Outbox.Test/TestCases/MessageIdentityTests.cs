@@ -29,12 +29,12 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
     private async Task<IOutboxUnitOfWork> CreateUnitOfWorkAsync(string writer, NpgsqlDataSource source) => writer switch
     {
         "array" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            writerMode: OutboxWriterMode.Array, layout: TestLayout.Current).CreateUnitOfWork(),
+            writerMode: OutboxWriterMode.Array, layout: TestLayout.Current).CreateUnitOfWorkAsync(),
         "copy" => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System,
-            writerMode: OutboxWriterMode.Copy, layout: TestLayout.Current).CreateUnitOfWork(),
+            writerMode: OutboxWriterMode.Copy, layout: TestLayout.Current).CreateUnitOfWorkAsync(),
         "efcore" => await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
-            TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWork(),
-        _ => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: TestLayout.Current).CreateUnitOfWork(),
+            TestDataFactory.JsonOutboxSerializer, TimeProvider.System).CreateUnitOfWorkAsync(),
+        _ => await new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, layout: TestLayout.Current).CreateUnitOfWorkAsync(),
     };
 
     private async Task<bool> RowExistsAsync(Guid id)

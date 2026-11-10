@@ -82,7 +82,7 @@ internal static class Program
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
         services.AddOutboxProcessorBackgroundService();
-        services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = PollSeconds);
+        services.Configure<OutboxOptions>(o => o.PollInterval = TimeSpan.FromSeconds(PollSeconds));
         await using var provider = services.BuildServiceProvider();
 
         using var stop = new CancellationTokenSource();
@@ -90,7 +90,7 @@ internal static class Program
         if (arm == "notify")
         {
             var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            listen = Listen(provider.GetRequiredService<OutboxNotifier>(), ready, stop.Token);
+            listen = Listen(provider.GetRequiredService<IOutboxNotifier>(), ready, stop.Token);
             await ready.Task;
         }
         var hosted = provider.GetServices<IHostedService>().ToList();
@@ -104,7 +104,7 @@ internal static class Program
     }
 
     // ponytail: no reconnect on a dropped LISTEN connection; the 5 s poll still delivers. A real feature needs reconnect + re-signal.
-    private static async Task Listen(OutboxNotifier notifier, TaskCompletionSource ready, CancellationToken ct)
+    private static async Task Listen(IOutboxNotifier notifier, TaskCompletionSource ready, CancellationToken ct)
     {
         try
         {
@@ -141,7 +141,7 @@ internal static class Program
             if (seq == 0) Console.WriteLine("MEASURE");
             var remaining = dueMs - Stopwatch.GetElapsedTime(start).TotalMilliseconds;
             if (remaining > 0) await Task.Delay(TimeSpan.FromMilliseconds(remaining));
-            await using (var unit = await producer.CreateUnitOfWork())
+            await using (var unit = await producer.CreateUnitOfWorkAsync())
             {
                 // Timestamp taken before the commit: e2e covers commit + wake-up + read + publish + delivery.
                 unit.AddOutboxMessage(new Event

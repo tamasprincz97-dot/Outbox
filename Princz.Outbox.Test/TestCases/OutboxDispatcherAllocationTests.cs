@@ -25,6 +25,7 @@ public sealed class OutboxDispatcherAllocationTests
         {
             await Task.Yield();
             published.Add(message.Content.Span[0]);
+            return OutboxPublishResult.Published;
         });
         var cancellations = 0;
         var operation = new object();
@@ -63,6 +64,7 @@ public sealed class OutboxDispatcherAllocationTests
             await release.Task.WaitAsync(ct);
             // The payload is pooled memory owned by the batch, so it must still be intact here.
             Assert.Equal(0, message.Content.Span[0]);
+            return OutboxPublishResult.Published;
         });
         var dispatch = Dispatcher(store, publisher).DispatchAsync().AsTask();
         try
@@ -90,8 +92,8 @@ public sealed class OutboxDispatcherAllocationTests
             attempts.Add(index);
             // Only the first attempt, which shared the channel with its siblings, is interrupted.
             return index == 0 && attempts.Count(a => a == 0) == 1
-                ? ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"))
-                : ValueTask.CompletedTask;
+                ? new ValueTask<OutboxPublishResult>(OutboxPublishResult.Interrupted("shared channel closed"))
+                : default;
         });
 
         var result = await Dispatcher(store, publisher, parallelism: 1).DispatchAsync();
@@ -150,11 +152,11 @@ public sealed class OutboxDispatcherAllocationTests
             if (message.Content.Span[0] == 0)
             {
                 if (++interrupted > 1) throw new InvalidOperationException("An isolated publish started during shutdown.");
-                return ValueTask.FromException(new OutboxPublishInterruptedException("shared channel closed"));
+                return new ValueTask<OutboxPublishResult>(OutboxPublishResult.Interrupted("shared channel closed"));
             }
 
             stopping.Cancel();
-            return ValueTask.CompletedTask;
+            return default;
         });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -169,16 +171,16 @@ public sealed class OutboxDispatcherAllocationTests
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism = 4) =>
-        new(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
+        new(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
 
-    private sealed class DelegatePublisher(Func<OutboxStoredMessage, CancellationToken, ValueTask> publish) : IOutboxPublisher
+    private sealed class DelegatePublisher(Func<OutboxStoredMessage, CancellationToken, ValueTask<OutboxPublishResult>> publish) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => publish(message, ct);
     }
 
     private sealed class CompletedPublisher : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
@@ -189,12 +191,12 @@ public sealed class OutboxDispatcherAllocationTests
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-            TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+            CancellationToken ct = default) =>
             new(new OutboxSavedOutcomes(confirmed.Length, failures.Length, _messages.Length - confirmed.Length - failures.Length));
         public ValueTask DisposeAsync() => default;
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     private sealed class MemoryStore(int count) : IOutboxStore
@@ -212,6 +214,6 @@ public sealed class OutboxDispatcherAllocationTests
 
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 }

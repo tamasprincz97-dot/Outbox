@@ -43,7 +43,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         }
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => inner.GetOldestPendingAsync(ct);
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => inner.GetBacklogAsync(ct);
     }
 
     private sealed class DiagnosticLoggerProvider : ILoggerProvider
@@ -70,8 +70,8 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorFrequencySeconds = 3600;
-            o.OutboxProcessorBatchSize = batchSize;
+            o.PollInterval = TimeSpan.FromSeconds(3600);
+            o.BatchSize = batchSize;
         });
         services.AddMassTransitTestHarness(c => c.SetTestTimeouts(TimeSpan.FromSeconds(10)));
         return services.BuildServiceProvider();
@@ -119,7 +119,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();
-        services.Configure<OutboxOptions>(o => o.OutboxProcessorFrequencySeconds = 3600);
+        services.Configure<OutboxOptions>(o => o.PollInterval = TimeSpan.FromSeconds(3600));
         services.AddMassTransitTestHarness(c => c.SetTestTimeouts(TimeSpan.FromSeconds(10)));
         await using var provider = services.BuildServiceProvider();
         var harness = provider.GetRequiredService<ITestHarness>();
@@ -129,7 +129,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         try
         {
             await observed.Idle.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await using (var uow = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork())
+            await using (var uow = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWorkAsync())
             {
                 uow.AddOutboxMessage(new ProductAddedEvent
                 {
@@ -148,12 +148,11 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         private int _calls;
         internal int Calls => Volatile.Read(ref _calls);
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var call = Interlocked.Increment(ref _calls);
-            return call <= failures
-                ? ValueTask.FromException(new OutboxPublisherUnavailableException("broker down") { IndependentOfMessage = independentOfMessage })
-                : ValueTask.CompletedTask;
+            return new(call > failures ? OutboxPublishResult.Published
+                : independentOfMessage ? OutboxPublishResult.Outage("broker down") : OutboxPublishResult.Unavailable("broker down"));
         }
     }
 
@@ -189,11 +188,12 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         private int _calls;
         internal TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            if (Interlocked.Increment(ref _calls) == 1) return;
+            if (Interlocked.Increment(ref _calls) == 1) return OutboxPublishResult.Published;
             Blocked.TrySetResult();
             await Task.Delay(Timeout.Infinite, ct);
+            return OutboxPublishResult.Published;
         }
     }
 
@@ -216,9 +216,9 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorFrequencySeconds = 3600;
-            o.OutboxProcessorBatchSize = 10;
-            o.OutboxProcessorMaxParalleism = 1;
+            o.PollInterval = TimeSpan.FromSeconds(3600);
+            o.BatchSize = 10;
+            o.PublishParallelism = 1;
         });
         await using var provider = services.BuildServiceProvider();
         var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
@@ -266,7 +266,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorFrequencySeconds = 3600;
+            o.PollInterval = TimeSpan.FromSeconds(3600);
             o.RetryPollInterval = TimeSpan.FromHours(1);
         });
         await using var provider = services.BuildServiceProvider();
@@ -328,7 +328,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
             await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
-        var notifier = services.GetRequiredService<OutboxNotifier>();
+        var notifier = services.GetRequiredService<IOutboxNotifier>();
         using var worker = new OutboxBackgroundService(services.GetRequiredService<IOptions<OutboxOptions>>(),
             services.GetRequiredService<ILogger<OutboxBackgroundService>>(), notifier, services.GetRequiredService<OutboxPipeline>());
         await worker.StartAsync(CancellationToken.None);
@@ -353,7 +353,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         await AddMessagesAsync(3);
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
-        var notifier = services.GetRequiredService<OutboxNotifier>();
+        var notifier = services.GetRequiredService<IOutboxNotifier>();
         using var worker = new OutboxBackgroundService(services.GetRequiredService<IOptions<OutboxOptions>>(),
             services.GetRequiredService<ILogger<OutboxBackgroundService>>(), notifier, services.GetRequiredService<OutboxPipeline>());
         await worker.StartAsync(CancellationToken.None);

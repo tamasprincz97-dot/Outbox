@@ -13,23 +13,17 @@ public interface IOutboxStore
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
     /// <summary>Puts a dead letter back with no retries spent. It rejoins the <see cref="OutboxReadLane.Fresh"/> lane.</summary>
     ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default);
-    /// <summary>When the oldest message that could be dispatched now was written: a fresh one, or a retry already due. Null
-    /// when there is none. Messages still waiting for their retry time do not count.</summary>
-    ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default);
-
     /// <summary>
-    /// <see cref="GetOldestPendingAsync"/> and the number of dead letters, which the worker exports as gauges. A store that
-    /// does not override this reports no dead-letter count.
+    /// The backlog the worker exports as gauges: when the oldest message that could be dispatched now was written (a fresh
+    /// one, or a retry already due; null when there is none; retries still waiting do not count), and the number of dead
+    /// letters (null when the store does not count them).
     /// </summary>
-    ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => OutboxBacklog.FromOldestAsync(GetOldestPendingAsync(ct));
+    ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default);
 }
 
 /// <summary>What <see cref="IOutboxStore.GetBacklogAsync"/> reports. <paramref name="DeadLetters"/> is null when the store does
-/// not count them.</summary>
-public readonly record struct OutboxBacklog(DateTime? OldestPending, long? DeadLetters)
-{
-    internal static async ValueTask<OutboxBacklog> FromOldestAsync(ValueTask<DateTime?> oldest) => new(await oldest, null);
-}
+/// not count them; the built-in stores count at most 10001, so the gauge saturates there.</summary>
+public readonly record struct OutboxBacklog(DateTime? OldestPending, long? DeadLetters);
 
 /// <summary>
 /// Owns one transaction, its connection and its pooled payloads. Nothing is durable until <see cref="SaveAsync"/> returns.
@@ -47,7 +41,7 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// </summary>
     /// <exception cref="InvalidOperationException">An id does not belong to this batch, appears twice, or did not update its row.</exception>
     ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-        TimeSpan[] retryIntervals, CancellationToken ct = default);
+        CancellationToken ct = default);
 }
 
 /// <summary>Which rows a read claims. Each lane has its own partial index, so neither claim walks past the other's rows.</summary>
@@ -67,5 +61,8 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent = null, Guid? CorrelationId = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
-public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error);
+/// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
+/// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
+/// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
+public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter);
 public sealed record OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);

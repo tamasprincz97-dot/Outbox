@@ -5,6 +5,7 @@ using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Npgsql;
 using NpgsqlTypes;
+using Microsoft.Extensions.ObjectPool;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Storage;
 
@@ -38,6 +39,12 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         /// <summary>The table layout the rows are written to.</summary>
         internal OutboxLayoutSql Sql { get; init; } = OutboxLayoutSql.Single;
 
+        /// <summary>The provider's pooled batches (Batch mode); without one, each commit builds and disposes its own.</summary>
+        internal ObjectPool<NpgsqlBatchWriteBuffer>? Buffers { get; init; }
+
+        /// <summary>The NOTIFY sent in the transaction when listeners are woken through PostgreSQL; null otherwise.</summary>
+        internal string? NotifySql { get; init; }
+
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
@@ -68,33 +75,27 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 try
                 {
                     if (_outboxMessages.Count > 0 && UseBinaryCopy)
+                    {
                         await WriteCopyAsync(connection, Sql, serializer.Format, _outboxMessages, bufferWriter.WrittenMemory, ct);
+                        if (NotifySql is not null)
+                        {
+                            await using var notify = new NpgsqlCommand(NotifySql, connection, transaction);
+                            await notify.ExecuteNonQueryAsync(ct);
+                        }
+                    }
                     else if (_outboxMessages.Count > 0)
                     {
-                        ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
-                        var format = serializer.Format;
-                        await using var batch = connection.CreateBatch();
-                        foreach (var message in _outboxMessages)
+                        var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql, NotifySql);
+                        try
                         {
-                            var command = batch.CreateBatchCommand();
-                            command.CommandText = Sql.InsertFor(format, message.Encoding, message.TraceParent is not null, message.CorrelationId.HasValue);
-                            command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.MessageId });
-                            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = message.TypeId });
-                            command.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>>
-                            {
-                                NpgsqlDbType = NpgsqlDbType.Bytea,
-                                TypedValue = totalBuffer.Slice(message.Offset, message.Size)
-                            });
-                            // $4 and $5 exist only when InsertFor rendered them; otherwise the statement has NULL literals.
-                            if (message.TraceParent is { } traceParent)
-                                command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = traceParent });
-                            if (message.CorrelationId is { } correlationId)
-                                command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = correlationId });
-                            batch.BatchCommands.Add(command);
+                            var batch = buffer.Bind(connection, transaction, _outboxMessages, bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
+                            await batch.ExecuteNonQueryAsync(ct);
                         }
-                        if (CommitWithInsert) batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
-                        await batch.PrepareAsync(ct);
-                        await batch.ExecuteNonQueryAsync(ct);
+                        finally
+                        {
+                            if (Buffers is null) buffer.Dispose();
+                            else Buffers.Return(buffer);
+                        }
                     }
                     if (!CommitWithInsert || _outboxMessages.Count == 0) await transaction.CommitAsync(ct);
                     _lifetime.Committed(notifier, _outboxMessages.Count);

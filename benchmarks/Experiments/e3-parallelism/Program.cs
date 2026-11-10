@@ -1,4 +1,4 @@
-// E3: publish parallelism sweep. OutboxProcessorMaxParalleism 4 / 16 / 32 / 64 on the current row-lock dispatcher
+// E3: publish parallelism sweep. PublishParallelism 4 / 16 / 32 / 64 on the current row-lock dispatcher
 // (real OutboxBackgroundService + NpgsqlPooledOutboxStore + RabbitMqOutboxPublisher with confirms). Baseline: p4.
 //
 //   dotnet run -c Release --project benchmarks/Experiments/e3-parallelism
@@ -211,10 +211,10 @@ internal static class Program
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorMaxParalleism = parallelism;
-            o.OutboxProcessorBatchSize = 100;
+            o.PublishParallelism = parallelism;
+            o.BatchSize = 100;
             o.ConcurrentBatches = 1;
-            o.OutboxProcessorFrequencySeconds = 1;
+            o.PollInterval = TimeSpan.FromSeconds(1);
             o.PublishBatchTimeout = TimeSpan.FromSeconds(s.PublishTimeoutSeconds);
             // Short delays so charged rows come back, and their duplicates arrive, inside the run.
             o.RetryIntervals = Enumerable.Repeat(TimeSpan.FromSeconds(1), 5).ToArray();
@@ -336,16 +336,17 @@ internal static class Program
         public volatile bool Recording;
 
         // Forwarded, so the inner publisher's isolation still applies to interrupted messages.
-        public ValueTask PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+        public ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
             inner.PublishAloneAsync(message, ct);
 
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var start = Stopwatch.GetTimestamp();
-            await inner.PublishAsync(message, ct);
-            if (!Recording) return;
+            var result = await inner.PublishAsync(message, ct);
+            if (!Recording) return result;
             var index = Interlocked.Increment(ref _count) - 1;
             if (index < _samples.Length) _samples[index] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            return result;
         }
 
         public double[] Sorted()

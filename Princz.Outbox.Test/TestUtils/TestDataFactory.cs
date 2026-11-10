@@ -138,9 +138,9 @@ namespace Princz.Outbox.Test.TestUtils
             // OutboxOptions: the batch size must be non-zero or the read claims LIMIT 0.
             serviceCollection.Configure<OutboxOptions>(opts =>
             {
-                opts.OutboxProcessorBatchSize = 100;
-                opts.OutboxProcessorFrequencySeconds = 5;
-                opts.OutboxProcessorMaxParalleism = 4;
+                opts.BatchSize = 100;
+                opts.PollInterval = TimeSpan.FromSeconds(5);
+                opts.PublishParallelism = 4;
                 configure?.Invoke(opts);
             });
 

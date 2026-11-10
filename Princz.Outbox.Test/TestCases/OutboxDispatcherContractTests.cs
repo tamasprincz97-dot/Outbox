@@ -35,7 +35,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, TimeSpan? timeout = null, int parallelism = 2) =>
         new(store, publisher, Options.Create(new OutboxOptions
         {
-            OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = parallelism,
+            BatchSize = 10, PublishParallelism = parallelism,
             PublishBatchTimeout = timeout ?? TimeSpan.FromSeconds(5),
             RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]
         }), NullLogger<OutboxDispatcher>.Instance);
@@ -142,8 +142,8 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = PooledStore(source);
         var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
-            ? new InvalidOperationException("poison")
-            : new OutboxPublisherUnavailableException("broker down"));
+            ? OutboxPublishResult.Failed("poison")
+            : OutboxPublishResult.Unavailable("broker down"));
         var result = await Dispatcher(store, publisher).DispatchAsync();
         Assert.Equal(1, result.Retried);
         Assert.Equal(2, result.Released);
@@ -159,7 +159,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = PooledStore(source);
-        var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0 ? null : new OutboxPublisherUnavailableException("flapping"));
+        var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0 ? OutboxPublishResult.Published : OutboxPublishResult.Unavailable("flapping"));
         var result = await Dispatcher(store, publisher).DispatchAsync();
         Assert.Equal(1, result.Acknowledged);
         Assert.Equal(1, result.Retried);
@@ -173,8 +173,8 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = PooledStore(source);
         var publisher = new DelegatePublisher(static m => m.Content.Span[0] == 0
-            ? null
-            : new OutboxPublisherUnavailableException("exchange missing") { IndependentOfMessage = true });
+            ? OutboxPublishResult.Published
+            : OutboxPublishResult.Outage("exchange missing"));
         var result = await Dispatcher(store, publisher).DispatchAsync();
         Assert.Equal(1, result.Acknowledged);
         Assert.Equal(0, result.Retried);
@@ -193,14 +193,49 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         using var store = PooledStore(source);
 
         var outage = await Dispatcher(store, new DelegatePublisher(static _ =>
-            new OutboxPublisherUnavailableException("connection closed") { IndependentOfMessage = true })).DispatchAsync(OutboxReadLane.Due);
+            OutboxPublishResult.Outage("connection closed"))).DispatchAsync(OutboxReadLane.Due);
         Assert.True(outage.PublisherUnavailable);
         Assert.Empty(await store.GetDeadLettersAsync(10));
 
         // No other row shares the batch to prove the broker reachable, yet the row is charged and reaches its limit.
         var unroutable = await Dispatcher(store, new DelegatePublisher(static _ =>
-            new OutboxPublisherUnavailableException("unroutable"))).DispatchAsync(OutboxReadLane.Due);
+            OutboxPublishResult.Unavailable("unroutable"))).DispatchAsync(OutboxReadLane.Due);
         Assert.False(unroutable.PublisherUnavailable);
+        Assert.Single(await store.GetDeadLettersAsync(10));
+    }
+
+    [Fact]
+    public async Task Rejected_DeadLettersAtOnce_WhateverAttemptsRemain()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var result = await Dispatcher(store, new DelegatePublisher(static m => m.Content.Span[0] == 0
+            ? OutboxPublishResult.Published : OutboxPublishResult.Rejected("schema mismatch"))).DispatchAsync();
+        Assert.Equal(1, result.Acknowledged);
+        Assert.Equal(1, result.Retried);
+        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
+        Assert.Equal(1, dead.RetryCount);
+        Assert.Equal("schema mismatch", dead.Error);
+    }
+
+    [Fact]
+    public async Task FailedWithRetryAfter_WaitsTheHint_ButAddsNoAttempt()
+    {
+        await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var dispatcher = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Failed("throttled", TimeSpan.FromHours(3))));
+        await dispatcher.DispatchAsync();
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            var wait = await db.Database.SqlQueryRaw<double>(
+                $"SELECT extract(epoch FROM next_retry_at - now())::float8 AS \"Value\" FROM {Tables.State}").SingleAsync();
+            Assert.InRange(wait, TimeSpan.FromHours(3).TotalSeconds - 30, TimeSpan.FromHours(3).TotalSeconds + 30);
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second'");
+        }
+        // Two intervals allow two attempts: the hint does not extend that.
+        await dispatcher.DispatchAsync(OutboxReadLane.Due);
         Assert.Single(await store.GetDeadLettersAsync(10));
     }
 
@@ -210,7 +245,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = PooledStore(source);
-        var dispatcher = Dispatcher(store, new DelegatePublisher(static _ => new OutboxPublisherUnavailableException("broker down")));
+        var dispatcher = Dispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Unavailable("broker down")));
         for (var i = 0; i < 10; i++)
             Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
         Assert.Empty(await store.GetDeadLettersAsync(10));
@@ -244,7 +279,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         using var store = PooledStore(source);
         var dispatcher = new OutboxDispatcher(store, new SharedChannelFaultPublisher(poison: 1), Options.Create(new OutboxOptions
         {
-            OutboxProcessorBatchSize = 10, OutboxProcessorMaxParalleism = 3, RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]
+            BatchSize = 10, PublishParallelism = 3, RetryIntervals = [TimeSpan.Zero, TimeSpan.Zero]
         }), NullLogger<OutboxDispatcher>.Instance);
         // Released rows stay fresh; the poison row's zero-delay retries move it to the due lane.
         for (var i = 0; i < 5; i++)
@@ -269,8 +304,8 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         using var store = PooledStore(source);
         var calls = 0;
         var publisher = new DelegatePublisher(_ => Interlocked.Increment(ref calls) <= 3
-            ? new OutboxPublishInterruptedException("channel closed")
-            : new OutboxPublisherUnavailableException("broker down"));
+            ? OutboxPublishResult.Interrupted("channel closed")
+            : OutboxPublishResult.Unavailable("broker down"));
         var result = await Dispatcher(store, publisher, parallelism: 3).DispatchAsync();
         Assert.Equal(4, calls);
         Assert.Equal(0, result.Retried);
@@ -280,12 +315,12 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
 
     [Fact]
     public void DefaultOptions_PublishSixteenPerBatch_AsMeasuredInE3()
-        => Assert.Equal(16, new OutboxOptions().OutboxProcessorMaxParalleism);
+        => Assert.Equal(16, new OutboxOptions().PublishParallelism);
 
     [Fact]
     public async Task SixtyFourAtOnce_PublishOnASingleConnection()
     {
-        var options = new OutboxOptions { OutboxProcessorMaxParalleism = 64 };
+        var options = new OutboxOptions { PublishParallelism = 64 };
         await SeedAsync(100);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
         using var store = PooledStore(source);
@@ -309,11 +344,12 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         internal int InFlight => Volatile.Read(ref _inFlight);
         internal TaskCompletionSource Gathered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             if (Interlocked.Increment(ref _inFlight) >= target) Gathered.TrySetResult();
             try { await Release.Task.WaitAsync(ct); }
             finally { Interlocked.Decrement(ref _inFlight); }
+            return OutboxPublishResult.Published;
         }
     }
 
@@ -323,7 +359,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         private readonly ConcurrentDictionary<Guid, int> _attempts = new();
         private int _inFlight;
         public int MaxInFlightDuringSerialPass;
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var inFlight = Interlocked.Increment(ref _inFlight);
             try
@@ -331,7 +367,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
                 var alone = _attempts.AddOrUpdate(message.Id, 1, static (_, attempts) => attempts + 1) % 2 == 0;
                 await Task.Yield();
                 if (alone) MaxInFlightDuringSerialPass = Math.Max(MaxInFlightDuringSerialPass, inFlight);
-                if (!alone || message.Content.Span[0] == poison) throw new OutboxPublishInterruptedException("channel closed");
+                return !alone || message.Content.Span[0] == poison ? OutboxPublishResult.Interrupted("channel closed") : OutboxPublishResult.Published;
             }
             finally { Interlocked.Decrement(ref _inFlight); }
         }
@@ -400,9 +436,9 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         // One connection: the read after the timeout succeeds only if the timed-out read gave it back.
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=5");
         using var store = PooledStore(source);
-        var dispatcher = new OutboxDispatcher(store, new DelegatePublisher(static _ => null), Options.Create(new OutboxOptions
+        var dispatcher = new OutboxDispatcher(store, new DelegatePublisher(static _ => OutboxPublishResult.Published), Options.Create(new OutboxOptions
         {
-            OutboxProcessorBatchSize = 10, BatchReadTimeout = TimeSpan.FromSeconds(1)
+            BatchSize = 10, BatchReadTimeout = TimeSpan.FromSeconds(1)
         }), NullLogger<OutboxDispatcher>.Instance);
         await using (var locker = TestDbContextFactory.CreateDbContext())
         {
@@ -413,38 +449,40 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         Assert.Equal(1, (await dispatcher.DispatchAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Acknowledged);
     }
 
-    private sealed class DelegatePublisher(Func<OutboxStoredMessage, Exception?> outcome) : IOutboxPublisher
+    private sealed class DelegatePublisher(Func<OutboxStoredMessage, OutboxPublishResult> outcome) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            outcome(message) is { } failure ? ValueTask.FromException(failure) : ValueTask.CompletedTask;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(outcome(message));
     }
 
     private sealed class BlockingAfterFirstPublisher : IOutboxPublisher
     {
         private int _calls;
         public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
-            if (Interlocked.Increment(ref _calls) == 1) return;
+            if (Interlocked.Increment(ref _calls) == 1) return OutboxPublishResult.Published;
             Blocked.TrySetResult();
             await Task.Delay(Timeout.Infinite, ct);
+            return OutboxPublishResult.Published;
         }
     }
 
     private sealed class SelectivelyFailingPublisher : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            message.Content.Span[0] == 1 ? ValueTask.FromException(new InvalidOperationException("poison")) : ValueTask.CompletedTask;
+        // Throws: an exception a publisher could not classify is charged as a failure.
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+            message.Content.Span[0] == 1 ? ValueTask.FromException<OutboxPublishResult>(new InvalidOperationException("poison")) : default;
     }
 
     private sealed class BlockingPublisher : IOutboxPublisher
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Entered.TrySetResult();
             await Release.Task.WaitAsync(ct);
+            return OutboxPublishResult.Published;
         }
     }
 }

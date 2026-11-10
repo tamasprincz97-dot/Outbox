@@ -45,19 +45,19 @@ public sealed class OutboxIntegrationBundleTests
     }
 
     [Fact]
-    public async Task ShortError_IsTypeColonMessage_ForUnavailableToo()
+    public async Task UnavailableResult_IsChargedWithThePublishersText()
     {
         var store = new RowsStore(Row(OutboxMessageIds.New()), Row(OutboxMessageIds.New()));
         var calls = 0;
         // One confirmed publish proves the broker reachable, so the unavailable one is charged with its text.
-        var dispatcher = new OutboxDispatcher(store, new ThrowingPublisher(() => Interlocked.Increment(ref calls) == 1
-                ? null : new OutboxPublisherUnavailableException("queue full")),
-            Options.Create(new OutboxOptions { OutboxProcessorMaxParalleism = 1 }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(store, new ResultPublisher(() => Interlocked.Increment(ref calls) == 1
+                ? OutboxPublishResult.Published : OutboxPublishResult.Unavailable("queue full")),
+            Options.Create(new OutboxOptions { PublishParallelism = 1 }), NullLogger<OutboxDispatcher>.Instance);
 
         await dispatcher.DispatchAsync();
 
         var failure = Assert.Single(store.Batch!.Failures!);
-        Assert.Equal($"{typeof(OutboxPublisherUnavailableException).FullName}: queue full", failure.Error);
+        Assert.Equal("queue full", failure.Error);
     }
 
     [Fact]
@@ -146,9 +146,9 @@ public sealed class OutboxIntegrationBundleTests
     [InlineData(0, false)]
     public void BatchSize_IsBoundedByOneThousand(int batchSize, bool valid)
     {
-        var result = new OutboxOptionsValidator().Validate(null, new OutboxOptions { OutboxProcessorBatchSize = batchSize });
+        var result = new OutboxOptionsValidator().Validate(null, new OutboxOptions { BatchSize = batchSize });
         Assert.Equal(valid, result.Succeeded);
-        if (!valid) Assert.Contains(nameof(OutboxOptions.OutboxProcessorBatchSize), result.FailureMessage);
+        if (!valid) Assert.Contains(nameof(OutboxOptions.BatchSize), result.FailureMessage);
     }
 
     [Fact]
@@ -200,8 +200,13 @@ public sealed class OutboxIntegrationBundleTests
     /// <summary>Returns <paramref name="error"/>'s exception, or publishes when it returns null.</summary>
     private sealed class ThrowingPublisher(Func<Exception?> error) : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            error() is { } exception ? ValueTask.FromException(exception) : ValueTask.CompletedTask;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+            error() is { } exception ? ValueTask.FromException<OutboxPublishResult>(exception) : default;
+    }
+
+    private sealed class ResultPublisher(Func<OutboxPublishResult> result) : IOutboxPublisher
+    {
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(result());
     }
 
     private sealed class RecordingLogger : ILogger<OutboxDispatcher>
@@ -229,6 +234,6 @@ public sealed class OutboxIntegrationBundleTests
 
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
     }
 }

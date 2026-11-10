@@ -209,9 +209,9 @@ internal static class Program
             ["armOrder"] = "shuffled per repetition with one Random(42)",
             ["outboxOptions"] = new
             {
-                OutboxProcessorBatchSize = 100, ConcurrentBatches = "per arm", defaults.OutboxProcessorMaxParalleism,
+                BatchSize = 100, ConcurrentBatches = "per arm", defaults.PublishParallelism,
                 PublishBatchTimeout = defaults.PublishBatchTimeout.ToString(), BatchReadTimeout = defaults.BatchReadTimeout.ToString(),
-                defaults.OutboxProcessorFrequencySeconds, RetryPollInterval = defaults.RetryPollInterval.ToString(),
+                PollInterval = defaults.PollInterval.ToString(), RetryPollInterval = defaults.RetryPollInterval.ToString(),
                 RetryIntervals = string.Join(" ", defaults.RetryIntervals.Select(r => r.ToString())),
             },
             ["dispatchDataSource"] = "UseOutboxDispatchSettings(cb, mode), Application Name e10-dispatch-<pid>; producers use a separate 10-connection source",
@@ -311,7 +311,7 @@ internal static class Program
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = 100;
+            o.BatchSize = 100;
             o.ConcurrentBatches = cb;
         });
         await using var provider = services.BuildServiceProvider();
@@ -377,7 +377,7 @@ internal static class Program
                 var start = Stopwatch.GetTimestamp();
                 try
                 {
-                    await using var unit = await units.CreateUnitOfWork();
+                    await using var unit = await units.CreateUnitOfWorkAsync();
                     foreach (var e in events) unit.AddOutboxMessage(e);
                     await unit.CommitAsync();
                     return (start, Stopwatch.GetTimestamp(), attempt, false, false);
@@ -491,7 +491,7 @@ internal static class Program
                 p2.Sent.TryAdd(e.OutboxMessageId, 0);
                 try
                 {
-                    await using var unit = await units.CreateUnitOfWork();
+                    await using var unit = await units.CreateUnitOfWorkAsync();
                     unit.AddOutboxMessage(e);
                     await unit.CommitAsync();
                     committedAt[e.OutboxMessageId] = Stopwatch.GetTimestamp();
@@ -708,9 +708,9 @@ internal static class Program
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => inner.GetDeadLettersAsync(limit, ct);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => inner.ReplayAsync(id, ct);
 
-        public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
+        public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
         {
-            try { return await inner.GetOldestPendingAsync(ct); }
+            try { return await inner.GetBacklogAsync(ct); }
             catch (Exception ex) { Rec.Error("oldest-pending", ex); throw; }
         }
 
@@ -723,10 +723,10 @@ internal static class Program
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-            TimeSpan[] retryIntervals, CancellationToken ct = default)
+            CancellationToken ct = default)
         {
             var start = Stopwatch.GetTimestamp();
-            try { return await inner.SaveAsync(confirmed, failures, retryIntervals, ct); }
+            try { return await inner.SaveAsync(confirmed, failures, ct); }
             catch (Exception ex) { Rec.Error("save", ex); throw; }
             finally { Rec.Add(Rec.Save, start, confirmed.Length + failures.Length); }
         }
@@ -786,7 +786,7 @@ internal static class Program
         md.AppendLine($"- outbox options: `{JsonSerializer.Serialize(environment.GetValueOrDefault("outboxOptions"))}`").AppendLine();
 
         md.AppendLine("## Method").AppendLine();
-        md.AppendLine("- Arms: mode {pooled, lanes} x ConcurrentBatches; batch 100, library-default OutboxProcessorMaxParalleism and PublishBatchTimeout. " +
+        md.AppendLine("- Arms: mode {pooled, lanes} x ConcurrentBatches; batch 100, library-default PublishParallelism and PublishBatchTimeout. " +
             $"{s.Reps} repetitions, every run a fresh process, arm order shuffled per repetition (Random(42)).");
         md.AppendLine("- Dispatch has its own data source built with `UseOutboxDispatchSettings(cb, mode)` and a per-process Application Name; the store is the library's " +
             "`NpgsqlPooledOutboxStore` or `NpgsqlLaneOutboxStore` (lanes = cb + 1) registered through `AddNpgsqlOutboxServices(connections: mode)`, then wrapped " +
@@ -900,7 +900,7 @@ internal static class Program
         md.AppendLine("- Faults are an RST-style backend termination (`pg_terminate_backend`) and a server restart; a silent firewall drop (no RST, only Keepalive notices) is not simulated.");
         md.AppendLine($"- {s.Reps} runs per arm show spread, not a distribution; the non-overlap test is strict for that reason.");
         md.AppendLine("- Windows timer granularity (~15.6 ms) affects sleeps and the trickle schedule (e2e counts from the intended time), not Stopwatch measurements.");
-        md.AppendLine("- The idle dispatcher still polls (fresh lane every OutboxProcessorFrequencySeconds, retry lane every RetryPollInterval), so held lanes are not idle for the whole P3 window.");
+        md.AppendLine("- The idle dispatcher still polls (fresh lane every PollInterval, retry lane every RetryPollInterval), so held lanes are not idle for the whole P3 window.");
         md.AppendLine("- The timing decorator adds one small object per non-empty batch and its timestamps to both arms.");
         await File.WriteAllTextAsync(Path.Combine(s.Output, "results.md"), md.ToString());
     }

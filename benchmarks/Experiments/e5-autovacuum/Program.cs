@@ -36,7 +36,7 @@ public sealed class Event : IOutboxEvent
 /// <summary>Accepts every publish at once: the experiment measures PostgreSQL churn, not the broker.</summary>
 internal sealed class NullPublisher : IOutboxPublisher
 {
-    public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => ValueTask.CompletedTask;
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
 }
 
 internal sealed record Settings(int Processes, int DurationSeconds, int Rate, int PerTx, int Producers, int Payload,
@@ -267,7 +267,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(new NullPublisher());
         services.AddNpgsqlOutboxServices(producerSource, dispatchDataSource: dispatchSource, writerMode: OutboxWriterMode.Array);
-        services.Configure<OutboxOptions>(o => o.OutboxProcessorBatchSize = s.Batch);
+        services.Configure<OutboxOptions>(o => o.BatchSize = s.Batch);
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
         var dispatcher = provider.GetRequiredService<OutboxDispatcher>();
@@ -293,7 +293,7 @@ internal static class Program
             while (!stop.IsCancellationRequested)
             {
                 if (made + s.PerTx > perSecond * Stopwatch.GetElapsedTime(started).TotalSeconds) { await Task.Delay(1); continue; }
-                await using var unit = await units.CreateUnitOfWork();
+                await using var unit = await units.CreateUnitOfWorkAsync();
                 for (var m = 0; m < s.PerTx; m++) unit.AddOutboxMessage(new Event { OutboxMessageId = Guid.CreateVersion7(), Text = text });
                 await unit.CommitAsync();
                 made += s.PerTx;

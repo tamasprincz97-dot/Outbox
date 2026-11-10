@@ -70,7 +70,7 @@ namespace Princz.Outbox.Migrations.Split
                 {
                     id = table.Column<Guid>(type: "uuid", nullable: false),
                     processed_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
-                    next_retry_at = table.Column<DateTimeOffset>(type: "timestamptz", nullable: true),
+                    next_retry_at = table.Column<DateTime>(type: "timestamptz", nullable: true),
                     failed_permanently_on_utc = table.Column<DateTime>(type: "timestamptz", nullable: true),
                     retry_count = table.Column<int>(type: "integer", nullable: false, defaultValue: 0),
                     error = table.Column<string>(type: "text", nullable: true)

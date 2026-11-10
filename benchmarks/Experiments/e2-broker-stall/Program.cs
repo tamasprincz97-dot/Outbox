@@ -188,7 +188,7 @@ internal static class Program
             ["rabbitContainer"] = await Try(() => Exec("docker", "inspect", "--format", "{{.Name}} {{.Config.Image}} NanoCpus={{.HostConfig.NanoCpus}} Memory={{.HostConfig.Memory}}", rabbitId)),
             ["rabbitClient"] = "ConnectionFactory defaults: RequestedHeartbeat 60 s, AutomaticRecoveryEnabled true, NetworkRecoveryInterval 5 s",
             ["settings"] = s with { Connection = new NpgsqlConnectionStringBuilder(s.Connection) { Password = null }.ConnectionString },
-            ["outboxOptions"] = "OutboxProcessorBatchSize 100, OutboxProcessorMaxParalleism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, other defaults; dispatch shares the producer data source (library default registration)",
+            ["outboxOptions"] = "BatchSize 100, PublishParallelism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, other defaults; dispatch shares the producer data source (library default registration)",
         };
         await using (var admin = Source(s.Connection, "e2-setup", 1))
         {
@@ -301,7 +301,7 @@ internal static class Program
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = 100; o.OutboxProcessorMaxParalleism = 4; o.ConcurrentBatches = cb;
+            o.BatchSize = 100; o.PublishParallelism = 4; o.ConcurrentBatches = cb;
         });
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
@@ -313,7 +313,7 @@ internal static class Program
             var start = T();
             try
             {
-                await using var unit = (INpgsqlOutboxUnitOfWork)await units.CreateUnitOfWork();
+                await using var unit = (INpgsqlOutboxUnitOfWork)await units.CreateUnitOfWorkAsync();
                 poolWait.Add(start, (T() - start) * 1000); // Npgsql defers BEGIN, so this is the pool checkout
                 await using (var update = new NpgsqlCommand("UPDATE e2.accounts SET balance = balance + 1, updated_at = clock_timestamp() WHERE id = $1",
                                  unit.Connection, unit.Transaction))

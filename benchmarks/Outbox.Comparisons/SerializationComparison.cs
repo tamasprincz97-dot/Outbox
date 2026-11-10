@@ -102,7 +102,7 @@ internal static class SerializationComparison
                 foreach (var row in rows) footprints.Add(await Measure(db, row, payloadBytes));
                 foreach (var batchSize in new[] { 1, 100 })
                 {
-                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize, OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
+                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = 64 }), NullLogger<OutboxDispatcher>.Instance);
                     for (var sample = 0; sample < samples; sample++)
                         foreach (var row in rows.OrderBy(_ => Random.Shared.Next()))
                         {
@@ -115,7 +115,7 @@ internal static class SerializationComparison
                                 if (i == 0) { saveTicks = dispatchTicks = 0; saveAllocated = dispatchAllocated = 0; }
                                 var messages = Enumerable.Range(0, batchSize).Select(_ => CreateOrder(payloadBytes)).ToArray();
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
-                                await using (var unit = await provider.CreateUnitOfWork())
+                                await using (var unit = await provider.CreateUnitOfWorkAsync())
                                 {
                                     foreach (var message in messages) unit.AddOutboxMessage(message);
                                     await unit.CommitAsync();
@@ -149,7 +149,7 @@ internal static class SerializationComparison
         var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
         for (var saved = 0; saved < SizeRows; saved += 100)
         {
-            await using var unit = await provider.CreateUnitOfWork();
+            await using var unit = await provider.CreateUnitOfWorkAsync();
             for (var i = 0; i < 100; i++) unit.AddOutboxMessage(CreateOrder(payloadBytes));
             await unit.CommitAsync();
         }

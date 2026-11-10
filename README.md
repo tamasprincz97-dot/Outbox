@@ -39,7 +39,7 @@ writer constructors that took one.
 - **At-least-once, never exactly-once.** A message is published, then its outcome is saved; a crash or a lost reply in between publishes it again. Deduplicate in the consumer with the inbox (the message id is the key).
 - **No per-entity ordering.** Batches publish concurrently and retries go to a separate lane, so two events of one aggregate can arrive in either order. Put an aggregate version in the event and let the consumer discard stale ones.
 - **Producer clocks.** The id carries the enqueue time, so a producer whose clock runs ahead has its messages claimed later under a backlog, shifts the oldest-pending gauge and the age histogram, and (with partitioning) lands in a later range. Every effect is bounded by `MaxIdClockSkew` (default 1 minute), which writers enforce.
-- **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels.
+- **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and the same call, or `OutboxOptions.NotifyChannel`, in the producers, whose Npgsql and EF writers then send `NOTIFY` inside their transaction (delivered at commit; experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
 - **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
 - **Correlation.** An event implementing `IOutboxCorrelated` stores its `CorrelationId`, sent as the AMQP `correlation-id` (and MassTransit's `CorrelationId`). Use it for a business key that must survive trace sampling; leave it null otherwise.
 - **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. Which layout suits which payload size is decided by experiment E12, whose **results are pending**; until then SingleTable stays the default. Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](docs/storage-layouts.md).
@@ -66,7 +66,7 @@ their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once 
 the strategy. Register a context without one for producing, or use the Npgsql writer.
 
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
-`SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `OutboxProcessorBatchSize` rows, the batch
+`SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
 publishes them with bounded concurrency while holding that transaction, then saves the
 confirmed successes and the failures and commits, in one round trip. No claim is written:
 other workers simply skip the locked rows, and rows left unfinished are readable again the
@@ -82,7 +82,15 @@ same dispatcher, retry accounting and outage backoff, so a backlog of waiting re
 longer slows fresh dispatch and a retry burst no longer starves fresh rows (experiment E1:
 200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 22-30k). A
 retry is sent up to `RetryPollInterval` after its delay. A replayed dead letter rejoins the
-fresh lane. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, ct)`. The single
+fresh lane.
+
+`RetryIntervals` holds N delays and allows N publish attempts in all, the first one included.
+After failed attempt k (k < N) the message waits the k-th delay; when attempt N fails it is
+dead-lettered at once, so the last delay is never waited. The default
+`[5 s, 30 s, 2 min, 10 min, 30 min]` means 5 attempts with waits of 5 s, 30 s, 2 min and 10 min
+(`OutboxOptions.MaxAttempts` = 5); a single entry means one attempt and no retry. The
+dispatcher alone applies this rule: it hands the store each failure's delay
+(`OutboxRetry.RetryAfter`, null to dead-letter), and the store writes it as given. Custom stores implement `ReadBatchAsync(batchSize, OutboxReadLane, ct)`. The single
 `OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
 versions must be recreated (see the release notes).
 
@@ -124,14 +132,17 @@ start new ones. The `DropLegacyLeaseColumns` migration removes the `locked_by` a
 columns, so an old worker cannot run against the new schema. Rows an old worker was publishing
 when it stopped are dispatched again at once; delivery is at least once.
 
-A broker outage does not spend retries. When no message in a batch succeeds and the
-failures are `PublishBatchTimeout` expiries or `OutboxPublisherUnavailableException`,
-the rows return to the queue and the worker retries with a growing pause of up to 30
-seconds, then resumes on its own. Other exceptions always count against their message,
-so custom publishers should throw that exception when the broker is unreachable, and
-`OutboxPublishInterruptedException` when a failure may belong to another message.
-If a batch had a success, those failures count against their messages too, unless the
-exception sets `IndependentOfMessage`. Retries are therefore reserved for messages that fail while the broker is working.
+A publisher reports each message as an `OutboxPublishResult`, and throws only for bugs and
+cancellation: `Published`; `Failed` (charged; an optional `RetryAfter` replaces the configured
+delay but adds no attempt); `Rejected` (dead-lettered now); `Unavailable` (the broker could not
+be reached); `Outage` (broker-wide, never charged); `Interrupted` (another message broke a shared
+channel, so the dispatcher republishes this one through `PublishAloneAsync`); `NotSent` (held
+back until the deadline); `UnknownType`. An unexpected exception counts as `Failed`. A broker
+outage does not spend retries: when no message in a batch succeeds and the failures are
+`PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
+retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
+success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
+therefore reserved for messages that fail while the broker is working.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -223,15 +234,16 @@ and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`. See
 
 ## Retired options
 
-- `singleDispatcher: true` now throws at registration. Row locks already let several workers
-  dispatch safely. Use `ConcurrentBatches` instead.
+- The `singleDispatcher` parameter, the `useArrayInsert`/`useBinaryCopy` flags and `AddOutboxCleanupService<T>` were
+  removed. Row locks already let several workers dispatch safely (use `ConcurrentBatches`); pick the writer with
+  `OutboxWriterMode`.
 - `OutboxWriterMode.PublishAfterCommit` and `OutboxWriterMode.Prepared` were removed. Publish-after-commit
   depended on persisted leases; use `OutboxWriterMode.Array` instead. `Prepared` already selected the
-  compatibility writer, which prepares its statements; use `OutboxWriterMode.Compatibility`.
+  per-message batch writer, now `OutboxWriterMode.Batch` (formerly `Compatibility`).
 - `IOutboxDbService`, the legacy unprocessed-message readers and `NpgsqlOutboxUnitOfWorkV2` were removed.
   Write through an `IOutboxUnitOfWorkProvider`; the dispatcher reads through `IOutboxStore`.
 - `IOutboxPublisher.PublishIsolatedAsync` was renamed `PublishAloneAsync`; it must hold back every other send of the
-  publisher until it finishes (override it if you throw `OutboxPublishInterruptedException`).
+  publisher until it finishes (override it if you report `OutboxPublishStatus.Interrupted`).
 - `IInboxRepository.TryAddAsync`/`RemoveAsync`,
   `OutboxConstants.OutboxMessageTypeName` and the name-based `MessageTypeHelper` methods and `MessageTypeHelper.GetTypeFromId` (use `TryGetTypeFromId`) were removed.
 - `OutboxOptions.LeaseDuration`, `CommittedBatchCapacity` and `MaxCommittedBatchBytes` were removed.
@@ -280,7 +292,7 @@ dispose the publisher before the connection.
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
-tracking. `OutboxProcessorMaxParalleism` (default 16), not `ChannelCount`, sets how many
+tracking. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
 publishes each batch has in flight; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 at about the same confirm p99, but a broker
 stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](docs/performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only
@@ -306,11 +318,12 @@ existing normal MassTransit consumers.
 
 ## Performance choices and evidence
 
-The compatibility Npgsql producer remains the default. `useArrayInsert: true` selects
-typed-list UNNEST; `useBinaryCopy: true` selects binary COPY. They are mutually
-exclusive and keep business/outbox writes on the same transaction. Reduced allocation
-can come with a throughput cost, so select using workload measurements. The
-compatibility writer prepares its statements.
+`AddNpgsqlOutboxServices(dataSource, writerMode)` selects the Npgsql producer, all on the business
+transaction: `OutboxWriterMode.Array` (the default: one typed UNNEST insert per unit, pooled value
+lists and command), `Batch` (one INSERT per message in one `NpgsqlBatch`, one SQL text with every
+value a parameter; the batch, its commands and their typed parameters are pooled per provider,
+so a warm commit allocates no parameter object per message) or `Copy` (binary COPY). Select by
+workload measurements.
 
 The [optional CommandPool integration](integrations/Princz.Outbox.CommandPool/README.md)
 uses the real source-pinned NuGet dependency. Build and test the local package with:

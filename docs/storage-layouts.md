@@ -89,7 +89,7 @@ Partition maintenance runs inside retention (`OutboxCleanupService`, once at sta
 `AddOutboxPartitioning` validates (at the first options resolve):
 
 1. `Interval` is whole seconds, at least 1 s (1 h or more in production); `Ahead` is at least 2.
-2. `Interval * Ahead >= MaxIdClockSkew + 2 * cleanup period`, where the cleanup period is `max(OutboxProcessorFrequencySeconds * 60 s, 60 s)`.
+2. `Interval * Ahead >= MaxIdClockSkew + 2 * cleanup period`, where the cleanup period is `OutboxOptions.CleanupInterval` (default 5 min).
 3. `MaxIdAge + MaxIdClockSkew <= ProcessedRetentionDuration`.
 4. `ceil(ProcessedRetentionDuration / Interval) + Ahead + 1 <= MaxPartitions` (default 48). Each claim locks every partition and its indexes, so keep the count small.
 5. `DetachTimeout` (derived: `max(2 min, 2 * PublishBatchTimeout + BatchReadTimeout)`) exceeds `PublishBatchTimeout + BatchReadTimeout`.

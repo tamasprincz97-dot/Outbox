@@ -63,5 +63,8 @@ namespace Princz.Outbox.Logging
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox schema check could not reach the database; skipped")]
         internal static partial void LogSchemaCheckSkipped(ILogger logger, Exception exception);
+
+        [LoggerMessage(Level = LogLevel.Warning, Message = "The outbox LISTEN connection on channel {Channel} failed; the worker polls until it reconnects in {Delay}")]
+        internal static partial void LogListenFailed(ILogger logger, Exception exception, string channel, TimeSpan delay);
     }
 }

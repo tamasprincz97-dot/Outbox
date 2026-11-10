@@ -96,16 +96,16 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
             case "ef" when layout == OutboxStorageLayout.Split:
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxSplitDbContext>(
                     new Factory<OutboxSplitDbContext>(() => (OutboxSplitDbContext)CreateContext(layout, connectionString)),
-                    Serializer, TimeProvider.System).CreateUnitOfWork();
+                    Serializer, TimeProvider.System).CreateUnitOfWorkAsync();
             case "ef":
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxDbContext>(
                     new Factory<OutboxDbContext>(() => CreateContext(layout, connectionString)),
-                    Serializer, TimeProvider.System).CreateUnitOfWork();
+                    Serializer, TimeProvider.System).CreateUnitOfWorkAsync();
             case "v1" or "v1-onetrip" or "array" or "array-onetrip" or "copy":
                 var mode = writer.StartsWith("array", StringComparison.Ordinal) ? OutboxWriterMode.Array
-                    : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Compatibility;
+                    : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch;
                 return await new NpgsqlOutboxUnitOfWorkProvider(source, Serializer, TimeProvider.System, writerMode: mode,
-                    commitWithInsert: writer.EndsWith("-onetrip", StringComparison.Ordinal), layout: layout).CreateUnitOfWork();
+                    commitWithInsert: writer.EndsWith("-onetrip", StringComparison.Ordinal), layout: layout).CreateUnitOfWorkAsync();
             default:
                 throw new ArgumentOutOfRangeException(nameof(writer));
         }
@@ -357,7 +357,6 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
 
         Assert.Equal(2, backlog.DeadLetters);
         Assert.NotNull(backlog.OldestPending);
-        Assert.Equal(backlog.OldestPending, await store.GetOldestPendingAsync());
         var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
         await using var clear = source.CreateCommand($"DELETE FROM {records}");
         await clear.ExecuteNonQueryAsync();

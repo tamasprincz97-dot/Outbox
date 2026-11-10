@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
 using Princz.Outbox.Utils;
@@ -60,7 +61,8 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     private readonly List<Guid> _retryIds = [];
     private readonly List<int> _retryCounts = [];
     private readonly List<string> _retryErrors = [];
-    private readonly List<TimeSpan> _retryDelays = [];
+    // Null dead-letters the row.
+    private readonly List<TimeSpan?> _retryDelays = [];
     // One per shape, indexed by (complete ? 1 : 0) | (retry ? 2 : 0), so 0 is the probe. Built on first use: most batches
     // only complete, so most instances never build the other shapes.
     private readonly NpgsqlCommand?[] _shapes = new NpgsqlCommand?[4];
@@ -96,29 +98,27 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             parameters.Add(new NpgsqlParameter<List<Guid>>("retry_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _retryIds });
             parameters.Add(new NpgsqlParameter<List<int>>("retry_counts", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _retryCounts });
             parameters.Add(new NpgsqlParameter<List<string>>("retry_errors", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _retryErrors });
-            parameters.Add(new NpgsqlParameter<List<TimeSpan>>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval) { TypedValue = _retryDelays });
-            parameters.Add(new NpgsqlParameter<int>("max_retries", NpgsqlDbType.Integer));
+            parameters.Add(new NpgsqlParameter<List<TimeSpan?>>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval) { TypedValue = _retryDelays });
         }
         return command;
     }
 
     internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures, TimeSpan[] retryIntervals)
+        ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
     {
         _completed.AddRange(confirmed);
         foreach (var failure in failures)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
             ArgumentNullException.ThrowIfNull(failure.Error);
+            if (failure.RetryAfter < TimeSpan.Zero) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(failures), "A retry delay must not be negative.");
             _retryIds.Add(failure.Id);
             _retryCounts.Add(failure.RetryCount);
             _retryErrors.Add(OutboxErrorText.ForStorage(failure.Error));
-            _retryDelays.Add(retryIntervals[Math.Min(failure.RetryCount, retryIntervals.Length - 1)]);
+            _retryDelays.Add(failure.RetryAfter);
         }
         bool complete = !confirmed.IsEmpty, retry = !failures.IsEmpty;
         _bound = _shapes[(complete ? 1 : 0) | (retry ? 2 : 0)] ??= Create(complete, retry);
-        // max_retries is the last parameter of every shape with retries.
-        if (retry) ((NpgsqlParameter<int>)_bound.Parameters[^1]).TypedValue = retryIntervals.Length;
         return _bound.Bind(connection, transaction);
     }
 

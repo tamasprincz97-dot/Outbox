@@ -47,7 +47,7 @@ internal sealed class OutboxRetryService(
                             OutboxLogger.LogPublisherRecovered(logger, outages);
                             outages = 0;
                         }
-                    } while (result.PublisherUnavailable || OutboxPipeline.MayHaveMore(result, settings.OutboxProcessorBatchSize));
+                    } while (result.PublisherUnavailable || OutboxPipeline.MayHaveMore(result, settings.BatchSize));
                     errors = 0;
                 }
                 // A failed read says nothing about the broker, so it leaves the outage count alone.

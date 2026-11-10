@@ -113,7 +113,6 @@ public sealed partial class OutboxLayoutSqlTests
 public abstract class OutboxLayoutContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
     private protected static readonly TimeSpan[] OneRetry = [TimeSpan.FromMinutes(1)];
-    private protected static readonly TimeSpan[] TwoRetries = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1)];
 
     private protected async Task<Guid[]> SeedAsync(int count, DateTimeOffset? at = null)
     {
@@ -164,7 +163,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using (var deleting = PooledStore(source, OutboxCompletion.DeleteMessage))
         await using (var batch = await deleting.ReadBatchAsync(10))
-            Assert.Equal(4, (await batch.SaveAsync(ids, default, OneRetry)).Completed);
+            Assert.Equal(4, (await batch.SaveAsync(ids, default)).Completed);
         Assert.Equal(0L, await CountAsync(Tables.FirstInsert));
         Assert.Equal(0L, await CountAsync(Tables.State));
 
@@ -173,7 +172,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         await using (var batch = await store.ReadBatchAsync(10))
             // Four complete, three exhaust their only retry and become dead letters.
             Assert.Equal(new OutboxSavedOutcomes(4, 3, 0), await batch.SaveAsync(ids[..4],
-                ids[4..].Select(id => new OutboxRetry(id, 0, "terminal")).ToArray(), OneRetry));
+                ids[4..].Select(id => new OutboxRetry(id, 0, "terminal", null)).ToArray()));
         var later = DateTime.UtcNow.AddMinutes(1);
         // Batches of 3 walk the keyset more than once.
         var purged = await store.PurgeAsync(later, later, DateTime.UtcNow.AddDays(-1), batchSize: 3);
@@ -191,7 +190,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 0),
-                await batch.SaveAsync(ids[..1], new OutboxRetry[] { new(ids[1], 0, "boom") }, OneRetry));
+                await batch.SaveAsync(ids[..1], new OutboxRetry[] { new(ids[1], 0, "boom", null) }));
         var dead = Assert.Single(await store.GetDeadLettersAsync(10));
         Assert.Equal((ids[1], TestDataFactory.ProductAddedEventTypeId, 1, "boom"), (dead.Id, dead.TypeId, dead.RetryCount, dead.Error));
 
@@ -242,7 +241,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         using var purger = PooledStore(purgeSource);
         var purged = await purger.PurgeAsync(later, DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(-1), 10).AsTask().WaitAsync(limit);
         Assert.Equal(1, purged.Processed); // ids[3]; ids[2] is locked and skipped
-        Assert.Equal(new OutboxSavedOutcomes(2, 0, 0), await batch.SaveAsync(ids[..2], default, OneRetry).AsTask().WaitAsync(limit));
+        Assert.Equal(new OutboxSavedOutcomes(2, 0, 0), await batch.SaveAsync(ids[..2], default).AsTask().WaitAsync(limit));
 
         await transaction.CommitAsync();
         Assert.Equal(3, (await purger.PurgeAsync(later, later, DateTime.UtcNow.AddDays(-1), 10)).Processed);
@@ -253,10 +252,10 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public List<(Guid Id, int TypeId, int RetryCount, byte[] Content)> Messages { get; } = [];
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Messages.Add((message.Id, message.TypeId, message.RetryCount, message.Content.ToArray()));
-            return ValueTask.CompletedTask;
+            return default;
         }
     }
 }
@@ -295,14 +294,14 @@ public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
         using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
             Assert.Equal(new OutboxSavedOutcomes(1, 2, 0), await batch.SaveAsync(ids[..1],
-                ids[1..].Select(id => new OutboxRetry(id, 0, "temporary")).ToArray(), TwoRetries));
+                ids[1..].Select(id => new OutboxRetry(id, 0, "temporary", TimeSpan.FromMinutes(1))).ToArray()));
         await ExecuteAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second' WHERE next_retry_at IS NOT NULL");
         await using (var due = await store.ReadBatchAsync(10, OutboxReadLane.Due))
-            Assert.Equal(2, (await due.SaveAsync(default, ids[1..].Select(id => new OutboxRetry(id, 1, "exhausted")).ToArray(), OneRetry)).Retried);
+            Assert.Equal(2, (await due.SaveAsync(default, ids[1..].Select(id => new OutboxRetry(id, 1, "exhausted", null)).ToArray())).Retried);
         Assert.Equal(2, (await store.GetDeadLettersAsync(10)).Count);
         Assert.Equal(1, await store.ReplayAsync(ids[1]));
         await using (var replayed = await store.ReadBatchAsync(10))
-            Assert.Equal(1, (await replayed.SaveAsync(ids[1..2], default, OneRetry)).Completed);
+            Assert.Equal(1, (await replayed.SaveAsync(ids[1..2], default)).Completed);
         Assert.Equal(before, await RecordVersionsAsync());
 
         // The saving statements themselves, in one transaction: they update state rows and no record.
@@ -424,7 +423,6 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
             $"Per batch: SingleTable {single:F0} B, Split {split:F0} B.");
     }
 
-    private static readonly TimeSpan[] Intervals = [TimeSpan.FromMinutes(1)];
 
     private async Task<double> PerBatchAllocationAsync(OutboxStorageLayout layout)
     {
@@ -441,7 +439,7 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
             await using (var connection = await source.OpenConnectionAsync())
             await using (var truncate = new NpgsqlCommand(tables.Truncate, connection))
                 await truncate.ExecuteNonQueryAsync();
-            await using (var unit = await provider.CreateUnitOfWork())
+            await using (var unit = await provider.CreateUnitOfWorkAsync())
             {
                 for (var i = 0; i < batches * size; i++)
                     unit.AddOutboxMessage(new ExampleServices.IntegrationEvents.ProductAddedEvent
@@ -456,7 +454,7 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
             {
                 await using var batch = await store.ReadBatchAsync(size);
                 for (var i = 0; i < size; i++) ids[i] = batch.Messages[i].Id;
-                await batch.SaveAsync(ids, default, Intervals);
+                await batch.SaveAsync(ids, default);
             }
             var perBatch = (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)batches;
             if (round > 0) measured.Add(perBatch); // round 0 warms the pool, the prepared statements and the JIT

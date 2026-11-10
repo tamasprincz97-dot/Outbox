@@ -36,25 +36,25 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     {
         if (writer.EndsWith("-onetrip", StringComparison.Ordinal))
         {
-            var mode = writer[0] == 'a' ? OutboxWriterMode.Array : OutboxWriterMode.Compatibility;
+            var mode = writer[0] == 'a' ? OutboxWriterMode.Array : OutboxWriterMode.Batch;
             return await new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, writerMode: mode, commitWithInsert: true, layout: Layout).CreateUnitOfWork();
+                TimeProvider.System, notifier, writerMode: mode, commitWithInsert: true, layout: Layout).CreateUnitOfWorkAsync();
         }
         if (writer == "copy")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, useBinaryCopy: true, layout: Layout);
-            return await provider.CreateUnitOfWork();
+                TimeProvider.System, notifier, OutboxWriterMode.Copy, layout: Layout);
+            return await provider.CreateUnitOfWorkAsync();
         }
         if (writer == "array")
         {
             var provider = new NpgsqlOutboxUnitOfWorkProvider(dataSource, TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System, notifier, useArrayInsert: true, layout: Layout);
-            return await provider.CreateUnitOfWork();
+                TimeProvider.System, notifier, OutboxWriterMode.Array, layout: Layout);
+            return await provider.CreateUnitOfWorkAsync();
         }
         if (writer == "ef")
             return await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
-                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier).CreateUnitOfWork();
+                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier).CreateUnitOfWorkAsync();
 
         var connection = await dataSource.OpenConnectionAsync();
         var transaction = await connection.BeginTransactionAsync();
@@ -159,6 +159,133 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.Throws<InvalidOperationException>(() => unit.AddOutboxMessage(Message(2)));
     }
 
+    private NpgsqlOutboxUnitOfWorkProvider Provider(NpgsqlDataSource source, OutboxWriterMode mode, string? notifyChannel = null) =>
+        new(source, TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: mode, layout: Layout, notifyChannel: notifyChannel);
+
+    [Theory]
+    [InlineData("batch")]
+    [InlineData("array")]
+    [InlineData("copy")]
+    [InlineData("ef")]
+    public async Task Writer_WithNotifyChannel_WakesAListenerInAnotherProcess_OnlyAtCommit(string writer)
+    {
+        await ResetAsync();
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        // The first wait opens the LISTEN connection, which signals once it listens.
+        await listener.WaitAsync(patience.Token);
+        IOutboxUnitOfWorkProvider provider = writer == "ef"
+            ? new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory, TestDataFactory.JsonOutboxSerializer,
+                TimeProvider.System, notifyChannel: channel)
+            : Provider(source, writer switch { "batch" => OutboxWriterMode.Batch, "array" => OutboxWriterMode.Array, _ => OutboxWriterMode.Copy }, channel);
+        var woken = listener.WaitAsync(patience.Token).AsTask();
+
+        await using (var rolledBack = await provider.CreateUnitOfWorkAsync())
+            rolledBack.AddOutboxMessage(Message(0));
+        await Task.Delay(300);
+        Assert.False(woken.IsCompleted);
+
+        await using (var unit = await provider.CreateUnitOfWorkAsync())
+        {
+            unit.AddOutboxMessage(Message(1));
+            await unit.CommitAsync();
+        }
+        await woken.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task Listener_KilledConnection_SignalsFallback_ReconnectsAndHearsTheNextNotify()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        var application = "listen-" + Guid.NewGuid().ToString("N")[..16];
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { ApplicationName = application }.ConnectionString);
+        await using var other = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await listener.WaitAsync(patience.Token);
+        Assert.Equal(1, listener.Connections);
+
+        await using (var kill = other.CreateCommand($"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}'"))
+            await kill.ExecuteNonQueryAsync(patience.Token);
+        // A notification may have been lost with the connection, so the failure itself wakes the worker.
+        await listener.WaitAsync(patience.Token);
+        while (listener.Connections < 2) await Task.Delay(50, patience.Token);
+        await listener.WaitAsync(patience.Token); // the reconnect's own signal
+
+        var woken = listener.WaitAsync(patience.Token).AsTask();
+        await using (var notify = other.CreateCommand($"NOTIFY \"{channel}\""))
+            await notify.ExecuteNonQueryAsync(patience.Token);
+        await woken.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task BatchWriter_PooledBuffer_MovesBetweenConnections_WithAutoPrepare()
+    {
+        await ResetAsync();
+        // Two units open at once hold two physical connections; their commits share one pooled buffer, so its batch
+        // commands run on both. Auto-prepare must not pin them to either.
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
+            { MaxAutoPrepare = 16, AutoPrepareMinUsages = 1 }.ConnectionString);
+        var provider = Provider(source, OutboxWriterMode.Batch);
+        for (var round = 0; round < 3; round++)
+        {
+            await using var a = await provider.CreateUnitOfWorkAsync();
+            await using var b = await provider.CreateUnitOfWorkAsync();
+            for (var i = 0; i < 3; i++)
+            {
+                a.AddOutboxMessage(Message(i));
+                b.AddOutboxMessage(Message(i));
+            }
+            await a.CommitAsync();
+            await b.CommitAsync();
+        }
+        using var context = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(18, await context.OutboxMessages.CountAsync());
+    }
+
+    /// <summary>
+    /// The pooled Batch writer binds every message into a cached command and its typed parameters: past warm-up, a message
+    /// more in a commit costs no command or parameter object. Building them per message, as before, cost about 1 KB.
+    /// </summary>
+    [Fact]
+    public async Task BatchWriter_SteadyState_AllocatesNoCommandOrParameterPerMessage()
+    {
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        var provider = Provider(source, OutboxWriterMode.Batch);
+        const int Small = 1, Large = 33, Rounds = 6;
+        var messages = new Queue<ProductAddedEvent>(Enumerable.Range(0, (Small + Large) * (Rounds + 2)).Select(Message));
+
+        async Task<long> CommitAsync(int count)
+        {
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            await using (var unit = await provider.CreateUnitOfWorkAsync())
+            {
+                for (var i = 0; i < count; i++) unit.AddOutboxMessage(messages.Dequeue());
+                await unit.CommitAsync();
+            }
+            return GC.GetTotalAllocatedBytes(precise: true) - before;
+        }
+
+        // Warm-up: the pool's buffer grows to Large cached inserts, and the JIT and connection settle.
+        await CommitAsync(Large);
+        await CommitAsync(Small);
+        var small = new List<long>();
+        var large = new List<long>();
+        for (var round = 0; round < Rounds; round++)
+        {
+            small.Add(await CommitAsync(Small));
+            large.Add(await CommitAsync(Large));
+        }
+        small.Sort();
+        large.Sort();
+        var perMessage = (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
+        // What remains per message is the unit's metadata list growing (about 2 entries per message) and serialization.
+        Assert.True(perMessage < 400, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+    }
+
     [Theory]
     [InlineData("v1")]
     [InlineData("ef")]
@@ -256,10 +383,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(source, TestDataFactory.JsonOutboxSerializer,
-            TimeProvider.System, useArrayInsert: true, layout: Layout);
+            TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout);
         for (var batch = 1; batch <= 8; batch++)
         {
-            await using var unit = await provider.CreateUnitOfWork();
+            await using var unit = await provider.CreateUnitOfWorkAsync();
             for (var i = 0; i < batch; i++)
                 unit.AddOutboxMessage(Message(batch * 10 + i));
             if (batch % 2 == 0) await unit.CommitAsync();
@@ -421,12 +548,12 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         var id = OutboxMessageIds.New();
         NpgsqlOutboxUnitOfWorkProvider Provider() => new(source, TestDataFactory.JsonOutboxSerializer,
             TimeProvider.System, null, writerMode: OutboxWriterMode.Array, commitWithInsert: true, layout: Layout);
-        await using (var saved = await Provider().CreateUnitOfWork())
+        await using (var saved = await Provider().CreateUnitOfWorkAsync())
         {
             saved.AddOutboxMessage(Message(1) with { OutboxMessageId = id });
             await saved.CommitAsync();
         }
-        await using (var duplicate = await Provider().CreateUnitOfWork())
+        await using (var duplicate = await Provider().CreateUnitOfWorkAsync())
         {
             duplicate.AddOutboxMessage(Message(2) with { OutboxMessageId = id });
             await Assert.ThrowsAsync<PostgresException>(() => duplicate.CommitAsync());
@@ -452,7 +579,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
             TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWork().AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.CreateUnitOfWorkAsync().AsTask());
 
         Assert.NotNull(factory.Context);
         Assert.Throws<ObjectDisposedException>(() => factory.Context.Products.Add(new() { Name = "after-failure" }));
@@ -468,7 +595,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
         var provider = new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(factory,
             TestDataFactory.JsonOutboxSerializer, TimeProvider.System);
-        await using var unitOfWork = await provider.CreateUnitOfWork();
+        await using var unitOfWork = await provider.CreateUnitOfWorkAsync();
         unitOfWork.AddOutboxMessage(new ProductAddedEvent { Id = 1, Name = "retrying", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => unitOfWork.CommitAsync());
@@ -511,6 +638,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
     private sealed class RecordingNotifier(NpgsqlDataSource source, OutboxTestTables tables) : IOutboxNotifier
     {
+        public ValueTask WaitAsync(CancellationToken ct) => throw new NotSupportedException();
         public int Calls { get; private set; }
         public long VisibleRows { get; private set; }
         public void SignalNewMessages()

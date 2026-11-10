@@ -77,8 +77,8 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         Assert.Equal(2, second.Messages.Count);
         Assert.Empty(Ids(first).Intersect(Ids(second)));
 
-        await first.SaveAsync(Ids(first), default, OneRetry);
-        await second.SaveAsync(Ids(second), default, OneRetry);
+        await first.SaveAsync(Ids(first), default);
+        await second.SaveAsync(Ids(second), default);
         Assert.Equal(4, await CountAsync("processed_on_utc IS NOT NULL"));
         Assert.Equal(2, await CountAsync("processed_on_utc IS NULL"));
     }
@@ -107,7 +107,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
-            var saved = await batch.SaveAsync(new[] { ids[0] }, new[] { new OutboxRetry(ids[1], 0, "boom") }, OneRetry);
+            var saved = await batch.SaveAsync(new[] { ids[0] }, new[] { new OutboxRetry(ids[1], 0, "boom", null) });
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 1), saved);
         }
         Assert.Equal(1, await CountAsync($"id = '{ids[0]}' AND processed_on_utc IS NOT NULL"));
@@ -124,11 +124,11 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default, OneRetry));
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default, OneRetry));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
         }
         await using (var batch = await store.ReadBatchAsync(10))
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, new[] { new OutboxRetry(ids[0], 0, "x") }, OneRetry));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, new[] { new OutboxRetry(ids[0], 0, "x", null) }));
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL OR retry_count > 0"));
         await using var after = await store.ReadBatchAsync(10);
         Assert.Single(after.Messages);
@@ -149,7 +149,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
             {
                 // Only the second row's update is suppressed, so the first one's would commit without the guard.
                 await SqlAsync($"CREATE TRIGGER test_skip_update BEFORE UPDATE ON {Tables.State} FOR EACH ROW WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_update()");
-                var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default, OneRetry));
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
                 Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
             }
             Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
@@ -196,7 +196,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         await using (var abort = new NpgsqlCommand("SELECT 1 / 0", ((NpgsqlOutboxReadBatch)batch).Connection))
             await Assert.ThrowsAsync<PostgresException>(() => abort.ExecuteNonQueryAsync());
         var confirmed = confirm ? Ids(batch) : [];
-        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(confirmed, default, OneRetry));
+        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(confirmed, default));
         Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, error.SqlState);
     }
 
@@ -209,11 +209,11 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         await using (var lost = await store.ReadBatchAsync(10))
         {
             await SqlAsync($"SELECT pg_terminate_backend({((NpgsqlOutboxReadBatch)lost).Connection.ProcessID}, 5000)");
-            await Assert.ThrowsAnyAsync<Exception>(async () => await lost.SaveAsync(ids, default, OneRetry));
+            await Assert.ThrowsAnyAsync<Exception>(async () => await lost.SaveAsync(ids, default));
         }
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         await using var replacement = await store.ReadBatchAsync(10);
-        Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await replacement.SaveAsync(ids, default, OneRetry));
+        Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await replacement.SaveAsync(ids, default));
     }
 
     [Fact]
@@ -243,7 +243,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
 
         var held = await store.ReadBatchAsync(10);
         Assert.Single(held.Messages);
-        await held.SaveAsync(Ids(held), default, OneRetry);
+        await held.SaveAsync(Ids(held), default);
         await held.DisposeAsync();
         // An empty read gives its connection back before the caller disposes, so this second read can open the only one.
         var empty = await store.ReadBatchAsync(10);
@@ -264,7 +264,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
         services.AddOutboxStorageLayout(Layout);
-        services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 3; o.ConcurrentBatches = 4; o.OutboxProcessorMaxParalleism = 2; });
+        services.Configure<OutboxOptions>(o => { o.BatchSize = 3; o.ConcurrentBatches = 4; o.PublishParallelism = 2; });
         await using var provider = services.BuildServiceProvider();
         var dispatch = provider.GetRequiredService<OutboxPipeline>().DispatchAsync().AsTask();
 
@@ -298,10 +298,10 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
     {
         private int _published;
         internal int Published => _published;
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Interlocked.Increment(ref _published);
-            return ValueTask.CompletedTask;
+            return default;
         }
     }
 
@@ -313,13 +313,14 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         internal int InFlight => Volatile.Read(ref _inFlight);
         internal int MaxInFlight => Volatile.Read(ref _max);
         internal void Release() => _release.TrySetResult();
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var now = Interlocked.Increment(ref _inFlight);
             int seen;
             while (now > (seen = Volatile.Read(ref _max)) && Interlocked.CompareExchange(ref _max, now, seen) != seen) { }
             try { await _release.Task.WaitAsync(ct); }
             finally { Interlocked.Decrement(ref _inFlight); }
+            return OutboxPublishResult.Published;
         }
     }
 }

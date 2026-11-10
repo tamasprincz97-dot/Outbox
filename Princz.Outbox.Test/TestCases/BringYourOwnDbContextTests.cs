@@ -72,9 +72,9 @@ namespace Princz.Outbox.Test.TestCases
             services.AddSingleton(TimeProvider.System);
             services.Configure<OutboxOptions>(o =>
             {
-                o.OutboxProcessorBatchSize = 100;
-                o.OutboxProcessorFrequencySeconds = 5;
-                o.OutboxProcessorMaxParalleism = 1;
+                o.BatchSize = 100;
+                o.PollInterval = TimeSpan.FromSeconds(5);
+                o.PublishParallelism = 1;
             });
             await using var sp = services.BuildServiceProvider();
 
@@ -115,7 +115,7 @@ namespace Princz.Outbox.Test.TestCases
                 // Every batch gets its own context and transaction, so a second read runs beside the first and skips its locked row.
                 await using (var second = await store.ReadBatchAsync(10)) Assert.Empty(second.Messages);
 
-                Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default, [TimeSpan.FromMinutes(1)]));
+                Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default));
             }
 
             using var verify = dbFactory.CreateDbContext();

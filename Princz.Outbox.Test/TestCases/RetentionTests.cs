@@ -61,9 +61,9 @@ namespace Princz.Outbox.Test.TestCases
             // Act
             var cleanupOptions = Options.Create(new OutboxOptions
             {
-                OutboxProcessorBatchSize = 100,
-                OutboxProcessorFrequencySeconds = 60,
-                OutboxProcessorMaxParalleism = 1,
+                BatchSize = 100,
+                PollInterval = TimeSpan.FromSeconds(60),
+                PublishParallelism = 1,
                 ProcessedRetentionDuration = TimeSpan.FromDays(7),
                 FailedRetentionDuration = TimeSpan.FromDays(30),
                 InboxRetentionDuration = TimeSpan.FromDays(7),
@@ -123,9 +123,9 @@ namespace Princz.Outbox.Test.TestCases
             // Act
             var cleanupOptions = Options.Create(new OutboxOptions
             {
-                OutboxProcessorBatchSize = 100,
-                OutboxProcessorFrequencySeconds = 60,
-                OutboxProcessorMaxParalleism = 1,
+                BatchSize = 100,
+                PollInterval = TimeSpan.FromSeconds(60),
+                PublishParallelism = 1,
                 ProcessedRetentionDuration = TimeSpan.FromDays(7),
                 FailedRetentionDuration = TimeSpan.FromDays(30),
                 InboxRetentionDuration = TimeSpan.FromDays(7),

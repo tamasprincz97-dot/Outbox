@@ -27,8 +27,9 @@ public class OutboxRegistrationCompatibilityTests
         Assert.NotNull(typeof(OutboxDispatcher).GetConstructor([
             typeof(IOutboxStore), typeof(IOutboxPublisher), typeof(IOptions<OutboxOptions>), typeof(ILogger<OutboxDispatcher>), typeof(TimeProvider)]));
         Assert.NotNull(typeof(OutboxServiceCollectionExtensions).GetMethod(nameof(OutboxServiceCollectionExtensions.AddNpgsqlOutboxServices), [
-            typeof(IServiceCollection), typeof(NpgsqlDataSource), typeof(bool), typeof(bool), typeof(NpgsqlDataSource), typeof(bool),
+            typeof(IServiceCollection), typeof(NpgsqlDataSource), typeof(OutboxWriterMode), typeof(NpgsqlDataSource),
             typeof(OutboxDispatchConnections)]));
+        Assert.Equal(typeof(IServiceCollection), typeof(OutboxServiceCollectionExtensions).GetMethod(nameof(OutboxServiceCollectionExtensions.AddNpgsqlOutboxServices))!.ReturnType);
         Assert.NotNull(typeof(NpgsqlPooledOutboxStore).GetConstructor([typeof(NpgsqlDataSource)]));
     }
 
@@ -42,7 +43,7 @@ public class OutboxRegistrationCompatibilityTests
         using var provider = services.BuildServiceProvider();
         Assert.NotNull(provider.GetRequiredService<IOutboxUnitOfWorkProvider>());
         Assert.NotNull(provider.GetRequiredService<IOutboxStore>());
-        Assert.Equal(100, provider.GetRequiredService<IOptions<OutboxOptions>>().Value.OutboxProcessorBatchSize);
+        Assert.Equal(100, provider.GetRequiredService<IOptions<OutboxOptions>>().Value.BatchSize);
     }
 
     [Theory]
@@ -185,7 +186,7 @@ public class OutboxRegistrationCompatibilityTests
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore, int batchSize, CancellationToken ct = default) => throw new NotSupportedException();
     }
 }

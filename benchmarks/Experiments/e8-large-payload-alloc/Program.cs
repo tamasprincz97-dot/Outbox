@@ -229,7 +229,7 @@ internal static class Child
             publisher = rabbit;
         }
         var dispatcher = new OutboxDispatcher(store, publisher,
-            Microsoft.Extensions.Options.Options.Create(new OutboxOptions { OutboxProcessorBatchSize = s.Batch, OutboxProcessorMaxParalleism = s.Parallelism }),
+            Microsoft.Extensions.Options.Options.Create(new OutboxOptions { BatchSize = s.Batch, PublishParallelism = s.Parallelism }),
             NullLogger<OutboxDispatcher>.Instance);
         var proto = arm == "read-proto-retained" ? new RetainedSlabReader(dispatchSource, s.Batch, s.Payload) : null;
         var dispatches = arm.StartsWith("dispatch", StringComparison.Ordinal);
@@ -341,7 +341,7 @@ internal static class Child
 
 internal sealed class NoopPublisher : IOutboxPublisher
 {
-    public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => ValueTask.CompletedTask;
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
 }
 
 /// <summary>

@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-using System.Globalization;
 using CommunityToolkit.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -38,12 +36,11 @@ public enum OutboxCompletion
 /// <item>FreshRead/DueRead: $1 = limit; columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
 /// content_format smallint, content_encoding smallint, traceparent text NULL, correlation_id uuid NULL), the first seven never
 /// NULL; only state rows are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
-/// <item>Complete/DeleteMessage/DeleteState/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays,
-/// max_retries (max_retries last); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
-/// <item>Insert: $1 id, $2 type_id, $3 content, with {0} content_format and {1} content_encoding as literals, and {2}
-/// traceparent and {3} correlation_id each either NULL or the next parameter ($4, then $5) (one batch command per message;
-/// render it with <see cref="InsertFor"/>, so an untraced, uncorrelated row binds three parameters). InsertUnnest: @ids @types
-/// @encodings @traceparents @correlations @contents, and the scalar @format.</item>
+/// <item>Complete/DeleteMessage/DeleteState/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays
+/// (a NULL delay dead-letters the row); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
+/// <item>Insert (one batch command per message, one text for every row): $1 id uuid, $2 type_id int, $3 content_format
+/// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea.
+/// InsertUnnest: @ids @types @encodings @traceparents @correlations @contents, and the scalar @format.</item>
 /// <item>Ordering: ids are time-ordered (ULID or UUIDv7, checked by every writer), so the fresh lane claims ORDER BY id and
 /// the due lane ORDER BY next_retry_at, id. No time column is stored: the enqueue time is <see cref="MessageTimeSql"/>.</item>
 /// <item>PurgeProcessed/PurgeFailed/PurgeHistory: $1 cutoff timestamptz, $2 limit int, $3 exclusive upper id bound uuid (all
@@ -93,6 +90,9 @@ internal sealed class OutboxLayoutSql
     // lock to FOR UPDATE, which conflicts only with FOR KEY SHARE (foreign keys; the outbox tables have none). statement_timestamp(), unlike clock_timestamp(), is stable within the statement, so the planner can bound the
     // due scan instead of filtering every waiting row. Dividing by zero in the save statements raises an error inside the
     // transaction, so the COMMIT later in the same command never runs.
+    /// <summary>The dead-letter gauge counts at most this many rows, so its query stays bounded; the gauge saturates here.</summary>
+    internal const int DeadLetterCountCap = 10001;
+
     internal static readonly OutboxLayoutSql Single = new()
     {
         Layout = OutboxStorageLayout.SingleTable,
@@ -130,8 +130,8 @@ internal sealed class OutboxLayoutSql
             WITH updated AS (
                 UPDATE outbox.outbox_messages m
                 SET retry_count = r.count + 1, error = r.error,
-                    next_retry_at = CASE WHEN r.count + 1 >= @max_retries THEN NULL ELSE clock_timestamp() + r.delay END,
-                    failed_permanently_on_utc = CASE WHEN r.count + 1 >= @max_retries THEN clock_timestamp() ELSE NULL END
+                    next_retry_at = clock_timestamp() + r.delay,
+                    failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
                 FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
                 WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
                 RETURNING m.id
@@ -153,7 +153,7 @@ internal sealed class OutboxLayoutSql
         // Ids are time-ordered, so the time of the lowest fresh id is the oldest fresh row.
         // ponytail: the due half is the retry due longest, not the oldest due id; min() over the due range would scan the
         // whole due backlog on every refresh. The second column is the dead-letter count (the outbox.dead_letters gauge), an
-        // index-only count over IX_outbox_messages_dead_letters that grows only with the dead letters retention keeps.
+        // index-only count over IX_outbox_messages_dead_letters, capped at DeadLetterCountCap rows so each refresh stays bounded.
         OldestPending = $"""
             SELECT LEAST(
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_messages
@@ -163,11 +163,11 @@ internal sealed class OutboxLayoutSql
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
                    AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
                  ORDER BY next_retry_at, id LIMIT 1)),
-                (SELECT count(*) FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL)
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
             """,
         Insert = "INSERT INTO outbox.outbox_messages " +
             "(id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
-            "VALUES($1, $2, {0}, {1}, {3}, {2}, $3);",
+            "VALUES ($1, $2, $3, $4, $5, $6, $7)",
         InsertUnnest = """
             INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
             SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
@@ -247,8 +247,8 @@ internal sealed class OutboxLayoutSql
             WITH updated AS (
                 UPDATE outbox.outbox_message_state m
                 SET retry_count = r.count + 1, error = r.error,
-                    next_retry_at = CASE WHEN r.count + 1 >= @max_retries THEN NULL ELSE clock_timestamp() + r.delay END,
-                    failed_permanently_on_utc = CASE WHEN r.count + 1 >= @max_retries THEN clock_timestamp() ELSE NULL END
+                    next_retry_at = clock_timestamp() + r.delay,
+                    failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
                 FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
                 WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
                 RETURNING m.id)
@@ -265,7 +265,7 @@ internal sealed class OutboxLayoutSql
             WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
             """,
         // The time of the first entry of each lane index: no join, no column (the same shape as SingleTable's).
-        // The second column counts dead letters over IX_outbox_message_state_dead_letters.
+        // The second column counts dead letters over IX_outbox_message_state_dead_letters, capped like SingleTable's.
         OldestPending = $"""
             SELECT LEAST(
                 (SELECT {MessageTimeSql("id")} FROM outbox.outbox_message_state
@@ -275,12 +275,12 @@ internal sealed class OutboxLayoutSql
                  WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
                    AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
                  ORDER BY next_retry_at, id LIMIT 1)),
-                (SELECT count(*) FROM outbox.outbox_message_state WHERE failed_permanently_on_utc IS NOT NULL)
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_message_state WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
             """,
         Insert = """
             WITH r AS (INSERT INTO outbox.outbox_message_records
                     (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
-                VALUES ($1, $2, {0}, {1}, {3}, {2}, $3))
+                VALUES ($1, $2, $3, $4, $5, $6, $7))
             INSERT INTO outbox.outbox_message_state (id) VALUES ($1)
             """,
         InsertUnnest = """
@@ -383,24 +383,6 @@ internal sealed class OutboxLayoutSql
     };
 
     internal string ReadSql(OutboxReadLane lane) => lane == OutboxReadLane.Due ? DueRead : FreshRead;
-
-    // Rendered inserts by (format, encoding, traced, correlated). Literals rather than parameters, so the batch writer adds no
-    // parameter objects per message for the constant columns, and an untraced, uncorrelated row binds NULL literals; a writer
-    // uses one format and a few encodings, so a connection prepares only a few statements.
-    private readonly ConcurrentDictionary<long, string> _inserts = new();
-
-    /// <summary>
-    /// <see cref="Insert"/> with the content format and encoding as literals, and traceparent ($4) and correlation_id ($4 or $5)
-    /// as parameters only when the row has them; cached, so a warm call allocates nothing.
-    /// </summary>
-    internal string InsertFor(OutboxContentFormat format, OutboxContentEncoding encoding, bool traced = false, bool correlated = false) =>
-        _inserts.GetOrAdd(((long)(ushort)format << 32) | ((long)(ushort)encoding << 2) | (traced ? 1L : 0) | (correlated ? 2L : 0),
-            static (key, template) =>
-            {
-                bool traced = (key & 1) != 0, correlated = (key & 2) != 0;
-                return string.Format(CultureInfo.InvariantCulture, template, (short)(key >> 32), (short)(ushort)(key >> 2),
-                    traced ? "$4" : "NULL", correlated ? (traced ? "$5" : "$4") : "NULL");
-            }, Insert);
 
     /// <summary>
     /// Which layout an EF model maps: the main table of <see cref="OutboxMessageEntity"/> (records under Split). Throws for any

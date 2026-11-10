@@ -160,7 +160,7 @@ internal static class ProcessComparison
     private static Func<Task> Princz(byte[][] bodies)
     {
         var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }
 
@@ -225,7 +225,7 @@ internal static class ProcessComparison
 
     private sealed class NoopPublisher : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
     }
 
     /// <summary>Copies the messages into a pooled batch per read, as the real store does, and saves without I/O.</summary>
@@ -234,12 +234,12 @@ internal static class ProcessComparison
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
-        public ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default) => ValueTask.FromResult<DateTime?>(null);
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => default;
 
         private sealed class Batch(OutboxMessageBatch messages) : IOutboxReadBatch
         {
             public IReadOnlyList<OutboxStoredMessage> Messages => messages;
-            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, CancellationToken ct = default) =>
                 ValueTask.FromResult(new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length));
             public ValueTask DisposeAsync() { messages.Dispose(); return default; }
         }

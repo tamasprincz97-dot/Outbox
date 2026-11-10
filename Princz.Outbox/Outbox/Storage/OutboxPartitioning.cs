@@ -241,19 +241,15 @@ public sealed record OutboxPartitioning
             (2 * options.PublishBatchTimeout + options.BatchReadTimeout).Ticks)),
     };
 
-    /// <summary>Exactly the period <c>OutboxCleanupService</c> runs at.</summary>
-    internal static TimeSpan CleanupPeriod(OutboxOptions options) =>
-        TimeSpan.FromSeconds(Math.Max(options.OutboxProcessorFrequencySeconds * 60, 60));
-
     /// <summary>The partition validator's rules; null when they hold.</summary>
     internal static string? Validate(OutboxPartitioning p, OutboxOptions o)
     {
         if (p.Interval < TimeSpan.FromSeconds(1) || p.Interval.Ticks % TimeSpan.TicksPerSecond != 0)
             return $"{nameof(Interval)} must be whole seconds, at least 1 s.";
         if (p.Ahead < 2) return $"{nameof(Ahead)} must be at least 2.";
-        if (p.Interval * p.Ahead < o.MaxIdClockSkew + 2 * CleanupPeriod(o))
-            return $"{nameof(Interval)} * {nameof(Ahead)} must be at least {nameof(OutboxOptions.MaxIdClockSkew)} + 2 cleanup periods " +
-                   $"({o.MaxIdClockSkew + 2 * CleanupPeriod(o)}), or inserts can run past the newest partition between two cleanups.";
+        if (p.Interval * p.Ahead < o.MaxIdClockSkew + 2 * o.CleanupInterval)
+            return $"{nameof(Interval)} * {nameof(Ahead)} must be at least {nameof(OutboxOptions.MaxIdClockSkew)} + 2 × {nameof(OutboxOptions.CleanupInterval)} " +
+                   $"({o.MaxIdClockSkew + 2 * o.CleanupInterval}), or inserts can run past the newest partition between two cleanups.";
         if (o.MaxIdAge is not { } age || age <= TimeSpan.Zero) return $"{nameof(OutboxOptions.MaxIdAge)} must be set and positive.";
         if (age + o.MaxIdClockSkew > o.ProcessedRetentionDuration)
             return $"{nameof(OutboxOptions.MaxIdAge)} + {nameof(OutboxOptions.MaxIdClockSkew)} must not exceed " +

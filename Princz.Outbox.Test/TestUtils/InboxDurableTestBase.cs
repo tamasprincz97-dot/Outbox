@@ -50,9 +50,9 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
 
             services.Configure<OutboxOptions>(opts =>
             {
-                opts.OutboxProcessorBatchSize = 100;
-                opts.OutboxProcessorFrequencySeconds = 5;
-                opts.OutboxProcessorMaxParalleism = 4;
+                opts.BatchSize = 100;
+                opts.PollInterval = TimeSpan.FromSeconds(5);
+                opts.PublishParallelism = 4;
             });
 
             services.AddMassTransitTestHarness(cfg =>

@@ -47,8 +47,8 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
         WITH updated AS (
             UPDATE outbox.outbox_messages m
             SET retry_count = r.count + 1, error = r.error,
-                next_retry_at = CASE WHEN r.count + 1 >= @max_retries THEN NULL ELSE clock_timestamp() + r.delay END,
-                failed_permanently_on_utc = CASE WHEN r.count + 1 >= @max_retries THEN clock_timestamp() ELSE NULL END
+                next_retry_at = clock_timestamp() + r.delay,
+                failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
             FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
             WHERE m.id = r.id AND m.processed_on_utc IS NULL
             RETURNING m.id
@@ -84,7 +84,9 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
         }
     }
 
-    public async ValueTask<DateTime?> GetOldestPendingAsync(CancellationToken ct = default)
+    public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => new(await OldestPendingAsync(ct), null);
+
+    private async ValueTask<DateTime?> OldestPendingAsync(CancellationToken ct)
     {
         await using var command = dataSource.CreateCommand("""
             SELECT min(id) FROM outbox.outbox_messages
@@ -107,7 +109,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
         public IReadOnlyList<OutboxStoredMessage> Messages => messages;
 
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
-            TimeSpan[] retryIntervals, CancellationToken ct = default)
+            CancellationToken ct = default)
         {
             if (Interlocked.Exchange(ref _saved, 1) != 0) throw new InvalidOperationException("Batch already saved.");
             bool complete = !confirmed.IsEmpty, retry = !failures.IsEmpty;
@@ -125,19 +127,18 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
                 var ids = new Guid[f.Length];
                 var counts = new int[f.Length];
                 var errors = new string[f.Length];
-                var delays = new TimeSpan[f.Length];
+                var delays = new TimeSpan?[f.Length];
                 for (var i = 0; i < f.Length; i++)
                 {
                     ids[i] = f[i].Id;
                     counts[i] = f[i].RetryCount;
                     errors[i] = f[i].Error.Length > 2000 ? f[i].Error[..2000] : f[i].Error;
-                    delays[i] = retryIntervals[Math.Min(f[i].RetryCount, retryIntervals.Length - 1)];
+                    delays[i] = f[i].RetryAfter;
                 }
                 command.Parameters.Add(new NpgsqlParameter<Guid[]>("retry_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = ids });
                 command.Parameters.Add(new NpgsqlParameter<int[]>("retry_counts", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = counts });
                 command.Parameters.Add(new NpgsqlParameter<string[]>("retry_errors", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = errors });
-                command.Parameters.Add(new NpgsqlParameter<TimeSpan[]>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval) { TypedValue = delays });
-                command.Parameters.Add(new NpgsqlParameter<int>("max_retries", NpgsqlDbType.Integer) { TypedValue = retryIntervals.Length });
+                command.Parameters.Add(new NpgsqlParameter<TimeSpan?[]>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval) { TypedValue = delays });
             }
             if (!complete && !retry) statements.Add("SELECT 1");
             statements.Add("COMMIT");

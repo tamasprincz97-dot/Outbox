@@ -8,7 +8,7 @@ namespace Princz.Outbox.Utils
     public static class MessageTypeHelper
     {
         private static readonly ConcurrentDictionary<Type, int> _typeToIdCache = new();
-        private static readonly ConcurrentDictionary<int, Type> _IdToTypeCache = new();
+        private static readonly ConcurrentDictionary<int, Type> _idToTypeCache = new();
 
         /// <summary>
         /// Gets the id inside the lookup table for a type (cached for performance)
@@ -32,22 +32,22 @@ namespace Princz.Outbox.Utils
         public static void Add(int id, Type type)
         {
             _typeToIdCache.TryAdd(type, id);
-            _IdToTypeCache.TryAdd(id, type);
+            _idToTypeCache.TryAdd(id, type);
         }
 
         /// <summary>Resolves a type from its id, or returns false when this process has none registered for it.</summary>
         public static bool TryGetTypeFromId(int id, [NotNullWhen(true)] out Type? type)
         {
-            return _IdToTypeCache.TryGetValue(id, out type);
+            return _idToTypeCache.TryGetValue(id, out type);
         }
 
         /// <summary>
         /// Clears all caches (useful for testing or dynamic assembly scenarios)
         /// </summary>
-        public static void ClearCache()
+        internal static void ClearCache()
         {
             _typeToIdCache.Clear();
-            _IdToTypeCache.Clear();
+            _idToTypeCache.Clear();
         }
     }
 }
