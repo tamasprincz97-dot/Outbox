@@ -186,6 +186,27 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
     }
 
     [Fact]
+    public async Task Backlog_CapsTheDeadLetterCount()
+    {
+        const int Seeded = OutboxLayoutSql.DeadLetterCountCap + 1;
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+            const string Row = "gen_random_uuid(), 1, 4, 0, decode('00', 'hex')";
+            await db.Database.ExecuteSqlRawAsync(Tables.Layout == OutboxStorageLayout.Split
+                ? $"""
+                  INSERT INTO {Tables.FirstInsert} (id, type_id, content_format, content_encoding, content) SELECT {Row} FROM generate_series(1, {Seeded});
+                  INSERT INTO {Tables.State} (id, failed_permanently_on_utc) SELECT id, now() FROM {Tables.FirstInsert};
+                  """
+                : $"INSERT INTO {Tables.State} (id, type_id, content_format, content_encoding, content, failed_permanently_on_utc) SELECT {Row}, now() FROM generate_series(1, {Seeded})");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+
+        Assert.Equal(OutboxLayoutSql.DeadLetterCountCap, (await store.GetBacklogAsync()).DeadLetters);
+    }
+
+    [Fact]
     public async Task ReleasedRows_AreImmediatelyReadable_WithoutSpendingARetry()
     {
         var ids = await SeedAsync(2);

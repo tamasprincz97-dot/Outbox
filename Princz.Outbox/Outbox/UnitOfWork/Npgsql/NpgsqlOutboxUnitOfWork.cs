@@ -89,6 +89,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                         try
                         {
                             var batch = buffer.Bind(connection, transaction, _outboxMessages, bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
+                            await batch.PrepareAsync(ct);
                             await batch.ExecuteNonQueryAsync(ct);
                         }
                         finally

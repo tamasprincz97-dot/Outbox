@@ -67,7 +67,8 @@ namespace Princz.Outbox.Inbox
 
         /// <summary>
         /// The dedup key's consumer half: a stable 32-bit FNV-1a hash of the consumer's full type name, so renaming or
-        /// moving the class changes it and re-admits messages still inside the inbox retention window.
+        /// moving the class changes it and re-admits messages still inside the inbox retention window. A generic consumer's
+        /// type arguments count by namespace and name only, so an assembly version bump keeps the id.
         /// </summary>
         /// <remarks>
         /// Two consumers of the same message whose names hash alike would share markers, so one would skip what the other

@@ -195,6 +195,47 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await woken.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interceptor_WithNotifyChannel_WakesAListenerInAnotherProcess_OnlyAtCommit(bool explicitTransaction)
+    {
+        await ResetAsync();
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var listener = new NpgsqlOutboxNotifier(source, channel);
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await listener.WaitAsync(patience.Token);
+        var interceptor = new EFCore.OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifyChannel: channel);
+        await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
+        var woken = listener.WaitAsync(patience.Token).AsTask();
+
+        // Nothing added: no NOTIFY.
+        await context.SaveChangesAsync();
+        if (explicitTransaction)
+        {
+            await using var rolledBack = await context.Database.BeginTransactionAsync();
+            EFCore.OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(0));
+            await context.SaveChangesAsync();
+            context.ChangeTracker.Clear();
+        }
+        await Task.Delay(300);
+        Assert.False(woken.IsCompleted);
+
+        await using (var transaction = explicitTransaction ? await context.Database.BeginTransactionAsync() : null)
+        {
+            EFCore.OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+            await context.SaveChangesAsync();
+            if (transaction is not null)
+            {
+                await Task.Delay(300);
+                Assert.False(woken.IsCompleted);
+                await transaction.CommitAsync();
+            }
+        }
+        await woken.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     [Fact]
     public async Task Listener_KilledConnection_SignalsFallback_ReconnectsAndHearsTheNextNotify()
     {
@@ -246,11 +287,12 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     /// <summary>
-    /// The pooled Batch writer binds every message into a cached command and its typed parameters: past warm-up, a message
-    /// more in a commit costs no command or parameter object. Building them per message, as before, cost about 1 KB.
+    /// The pooled Batch writer binds every message into its cached typed parameters: past warm-up, a message more in a
+    /// commit costs no parameter object, only the fresh batch command that lets the batch be prepared on any connection
+    /// (about 250 B). Building the parameters per message too, as before, cost about 1 KB.
     /// </summary>
     [Fact]
-    public async Task BatchWriter_SteadyState_AllocatesNoCommandOrParameterPerMessage()
+    public async Task BatchWriter_SteadyState_AllocatesNoParameterPerMessage()
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
@@ -282,8 +324,9 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         small.Sort();
         large.Sort();
         var perMessage = (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
-        // What remains per message is the unit's metadata list growing (about 2 entries per message) and serialization.
-        Assert.True(perMessage < 400, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+        // What remains per message is the batch command, the unit's metadata list growing (about 2 entries per message) and
+        // serialization.
+        Assert.True(perMessage < 700, $"Each message beyond the first allocated {perMessage:F0} bytes.");
     }
 
     [Theory]

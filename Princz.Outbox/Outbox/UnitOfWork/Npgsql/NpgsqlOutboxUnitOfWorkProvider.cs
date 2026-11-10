@@ -35,14 +35,13 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         private readonly OutboxWriterMode _mode = SelectMode(writerMode, commitWithInsert);
         // Both built at once: a pool creates nothing until first rented, so the unused one costs only itself.
         private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout), NotifySqlOf(notifyChannel));
-        private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout), NotifySqlOf(notifyChannel),
-            new NpgsqlConnectionStringBuilder(dataSource.ConnectionString).MaxAutoPrepare > 0);
+        private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout), NotifySqlOf(notifyChannel));
 
         private static string? NotifySqlOf(string? channel) => channel is null ? null : NpgsqlOutboxNotifier.NotifySql(channel);
         private static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql, string? notifySql) =>
             NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql, notifySql));
-        private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql, string? notifySql, bool autoPrepare) =>
-            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql, notifySql, autoPrepare));
+        private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql, string? notifySql) =>
+            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql, notifySql));
 
         private static OutboxWriterMode SelectMode(OutboxWriterMode writerMode, bool commitWithInsert)
         {

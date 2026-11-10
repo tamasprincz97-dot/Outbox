@@ -24,6 +24,10 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     {
         Assert.Equal(-1759429197, InboxConsumerId.Of("Consumer"));
         Assert.Equal(InboxConsumerId.Of(typeof(TestConsumer).FullName!), InboxConsumerId.Of(typeof(TestConsumer)));
+        // A closed generic's FullName carries each argument's assembly version; the stable name does not.
+        Assert.Equal("System.Collections.Generic.List`1[System.Collections.Generic.KeyValuePair`2[System.String,System.Int32]]",
+            InboxConsumerId.StableName(typeof(List<KeyValuePair<string, int>>)));
+        Assert.Equal(InboxConsumerId.Of(InboxConsumerId.StableName(typeof(List<int>))), InboxConsumerId.Of(typeof(List<int>)));
     }
 
     [Fact]

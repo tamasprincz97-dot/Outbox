@@ -304,10 +304,12 @@ public sealed class OutboxDispatcher(
             case OutboxPublishStatus.Unavailable:
                 return new PublishResult(PublishState.Unavailable, ErrorOf(result));
             case OutboxPublishStatus.Rejected:
+                OutboxLogger.LogPublishReported(logger, message.Id, result.Status, ErrorOf(result));
                 return new PublishResult(PublishState.Rejected, ErrorOf(result));
             case OutboxPublishStatus.Failed:
             // Alone, an interruption is this message's own failure.
             case OutboxPublishStatus.Interrupted:
+                OutboxLogger.LogPublishReported(logger, message.Id, result.Status, ErrorOf(result));
                 return new PublishResult(PublishState.Failed, ErrorOf(result), result.RetryAfter);
             default:
                 return new PublishResult(PublishState.Failed, $"The publisher returned an undefined status {(byte)result.Status}.");

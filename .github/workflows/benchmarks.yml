@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 120
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.11-alpine
         env:
           POSTGRES_PASSWORD: outbox_compare
           POSTGRES_DB: outbox_compare
@@ -42,7 +42,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
       rabbitmq:
-        image: rabbitmq:4-alpine
+        image: rabbitmq:4.4-alpine
         env:
           RABBITMQ_DEFAULT_USER: compare
           RABBITMQ_DEFAULT_PASS: compare

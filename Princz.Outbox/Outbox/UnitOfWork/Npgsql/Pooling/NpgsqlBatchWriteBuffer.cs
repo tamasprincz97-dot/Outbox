@@ -7,21 +7,19 @@ using Princz.Outbox.Utils;
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 
 /// <summary>
-/// The Batch writer's batch, one insert command per message with its typed parameters, pooled per provider and reused across
-/// commits: a warm commit of up to as many messages as the buffer has seen allocates no command or parameter. It holds a
-/// connection only while a unit of work commits.
+/// The Batch writer's batch, one insert per message with its typed parameters, pooled per provider and reused across
+/// commits: a warm commit of up to as many messages as the buffer has seen allocates no parameter. It holds a connection
+/// only while a unit of work commits.
 /// </summary>
 /// <remarks>
-/// A prepared batch command keeps its statement when it moves to another connection (NpgsqlCommandReuseTests), so the batch
-/// is never prepared explicitly; and under auto-prepare (<paramref name="autoPrepare"/>) every commit builds fresh batch
-/// commands around the same parameters, since an auto-prepared one is pinned the same way.
-/// ponytail: without auto-prepare each insert is parsed per commit; prepare per connection if parse cost shows.
+/// The batch is prepared on every commit, which finds the connection's statement after the first time (no round trip).
+/// A prepared batch command keeps its statement when it moves to another connection and fails there with 26000
+/// (NpgsqlCommandReuseTests), so every commit builds fresh batch commands around the same parameters.
 /// </remarks>
-internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notifySql, bool autoPrepare = false) : IPooledResettable
+internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notifySql) : IPooledResettable
 {
     private readonly NpgsqlBatch _batch = new();
     private readonly List<Insert> _inserts = [];
-    private NpgsqlBatchCommand? _notify, _commit;
 
     /// <summary>Beyond this many cached inserts the buffer is not kept.</summary>
     private const int MaxRetained = 1024;
@@ -67,8 +65,8 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notify
         for (var i = 0; i < rows.Count; i++)
         {
             if (i == _inserts.Count) _inserts.Add(new Insert(sql.Insert));
+            else _inserts[i].Renew();
             var insert = _inserts[i];
-            if (autoPrepare) insert.Renew();
             var row = rows[i];
             insert.Id.TypedValue = row.MessageId;
             insert.Type.TypedValue = row.TypeId;
@@ -79,9 +77,8 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql, string? notify
             insert.Content.TypedValue = content.Slice(row.Offset, row.Size);
             commands.Add(insert.Command);
         }
-        if (autoPrepare) _notify = _commit = null;
-        if (notifySql is not null) commands.Add(_notify ??= new NpgsqlBatchCommand(notifySql));
-        if (end) commands.Add(_commit ??= new NpgsqlBatchCommand("COMMIT"));
+        if (notifySql is not null) commands.Add(new NpgsqlBatchCommand(notifySql));
+        if (end) commands.Add(new NpgsqlBatchCommand("COMMIT"));
         _batch.Connection = connection;
         _batch.Transaction = transaction;
         return _batch;

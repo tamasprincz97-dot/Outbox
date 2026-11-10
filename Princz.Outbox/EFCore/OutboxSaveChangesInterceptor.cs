@@ -26,14 +26,21 @@ namespace Princz.Outbox.EFCore
         private readonly TimeProvider _timeProvider;
         private readonly TimeSpan _maxIdClockSkew;
         private readonly TimeSpan? _maxIdAge;
+        private readonly string? _notifySql;
 
         /// <param name="serializer">Serializes the pending messages at save.</param>
         /// <param name="timeProvider">The clock the id check (<see cref="Outbox.Options.OutboxOptions.MaxIdClockSkew"/>) uses.</param>
         /// <param name="maxIdClockSkew">Defaults to <see cref="Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
         /// <param name="maxIdAge">See <see cref="Outbox.Options.OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
+        /// <param name="notifyChannel">
+        /// Sends <c>NOTIFY</c> on this channel after a save that added messages (see <see cref="Outbox.Options.OutboxOptions.NotifyChannel"/>):
+        /// inside the context's current transaction, so it is delivered at its commit; without one, right after EF's own
+        /// commit, where a failed NOTIFY is ignored because the rows are saved and the poll still finds them.
+        /// </param>
         public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
-            TimeSpan? maxIdAge = null)
+            TimeSpan? maxIdAge = null, string? notifyChannel = null)
         {
+            _notifySql = notifyChannel is null ? null : Outbox.BackgroundService.NpgsqlOutboxNotifier.NotifySql(notifyChannel);
             _serializer = serializer;
             _timeProvider = timeProvider;
             _maxIdClockSkew = maxIdClockSkew ?? Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew;
@@ -108,15 +115,25 @@ namespace Princz.Outbox.EFCore
 
         public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
         {
-            FinishSave(eventData.Context, succeeded: true);
+            if (FinishSave(eventData.Context, succeeded: true) > 0 && _notifySql is not null)
+            {
+                var database = eventData.Context!.Database;
+                if (database.CurrentTransaction is not null) database.ExecuteSqlRaw(_notifySql);
+                else try { database.ExecuteSqlRaw(_notifySql); } catch (Exception) { }
+            }
             return result;
         }
 
-        public override ValueTask<int> SavedChangesAsync(
+        public override async ValueTask<int> SavedChangesAsync(
             SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
         {
-            FinishSave(eventData.Context, succeeded: true);
-            return ValueTask.FromResult(result);
+            if (FinishSave(eventData.Context, succeeded: true) > 0 && _notifySql is not null)
+            {
+                var database = eventData.Context!.Database;
+                if (database.CurrentTransaction is not null) await database.ExecuteSqlRawAsync(_notifySql, cancellationToken);
+                else try { await database.ExecuteSqlRawAsync(_notifySql, cancellationToken); } catch (Exception) { }
+            }
+            return result;
         }
 
         public override void SaveChangesFailed(DbContextErrorEventData eventData) =>
@@ -207,16 +224,19 @@ namespace Princz.Outbox.EFCore
             }
         }
 
-        private static void FinishSave(DbContext? dbContext, bool succeeded)
+        /// <summary>Ends the save attempt; returns how many messages it saved (0 when it failed or had none).</summary>
+        private static int FinishSave(DbContext? dbContext, bool succeeded)
         {
             if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
-                return;
+                return 0;
 
+            int saved;
             lock (state)
             {
                 var attempt = state.Attempt;
                 if (attempt is null)
-                    return;
+                    return 0;
+                saved = succeeded ? attempt.Messages.Count : 0;
                 state.Attempt = null;
                 foreach (var (pending, _) in attempt.Messages)
                 {
@@ -238,6 +258,7 @@ namespace Princz.Outbox.EFCore
                 }
             }
             Pending.Value = TrimConsumedHead();
+            return saved;
         }
 
         private static AmbientNode? TrimConsumedHead()
