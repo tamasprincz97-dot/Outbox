@@ -61,10 +61,8 @@ Tests/IQR.Tests/TestsReport/**
 docker-compose.local.yml
 /Domain/MemoryPackLogs
 
-# Benchmark output: BenchmarkDotNet artifacts and raw experiment data (summaries are committed by hand)
+# Benchmark output stays local: BenchmarkDotNet artifacts, logs and experiment results
 **/BenchmarkDotNet.Artifacts/
-benchmarks/Experiments/*/results*/**/reads.csv
-benchmarks/Experiments/*/results*/**/timeseries.csv
-benchmarks/Experiments/*/results*/**/plans/
-benchmarks/Experiments/*/results*/**/raw/
 graphify-out/
+*.log
+benchmarks/Experiments/*/results*/
