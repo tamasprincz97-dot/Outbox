@@ -18,11 +18,6 @@ namespace Princz.Outbox.Inbox
         /// The repository shares the scope's context, so a failed attempt clears that context's change tracker, including
         /// entities the caller tracked; use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
         /// </summary>
-        /// <remarks>
-        /// The inbox shares the scope's context with the handler. A failed attempt (handler or commit) clears that context's change
-        /// tracker, so entities the scope tracked before the delivery are detached too. Use
-        /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
-        /// </remarks>
         public static IServiceCollection AddInboxServices(this IServiceCollection services)
         {
             services.TryAddScoped<IInboxRepository>(sp =>

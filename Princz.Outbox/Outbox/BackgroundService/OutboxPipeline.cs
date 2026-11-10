@@ -113,10 +113,12 @@ public sealed class OutboxPipeline
     /// <summary>
     /// A partial batch means no other row of its lane was eligible and unlocked, so another read would come back empty. New
     /// commits signal the notifier. Released rows still need another pass; retried rows leave for the due lane, which the
-    /// retry worker polls. It looks only at rows: the drain stops on an outage itself.
+    /// retry worker polls. It looks only at rows: the drain stops on an outage itself. A full batch counts only if it made
+    /// progress: one that published, failed and released nothing held only rows of unknown types, which the next read would
+    /// return again, so the drain waits for the next signal or poll and leaves them to a process that knows them.
     /// </summary>
     internal static bool MayHaveMore(in OutboxDispatchResult result, int batchSize) =>
-        result.Acquired >= batchSize || result.Released > 0;
+        result.Released > 0 || (result.Acquired >= batchSize && result.Acknowledged + result.Retried > 0);
 
     private static OutboxDispatchResult Add(in OutboxDispatchResult a, in OutboxDispatchResult b) => new(
         a.Acquired + b.Acquired, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,

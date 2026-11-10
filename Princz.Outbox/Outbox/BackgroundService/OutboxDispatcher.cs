@@ -157,8 +157,9 @@ public sealed class OutboxDispatcher(
             ct.ThrowIfCancellationRequested();
             // Rows of an unknown type come straight back on the next read, so they do not count as work left to do;
             // otherwise a backlog of them would make the drain read them again in a tight loop.
-            // ponytail: a full batch of them still reads as "may have more" and loops until another version takes them;
-            // the outbox.unknown_type counter shows it. Add a per-row delay that spends no retry if that lasts.
+            // ponytail: a full batch of them at the head of the lane stops this process's drain until another version takes
+            // them (OutboxPipeline.MayHaveMore); the outbox.unknown_type counter shows it. Move them to the due lane with a
+            // delay that spends no retry if that lasts.
             return new OutboxDispatchResult(count, outcome.Completed, outcome.Retried, outcome.Released - unknownTypes, publisherUnavailable);
         }
         finally

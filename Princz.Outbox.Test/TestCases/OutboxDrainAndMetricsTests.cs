@@ -154,16 +154,22 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Theory]
-    [InlineData(100, 0, 0, false, true)]
-    [InlineData(99, 0, 0, false, false)]
-    [InlineData(1, 1, 0, false, true)]
+    [InlineData(100, 100, 0, 0, false, true)]
+    [InlineData(99, 99, 0, 0, false, false)]
+    [InlineData(1, 0, 1, 0, false, true)]
     // Retried rows leave the fresh lane for the due lane, which the retry worker polls.
-    [InlineData(1, 0, 1, false, false)]
+    [InlineData(1, 0, 0, 1, false, false)]
+    // A full batch of them means the lane moved on, so more may wait behind.
+    [InlineData(100, 0, 0, 100, false, true)]
+    // A full batch that published, failed and released nothing held only rows of unknown types. The next read would return
+    // the same rows, so the drain stops instead of reading them in a tight loop; a process that knows the types takes them.
+    [InlineData(100, 0, 0, 0, false, false)]
     // An outage is the worker's to wait out, so it does not ask for another read.
-    [InlineData(1, 0, 0, true, false)]
-    public void MayHaveMore_StopsOnlyOnAPartialCleanBatch(int acquired, int released, int retried, bool unavailable, bool expected)
+    [InlineData(1, 0, 0, 0, true, false)]
+    public void MayHaveMore_StopsOnAPartialCleanBatch_AndOnAFullBatchWithoutProgress(
+        int acquired, int acknowledged, int released, int retried, bool unavailable, bool expected)
     {
-        var result = new OutboxDispatchResult(acquired, 0, retried, released, unavailable);
+        var result = new OutboxDispatchResult(acquired, acknowledged, retried, released, unavailable);
         Assert.Equal(expected, OutboxPipeline.MayHaveMore(result, 100));
     }
 
