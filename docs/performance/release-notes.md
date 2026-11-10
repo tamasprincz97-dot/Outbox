@@ -63,6 +63,13 @@ Local preview only; no package is published by this change. This preview breaks 
 
 Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The `DropLegacyLeaseColumns` migration drops the `locked_by` and `leased_until` columns, so apply it only after every old worker has stopped; rows an old worker was publishing are dispatched again at once. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
+## Payload formats
+
+- New `OutboxContentFormat.MessagePackNative = 5` (`application/x-msgpack-native`) and `MessagePackOutboxResolver { Standard, Native }` on `MessagePackOutboxSerializer`, `CreateRabbitMqDefault` and both registration helpers. Native output is .NET-only and little-endian-only. Every MessagePack serializer reads both formats.
+- New `OutboxContentEncoding.ZstdDictionary = 2` (`content-encoding: x-zstd-dictionary`) and the optional `integrations/Princz.Outbox.Zstd` project (`ZstdDictionaryOutboxSerializer`, `ZstdOutboxDictionaries.Train`, `AddZstdDictionaryOutboxSerializer`): zstd level 3 with a trained dictionary over MemoryPack or either MessagePack resolver; the frame's dictionary id selects the dictionary on read, an unregistered id throws `InvalidDataException`.
+- New `OutboxContentTypes.TryGetFormat(contentType)` and `TryGetEncoding(contentEncoding)` for direct RabbitMQ consumers.
+- Breaking (only for exhaustive switches): the two enums gain members. No schema change.
+
 # 1.2.0-preview.1
 
 Local preview only; no package is published by this change.
