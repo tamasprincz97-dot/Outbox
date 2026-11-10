@@ -32,14 +32,14 @@ public interface IOutboxPublisher
 /// <summary>How a publish ended, which decides what the dispatcher does with the message.</summary>
 public enum OutboxPublishStatus : byte
 {
-    /// <summary>The transport accepted the message, so it is completed. The default value.</summary>
-    Published = 0,
     /// <summary>
     /// A failure of this message, charged as an attempt. The message waits its retry delay (the result's
     /// <see cref="OutboxPublishResult.RetryAfter"/> when given, otherwise <c>RetryIntervals</c>) and is dead-lettered when its
-    /// last attempt fails.
+    /// last attempt fails. The default value, so a result that a publisher never set is retried, not completed.
     /// </summary>
-    Failed = 1,
+    Failed = 0,
+    /// <summary>The transport accepted the message, so it is completed.</summary>
+    Published = 1,
     /// <summary>A permanent rejection of this message: dead-lettered now, whatever attempts remain.</summary>
     Rejected = 2,
     /// <summary>
@@ -66,7 +66,7 @@ public enum OutboxPublishStatus : byte
 /// </summary>
 public readonly record struct OutboxPublishResult(OutboxPublishStatus Status, string? Error = null, TimeSpan? RetryAfter = null)
 {
-    public static OutboxPublishResult Published => default;
+    public static OutboxPublishResult Published => new(OutboxPublishStatus.Published);
     public static OutboxPublishResult Failed(string error, TimeSpan? retryAfter = null) => new(OutboxPublishStatus.Failed, error, retryAfter);
     public static OutboxPublishResult Rejected(string error) => new(OutboxPublishStatus.Rejected, error);
     public static OutboxPublishResult Unavailable(string error) => new(OutboxPublishStatus.Unavailable, error);

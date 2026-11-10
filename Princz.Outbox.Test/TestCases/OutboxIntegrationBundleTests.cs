@@ -201,7 +201,7 @@ public sealed class OutboxIntegrationBundleTests
     private sealed class ThrowingPublisher(Func<Exception?> error) : IOutboxPublisher
     {
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            error() is { } exception ? ValueTask.FromException<OutboxPublishResult>(exception) : default;
+            error() is { } exception ? ValueTask.FromException<OutboxPublishResult>(exception) : new(OutboxPublishResult.Published);
     }
 
     private sealed class ResultPublisher(Func<OutboxPublishResult> result) : IOutboxPublisher

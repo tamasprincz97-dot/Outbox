@@ -119,7 +119,7 @@ internal sealed class FakePublisher(Ledger ledger, double failRate) : IOutboxPub
         if (failRate > 0 && (uint)HashCode.Combine(message.Id, message.RetryCount) < failRate * uint.MaxValue)
             throw new InjectedFailure();
         ledger.Receive(message.Id);
-        return default;
+        return new(OutboxPublishResult.Published);
     }
 
     private sealed class InjectedFailure() : Exception("E12 injected publish failure");

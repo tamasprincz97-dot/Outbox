@@ -36,7 +36,7 @@ public sealed class Event : IOutboxEvent
 /// <summary>Accepts every publish at once: the experiment measures PostgreSQL churn, not the broker.</summary>
 internal sealed class NullPublisher : IOutboxPublisher
 {
-    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
 }
 
 internal sealed record Settings(int Processes, int DurationSeconds, int Rate, int PerTx, int Producers, int Payload,

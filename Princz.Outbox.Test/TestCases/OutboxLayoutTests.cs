@@ -255,7 +255,7 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Messages.Add((message.Id, message.TypeId, message.RetryCount, message.Content.ToArray()));
-            return default;
+            return new(OutboxPublishResult.Published);
         }
     }
 }

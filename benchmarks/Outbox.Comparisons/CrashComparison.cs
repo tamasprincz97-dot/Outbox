@@ -195,7 +195,7 @@ internal static class CrashComparison
 
     private sealed class RecordingPublisher(ConcurrentQueue<Guid> handed) : IOutboxPublisher
     {
-        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return default; }
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) { handed.Enqueue(message.Id); return new(OutboxPublishResult.Published); }
     }
 
     /// <summary>The real store. A completion counts as acknowledged only once SaveAsync, the commit, has returned.</summary>

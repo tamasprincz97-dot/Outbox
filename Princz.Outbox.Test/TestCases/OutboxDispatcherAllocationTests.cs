@@ -93,7 +93,7 @@ public sealed class OutboxDispatcherAllocationTests
             // Only the first attempt, which shared the channel with its siblings, is interrupted.
             return index == 0 && attempts.Count(a => a == 0) == 1
                 ? new ValueTask<OutboxPublishResult>(OutboxPublishResult.Interrupted("shared channel closed"))
-                : default;
+                : new(OutboxPublishResult.Published);
         });
 
         var result = await Dispatcher(store, publisher, parallelism: 1).DispatchAsync();
@@ -156,7 +156,7 @@ public sealed class OutboxDispatcherAllocationTests
             }
 
             stopping.Cancel();
-            return default;
+            return new(OutboxPublishResult.Published);
         });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -180,7 +180,7 @@ public sealed class OutboxDispatcherAllocationTests
 
     private sealed class CompletedPublisher : IOutboxPublisher
     {
-        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>

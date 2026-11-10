@@ -225,7 +225,7 @@ internal static class ProcessComparison
 
     private sealed class NoopPublisher : IOutboxPublisher
     {
-        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
     }
 
     /// <summary>Copies the messages into a pooled batch per read, as the real store does, and saves without I/O.</summary>

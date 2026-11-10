@@ -264,7 +264,7 @@ namespace Princz.Outbox.Test.TestCases
             public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
             {
                 PublishedOutboxMessageIds.Add(message.Id);
-                return default;
+                return new(OutboxPublishResult.Published);
             }
         }
 

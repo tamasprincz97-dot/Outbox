@@ -341,7 +341,7 @@ internal static class Child
 
 internal sealed class NoopPublisher : IOutboxPublisher
 {
-    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
 }
 
 /// <summary>

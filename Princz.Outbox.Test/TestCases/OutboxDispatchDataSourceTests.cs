@@ -196,7 +196,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Ids.Add(message.Id);
-            return default;
+            return new(OutboxPublishResult.Published);
         }
     }
 }

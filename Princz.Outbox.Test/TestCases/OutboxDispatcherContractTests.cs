@@ -471,7 +471,7 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     {
         // Throws: an exception a publisher could not classify is charged as a failure.
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            message.Content.Span[0] == 1 ? ValueTask.FromException<OutboxPublishResult>(new InvalidOperationException("poison")) : default;
+            message.Content.Span[0] == 1 ? ValueTask.FromException<OutboxPublishResult>(new InvalidOperationException("poison")) : new(OutboxPublishResult.Published);
     }
 
     private sealed class BlockingPublisher : IOutboxPublisher

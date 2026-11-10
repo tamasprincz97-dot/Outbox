@@ -301,7 +301,7 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Interlocked.Increment(ref _published);
-            return default;
+            return new(OutboxPublishResult.Published);
         }
     }
 
