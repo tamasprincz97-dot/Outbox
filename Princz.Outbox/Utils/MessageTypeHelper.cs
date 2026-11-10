@@ -31,6 +31,12 @@ namespace Princz.Outbox.Utils
 
         public static void Add(int id, Type type)
         {
+            // A second type under one id would be stored as itself and read back as the first, so a different pairing throws.
+            // ponytail: check-then-add is not atomic; registration runs at startup on one thread.
+            if (_idToTypeCache.TryGetValue(id, out var registeredType) && registeredType != type)
+                ThrowHelper.ThrowInvalidOperationException($"Message type id {id} is already registered for {registeredType.FullName}; it cannot also mean {type.FullName}.");
+            if (_typeToIdCache.TryGetValue(type, out var registeredId) && registeredId != id)
+                ThrowHelper.ThrowInvalidOperationException($"Type {type.FullName} is already registered under id {registeredId}; it cannot also use id {id}.");
             _typeToIdCache.TryAdd(type, id);
             _idToTypeCache.TryAdd(id, type);
         }
