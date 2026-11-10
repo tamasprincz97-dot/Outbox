@@ -234,23 +234,7 @@ namespace Princz.Outbox.Outbox.BackgroundService
                 sp.GetRequiredService<MassTransit.IBus>(), sp.GetRequiredService<IOutboxSerializer>()));
             // One dispatcher serves every batch: it keeps no per-batch state. A registered store and publisher must be singletons.
             services.TryAddSingleton<OutboxDispatcher>();
-            services.TryAddSingleton(new OutboxDispatchLifetime(PerBatchScope: false));
             services.TryAddSingleton<OutboxPipeline>();
-            return services;
-        }
-
-        /// <summary>
-        /// Publishes through MassTransit's scoped <see cref="MassTransit.IPublishEndpoint"/> instead of the singleton bus, for
-        /// scoped publish filters or scoped dependencies. Each batch then gets its own DI scope and dispatcher, which costs a scope
-        /// per batch. Call before or after the store registration; it replaces the singleton publisher and dispatcher.
-        /// </summary>
-        public static IServiceCollection AddScopedMassTransitOutboxPublisher(this IServiceCollection services)
-        {
-            services.AddOutboxDispatcher();
-            services.Replace(ServiceDescriptor.Scoped<IOutboxPublisher>(sp => new MassTransitOutboxPublisher(
-                sp.GetRequiredService<MassTransit.IPublishEndpoint>(), sp.GetRequiredService<IOutboxSerializer>())));
-            services.Replace(ServiceDescriptor.Scoped<OutboxDispatcher, OutboxDispatcher>());
-            services.Replace(ServiceDescriptor.Singleton(new OutboxDispatchLifetime(PerBatchScope: true)));
             return services;
         }
 

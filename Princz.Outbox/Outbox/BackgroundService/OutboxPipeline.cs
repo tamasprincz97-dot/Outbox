@@ -15,24 +15,19 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// </summary>
 public sealed class OutboxPipeline
 {
-    private readonly IServiceScopeFactory _scopeFactory;
     private readonly IOptions<OutboxOptions> _options;
     // Resolved on the first batch, not at startup, so building the pipeline does not build the publisher.
-    // null: the dispatcher is scoped (or its lifetime is unknown), so each batch gets a scope of its own.
-    private readonly Lazy<OutboxDispatcher?> _singleton;
+    private readonly Lazy<OutboxDispatcher> _dispatcher;
 
     public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
     {
-        _scopeFactory = scopeFactory;
         _options = options;
         // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
-        _singleton = new Lazy<OutboxDispatcher?>(() =>
+        _dispatcher = new Lazy<OutboxDispatcher>(() =>
         {
             using var scope = scopeFactory.CreateScope();
-            // The singleton is owned by the root provider, so it outlives this scope.
-            return scope.ServiceProvider.GetService<OutboxDispatchLifetime>() is { PerBatchScope: false }
-                ? scope.ServiceProvider.GetRequiredService<OutboxDispatcher>()
-                : null;
+            // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
+            return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         }, LazyThreadSafetyMode.PublicationOnly);
     }
 
@@ -129,18 +124,7 @@ public sealed class OutboxPipeline
 
     private async Task<OutboxDispatchResult> RunBatchTaskAsync(CancellationToken ct) => await RunBatchAsync(OutboxReadLane.Fresh, ct);
 
-    /// <summary>Dispatches one batch with the singleton dispatcher, or in a scope of its own when the dispatcher is registered per batch.</summary>
+    /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
     internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
-        _singleton.Value is { } dispatcher ? dispatcher.DispatchAsync(lane, ct) : RunInScopeAsync(lane, ct);
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxDispatchResult> RunInScopeAsync(OutboxReadLane lane, CancellationToken ct)
-    {
-        await using var scope = _scopeFactory.CreateAsyncScope();
-        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        return await dispatcher.DispatchAsync(lane, ct);
-    }
+        _dispatcher.Value.DispatchAsync(lane, ct);
 }
-
-/// <summary>Tells the pipeline whether the registered dispatcher is a singleton or needs a DI scope for every batch.</summary>
-internal sealed record OutboxDispatchLifetime(bool PerBatchScope);
