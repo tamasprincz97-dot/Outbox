@@ -113,12 +113,12 @@ namespace Princz.Outbox.Test.TestCases
             var recent = DateTime.UtcNow.AddMinutes(-30);
 
             await setupContext.Database.ExecuteSqlRawAsync(
-                "INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc) VALUES ({0}, 'TestConsumer', {1})",
-                Guid.NewGuid().ToString(), pastCutoff);
+                "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})",
+                Guid.NewGuid(), pastCutoff);
 
             await setupContext.Database.ExecuteSqlRawAsync(
-                "INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc) VALUES ({0}, 'TestConsumer', {1})",
-                Guid.NewGuid().ToString(), recent);
+                "INSERT INTO outbox.inbox_messages (message_id, consumer_id, processed_on_utc) VALUES ({0}, 1, {1})",
+                Guid.NewGuid(), recent);
 
             // Act
             var cleanupOptions = Options.Create(new OutboxOptions

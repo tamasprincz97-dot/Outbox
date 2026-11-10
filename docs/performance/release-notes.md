@@ -63,6 +63,14 @@ Local preview only; no package is published by this change. This preview breaks 
 
 Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The `DropLegacyLeaseColumns` migration drops the `locked_by` and `leased_until` columns, so apply it only after every old worker has stopped; rows an old worker was publishing are dispatched again at once. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
+## Inbox
+
+- Breaking (schema): `inbox_messages` keys on `message_id uuid` (CHECK not the empty uuid) and `consumer_id integer` instead of two text columns; `processed_on_utc` defaults to `clock_timestamp()` and the inserts no longer send it. The initial migrations and `outbox.sql` / `outbox-split.sql` are regenerated in place; recreate the database.
+- Breaking: `IInboxRepository.BeginProcessingAsync(Guid messageId, int consumerId, ct)` replaces the string overload and has no default body. `InboxMessageEntity` has `Guid MessageId` and `int ConsumerId` (no `ConsumerType`).
+- Breaking: `InboxConsumer<T>.ConsumeMessage(T, IInboxProcessingSession, CancellationToken)` is abstract; the one-argument overload is removed.
+- New `InboxConsumer<T>.ConsumerId` (virtual): a stable FNV-1a hash of the consumer's full type name. Renaming or moving the class changes it; override it to keep the id across a rename or to resolve a hash collision between two consumers of one message.
+- Both inbox repositories run one pooled, prepared insert with typed uuid/integer parameters.
+
 # 1.2.0-preview.1
 
 Local preview only; no package is published by this change.

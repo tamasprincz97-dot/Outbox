@@ -20,7 +20,7 @@ namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers
             _secondMicroserviceDbContextFactory = secondMicroserviceDbContextFactory;
         }
 
-        protected override async Task ConsumeMessage(ProductAddedEvent message)
+        protected override async Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
         {
             using var dbContext = _secondMicroserviceDbContextFactory.CreateDbContext();
 

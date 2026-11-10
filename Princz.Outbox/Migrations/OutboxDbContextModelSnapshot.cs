@@ -24,29 +24,31 @@ namespace Princz.Outbox.Migrations
 
             modelBuilder.Entity("Princz.Outbox.Inbox.InboxMessageEntity", b =>
                 {
-                    b.Property<string>("MessageId")
-                        .HasColumnType("text")
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uuid")
                         .HasColumnName("message_id")
                         .HasColumnOrder(1);
 
-                    b.Property<string>("ConsumerType")
-                        .HasColumnType("text")
-                        .HasColumnName("consumer_type")
+                    b.Property<int>("ConsumerId")
+                        .HasColumnType("integer")
+                        .HasColumnName("consumer_id")
                         .HasColumnOrder(2);
 
                     b.Property<DateTime>("ProcessedOnUtc")
+                        .ValueGeneratedOnAdd()
                         .HasColumnType("timestamptz")
                         .HasColumnName("processed_on_utc")
-                        .HasColumnOrder(0);
+                        .HasColumnOrder(0)
+                        .HasDefaultValueSql("clock_timestamp()");
 
-                    b.HasKey("MessageId", "ConsumerType");
+                    b.HasKey("MessageId", "ConsumerId");
 
                     b.HasIndex("ProcessedOnUtc")
                         .HasDatabaseName("IX_inbox_messages_processed");
 
                     b.ToTable("inbox_messages", "outbox", t =>
                         {
-                            t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'");
+                            t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'::uuid");
                         });
                 });
 

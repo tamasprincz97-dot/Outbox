@@ -18,6 +18,14 @@ namespace Princz.Outbox.Test.TestCases;
 
 public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
+    // The id is part of every stored dedup key: changing the hash re-admits every message still inside the retention window.
+    [Fact]
+    public void ConsumerId_IsAStableFnv1aHashOfTheFullTypeName()
+    {
+        Assert.Equal(-1759429197, InboxConsumerId.Of("Consumer"));
+        Assert.Equal(InboxConsumerId.Of(typeof(TestConsumer).FullName!), InboxConsumerId.Of(typeof(TestConsumer)));
+    }
+
     [Fact]
     public async Task EmptyMessageId_FailsTheDelivery_InsteadOfDeduplicatingOnIt()
     {
@@ -30,7 +38,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
 
         Assert.False(handled);
         await using var verification = TestDbContextFactory.CreateDbContext();
-        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty.ToString()));
+        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty));
     }
 
     [Theory]
@@ -44,13 +52,13 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         {
             // A process crash here must leave the delivery eligible for another attempt.
             await using var observer = TestDbContextFactory.CreateDbContext();
-            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
         });
 
         await consumer.Consume(CreateContext(message));
 
         await using var verification = TestDbContextFactory.CreateDbContext();
-        Assert.Single(await verification.InboxMessages.Where(x => x.MessageId == message.OutboxMessageId.ToString()).ToListAsync());
+        Assert.Single(await verification.InboxMessages.Where(x => x.MessageId == message.OutboxMessageId).ToListAsync());
     }
 
     [Theory]
@@ -104,7 +112,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
             await Assert.ThrowsAsync<InvalidOperationException>(() => consumer.Consume(CreateContext(message)));
         }
         await using (var observer = TestDbContextFactory.CreateDbContext())
-            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
 
         var calls = 0;
         await using var retryRepository = await CreateRepositoryAsync(directNpgsql);
@@ -140,10 +148,10 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     [InlineData(true)]
     public async Task AbandonedSession_RollsBackDatabaseBusinessWrites_AndAllowsRetry(bool directNpgsql)
     {
-        var id = Guid.NewGuid().ToString();
+        var id = Guid.NewGuid();
         var productName = $"rollback-{id}";
         await using var repository = await CreateRepositoryAsync(directNpgsql);
-        await using (var session = await repository.Repository.BeginProcessingAsync(id, "abandoned"))
+        await using (var session = await repository.Repository.BeginProcessingAsync(id, 1))
         {
             Assert.NotNull(session);
             await using var command = session.Transaction.Connection!.CreateCommand();
@@ -160,7 +168,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.False(await observer.Products.AnyAsync(x => x.Name == productName));
         Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == id));
-        await using var retry = await repository.Repository.BeginProcessingAsync(id, "abandoned");
+        await using var retry = await repository.Repository.BeginProcessingAsync(id, 1);
         Assert.NotNull(retry);
         await retry.CommitAsync();
     }
@@ -170,18 +178,18 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     [InlineData(true)]
     public async Task UnfinishedClaim_CancellationFailsDelivery_AndRollbackLetsWaiterProcess(bool directNpgsql)
     {
-        var id = Guid.NewGuid().ToString();
+        var id = Guid.NewGuid();
         await using var first = await CreateRepositoryAsync(directNpgsql);
         await using var second = await CreateRepositoryAsync(directNpgsql);
-        var session = await first.Repository.BeginProcessingAsync(id, "waiter");
+        var session = await first.Repository.BeginProcessingAsync(id, 2);
         Assert.NotNull(session);
         try
         {
             using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-                await second.Repository.BeginProcessingAsync(id, "waiter", cancellation.Token));
+                await second.Repository.BeginProcessingAsync(id, 2, cancellation.Token));
 
-            var waiting = second.Repository.BeginProcessingAsync(id, "waiter");
+            var waiting = second.Repository.BeginProcessingAsync(id, 2);
             await session.DisposeAsync();
             await using var winner = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.NotNull(winner);
@@ -239,21 +247,21 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
             await using (var setup = sourceB.CreateCommand("""
                 CREATE SCHEMA outbox;
                 CREATE TABLE outbox.inbox_messages (
-                    message_id text NOT NULL, consumer_type text NOT NULL,
-                    processed_on_utc timestamptz NOT NULL,
-                    PRIMARY KEY (message_id, consumer_type));
+                    message_id uuid NOT NULL, consumer_id integer NOT NULL,
+                    processed_on_utc timestamptz NOT NULL DEFAULT clock_timestamp(),
+                    PRIMARY KEY (message_id, consumer_id));
                 """))
                 await setup.ExecuteNonQueryAsync();
 
             var services = new ServiceCollection();
             services.AddSingleton(sourceA);
             services.AddNpgsqlInboxServices(sourceB);
-            var messageId = Guid.NewGuid().ToString();
+            var messageId = Guid.NewGuid();
             await using (var provider = services.BuildServiceProvider())
             await using (var scope = provider.CreateAsyncScope())
             {
                 var repository = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
-                await using var session = await repository.BeginProcessingAsync(messageId, "explicit-source");
+                await using var session = await repository.BeginProcessingAsync(messageId, 3);
                 Assert.NotNull(session);
                 await session.CommitAsync();
             }
@@ -302,8 +310,8 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.False(await observer.Products.AnyAsync(x => x.Name == failedName));
         Assert.True(await observer.Products.AnyAsync(x => x.Name == successName));
-        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == failedMessage.OutboxMessageId.ToString()));
-        Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == successMessage.OutboxMessageId.ToString()));
+        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == failedMessage.OutboxMessageId));
+        Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == successMessage.OutboxMessageId));
     }
 
     private FirstMicroserviceDbContext CreateRetryingContext() => new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
@@ -325,7 +333,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
 
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
-        Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+        Assert.True(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
     }
 
     [Fact]
@@ -346,7 +354,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.Equal(2, calls);
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
-        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == message.OutboxMessageId));
     }
 
     [Fact]
@@ -365,7 +373,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
 
         Assert.Equal(1, calls);
         await using var observer = TestDbContextFactory.CreateDbContext();
-        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId.ToString()));
+        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
     }
 
     private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)
@@ -419,7 +427,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     private sealed class TestConsumer(IInboxRepository repository, Func<ProductAddedEvent, Task> handler)
         : InboxConsumer<ProductAddedEvent>(repository, NullLogger<InboxConsumer<ProductAddedEvent>>.Instance)
     {
-        protected override Task ConsumeMessage(ProductAddedEvent message) => handler(message);
+        protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct) => handler(message);
     }
 
     private sealed class SessionConsumer(IInboxRepository repository, Func<IInboxProcessingSession, Task> handler)

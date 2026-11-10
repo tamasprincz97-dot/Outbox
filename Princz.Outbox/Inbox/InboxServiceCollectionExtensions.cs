@@ -16,6 +16,11 @@ namespace Princz.Outbox.Inbox
         /// A context that implements <see cref="IOutboxDbContext"/> without deriving from
         /// <see cref="OutboxDbContext"/> must use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/>.
         /// </summary>
+        /// <remarks>
+        /// The inbox shares the scope's context with the handler. A failed attempt (handler or commit) clears that context's change
+        /// tracker, so entities the scope tracked before the delivery are detached too. Use
+        /// <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
+        /// </remarks>
         public static void AddInboxServices(this IServiceCollection services)
         {
             services.TryAddScoped<IInboxRepository>(sp =>

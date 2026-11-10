@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 using System.Data.Common;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
-using NpgsqlTypes;
 
 namespace Princz.Outbox.Inbox.Repository.Npgsql;
 
@@ -15,23 +14,16 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
 {
     private readonly NpgsqlDataSource _dataSource;
 
-    private const string InsertSql = """
-        INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (message_id, consumer_type) DO NOTHING
-        """;
-
     public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
-    public async Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
+    public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
         var connection = await _dataSource.OpenConnectionAsync(ct);
         NpgsqlTransaction? transaction = null;
         try
         {
             transaction = await connection.BeginTransactionAsync(ct);
-            await using var command = CreateInsert(connection, transaction, messageId, consumerType);
-            if (await command.ExecuteNonQueryAsync(ct) > 0)
+            if (await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, ct))
                 return new ProcessingSession(connection, transaction);
 
             await transaction.DisposeAsync();
@@ -51,15 +43,6 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
             }
             throw;
         }
-    }
-
-    private static NpgsqlCommand CreateInsert(NpgsqlConnection connection, NpgsqlTransaction? transaction, string messageId, string consumerType)
-    {
-        var command = new NpgsqlCommand(InsertSql, connection, transaction);
-        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = messageId });
-        command.Parameters.Add(new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = consumerType });
-        command.Parameters.Add(new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = DateTime.UtcNow });
-        return command;
     }
 
     private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession

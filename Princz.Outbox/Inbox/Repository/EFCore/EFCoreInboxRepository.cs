@@ -4,20 +4,23 @@ using Princz.Outbox.Outbox.Database;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using System.Data.Common;
+using Npgsql;
+using Princz.Outbox.Inbox.Repository.Npgsql;
 
 namespace Princz.Outbox.Inbox.Repository.EFCore
 {
     internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = true) : IInboxRepository, IDisposable, IAsyncDisposable
         where T : DbContext, IOutboxDbContext
     {
-        public async Task<IInboxProcessingSession?> BeginProcessingAsync(string messageId, string consumerType, CancellationToken ct = default)
+        public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
         {
             var transaction = await dbContext.Database.BeginTransactionAsync(ct);
             try
             {
                 // A conflicting unfinished insert waits. Rollback lets this insert succeed;
                 // commit makes it return zero, which is a completed duplicate.
-                if (await InsertAsync(messageId, consumerType, ct))
+                if (await NpgsqlInboxInsert.TryInsertAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
+                        (NpgsqlTransaction)transaction.GetDbTransaction(), messageId, consumerId, ct))
                     return new ProcessingSession(dbContext, transaction);
 
                 await transaction.DisposeAsync();
@@ -37,13 +40,6 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
             var strategy = dbContext.Database.CreateExecutionStrategy();
             return strategy.RetriesOnFailure ? strategy.ExecuteAsync(attempt, ct) : attempt(ct);
         }
-
-        private async Task<bool> InsertAsync(string messageId, string consumerType, CancellationToken ct)
-            => await dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO outbox.inbox_messages (message_id, consumer_type, processed_on_utc)
-                VALUES ({messageId}, {consumerType}, {DateTime.UtcNow})
-                ON CONFLICT (message_id, consumer_type) DO NOTHING
-                """, ct) > 0;
 
         public void Dispose()
         {
@@ -82,8 +78,8 @@ namespace Princz.Outbox.Inbox.Repository.EFCore
                 }
                 finally
                 {
-                    // Failed attempts must not replay rolled-back tracked business writes in
-                    // a later delivery/retry using this repository's dedicated context.
+                    // Failed attempts must not replay rolled-back tracked business writes in a later
+                    // delivery or retry. The context may be the scope's shared one (AddInboxServices()).
                     if (!_committed)
                         context.ChangeTracker.Clear();
                 }

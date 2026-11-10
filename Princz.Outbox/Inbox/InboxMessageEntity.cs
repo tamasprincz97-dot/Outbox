@@ -6,8 +6,10 @@ namespace Princz.Outbox.Inbox
     [EntityTypeConfiguration(typeof(InboxMessageConfiguration))]
     public sealed class InboxMessageEntity
     {
-        public required string MessageId { get; set; }
-        public required string ConsumerType { get; set; }
+        public Guid MessageId { get; set; }
+        /// <summary>The consumer's <see cref="InboxConsumer{T}.ConsumerId"/>.</summary>
+        public int ConsumerId { get; set; }
+        /// <summary>Stamped by the database (clock_timestamp()) when the marker is inserted.</summary>
         public DateTime ProcessedOnUtc { get; set; }
     }
 
@@ -16,11 +18,12 @@ namespace Princz.Outbox.Inbox
         public void Configure(EntityTypeBuilder<InboxMessageEntity> builder)
         {
             builder.ToTable("inbox_messages", "outbox",
-                t => t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'"));
-            builder.HasKey(e => new { e.MessageId, e.ConsumerType });
-            builder.Property(e => e.MessageId).HasColumnName("message_id").HasColumnType("text").HasColumnOrder(1).IsRequired();
-            builder.Property(e => e.ConsumerType).HasColumnName("consumer_type").HasColumnType("text").HasColumnOrder(2).IsRequired();
-            builder.Property(e => e.ProcessedOnUtc).HasColumnName("processed_on_utc").HasColumnType("timestamptz").HasColumnOrder(0).IsRequired();
+                t => t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'::uuid"));
+            builder.HasKey(e => new { e.MessageId, e.ConsumerId });
+            builder.Property(e => e.MessageId).HasColumnName("message_id").HasColumnType("uuid").HasColumnOrder(1).ValueGeneratedNever();
+            builder.Property(e => e.ConsumerId).HasColumnName("consumer_id").HasColumnType("integer").HasColumnOrder(2).ValueGeneratedNever();
+            builder.Property(e => e.ProcessedOnUtc).HasColumnName("processed_on_utc").HasColumnType("timestamptz").HasColumnOrder(0)
+                .HasDefaultValueSql("clock_timestamp()");
             builder.HasIndex(e => e.ProcessedOnUtc).HasDatabaseName("IX_inbox_messages_processed");
         }
     }

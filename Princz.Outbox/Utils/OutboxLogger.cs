@@ -9,7 +9,7 @@ namespace Princz.Outbox.Logging
             LoggerMessage.DefineScope<Guid>("OutboxMessageId: {OutboxMessageId}");
 
         [LoggerMessage(Level = LogLevel.Debug, Message = "Inbox message with messageId: {MessageId} was already processed, skipping message")]
-        internal static partial void LogInboxDuplicateMessage(ILogger logger, string messageId);
+        internal static partial void LogInboxDuplicateMessage(ILogger logger, Guid messageId);
 
         [LoggerMessage(Level = LogLevel.Information, Message = "OutboxBackgroundService starting...")]
         internal static partial void LogStarting(ILogger logger);

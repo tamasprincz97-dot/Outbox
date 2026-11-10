@@ -19,11 +19,11 @@ DO $EF$
 BEGIN
     IF NOT EXISTS(SELECT 1 FROM "__EFMigrationsHistory" WHERE "MigrationId" = '20261109204414_OutboxSplitInitialSchema') THEN
     CREATE TABLE outbox.inbox_messages (
-        processed_on_utc timestamptz NOT NULL,
-        message_id text NOT NULL,
-        consumer_type text NOT NULL,
-        CONSTRAINT "PK_inbox_messages" PRIMARY KEY (message_id, consumer_type),
-        CONSTRAINT "CK_inbox_messages_message_id_not_empty" CHECK (message_id <> '00000000-0000-0000-0000-000000000000')
+        processed_on_utc timestamptz NOT NULL DEFAULT (clock_timestamp()),
+        message_id uuid NOT NULL,
+        consumer_id integer NOT NULL,
+        CONSTRAINT "PK_inbox_messages" PRIMARY KEY (message_id, consumer_id),
+        CONSTRAINT "CK_inbox_messages_message_id_not_empty" CHECK (message_id <> '00000000-0000-0000-0000-000000000000'::uuid)
     );
     END IF;
 END $EF$;
