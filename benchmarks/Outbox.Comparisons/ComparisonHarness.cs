@@ -190,8 +190,11 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
     public override async Task Write(ComparisonMessage[] messages, bool commit)
     {
         // The harness writes the same messages repeatedly, and an event's id is its row id, so each write needs fresh ids.
+        // The stored id goes back into the caller's array: the broker lane checks delivered ids against it.
         // ponytail: one small record per message, inside the measurement; pre-build per iteration if that matters.
-        await using var uow = await _provider.CreateUnitOfWorkAsync(); foreach (var m in messages) uow.AddOutboxMessage(m with { OutboxMessageId = Guid.CreateVersion7() }); if (commit) await uow.CommitAsync();
+        await using var uow = await _provider.CreateUnitOfWorkAsync();
+        for (var i = 0; i < messages.Length; i++) { messages[i] = messages[i] with { OutboxMessageId = Guid.CreateVersion7() }; uow.AddOutboxMessage(messages[i]); }
+        if (commit) await uow.CommitAsync();
     }
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
     public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
