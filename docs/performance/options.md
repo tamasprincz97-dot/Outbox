@@ -48,6 +48,26 @@ Each batch's read transaction stays open while it publishes, so it pins PostgreS
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * BatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 
+## Batch publish path
+
+No option: it follows from the publisher. A publisher that implements `IOutboxBatchPublisher` gets each batch of more than one message in one `PublishBatchAsync(messages, results, maxInFlight)` call, with `PublishParallelism` as `maxInFlight`, and writes one `OutboxPublishResult` per message. A batch of one, a republish alone and `PublishParallelism = 1` use the single calls. `RabbitMqOutboxPublisher` sends a batch on one channel: as many messages as the limit allows go out back to back under one hold of the channel's send lock, and the oldest confirmation is awaited when the limit is reached. A publisher without a batch path is called once per message from the dispatching thread, at most `PublishParallelism` unfinished.
+
+What changes with the batch path: a batch's in-flight messages share one channel instead of four, so a message that closes the channel interrupts up to `PublishParallelism` messages of its batch. They are republished alone, and the rest of the batch goes on a replacement channel. To keep the per-message path, register a wrapper that implements only `IOutboxPublisher` (the comparison harness's `PerMessagePublisher` is one).
+
+Not yet measured; the gate is the publisher lane at parallelism 16 reaching the old parallelism-64 rate (plan 2026-11-11, item C1).
+
+## Save and next claim in one round trip
+
+No option. While a lane drains, a full batch that made progress saves through `IOutboxReadBatch.SaveAndReadNextAsync`: outcomes, `COMMIT`, `BEGIN`, a one-row marker and the lane's next claim travel as one command. The marker is what separates the two: a failure before it is a failed save, a failure after it is a failed claim, which is reported as a committed save with no next batch. A lane's first batch, a partial batch, the retry lane and custom stores (the interface default) save as before.
+
+The claimed rows are locked from the save until their own dispatch, which starts at once. If an outage, an error or a host stop comes first, the lane rolls the claimed batch back. When the claim finds no row, the empty transaction is ended with a rollback: one round trip, where the final empty read and its rollback cost two.
+
+Not yet measured; the gate is a drain rate at least 10% higher at 512 B x 100 where a database round trip costs 0.5 ms or more (plan item C2). `Outbox.Tuning --stage chain` has both arms.
+
+## Inbox duplicate
+
+No option. With the Npgsql inbox repository a duplicate delivery returns as soon as the insert reports the conflict; the rollback of its empty transaction runs in the background and then returns the connection. The caller saves a round trip of waiting. The server does the same work and the connection is busy as long, so a burst of duplicates needs the same pool as before. A rollback that fails closes its connection and reports nothing.
+
 ## Default publish parallelism
 
 `PublishParallelism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 0.85 -> 1.21 ms on localhost. The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism (median 16 at 16, 8 at 4). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.

@@ -22,7 +22,7 @@ The outbox has two table layouts and an optional partitioned mode. All three cho
 - **SingleTable stays the default.** At profile M Split writes about 22% less WAL than the better SingleTable arm; the rule needs 25%. Drain, claim p99 and size pass.
 - **Split is recommended for 1-4 KiB payloads with MarkProcessed or retries** (32-36% less WAL). At 256 B and 64 KiB it gains about 10% and 0%: use SingleTable. Without a need for history, SingleTable with DeleteMessage is the cheapest below 64 KiB.
 - **DeleteState**, a Split-only mode that deleted the state row and kept the record as history, saved 10.6% over MarkProcessed against a required 15%. It was removed.
-- **fillfactor 50** saves 2-5% and roughly doubles the heap: not recommended, and the library has no heap fillfactor option. `toast_tuple_target = 128` (`L1-T`) wrote 59% more WAL: rejected.
+- **fillfactor 50** saves 2-5% and roughly doubles the heap: not recommended. Nothing sets a heap fillfactor by default; `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` returns the statement for a measurement. `toast_tuple_target = 128` (`L1-T`) wrote 59% more WAL: rejected.
 - Caveats: no per-record WAL breakdown (pg_walinspect missing), retention ran only about twice per run, and the producer committed 10 messages at a time (realistic: 1-5).
 
 The rules E12 applied, fixed before the data:
@@ -30,7 +30,7 @@ The rules E12 applied, fixed before the data:
 - **Default switch:** Split becomes the default only if, at profile M (80% 500 B, 18% 4 KB, 2% 64 KB) with MarkProcessed, it writes at least 25% less WAL per message than the better of SingleTable and SingleTable with `fillfactor = 50` (non-overlapping ranges over three runs), drains at 0.95x or better, has claim p99 at most 1.2x, ends no larger, and is no more than 10% worse on WAL at 256 B.
 - **Per payload size and completion mode:** Split is recommended where it wins WAL by at least 25%; SingleTable (or SingleTable with DeleteMessage) where Split loses or lands within 10%; "either" in between.
 - **DeleteState** had to win WAL over MarkProcessed under Split by at least 15% with claim p99 at most 1.1x. It did not.
-- **`fillfactor` and `lz4`** are documented as options where they win at least 10% WAL or drain throughput without raising claim p99 by more than 10%. Fillfactor did not, so that question is closed.
+- **`fillfactor` and `lz4`** are documented as options where they win at least 10% WAL or drain throughput without raising claim p99 by more than 10%. Fillfactor did not, so that question was closed. It is open again since 2026-11-11: on a quiet table fillfactor 50 cut the completion's WAL from 764 to 240 B per row at 512 B, which E12's totals do not show, and E12 had no per-record breakdown to say why. The arms `L1-UF`, `L1-UF60` and `L1-UF70` now apply `OutboxSchema.ChurnFillFactorSql` and write that breakdown; until their run is written up, the E12 result above stands.
 
 | | SingleTable | Split |
 |---|---|---|

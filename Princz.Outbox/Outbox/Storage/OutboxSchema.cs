@@ -65,6 +65,27 @@ public static class OutboxSchema
 
         """;
 
+    /// <summary>
+    /// Opt-in and not part of <see cref="PostCreateSql"/>: sets the heap fillfactor of the churn table (outbox_messages, or
+    /// outbox_message_state under Split), which leaves room on each page for the row version a completing UPDATE writes. It
+    /// applies to pages filled afterwards. On a quiet table 50 cut the completion's WAL by two thirds, but experiment E12
+    /// measured no saving in total under load and a heap about 1.8 times larger, so measure it before using it
+    /// (docs/storage-layouts.md).
+    /// </summary>
+    /// <remarks>ponytail: partitions made by partition maintenance do not get it; add it to <see cref="StorageSqlOf"/> if it ships.</remarks>
+    public static string ChurnFillFactorSql(OutboxStorageLayout layout, int fillFactor)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(fillFactor, 10);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(fillFactor, 100);
+        var table = layout switch
+        {
+            OutboxStorageLayout.SingleTable => "outbox_messages",
+            OutboxStorageLayout.Split => "outbox_message_state",
+            _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(layout)),
+        };
+        return $"ALTER TABLE outbox.{table} SET (fillfactor = {fillFactor});\n";
+    }
+
     /// <summary>The statements that complete a schema EF created (migrations run it; run it after EnsureCreated). Idempotent.</summary>
     public static string PostCreateSql(OutboxStorageLayout layout) => layout switch
     {

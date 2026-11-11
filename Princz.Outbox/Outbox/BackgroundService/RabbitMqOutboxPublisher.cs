@@ -1,4 +1,5 @@
 using Princz.Outbox.Utils;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -29,7 +30,8 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
 /// <remarks>
 /// Concurrent publishes share a fixed set of channels, each awaiting its own confirmation; the caller
-/// bounds how many are in flight. A message closing a channel interrupts the others on it, so
+/// bounds how many are in flight. A batch (<see cref="PublishBatchAsync"/>) goes out on one channel, back to back, and its
+/// confirmations are read together. A message closing a channel interrupts the others on it, so
 /// <see cref="PublishAloneAsync"/> holds back every other send of this publisher while it republishes one.
 /// The caller owns the connection and topology.
 /// Each message's content-type and content-encoding come from its row's stored format and encoding, not from its bytes; an
@@ -39,7 +41,7 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// recorded Activity).
 /// This adapter does not produce MassTransit's transport envelope.
 /// </remarks>
-public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
+public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
 {
     private sealed class ChannelSlot(RabbitMqConfirmedChannel channel)
     {
@@ -108,23 +110,222 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        while (true)
+        while (!TryEnter(out var isolation))
         {
-            Task isolation;
-            lock (_gate)
-            {
-                if (_disposed) return Disposed;
-                if (_isolation is null)
-                {
-                    _active++;
-                    break;
-                }
-                isolation = _isolation.Task;
-            }
+            if (isolation is null) return Disposed;
             // A message is being republished alone; sending now could close its channel and fail it.
             if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
         }
         return await SendAsync(message, ct);
+    }
+
+    /// <summary>
+    /// Counts one send, or one batch, as in flight. False while a message is republished alone (<paramref name="isolation"/>
+    /// is what to wait for) and once the publisher is disposed (<paramref name="isolation"/> is null).
+    /// </summary>
+    private bool TryEnter(out Task? isolation)
+    {
+        lock (_gate)
+        {
+            isolation = _disposed ? null : _isolation?.Task;
+            if (_disposed || isolation is not null) return false;
+            _active++;
+            return true;
+        }
+    }
+
+    /// <summary>Ends what <see cref="TryEnter"/> counted.</summary>
+    private void Leave()
+    {
+        lock (_gate)
+        {
+            if (--_active == 0)
+            {
+                if (_disposed) _drained.TrySetResult();
+                _quiet?.TrySetResult();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Sends the batch on one channel. As many messages as the limit allows go out back to back under one hold of the
+    /// channel's send lock, numbered from one read of its next sequence number; when the limit is reached the oldest
+    /// confirmation is awaited. The broker confirms in sending order, so one wait usually settles a run of messages.
+    /// </summary>
+    /// <remarks>
+    /// A channel that closes interrupts every message in flight on it, which the dispatcher republishes alone. The batch
+    /// then replaces the channel and sends the rest on the new one. At the deadline, on an outage, or when the channel
+    /// cannot be kept open, what was not sent yet stays <see cref="OutboxPublishStatus.NotSent"/> and is read again.
+    /// ponytail: a batch's in-flight messages share one channel, so a message that closes it interrupts up to
+    /// <paramref name="maxInFlight"/> others, against about a quarter of that on the per-message path's four channels.
+    /// Spread a batch over channels if such messages are common.
+    /// </remarks>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
+        int maxInFlight, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentOutOfRangeException.ThrowIfLessThan(results.Length, messages.Count);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxInFlight);
+        ct.ThrowIfCancellationRequested();
+        if (messages.Count == 0) return;
+        while (!TryEnter(out var isolation))
+        {
+            if (isolation is null)
+            {
+                results.Span[..messages.Count].Fill(Disposed);
+                return;
+            }
+            // Held back until the deadline: nothing was sent, so the results stay as the caller set them.
+            if (!await WaitHeldBackAsync(isolation, ct)) return;
+        }
+        try { await SendBatchAsync(messages, results, maxInFlight, ct); }
+        finally { Leave(); }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
+        int maxInFlight, CancellationToken ct)
+    {
+        var count = messages.Count;
+        var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
+        var channel = slot.Current;
+        // A closed channel is replaced once everything sent on it has been read, and the batch goes on with the new one.
+        var broken = channel is not { IsOpen: true };
+        // A null entry is a message whose send failed: its result is already written and nothing waits for it.
+        var waiters = ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Rent(count);
+        // Messages [settled, sent) are in flight. Sending stops for good at the deadline, an outage or a failure nobody can name.
+        int sent = 0, settled = 0, replacedAt = -1;
+        var stopped = false;
+        try
+        {
+            while (settled < count)
+            {
+                stopped |= ct.IsCancellationRequested;
+                if (broken && !stopped && settled == sent)
+                {
+                    // ponytail: a second closed channel without a message sent in between ends the batch (the rest is read
+                    // again), so a channel that cannot stay open is not replaced in a loop.
+                    RabbitMqConfirmedChannel? replacement = null;
+                    if (sent != replacedAt)
+                    {
+                        replacedAt = sent;
+                        try { replacement = await ReplaceClosedChannelAsync(slot, ct); }
+                        catch (OperationCanceledException) { stopped = true; }
+                        // No message was involved, as on the single path.
+                        if (replacement is null && !stopped)
+                            results.Span[sent..count].Fill(OutboxPublishResult.Outage("A RabbitMQ channel could not be opened."));
+                    }
+                    channel = replacement;
+                    broken = false;
+                    stopped |= replacement is null;
+                }
+                if (!stopped && !broken && sent < count && sent - settled < maxInFlight)
+                {
+                    (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, sent,
+                        Math.Min(count - sent, maxInFlight - (sent - settled)), ct);
+                    broken |= run == RunChannelClosed;
+                    stopped |= run == RunStop;
+                }
+                if (settled == sent)
+                {
+                    // Nothing is in flight: either nothing more will be sent, or the closed channel is replaced first.
+                    if (stopped || sent == count) break;
+                    continue;
+                }
+                // With more to send, only the oldest is waited for; the ones behind it that are settled too are read with it.
+                var draining = stopped || broken || sent == count;
+                do
+                {
+                    if (waiters[settled] is not { } waiter)
+                    {
+                        settled++;
+                        continue;
+                    }
+                    OutboxPublishResult result;
+                    try
+                    {
+                        await waiter.WaitAsync(ct);
+                        result = OutboxPublishResult.Published;
+                    }
+                    catch (OperationCanceledException ex) { result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)); }
+                    catch (Exception ex) { result = TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
+                    // The channel closed under this message, so everything else in flight on it is settled too.
+                    if (result.Status == OutboxPublishStatus.Interrupted) broken = draining = true;
+                    // No message can be sent at all.
+                    if (result.Status == OutboxPublishStatus.Outage) stopped = draining = true;
+                    results.Span[settled++] = result;
+                }
+                while (settled < sent && (draining || waiters[settled] is not { IsSettled: false }));
+            }
+        }
+        finally
+        {
+            waiters.AsSpan(0, count).Clear();
+            ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Return(waiters);
+        }
+    }
+
+    // How a run of sends ended: every message went out, the channel closed, or nothing more may be sent.
+    private const int RunSent = 0, RunChannelClosed = 1, RunStop = 2;
+
+    /// <summary>
+    /// Sends up to <paramref name="room"/> messages from index <paramref name="next"/> under one hold of the channel's send lock.
+    /// Returns the index after the last message handled and how the run ended. A message whose send failed gets its result
+    /// here and a null waiter.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<(int Next, int Run)> SendRunAsync(RabbitMqConfirmedChannel channel, IReadOnlyList<OutboxStoredMessage> messages,
+        Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int next, int room, CancellationToken ct)
+    {
+        var sending = false;
+        try
+        {
+            await channel.SendLock.AcquireAsync(ct);
+            try
+            {
+                // The lock keeps every other send off the channel, so the run's sequence numbers follow this one.
+                var sequence = await channel.Channel.GetNextPublishSequenceNumberAsync(ct);
+                for (var end = next + room; next < end; next++)
+                {
+                    var message = messages[next];
+                    sending = true;
+                    var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
+                        message.TypeId.ToString(CultureInfo.InvariantCulture));
+                    try
+                    {
+                        await channel.Channel.BasicPublishAsync(_exchange, RoutingKeyFor(message.TypeId), mandatory: true, waiter.Properties,
+                            message.Content, ct);
+                    }
+                    catch
+                    {
+                        channel.Disarm(waiter);
+                        throw;
+                    }
+                    waiters[next] = waiter;
+                    sending = false;
+                }
+                return (next, RunSent);
+            }
+            finally { channel.SendLock.Release(); }
+        }
+        catch (Exception ex)
+        {
+            var canceled = ex is OperationCanceledException;
+            if (sending)
+            {
+                // The failure belongs to the message being sent; the ones behind it have not been tried.
+                var result = canceled ? OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex))
+                    : TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+                results.Span[next] = result;
+                waiters[next++] = null;
+                if (result.Status == OutboxPublishStatus.Outage) return (next, RunStop);
+            }
+            if (canceled) return (next, RunStop);
+            if (!channel.IsOpen) return (next, RunChannelClosed);
+            // The channel is open: a failure of that one message lets the rest go on; one with no message is not understood.
+            return (next, sending ? RunSent : RunStop);
+        }
     }
 
     /// <summary>
@@ -214,43 +415,48 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
                 channel = await ReplaceClosedChannelAsync(slot, ct);
                 if (channel is null) return OutboxPublishResult.Outage("A RabbitMQ channel could not be opened.");
             }
-            var contentType = _contentType ?? OutboxContentTypes.ContentType(message.Format)
-                ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
             // Faults on broker nacks and mandatory returns, both classified below. Memory stays owned by the dispatch batch until this await completes.
-            await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), contentType, OutboxContentTypes.ContentEncoding(message.Encoding),
+            await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
                 message.TypeId.ToString(CultureInfo.InvariantCulture), message, ct);
             return OutboxPublishResult.Published;
         }
+        catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
+        finally { Leave(); }
+    }
+
+    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
+        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+
+    /// <summary>The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are the caller's.</summary>
+    private bool TryClassify(Exception ex, out OutboxPublishResult result)
+    {
+        result = default;
+        if (ex is OperationCanceledException) return false;
         // No message can be sent, whatever succeeded earlier, so this must not charge one.
-        catch (Exception ex) when (ex is not OperationCanceledException && !_connection.IsOpen)
+        if (!_connection.IsOpen)
         {
-            return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+            result = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+            return true;
         }
-        catch (OperationInterruptedException ex)
+        switch (ex)
         {
             // The exchange is fixed for this publisher, so these two replies mean no message can be sent.
-            return ex.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
-                ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
-                : OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
-        }
-        // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
-        // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
-        catch (PublishReturnException ex)
-        {
-            return OutboxPublishResult.Unavailable("The broker returned the message as unroutable. " + OutboxErrorText.Describe(ex));
-        }
-        // A broker nack belongs to this message.
-        catch (PublishException ex) { return OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
-        finally
-        {
-            lock (_gate)
-            {
-                if (--_active == 0)
-                {
-                    if (_disposed) _drained.TrySetResult();
-                    _quiet?.TrySetResult();
-                }
-            }
+            case OperationInterruptedException interrupted:
+                result = interrupted.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
+                    ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
+                    : OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                return true;
+            // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
+            // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
+            case PublishReturnException:
+                result = OutboxPublishResult.Unavailable("The broker returned the message as unroutable. " + OutboxErrorText.Describe(ex));
+                return true;
+            // A broker nack belongs to this message.
+            case PublishException:
+                result = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+                return true;
+            default:
+                return false;
         }
     }
 

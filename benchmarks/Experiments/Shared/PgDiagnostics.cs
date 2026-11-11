@@ -229,7 +229,7 @@ public static class PgDiagnostics
     /// <summary>
     /// pg_get_wal_stats(start, end, per_record => true): one row per resource manager and record type (Heap/INSERT,
     /// Heap/HOT_UPDATE, Heap2/PRUNE_ON_ACCESS, Btree/INSERT_LEAF, Transaction/COMMIT, ...) with record and full-page-image bytes.
-    /// Appends the rows to <paramref name="csvPath"/> and returns them; empty when pg_walinspect is missing. WAL is server-wide,
+    /// Appends the rows to <paramref name="csvPath"/> and returns them; empty when pg_walinspect is missing or a checkpoint already removed the range's segments (keep them with wal_keep_size). WAL is server-wide,
     /// so other databases' activity in the range is included.
     /// </summary>
     public static async Task<IReadOnlyList<WalRecord>> DumpWalStatsAsync(NpgsqlDataSource admin, string startLsn, string endLsn,
@@ -251,7 +251,7 @@ public static class PgDiagnostics
         }
         catch (PostgresException e)
         {
-            Console.WriteLine($"pg_walinspect unavailable ({e.SqlState}); wal_records.csv is not written.");
+            Console.WriteLine($"pg_walinspect failed ({e.SqlState}: {e.MessageText}); wal_records.csv is not written. If the segment was removed, raise wal_keep_size.");
             return records;
         }
         var csv = new StringBuilder();

@@ -66,7 +66,22 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     // One per shape, indexed by (complete ? 1 : 0) | (retry ? 2 : 0), so 0 is the probe. Built on first use: most batches
     // only complete, so most instances never build the other shapes.
     private readonly NpgsqlCommand?[] _shapes = new NpgsqlCommand?[4];
+    // The same shapes followed by the fresh lane's next claim (IOutboxReadBatch.SaveAndReadNextAsync). Index 0 is never
+    // built: a save without outcomes is not followed by a read.
+    private readonly NpgsqlCommand?[] _chained = new NpgsqlCommand?[4];
+    // The fresh claim with its limit as a named parameter, since a multi-statement command cannot use $1.
+    private readonly string _nextClaimSql;
     private NpgsqlCommand? _bound;
+
+    private const string NextBatchSize = "next_batch_size";
+
+    /// <summary>
+    /// What follows the outcomes when the save also claims the next batch: COMMIT, a new transaction, a one-row marker, the
+    /// claim. A reader that stands on the marker's result has seen the COMMIT succeed, so a failure after it is the claim's
+    /// and never the save's. The marker comes after BEGIN, which must precede the transaction's first query to set its
+    /// isolation level.
+    /// </summary>
+    private const string ChainSql = ";\nCOMMIT;\nBEGIN ISOLATION LEVEL READ COMMITTED;\nSELECT 1;\n";
 
     internal const string CustomPlansSql = "SET LOCAL plan_cache_mode = force_custom_plan";
 
@@ -75,21 +90,24 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         _completeSql = sql.CompleteSql(completion);
         _retrySql = sql.Retry;
         _prefix = customPlans ? CustomPlansSql + ";\n" : "";
+        _nextClaimSql = sql.FreshRead.Replace("$1", "@" + NextBatchSize, StringComparison.Ordinal);
     }
 
     /// <summary>The statement text of one shape (tests).</summary>
-    internal string TextOf(bool complete, bool retry) => (_shapes[(complete ? 1 : 0) | (retry ? 2 : 0)] ??= Create(complete, retry)).CommandText;
+    internal string TextOf(bool complete, bool retry, bool chained = false) =>
+        ((chained ? _chained : _shapes)[(complete ? 1 : 0) | (retry ? 2 : 0)] ??= Create(complete, retry, chained)).CommandText;
 
     // A parameter belongs to one command, so each shape has its own; all shapes share the value lists.
-    private NpgsqlCommand Create(bool complete, bool retry)
+    private NpgsqlCommand Create(bool complete, bool retry, bool chained)
     {
-        var command = new NpgsqlCommand((complete, retry) switch
+        var outcomes = (complete, retry) switch
         {
-            (true, false) => $"{_prefix}{_completeSql};\nCOMMIT",
-            (false, true) => $"{_prefix}{_retrySql};\nCOMMIT",
-            (true, true) => $"{_prefix}{_completeSql};\n{_retrySql};\nCOMMIT",
-            _ => $"{_prefix}{ProbeSql};\nCOMMIT",
-        });
+            (true, false) => _completeSql,
+            (false, true) => _retrySql,
+            (true, true) => $"{_completeSql};\n{_retrySql}",
+            _ => ProbeSql,
+        };
+        var command = new NpgsqlCommand(chained ? $"{_prefix}{outcomes}{ChainSql}{_nextClaimSql}" : $"{_prefix}{outcomes};\nCOMMIT");
         var parameters = command.Parameters;
         if (complete)
             parameters.Add(new NpgsqlParameter<List<Guid>>("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _completed });
@@ -100,11 +118,14 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             parameters.Add(new NpgsqlParameter<List<string>>("retry_errors", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _retryErrors });
             parameters.Add(new NpgsqlParameter<List<TimeSpan?>>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval) { TypedValue = _retryDelays });
         }
+        // Last, so Bind finds it without a lookup.
+        if (chained) parameters.Add(new NpgsqlParameter<int>(NextBatchSize, NpgsqlDbType.Integer));
         return command;
     }
 
+    /// <param name="nextBatchSize">Above zero, the command also claims that many fresh rows after its COMMIT.</param>
     internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
+        ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures, int nextBatchSize = 0)
     {
         _completed.AddRange(confirmed);
         foreach (var failure in failures)
@@ -118,7 +139,16 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             _retryDelays.Add(failure.RetryAfter);
         }
         bool complete = !confirmed.IsEmpty, retry = !failures.IsEmpty;
-        _bound = _shapes[(complete ? 1 : 0) | (retry ? 2 : 0)] ??= Create(complete, retry);
+        var shape = (complete ? 1 : 0) | (retry ? 2 : 0);
+        if (nextBatchSize > 0)
+        {
+            _bound = _chained[shape] ??= Create(complete, retry, chained: true);
+            ((NpgsqlParameter<int>)_bound.Parameters[_bound.Parameters.Count - 1]).TypedValue = nextBatchSize;
+        }
+        else
+        {
+            _bound = _shapes[shape] ??= Create(complete, retry, chained: false);
+        }
         return _bound.Bind(connection, transaction);
     }
 
@@ -137,5 +167,6 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     public void Dispose()
     {
         foreach (var shape in _shapes) shape?.Dispose();
+        foreach (var shape in _chained) shape?.Dispose();
     }
 }

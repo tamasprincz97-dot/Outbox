@@ -42,6 +42,20 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// <exception cref="InvalidOperationException">An id does not belong to this batch, appears twice, or did not update its row.</exception>
     ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Saves like <see cref="SaveAsync"/> and, where the store can do both in one round trip, claims the next batch of the
+    /// same lane (up to <paramref name="batchSize"/> messages) in a new transaction. The dispatcher calls it instead of
+    /// <see cref="SaveAsync"/> while a lane drains. The same rules apply: call one of the two, once.
+    /// </summary>
+    /// <remarks>
+    /// The save never depends on the claim: when the claim fails after the commit, the result still carries the saved
+    /// counts, with no next batch. A null <see cref="OutboxSavedAndNext.Next"/> means nothing was claimed, so the caller reads
+    /// as usual; a batch without messages means the lane had no eligible row. The caller owns the next batch and disposes it.
+    /// The default saves and claims nothing.
+    /// </remarks>
+    async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+        int batchSize, CancellationToken ct = default) => new(await SaveAsync(confirmed, failures, ct), null);
 }
 
 /// <summary>Which rows a read claims. Each lane has its own partial index, so neither claim walks past the other's rows.</summary>
@@ -61,6 +75,9 @@ public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyM
     OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent = null, Guid? CorrelationId = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
+/// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
+/// save (null when none was claimed).</summary>
+public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
 /// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>

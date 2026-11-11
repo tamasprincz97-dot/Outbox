@@ -49,6 +49,12 @@ internal sealed class RabbitMqConfirmedChannel
 
     internal static CreateChannelOptions Options => new(publisherConfirmationsEnabled: true, publisherConfirmationTrackingEnabled: false);
 
+    /// <summary>
+    /// Held while sending. A caller that sends a run of messages itself takes it once, reads the channel's next sequence
+    /// number once and gives each message the following number through <see cref="Arm"/>: nothing else sends meanwhile.
+    /// </summary>
+    internal AsyncExclusiveLock SendLock => _send;
+
     /// <summary>Completes when the broker confirms this message. Memory and properties must stay valid until then.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
@@ -72,7 +78,11 @@ internal sealed class RabbitMqConfirmedChannel
         await waiter.WaitAsync(ct);
     }
 
-    private ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
+    /// <summary>
+    /// Registers the waiter of the message about to be sent as <paramref name="sequence"/>, under <see cref="SendLock"/>. Send
+    /// with its <see cref="ConfirmWaiter.Properties"/>, then either await it once or, when the send failed, <see cref="Disarm"/> it.
+    /// </summary>
+    internal ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
     {
         lock (_gate)
         {
@@ -85,7 +95,7 @@ internal sealed class RabbitMqConfirmedChannel
     }
 
     /// <summary>The send failed, so nobody will wait: give back both the window's and the sender's share.</summary>
-    private void Disarm(ConfirmWaiter waiter)
+    internal void Disarm(ConfirmWaiter waiter)
     {
         bool removed;
         lock (_gate) removed = _pending.Remove(waiter.Sequence);
@@ -216,10 +226,14 @@ internal sealed class RabbitMqConfirmedChannel
             _owners = 2;
         }
 
+        /// <summary>True once a confirm, a nack, a shutdown or a cancellation has decided the result, so waiting returns at once.</summary>
+        internal bool IsSettled => Volatile.Read(ref _settled) != 0;
+
         internal ValueTask WaitAsync(CancellationToken ct)
         {
             // A cancellation ends the wait at once; the channel keeps its share until the broker settles the sequence number.
-            if (ct.CanBeCanceled)
+            // A waiter already settled has nothing left to cancel.
+            if (ct.CanBeCanceled && !IsSettled)
                 _cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);
             return new ValueTask(this, _core.Version);
         }

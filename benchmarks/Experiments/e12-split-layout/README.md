@@ -35,6 +35,7 @@ Every rule is fixed before the data and applied mechanically in `results.md` (PA
 | S-U, S-D | Split, MarkProcessed / DeleteMessage | §7 |
 | S-DS | Split, DeleteState | REVISION 6 |
 | L1-UF | L1-U + `outbox_messages` fillfactor 50 | §7 |
+| L1-UF60, L1-UF70 | L1-U + fillfactor 60 and 70, at 256 B, 1 KiB and profile M (the sweep of plan 2026-11-11 item A2; select with `--arms L1-U,L1-UF,L1-UF60,L1-UF70`) | 2026-11-11 |
 | S-UF | S-U + `outbox_message_state` fillfactor 70 | REVISION 6 |
 | L1-T | L1-U + `toast_tuple_target = 128`, content `STORAGE EXTERNAL` (4 KiB JSON) | §7 |
 | L1-U-lz4, S-U-lz4 | content `COMPRESSION lz4` on the table holding it | REVISION 6 |
@@ -45,6 +46,8 @@ Every rule is fixed before the data and applied mechanically in `results.md` (PA
 | L1-U-P-DL, S-U-P-DL (and non-P L1-U-DL, S-U-DL) | 5% (full: also 20%) failures on every attempt, MaxRetries 2, FailedRetention 300 s | REVISION 4 |
 | L1-LP | SingleTable re-created `PARTITION BY LIST ((processed_on_utc IS NULL))`, pending and processed partitions, PK per partition, ConcurrentBatches 1, 4 and 8 | REVISION 7 |
 | S-UE (full only) | S-U + a statement trigger deleting the record once its state row is processed | §7 (was S-UE-noFK) |
+
+Removed since the 2026-11-10 run: `S-DS`, `S-DS-P`, `L1-U-P-gen` and `S-U-P-gen`. The library no longer has the `DeleteState` completion mode or the generic-plans switch they set, so the rows above that name them describe that run, and the harness no longer builds them.
 
 Not run (REVISION 6 item 8): `S-U-noFK`, `S-UE-noFK`'s FK part, and `L1-U-noTypeFK` / `S-U-noTypeFK`. The schema has no foreign keys and no processed index any more, so these arms would equal S-U and L1-U.
 
@@ -71,6 +74,7 @@ The design pins these settings for timed numbers:
 
 - `shared_preload_libraries=pg_stat_statements`, `pg_stat_statements.track=all` and `track_io_timing=on`;
 - `checkpoint_timeout=30s` (every window crosses several checkpoints) and `max_wal_size=4GB`;
+- `wal_keep_size=4GB`, which the design does not pin: without it a checkpoint removes the window's WAL segments before `pg_get_wal_stats` reads them (SQLSTATE 58P01, "requested WAL segment has already been removed") and `wal_records.csv` stays empty, as in the 2026-11-10 run. It changes what is kept, not what is written;
 - `wal_compression=off`, `wal_level=replica` and autovacuum on.
 
 Give E12 a container of its own:
@@ -79,7 +83,7 @@ Give E12 a container of its own:
 docker run -d --name outbox-e12-pg -p 127.0.0.1:55434:5432 -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare \
   postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b \
   -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all -c track_io_timing=on \
-  -c checkpoint_timeout=30s -c max_wal_size=4GB -c wal_compression=off -c wal_level=replica
+  -c checkpoint_timeout=30s -c max_wal_size=4GB -c wal_keep_size=4GB -c wal_compression=off -c wal_level=replica
 set OUTBOX_COMPARISON_CONNECTION=Host=127.0.0.1;Port=55434;Database=outbox_compare;Username=postgres;Password=outbox_compare
 dotnet run -c Release --project benchmarks/Experiments/e12-split-layout -- --pg-container outbox-e12-pg
 ```

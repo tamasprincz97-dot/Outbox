@@ -173,7 +173,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             finally { if (messages is not null) _batches.Return(messages); }
             throw;
         }
-        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, session, _batches);
+        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, session, _batches, lane);
         // Nothing to publish: the connection goes straight back for the next read, and every empty read shares one batch.
         await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
         return EmptyOutboxReadBatch.Instance;

@@ -8,7 +8,7 @@ namespace E12.SplitLayout;
 /// = REVISION 7's L1-LP two-partition table; <paramref name="DeadLetters"/> = the 4.12 -DL options.
 /// </summary>
 internal sealed record Arm(string Name, OutboxStorageLayout Layout, OutboxCompletion Completion, string[] Ddl,
-    TimeSpan? Interval = null, int Ahead = 0, bool GenericPlans = false, bool DeadLetters = false, bool ListPartitioned = false)
+    TimeSpan? Interval = null, int Ahead = 0, bool DeadLetters = false, bool ListPartitioned = false)
 {
     public bool Partitioned => Interval is not null;
     public bool Split => Layout == OutboxStorageLayout.Split;
@@ -30,12 +30,15 @@ internal static class Arms
 {
     private const string L1 = "outbox.outbox_messages", State = "outbox.outbox_message_state", Records = "outbox.outbox_message_records";
     private static readonly OutboxStorageLayout S1 = OutboxStorageLayout.SingleTable, Sp = OutboxStorageLayout.Split;
-    private static readonly OutboxCompletion U = OutboxCompletion.MarkProcessed, D = OutboxCompletion.DeleteMessage, DS = OutboxCompletion.DeleteState;
+    private static readonly OutboxCompletion U = OutboxCompletion.MarkProcessed, D = OutboxCompletion.DeleteMessage;
     private static readonly TimeSpan P14 = TimeSpan.FromSeconds(15), P25 = TimeSpan.FromSeconds(8), P38 = TimeSpan.FromSeconds(5);
 
     // ---- §7 arms that survive REVISION 6 item 8 (the FK and processed-index arms are gone: the schema has neither).
     public static readonly Arm L1U = new("L1-U", S1, U, []);
-    public static readonly Arm L1UF = new("L1-UF", S1, U, [$"ALTER TABLE {L1} SET (fillfactor = 50)"]);
+    // Plan 2026-11-11 item A2: the library's opt-in statement at 50 (the original arm), 60 and 70.
+    public static readonly Arm L1UF = new("L1-UF", S1, U, [OutboxSchema.ChurnFillFactorSql(S1, 50)]);
+    public static readonly Arm L1UF60 = new("L1-UF60", S1, U, [OutboxSchema.ChurnFillFactorSql(S1, 60)]);
+    public static readonly Arm L1UF70 = new("L1-UF70", S1, U, [OutboxSchema.ChurnFillFactorSql(S1, 70)]);
     public static readonly Arm L1D = new("L1-D", S1, D, []);
     public static readonly Arm SU = new("S-U", Sp, U, []);
     public static readonly Arm SD = new("S-D", Sp, D, []);
@@ -56,8 +59,8 @@ internal static class Arms
     ]);
 
     // ---- REVISION 6 item 8.
-    public static readonly Arm SDS = new("S-DS", Sp, DS, []);
-    public static readonly Arm SUF = new("S-UF", Sp, U, [$"ALTER TABLE {State} SET (fillfactor = 70)"]);
+    // S-DS, S-DS-P and the -gen arms went with the library's DeleteState mode and GenericPlans switch.
+    public static readonly Arm SUF = new("S-UF", Sp, U, [OutboxSchema.ChurnFillFactorSql(Sp, 70)]);
     public static readonly Arm L1ULz4 = new("L1-U-lz4", S1, U, [$"ALTER TABLE {L1} ALTER COLUMN content SET COMPRESSION lz4"]);
     public static readonly Arm SULz4 = new("S-U-lz4", Sp, U, [$"ALTER TABLE {Records} ALTER COLUMN content SET COMPRESSION lz4"]);
 
@@ -68,15 +71,12 @@ internal static class Arms
     // ---- REVISION 4 4.12 partitioned arms (Interval x Ahead >= 125 s, see Program's option values).
     public static readonly Arm L1UP = new("L1-U-P", S1, U, [], P14, 9);
     public static readonly Arm SUP = new("S-U-P", Sp, U, [], P14, 9);
-    public static readonly Arm SDSP = new("S-DS-P", Sp, DS, [], P14, 9);
     public static readonly Arm L1DP = new("L1-D-P", S1, D, [], P14, 9);
     public static readonly Arm SDP = new("S-D-P", Sp, D, [], P14, 9);
     public static readonly Arm L1UP25 = new("L1-U-P25", S1, U, [], P25, 16);
     public static readonly Arm SUP25 = new("S-U-P25", Sp, U, [], P25, 16);
     public static readonly Arm L1UP38 = new("L1-U-P38", S1, U, [], P38, 25);
     public static readonly Arm SUP38 = new("S-U-P38", Sp, U, [], P38, 25);
-    public static readonly Arm L1UPGen = new("L1-U-P-gen", S1, U, [], P14, 9, GenericPlans: true);
-    public static readonly Arm SUPGen = new("S-U-P-gen", Sp, U, [], P14, 9, GenericPlans: true);
     public static readonly Arm L1UPDl = new("L1-U-P-DL", S1, U, [], P14, 9, DeadLetters: true);
     public static readonly Arm SUPDl = new("S-U-P-DL", Sp, U, [], P14, 9, DeadLetters: true);
     // Non-partitioned twins of the -DL arms (same retry options), their baseline.
@@ -87,8 +87,8 @@ internal static class Arms
     public static readonly Arm L1LP = new("L1-LP", S1, U, [], ListPartitioned: true);
 
     public static readonly Arm[] All =
-        [L1U, L1UF, L1D, SU, SD, L1T, SUE, SDS, SUF, L1ULz4, SULz4, L1UIc, SUIc, L1UP, SUP, SDSP, L1DP, SDP, L1UP25, SUP25, L1UP38, SUP38,
-         L1UPGen, SUPGen, L1UPDl, SUPDl, L1UDl, SUDl, L1LP];
+        [L1U, L1UF, L1UF60, L1UF70, L1D, SU, SD, L1T, SUE, SUF, L1ULz4, SULz4, L1UIc, SUIc, L1UP, SUP, L1DP, SDP, L1UP25, SUP25, L1UP38, SUP38,
+         L1UPDl, SUPDl, L1UDl, SUDl, L1LP];
 
     public static readonly string[] AllPayloads = ["256", "1k", "4kj", "16kj", "64k", "M"];
 
@@ -106,8 +106,10 @@ internal static class Arms
             foreach (var p in payloads) cells.Add(new Cell(arm, p, retry, cb, writer));
         }
 
-        // Core: U and D where the arm implies it; REVISION 6 adds S-DS at every size.
-        foreach (var arm in new[] { L1U, L1UF, L1D, SU, SD, SDS }) Add(arm, sizes);
+        // Core: U and D where the arm implies it.
+        foreach (var arm in new[] { L1U, L1UF, L1D, SU, SD }) Add(arm, sizes);
+        // The fillfactor sweep (A2 step 2): the cells the ship rule names. Select it with --arms L1-U,L1-UF,L1-UF60,L1-UF70.
+        foreach (var arm in new[] { L1UF60, L1UF70 }) Add(arm, ["256", "1k", "M"]);
         Add(L1T, ["4kj"]);
         // Retries: 5% at profile M for L1-U and S-U (full: 5% and 20% at 1 KiB and M).
         foreach (var rate in full ? new[] { 0.05, 0.20 } : [0.05])
@@ -117,19 +119,19 @@ internal static class Arms
         // N11 soak arm (also run long on the diagnostics image with --soak).
         foreach (var arm in new[] { L1UIc, SUIc }) Add(arm, ["M"]);
         // REVISION 4 4.12.
-        foreach (var arm in new[] { L1UP, SUP, SDSP }) Add(arm, full ? sizes : ["M"]);
+        foreach (var arm in new[] { L1UP, SUP }) Add(arm, full ? sizes : ["M"]);
         Add(L1DP, full ? ["1k", "M"] : ["M"]);
         Add(SDP, full ? ["1k", "64k", "M"] : ["M"]);
-        foreach (var arm in new[] { L1UP25, SUP25, L1UP38, SUP38, L1UPGen, SUPGen }) Add(arm, full ? ["1k", "M"] : ["M"]);
+        foreach (var arm in new[] { L1UP25, SUP25, L1UP38, SUP38 }) Add(arm, full ? ["1k", "M"] : ["M"]);
         foreach (var rate in full ? new[] { 0.05, 0.20 } : [0.05])
             foreach (var arm in new[] { L1UPDl, SUPDl, L1UDl, SUDl }) Add(arm, full ? ["1k", "M"] : ["M"], rate);
-        // REVISION 7: L1-LP against L1-U, S-U and S-DS at the same cells, MarkProcessed, ConcurrentBatches 1, 4 and 8.
+        // REVISION 7: L1-LP against L1-U and S-U at the same cells, MarkProcessed, ConcurrentBatches 1, 4 and 8.
         string[] lpSizes = full ? ["1k", "4kj", "64k", "M"] : ["M"];
         foreach (var cb in new[] { 1, 4, 8 })
             foreach (var rate in full ? new[] { 0.0, 0.05 } : cb == 8 ? [0.0, 0.05] : [0.0])
             {
                 Add(L1LP, lpSizes, rate, cb);
-                foreach (var arm in new[] { L1U, SU, SDS }) Add(arm, lpSizes, rate, cb); // cells already listed are dropped below
+                foreach (var arm in new[] { L1U, SU }) Add(arm, lpSizes, rate, cb); // cells already listed are dropped below
             }
         if (!full) Add(L1LP, ["1k"], 0, 8);
         // Writers: one cell each of Batch, Copy and EF at 1 KiB on L1-U and S-U (prices the two-table write paths).

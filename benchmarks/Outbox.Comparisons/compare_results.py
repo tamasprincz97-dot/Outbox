@@ -26,9 +26,7 @@ LANES = ("producer", "read", "complete", "process", "publishers", "endtoend", "i
 ALLOCATION_LIMIT_RATIO = 0.10
 ALLOCATION_LIMIT_BYTES = 2048.0
 RETIRED_LEASE_ROWS = {
-    ("read", "Princz-delete"), ("read", "Princz-single"),
-    ("complete", "Princz-delete"), ("complete", "Princz-single"),
-    ("endtoend", "PrinczDispatcher-p64-delete"), ("endtoend", "PrinczDispatcher-p64-single"),
+    ("read", "Princz-single"), ("complete", "Princz-single"), ("endtoend", "PrinczDispatcher-p64-single"),
 }
 
 

@@ -176,21 +176,31 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false) : Adapter(db)
+internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable) : Adapter(db)
 {
     private NpgsqlOutboxUnitOfWorkProvider _provider = null!;
     private IOutboxStore _store = null!;
     private readonly SystemTextJsonOutboxSerializer _serializer = new(Program.Json);
+    private bool Split => layout == OutboxStorageLayout.Split;
     public override string Name => name ?? (copy ? "PrinczCopy" : array ? "PrinczArray" : "Princz");
-    protected override string Table => "outbox.outbox_messages";
+    protected override string Table => Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
     protected override string PayloadSelect => $"select content from {Table} limit 1";
     public override async Task Initialize()
     {
         await using var ctx = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(Db).Options); await ctx.Database.MigrateAsync();
+        if (Split)
+        {
+            // The split tables go beside the single-table ones. Both models own the type and inbox tables, so the Split
+            // migration set cannot run in this database: its create script runs instead and skips what is already there.
+            await using var split = new OutboxSplitDbContext(new DbContextOptionsBuilder<OutboxSplitDbContext>().UseNpgsql(Db).Options);
+            await using var create = Db.CreateCommand(split.Database.GenerateCreateScript().Replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ", StringComparison.Ordinal).Replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ", StringComparison.Ordinal) + OutboxSchema.PostCreateSql(layout));
+            await create.ExecuteNonQueryAsync();
+        }
         await using var cmd = Db.CreateCommand("insert into outbox.outbox_message_types(id,assembly_qualified_type_name) values(1,$1) on conflict do nothing"); cmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = typeof(ComparisonMessage).AssemblyQualifiedName! }); await cmd.ExecuteNonQueryAsync();
-        MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, TimeProvider.System, null, copy ? OutboxWriterMode.Copy : array ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: commitWithInsert);
-        _store = customStore ?? new NpgsqlPooledOutboxStore(Db);
+        MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, TimeProvider.System, null, copy ? OutboxWriterMode.Copy : array ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: commitWithInsert, layout: layout);
+        _store = customStore ?? new NpgsqlPooledOutboxStore(Db) { Layout = layout };
     }
+    public override async Task Reset() { await base.Reset(); if (Split) { await using var cmd = Db.CreateCommand("truncate table outbox.outbox_message_state"); await cmd.ExecuteNonQueryAsync(); } }
     public override async Task Write(ComparisonMessage[] messages, bool commit)
     {
         // The harness writes the same messages repeatedly, and an event's id is its row id, so each write needs fresh ids.
@@ -200,6 +210,8 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         foreach (var m in messages) { m.OutboxMessageId = Guid.CreateVersion7(); uow.AddOutboxMessage(m); }
         if (commit) await uow.CommitAsync();
     }
+    private OutboxDispatcher? _dispatcher;
+    private int _dispatcherBatchSize;
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
     public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
     {
@@ -218,7 +230,9 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
     {
         if (dispatcher is not null)
         {
-            var result = await dispatcher(_store, batchSize).DispatchAsync(ct);
+            // Kept across operations: a worker has one dispatcher, and the dispatcher reuses its publish window between batches.
+            if (_dispatcher is null || _dispatcherBatchSize != batchSize) (_dispatcher, _dispatcherBatchSize) = (dispatcher(_store, batchSize), batchSize);
+            var result = await _dispatcher.DispatchAsync(ct);
             Program.Assert(result.Acquired == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
             return;
         }
@@ -228,7 +242,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         Program.Assert((await batch.SaveAsync(ids, default, ct)).Completed == batchSize, $"{Name}: completed count");
     }
     public override ValueTask DisposeAsync() { (_store as IDisposable)?.Dispose(); return ValueTask.CompletedTask; }
-    protected override string PendingCountSql => $"select count(*) from {Table} where processed_on_utc is null";
+    protected override string PendingCountSql => $"select count(*) from {(Split ? "outbox.outbox_message_state" : Table)} where processed_on_utc is null";
 }
 
 internal sealed class EricksonAdapter(NpgsqlDataSource db) : Adapter(db)

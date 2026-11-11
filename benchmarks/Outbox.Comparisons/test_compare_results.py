@@ -172,8 +172,8 @@ class CompareResultsTests(unittest.TestCase):
     def test_retired_rows_are_reported_separately_from_missing_cells(self):
         base = run_rows()
         for lane in ("read", "complete"):
-            base[lane] += rows("Princz-delete") + rows("Princz-single")
-        base["endtoend"] += rows("PrinczDispatcher-p64-delete") + rows("PrinczDispatcher-p64-single")
+            base[lane] += rows("Princz-single")
+        base["endtoend"] += rows("PrinczDispatcher-p64-single")
         base["complete"] += rows("Princz-single", payload=8192)
         base["read"] += rows("Princz-asynccommit")
         self.assertEqual(0, self.compare(self.write("now", run_rows()), self.write("base", base)))
@@ -182,10 +182,15 @@ class CompareResultsTests(unittest.TestCase):
         with open(self.report, encoding="utf-8") as f:
             report = f.read()
         self.assertIn("Retired lease-based benchmark rows", report)
-        self.assertIn("`read/Princz-delete` (1 baseline cell)", report)
+        self.assertIn("`read/Princz-single` (1 baseline cell)", report)
         self.assertIn("`complete/Princz-single` (2 baseline cells)", report)
-        self.assertIn("`endtoend/PrinczDispatcher-p64-delete` (1 baseline cell)", report)
         self.assertIn("`endtoend/PrinczDispatcher-p64-single` (1 baseline cell)", report)
+
+    def test_delete_rows_are_measured_again_so_losing_one_warns(self):
+        base = run_rows()
+        base["complete"] += rows("Princz-delete")
+        self.assertEqual(0, self.compare(self.write("now", run_rows()), self.write("base", base)))
+        self.assertIn("::warning::complete/Princz-delete", self.output)
 
     def test_case_dropped_since_the_base_commit_warns(self):
         base = run_rows()

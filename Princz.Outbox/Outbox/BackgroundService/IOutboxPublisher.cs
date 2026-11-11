@@ -29,6 +29,29 @@ public interface IOutboxPublisher
     ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) => PublishAsync(message, ct);
 }
 
+/// <summary>
+/// A publisher with its own path for a whole batch, for a transport that can send several messages back to back and wait
+/// for their confirmations together. The dispatcher hands it every batch of more than one message in one call. A batch of
+/// one, <see cref="IOutboxPublisher.PublishAloneAsync"/> and <c>PublishParallelism</c> 1 still use the single calls.
+/// </summary>
+public interface IOutboxBatchPublisher : IOutboxPublisher
+{
+    /// <summary>
+    /// Publishes <paramref name="messages"/> and writes each message's outcome to the same index of
+    /// <paramref name="results"/>, with the meaning it has for <see cref="IOutboxPublisher.PublishAsync"/>. At most
+    /// <paramref name="maxInFlight"/> messages may be sent and not yet settled at any time.
+    /// </summary>
+    /// <remarks>
+    /// An entry it does not write keeps the caller's value. The dispatcher presets <see cref="OutboxPublishStatus.NotSent"/>,
+    /// so a message that was never sent needs no write. A message sent but not settled when <paramref name="ct"/> is canceled
+    /// is <see cref="OutboxPublishStatus.Unavailable"/>. It must not return or throw while a send can still read a message's
+    /// content. It throws only for bugs and cancellation: any other exception fails the whole dispatch, and nothing of the
+    /// batch is saved.
+    /// </remarks>
+    ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results, int maxInFlight,
+        CancellationToken ct = default);
+}
+
 /// <summary>How a publish ended, which decides what the dispatcher does with the message.</summary>
 public enum OutboxPublishStatus : byte
 {
