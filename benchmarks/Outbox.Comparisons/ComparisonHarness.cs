@@ -134,7 +134,11 @@ internal static class Program
     private sealed record Sample(string Library, string Boundary, int PayloadBytes, int BatchSize, int SampleNumber, int Iterations, double ElapsedSeconds, double MessagesPerSecond, double MeanMilliseconds, double P95Milliseconds, double AllocatedBytesPerOperation, double[] SortedLatencyMilliseconds);
 }
 
-public sealed record ComparisonMessage(Guid OutboxMessageId, string Data) : IOutboxEvent;
+public sealed record ComparisonMessage(Guid OutboxMessageId, string Data) : IOutboxEvent
+{
+    /// <summary>Settable so the Princz adapter can give each write a new id without copying the message inside the clock.</summary>
+    public Guid OutboxMessageId { get; set; } = OutboxMessageId;
+}
 
 internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
 {
@@ -190,10 +194,10 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
     public override async Task Write(ComparisonMessage[] messages, bool commit)
     {
         // The harness writes the same messages repeatedly, and an event's id is its row id, so each write needs fresh ids.
-        // The stored id goes back into the caller's array: the broker lane checks delivered ids against it.
-        // ponytail: one small record per message, inside the measurement; pre-build per iteration if that matters.
+        // Set in place: the caller keeps the stored id, which the broker lane checks deliveries against, and a copy per
+        // message (about 4 KB per batch of 100) is not charged to the library's write.
         await using var uow = await _provider.CreateUnitOfWorkAsync();
-        for (var i = 0; i < messages.Length; i++) { messages[i] = messages[i] with { OutboxMessageId = Guid.CreateVersion7() }; uow.AddOutboxMessage(messages[i]); }
+        foreach (var m in messages) { m.OutboxMessageId = Guid.CreateVersion7(); uow.AddOutboxMessage(m); }
         if (commit) await uow.CommitAsync();
     }
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
