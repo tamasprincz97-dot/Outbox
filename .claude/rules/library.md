@@ -1,0 +1,44 @@
+---
+paths:
+  - "Princz.Outbox/**"
+  - "integrations/**"
+---
+
+# Library code
+
+## Style
+
+- Write `await` without `ConfigureAwait(false)`. The analyzers that ask for it are switched off on purpose in `.editorconfig`.
+- Comments are plain English and say why, in a line. A deliberate shortcut gets a comment of the form `ponytail: <the limit>, <when to upgrade>`, so the next reader knows it was a choice.
+- Public members carry XML documentation that states the contract a caller must know: ordering, ownership, what throws.
+- Add an option, an interface or an abstraction when the task needs it, and use what the code base already has first.
+
+## Hot paths
+
+- The dispatch and write paths allocate nothing per message when warm. Async methods there use `[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]`, and a `ValueTask` is awaited exactly once.
+- Pooled objects implement `IPooledResettable` and come from `NpgsqlCommandPool.Create`.
+- `OutboxDispatcherAllocationTests` and `OutboxDispatcherWindowTests` hold the allocation bounds. Run them in Release.
+
+## SQL and Npgsql
+
+- Every statement whose text depends on the table layout lives in `OutboxLayoutSql`, one instance per layout. Change a statement for both `SingleTable` and `Split`, and test both.
+- Statements that must share a round trip are one multi-statement `NpgsqlCommand` with named parameters. A prepared `NpgsqlBatch` keeps its statement name and fails with 26000 on another connection (Npgsql 10.0.3, pinned by `NpgsqlCommandReuseTests`).
+- A save ends with `COMMIT` in the same command. Its `1 / CASE` guard raises 22012 before the `COMMIT` when an outcome did not update its row.
+- A failed reply does not prove that a commit failed. After a failed save, dispose the batch and read again; the same save is never sent on another connection.
+- In a multi-statement command the server skips everything after the first error, and the reader reports the error when it reaches that statement. A marker result after a `COMMIT` is how `SaveAndReadNextAsync` knows the commit succeeded.
+- `BEGIN ISOLATION LEVEL ...` has to come before the transaction's first query.
+
+## Dispatch invariants
+
+- A batch owns its payload memory until it is disposed. Every publish must have finished before the batch is disposed, on the error paths too.
+- A publisher reports each outcome as an `OutboxPublishResult` and throws only for bugs and cancellation.
+- A batch in which nothing was confirmed is an outage and spends no retries. Retries are for messages that fail while the broker works.
+- Each phase of a batch has a time limit, because the batch holds a connection and row locks across broker I/O.
+
+## Schema
+
+A schema change touches all of these: both migration sets (`Migrations/` and `Migrations/Split/`), `outbox.sql`, `outbox-split.sql`, and `OutboxSchema.PostCreateSql` for what EF cannot express. A database made by `EnsureCreated` runs `PostCreateSql` afterwards.
+
+## Internals for other projects
+
+`Princz.Outbox/Global.cs` lists the projects that see internals: the tests, `Outbox.Tuning`, `Princz.Outbox.Benchmark` and `E12.SplitLayout`. `Outbox.Comparisons` uses the public API only, which keeps its rows honest.

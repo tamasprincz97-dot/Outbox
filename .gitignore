@@ -66,3 +66,6 @@ docker-compose.local.yml
 graphify-out/
 *.log
 benchmarks/Experiments/*/results*/
+
+# Per-machine notes for coding agents
+CLAUDE.local.md

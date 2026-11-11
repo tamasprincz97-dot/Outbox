@@ -1,0 +1,44 @@
+---
+paths:
+  - "benchmarks/**"
+  - "Princz.Outbox.Benchmark/**"
+  - "docs/performance/**"
+---
+
+# Benchmarks and experiments
+
+## Who measures
+
+The owner runs the benchmarks on a quiet machine and decides from them what stays. Your part is to make a change measurable: implement it, test it, add the row, arm or probe that measures it, and build the harness. A smoke run of under a minute that proves a probe works is fine.
+
+A developer workstation is too noisy to decide a gate: identical configurations have differed by a factor of two there. A gate is decided on the CI runner or a quiet Linux host, with A and B interleaved, at least five samples, and ranges that do not overlap.
+
+## Safety
+
+- The harnesses truncate the outbox schema. Point them only at a disposable database.
+- Leave the library source alone while a BenchmarkDotNet run is going. It rebuilds from source, and an edit breaks the run.
+- Before a BenchmarkDotNet run, remove any git worktree inside the repository folder (`git worktree remove`). A nested one, such as the `artifacts/leased-baseline` that `benchmarks/LeasedBaseline.props` asks for, gives BenchmarkDotNet two projects with one name.
+- Start a long run from the main session. A run that a subagent started in the background ends when the subagent ends.
+
+## Making a change measurable
+
+- Give every performance change a control in the same build. Prefer a wrapper in the harness that hides the new path (`PerMessagePublisher`, `UnchainedStore`) to a switch in the library.
+- `Outbox.Comparisons` keeps one dispatcher per row and batch size, as a worker does.
+- A new comparison row needs four things: the row in its lane file, the lane's `Limitations` text, the row list in `benchmarks/Outbox.Comparisons/README.md`, and a passing `python benchmarks/Outbox.Comparisons/test_compare_results.py`.
+- A removed or renamed row goes into `RETIRED_LEASE_ROWS` in `compare_results.py`, or the report warns that a row was lost.
+
+## What runs where
+
+- `benchmarks/Outbox.Comparisons`: this library against others, in lanes (producer, read, complete, process, publishers, endtoend, inbox). `run-ci.sh` runs them all. The CI workflow measures the base commit and the pull request and applies an allocation gate through `compare_results.py`.
+- `benchmarks/Outbox.Tuning`: this library against itself, in stages (`--stage`), plus `--read-split`.
+- `benchmarks/Experiments/eN-*`: one harness per experiment. Results folders are git-ignored; the write-ups are `docs/performance/experiments-*.md`.
+- `Princz.Outbox.Benchmark`: BenchmarkDotNet micro-benchmarks. CI runs each once as a dry job.
+- The CommandPool adapter (`COMMAND_POOL_CANDIDATE`) and `benchmarks/LeasedBaseline.props` (the frozen lease-era baseline) are measurement controls. Leave them as they are.
+
+## E12 (table layouts and WAL)
+
+Its PostgreSQL container needs `wal_keep_size=4GB`. Without it a checkpoint removes the measured window's WAL before `pg_get_wal_stats` reads it, and `wal_records.csv` stays empty (SQLSTATE 58P01).
+
+## Write-ups
+
+State the host, the sample count and what was not measured. Record a rejected idea with its reason, so it is not tried again. Call a single run a lead, and keep it apart from findings.
