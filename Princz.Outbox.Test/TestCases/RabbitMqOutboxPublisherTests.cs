@@ -852,8 +852,12 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
         await broker.StartAsync();
         try
         {
-            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
-            await using var reader = await connection.CreateChannelAsync();
+            var factory = new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) };
+            await using var connection = await factory.CreateConnectionAsync();
+            // Its own connection: a publish already on the wire when the broker closes a channel for the missing exchange
+            // reaches a closed channel, and the broker answers that with 504 and closes the publisher's whole connection.
+            await using var admin = await factory.CreateConnectionAsync();
+            await using var reader = await admin.CreateChannelAsync();
             var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
             var exchange = $"outbox-missing-{Guid.NewGuid():N}";
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
@@ -870,8 +874,17 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
 
             await reader.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: true);
             await reader.QueueBindAsync(queue.QueueName, exchange, "message");
-            var resumed = await dispatcher.DispatchAsync();
-            Assert.Equal(20, resumed.Acknowledged);
+            // After such a 504 the connection recovers on its own interval, and until then each dispatch is an outage that
+            // releases its rows without charging them.
+            var acknowledged = 0;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            while (acknowledged < 20)
+            {
+                var resumed = await dispatcher.DispatchAsync(deadline.Token);
+                acknowledged += resumed.Acknowledged;
+                if (resumed.Acknowledged == 0) await Task.Delay(TimeSpan.FromMilliseconds(200), deadline.Token);
+            }
+            Assert.Equal(20, acknowledged);
             await using var db = TestDbContextFactory.CreateDbContext();
             Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
         }
