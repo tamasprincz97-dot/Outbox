@@ -1,0 +1,991 @@
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using Princz.Outbox.EFCore;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Cleanup;
+using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Outbox.Options;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
+using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Test.TestUtils.PostgreSql;
+using Princz.Outbox.Utils;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>
+/// REVISION 4 (4.11): optional id-range partitioning, for both layouts. Each test builds its own databases in the class's
+/// container (EnsureCreated, then <see cref="OutboxPartitioning.EnableSql"/> for the partitioned ones), so the four
+/// layout x mode combinations run side by side.
+/// </summary>
+public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
+{
+    private static readonly IOutboxSerializer Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions());
+    private static readonly TimeSpan Hour = TimeSpan.FromHours(1);
+    private readonly List<string> _created = [];
+
+    public static TheoryData<OutboxStorageLayout> Layouts() => new() { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split };
+
+    public static TheoryData<OutboxStorageLayout, bool> LayoutsAndModes() => new()
+    {
+        { OutboxStorageLayout.SingleTable, false }, { OutboxStorageLayout.SingleTable, true },
+        { OutboxStorageLayout.Split, false }, { OutboxStorageLayout.Split, true },
+    };
+
+    public Task InitializeAsync() => Task.CompletedTask;
+
+    public async Task DisposeAsync()
+    {
+        NpgsqlConnection.ClearAllPools();
+        await using var administrator = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await administrator.OpenAsync();
+        foreach (var connectionString in _created)
+        {
+            await using var drop = new NpgsqlCommand(
+                $"DROP DATABASE IF EXISTS {new NpgsqlConnectionStringBuilder(connectionString).Database} WITH (FORCE)", administrator);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    // ------------------------------------------------------------------ no database
+
+    [Fact]
+    public void EnableSqlAndFunctions_ContainNoBraces()
+    {
+        Assert.DoesNotContain('{', OutboxPartitioning.FunctionsSql);
+        Assert.DoesNotContain('}', OutboxPartitioning.FunctionsSql);
+        foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
+        {
+            var sql = OutboxPartitioning.EnableSql(layout, TimeSpan.FromHours(6), 3);
+            Assert.DoesNotContain('{', sql);
+            Assert.DoesNotContain('}', sql);
+            Assert.Contains("interval '21600 seconds', now(), 3)", sql, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void EnableSql_RejectsAnIntervalThatIsNotWholeSeconds_OrTooFewAhead()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => OutboxPartitioning.EnableSql(OutboxStorageLayout.SingleTable, TimeSpan.FromMilliseconds(1500)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => OutboxPartitioning.EnableSql(OutboxStorageLayout.SingleTable, TimeSpan.Zero));
+        Assert.Throws<ArgumentOutOfRangeException>(() => OutboxPartitioning.EnableSql(OutboxStorageLayout.SingleTable, ahead: 1));
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void Statements_CarryThePruningQuals_AndThePurgeBound(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        Assert.Contains("m.id = ANY(@retry_ids::uuid[])", sql.Retry, StringComparison.Ordinal);
+        foreach (var purge in new[] { sql.PurgeProcessed, sql.PurgeFailed })
+        {
+            Assert.Contains("id > $4 AND", purge, StringComparison.Ordinal);
+            Assert.Contains(", $3)", purge, StringComparison.Ordinal); // LEAST(id_upper_bound($1), $3)
+        }
+        if (layout == OutboxStorageLayout.Split)
+        {
+            Assert.Contains("r.id = ANY(@completed::uuid[])", sql.DeleteMessage, StringComparison.Ordinal);
+            Assert.Contains("r.id < $3", sql.PurgeProcessed, StringComparison.Ordinal);
+            Assert.Contains("CROSS JOIN LATERAL", sql.FreshRead, StringComparison.Ordinal);
+            Assert.Contains("CROSS JOIN LATERAL", sql.DueRead, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void SaveWithCustomPlans_StartsWithTheSetLocal_AndIsOtherwiseUnchanged(OutboxStorageLayout layout)
+    {
+        var sql = OutboxLayoutSql.For(layout);
+        foreach (var completion in Completions(layout))
+        {
+            using var plain = new NpgsqlOutboxSaveCommand(sql, completion);
+            using var custom = new NpgsqlOutboxSaveCommand(sql, completion, customPlans: true);
+            foreach (var (complete, retry) in new[] { (true, false), (false, true), (true, true), (false, false) })
+                Assert.Equal("SET LOCAL plan_cache_mode = force_custom_plan;\n" + plain.TextOf(complete, retry), custom.TextOf(complete, retry));
+        }
+    }
+
+    [Fact]
+    public void OutboxPurged_PartitionCountsDefaultToZero()
+    {
+        var purged = new OutboxPurged(1, 2, 3);
+        Assert.Equal(0, purged.PartitionsCreated);
+        Assert.Equal(0, purged.PartitionsDropped);
+    }
+
+    private static OutboxOptions ValidOptions() => new()
+    {
+        CleanupInterval = TimeSpan.FromSeconds(60),
+        MaxIdClockSkew = TimeSpan.FromSeconds(5),
+        MaxIdAge = TimeSpan.FromSeconds(30),
+        ProcessedRetentionDuration = TimeSpan.FromSeconds(60),
+        FailedRetentionDuration = TimeSpan.FromSeconds(60),
+        InboxRetentionDuration = TimeSpan.FromSeconds(300),
+        PublishBatchTimeout = TimeSpan.FromSeconds(30),
+        BatchReadTimeout = TimeSpan.FromSeconds(30),
+    };
+
+    [Fact]
+    public void Validator_EveryRule_AtItsBoundary()
+    {
+        // The E12 -P arm: Interval 15 s, Ahead 9 (135 s >= 5 + 2 * 60 = 125), 14 partitions.
+        var p = new OutboxPartitioning { Interval = TimeSpan.FromSeconds(15), Ahead = 9, MaxPartitions = 14, DetachTimeout = TimeSpan.FromSeconds(61) };
+        var o = ValidOptions();
+        Assert.Null(OutboxPartitioning.Validate(p, o));
+
+        // 1. whole seconds, >= 1 s; Ahead >= 2
+        Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromMilliseconds(15500) }, o));
+        Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.Zero }, o));
+        Assert.NotNull(OutboxPartitioning.Validate(p with { Ahead = 1 }, o));
+        // 2. Interval * Ahead >= skew + 2 * CleanupInterval: exactly 125 s passes, 124 fails
+        Assert.Null(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromSeconds(25), Ahead = 5, MaxPartitions = 100 }, o));
+        Assert.NotNull(OutboxPartitioning.Validate(p with { Interval = TimeSpan.FromSeconds(31), Ahead = 4 }, o));
+        Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdClockSkew = TimeSpan.FromSeconds(16))));
+        // 3. MaxIdAge set, > 0, MaxIdAge + skew <= ProcessedRetention (exactly equal passes)
+        Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdAge = null)));
+        Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdAge = TimeSpan.Zero)));
+        Assert.Null(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdAge = TimeSpan.FromSeconds(55))));
+        Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.MaxIdAge = TimeSpan.FromSeconds(56))));
+        // 4. ceil(retention / Interval) + Ahead + 1 <= MaxPartitions: 4 + 9 + 1 = 14
+        Assert.NotNull(OutboxPartitioning.Validate(p with { MaxPartitions = 13 }, o));
+        Assert.NotNull(OutboxPartitioning.Validate(p, Tweak(o, x => x.ProcessedRetentionDuration = TimeSpan.FromSeconds(61))));
+        // 5. DetachTimeout > PublishBatchTimeout + BatchReadTimeout
+        Assert.NotNull(OutboxPartitioning.Validate(p with { DetachTimeout = TimeSpan.FromSeconds(60) }, o));
+        // Registration derives DetachTimeout = max(2 min, 2 * publish + read).
+        Assert.Equal(TimeSpan.FromMinutes(2), p.WithDetachTimeout(o).DetachTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(230), p.WithDetachTimeout(Tweak(o, x => x.PublishBatchTimeout = TimeSpan.FromSeconds(100))).DetachTimeout);
+    }
+
+    private static OutboxOptions Tweak(OutboxOptions o, Action<OutboxOptions> change)
+    {
+        var copy = ValidOptions();
+        change(copy);
+        return copy;
+    }
+
+    [Fact]
+    public void AddOutboxPartitioning_SetsMaxIdAgeOnlyWhenNull_AndRegistersCleanupOnce_AndValidates()
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddOutboxPartitioning(TimeSpan.FromDays(1));
+        services.AddOutboxPartitioning(TimeSpan.FromDays(1));
+        Assert.Single(services, d => d.ServiceType == typeof(IHostedService) && d.ImplementationType == typeof(OutboxCleanupService));
+        using (var sp = services.BuildServiceProvider())
+            Assert.Equal(TimeSpan.FromDays(1), sp.GetRequiredService<IOptions<OutboxOptions>>().Value.MaxIdAge);
+
+        var configured = new ServiceCollection();
+        configured.Configure<OutboxOptions>(o => o.MaxIdAge = TimeSpan.FromHours(2));
+        configured.AddOutboxPartitioning(runCleanupService: false);
+        Assert.DoesNotContain(configured, d => d.ImplementationType == typeof(OutboxCleanupService));
+        using (var sp = configured.BuildServiceProvider())
+            Assert.Equal(TimeSpan.FromHours(2), sp.GetRequiredService<IOptions<OutboxOptions>>().Value.MaxIdAge);
+
+        // The validator runs: 1 h partitions with 7 days of retention are 7 * 24 + 7 + 1 > 48.
+        var tooMany = new ServiceCollection();
+        tooMany.AddOutboxPartitioning(TimeSpan.FromHours(1), runCleanupService: false);
+        using (var sp = tooMany.BuildServiceProvider())
+            Assert.Throws<OptionsValidationException>(() => sp.GetRequiredService<IOptions<OutboxOptions>>().Value);
+    }
+
+    [Fact]
+    public async Task AddOutboxPartitioning_SetsPartitioningOnTheStoresOfBothPaths_WithDetachTimeoutFromPublishBatchTimeout()
+    {
+        using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        foreach (var connections in new[] { OutboxDispatchConnections.Pooled, OutboxDispatchConnections.Lanes })
+        {
+            var npgsql = new ServiceCollection();
+            npgsql.AddLogging();
+            npgsql.AddSingleton(Serializer);
+            npgsql.Configure<OutboxOptions>(o => o.PublishBatchTimeout = TimeSpan.FromMinutes(3));
+            npgsql.AddNpgsqlOutboxServices(source, connections: connections);
+            npgsql.AddOutboxPartitioning(TimeSpan.FromHours(12), ahead: 4);
+            await using var sp = npgsql.BuildServiceProvider();
+            var store = Assert.IsAssignableFrom<NpgsqlOutboxStore>(sp.GetRequiredService<IOutboxStore>());
+            Assert.Equal(TimeSpan.FromHours(12), store.Partitioning!.Interval);
+            Assert.Equal(4, store.Partitioning.Ahead);
+            Assert.Equal(TimeSpan.FromSeconds(390), store.Partitioning.DetachTimeout); // 2 * 180 + 30
+            Assert.Contains(npgsql, d => d.ImplementationType == typeof(OutboxSchemaCheck));
+
+            var ef = new ServiceCollection();
+            ef.AddLogging();
+            ef.AddDbContextFactory<OutboxDbContext>(b => b.UseNpgsql(TestDbContextFactory.ConnectionString));
+            ef.AddOutboxPartitioning();
+            ef.AddOutboxServices<OutboxDbContext>(connections);
+            await using var efSp = ef.BuildServiceProvider();
+            var efStore = Assert.IsAssignableFrom<NpgsqlOutboxStore>(efSp.GetRequiredService<IOutboxStore>());
+            Assert.Equal(TimeSpan.FromDays(1), efStore.Partitioning!.Interval);
+            Assert.Equal(TimeSpan.FromMinutes(2), efStore.Partitioning.DetachTimeout);
+        }
+    }
+
+    // ------------------------------------------------------------------ database helpers
+
+    private sealed record Db(string ConnectionString, OutboxStorageLayout Layout, bool Partitioned, NpgsqlDataSource Source)
+    {
+        public OutboxLayoutSql Sql => OutboxLayoutSql.For(Layout);
+        public string Guard => OutboxPartitioning.GuardTable(Sql);
+        public string? Other => OutboxPartitioning.OtherTable(Sql);
+    }
+
+    private async Task<Db> CreateDatabaseAsync(OutboxStorageLayout layout, bool partitioned, TimeSpan? interval = null, int ahead = 3)
+    {
+        await using var administrator = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await administrator.OpenAsync();
+        var name = "part_" + Guid.NewGuid().ToString("N");
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE {name}", administrator))
+            await create.ExecuteNonQueryAsync();
+        var connectionString = new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { Database = name }.ConnectionString;
+        _created.Add(connectionString);
+        await using (var context = OutboxContentColumnsTests.CreateContext(layout, connectionString))
+        {
+            await context.Database.EnsureCreatedAsync();
+            await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(layout));
+            await context.Database.ExecuteSqlRawAsync(
+                "INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ({0}, {1})",
+                TestDataFactory.ProductAddedEventTypeId, typeof(ProductAddedEvent).AssemblyQualifiedName!);
+        }
+        var source = NpgsqlDataSource.Create(connectionString);
+        if (partitioned) await ExecuteAsync(source, OutboxPartitioning.EnableSql(layout, interval ?? TimeSpan.FromDays(1), ahead));
+        return new Db(connectionString, layout, partitioned, source);
+    }
+
+    private static async Task ExecuteAsync(NpgsqlDataSource source, string sql, params object[] parameters)
+    {
+        await using var command = source.CreateCommand(sql);
+        foreach (var parameter in parameters) command.Parameters.Add(new NpgsqlParameter { Value = parameter });
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<T> ScalarAsync<T>(NpgsqlDataSource source, string sql, params object[] parameters)
+    {
+        await using var command = source.CreateCommand(sql);
+        foreach (var parameter in parameters) command.Parameters.Add(new NpgsqlParameter { Value = parameter });
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    /// <summary>Inserts one message with exactly this id through the layout's insert statement (no writer checks).</summary>
+    private static Task InsertAsync(Db db, Guid id) =>
+        ExecuteAsync(db.Source, db.Sql.Insert, id, TestDataFactory.ProductAddedEventTypeId, (short)OutboxContentFormat.Json,
+            (short)OutboxContentEncoding.None, DBNull.Value, DBNull.Value, "{}"u8.ToArray());
+
+    private sealed record Part(string Name, Guid Lo, Guid Hi, bool Attached, bool Pending)
+    {
+        public DateTime LoTime => OutboxMessageIds.GetTimestamp(Lo).UtcDateTime;
+        public DateTime HiTime => OutboxMessageIds.GetTimestamp(Hi).UtcDateTime;
+    }
+
+    private static async Task<List<Part>> PartsAsync(Db db, string table)
+    {
+        var parts = new List<Part>();
+        await using var command = db.Source.CreateCommand(
+            "SELECT t.part::text, t.lo, t.hi, t.attached, t.detach_pending FROM outbox.partition_tables($1::regclass) t ORDER BY t.lo");
+        command.Parameters.AddWithValue("outbox." + table);
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            parts.Add(new Part(reader.GetString(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetBoolean(3), reader.GetBoolean(4)));
+        return parts;
+    }
+
+    /// <summary>The completion modes; both layouts take both.</summary>
+    internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) => [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage];
+
+    private static NpgsqlPooledOutboxStore Store(Db db, TimeProvider clock, OutboxPartitioning? partitioning = null, ILogger? logger = null,
+        OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
+        new(db.Source)
+        {
+            Layout = db.Layout, Completion = completion, TimeProvider = clock, Logger = logger,
+            Partitioning = db.Partitioned ? partitioning ?? new OutboxPartitioning { Interval = TimeSpan.FromDays(1), Ahead = 3 } : null,
+        };
+
+    private static async Task<int> CountAsync(Db db, string table) =>
+        (int)await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{table}");
+
+    // ------------------------------------------------------------------ schema
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task EnableSql_PartitionsEveryTable_Contiguously_WithTheMigrationsKeysAndIndexes_AndNoForeignKeyOrDefault(OutboxStorageLayout layout)
+    {
+        var before = DateTime.UtcNow;
+        var plain = await CreateDatabaseAsync(layout, partitioned: false);
+        var db = await CreateDatabaseAsync(layout, partitioned: true, TimeSpan.FromDays(1), ahead: 3);
+        var after = DateTime.UtcNow;
+
+        foreach (var table in db.Sql.Tables)
+        {
+            Assert.Equal("p", (await ScalarAsync<char>(db.Source, "SELECT relkind FROM pg_class WHERE oid = $1::regclass", "outbox." + table)).ToString());
+            var parts = await PartsAsync(db, table);
+            Assert.All(parts, p => Assert.True(p.Attached && !p.Pending));
+            // From the day before now through now + 3 days, contiguous, each named by its UTC lower bound.
+            Assert.Equal(before.Date.AddDays(-1), parts[0].LoTime);
+            Assert.True(parts[^1].HiTime >= after.AddDays(3));
+            for (var i = 1; i < parts.Count; i++) Assert.Equal(parts[i - 1].Hi, parts[i].Lo);
+            Assert.All(parts, p => Assert.Equal($"outbox.{table}_p{p.LoTime:yyyyMMddHHmmss}", p.Name));
+            // Every partition carries its own bounds CHECK.
+            Assert.Equal(parts.Count, (int)await ScalarAsync<long>(db.Source,
+                "SELECT count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE k.conname = c.relname || '_bounds' AND c.relname LIKE $1",
+                table + "\\_p%"));
+            // Every partition has its table's storage parameters, and its primary key fillfactor 100 (REVISION 6).
+            Assert.Equal(parts.Count, (int)await ScalarAsync<long>(db.Source,
+                "SELECT count(*) FROM pg_class c WHERE c.relname LIKE $1 AND c.relkind = 'r' AND array_to_string(c.reloptions, ', ') = replace($2, ' = ', '=')",
+                table + "\\_p%", OutboxSchema.StorageSqlOf(table)));
+            Assert.Equal(parts.Count, (int)await ScalarAsync<long>(db.Source,
+                "SELECT count(*) FROM pg_index x JOIN pg_class c ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid " +
+                "WHERE x.indisprimary AND c.relname LIKE $1 AND c.relkind = 'r' AND i.reloptions = ARRAY['fillfactor=100']",
+                table + "\\_p%"));
+            // The parent's PK and indexes equal the plain (EF-created) table's, by name and definition.
+            const string Indexes = "SELECT string_agg(indexname || ': ' || replace(indexdef, 'ONLY ', ''), E'\\n' ORDER BY indexname) FROM pg_indexes WHERE schemaname = 'outbox' AND tablename = $1";
+            Assert.Equal(await ScalarAsync<string>(plain.Source, Indexes, table), await ScalarAsync<string>(db.Source, Indexes, table));
+            Assert.Equal(0L, await ScalarAsync<long>(db.Source,
+                "SELECT count(*) FROM pg_partitioned_table WHERE partrelid = $1::regclass AND partdefid <> 0", "outbox." + table));
+        }
+        if (layout == OutboxStorageLayout.Split)
+            Assert.Equal((await PartsAsync(db, db.Other!)).Select(p => (p.Lo, p.Hi)), (await PartsAsync(db, db.Guard)).Select(p => (p.Lo, p.Hi)));
+        Assert.Equal(0L, await ScalarAsync<long>(db.Source,
+            "SELECT count(*) FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid WHERE k.contype = 'f' AND c.relnamespace = 'outbox'::regnamespace"));
+
+        // A second EnableSql is a no-op.
+        var count = (await PartsAsync(db, db.Guard)).Count;
+        await ExecuteAsync(db.Source, OutboxPartitioning.EnableSql(layout, TimeSpan.FromDays(1), 3));
+        Assert.Equal(count, (await PartsAsync(db, db.Guard)).Count);
+
+        // EnableSql on a database holding one row raises 55000 and changes nothing.
+        await InsertAsync(plain, OutboxMessageIds.New());
+        var e = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(plain.Source, OutboxPartitioning.EnableSql(layout)));
+        Assert.Equal("55000", e.SqlState);
+        Assert.Equal("r", (await ScalarAsync<char>(plain.Source, "SELECT relkind FROM pg_class WHERE oid = $1::regclass", "outbox." + plain.Guard)).ToString());
+        Assert.Equal(1, await CountAsync(plain, plain.Guard));
+    }
+
+    // ------------------------------------------------------------------ routing and the store contract on all four databases
+
+    [Theory]
+    [MemberData(nameof(LayoutsAndModes))]
+    public async Task EveryWriter_RoutesByIdTime_AndTheStoreClaimsCompletesRetriesAndPurges(OutboxStorageLayout layout, bool partitioned)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var ids = new List<Guid>();
+        var writers = new[] { "v1", "array", "copy", "ef", "interceptor", "v1" };
+        for (var i = 0; i < writers.Length; i++)
+        {
+            var writer = writers[i];
+            // Distinct, increasing id times, so claim order is write order.
+            var message = Message(clock.GetUtcNow() - TimeSpan.FromMilliseconds(10 * (writers.Length - i)));
+            ids.Add(message.OutboxMessageId);
+            await WriteAsync(db, writer, clock, message);
+        }
+
+        if (partitioned)
+        {
+            // Each row sits in the partition whose bounds hold its id time.
+            foreach (var table in db.Sql.Tables)
+            {
+                await using var routed = db.Source.CreateCommand($"SELECT id, tableoid::regclass::text FROM outbox.{table}");
+                await using var reader = await routed.ExecuteReaderAsync();
+                var rows = 0;
+                while (await reader.ReadAsync())
+                {
+                    rows++;
+                    Assert.Equal($"outbox.{table}_p{OutboxMessageIds.GetTimestamp(reader.GetGuid(0)).UtcDateTime.Date:yyyyMMddHHmmss}", reader.GetString(1));
+                }
+                Assert.Equal(ids.Count, rows);
+            }
+            // A duplicate id raises 23505 (the parent PK is global).
+            var duplicate = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync(db, ids[0]));
+            Assert.Equal("23505", duplicate.SqlState);
+        }
+
+        // Two messages per valid completion mode, in id order.
+        var completions = Completions(layout);
+        for (var k = 0; k < completions.Length; k++)
+        {
+            using var store = Store(db, clock, completion: completions[k]);
+            var first = ids[2 * k];
+            var second = ids[2 * k + 1];
+            await using (var batch = await store.ReadBatchAsync(2))
+            {
+                Assert.Equal([first, second], batch.Messages.Select(m => m.Id));
+                await batch.SaveAsync(new[] { first }, new[] { new OutboxRetry(second, 0, "boom", TimeSpan.Zero) });
+            }
+            await using (var due = await store.ReadBatchAsync(10, OutboxReadLane.Due))
+            {
+                var retried = Assert.Single(due.Messages);
+                Assert.Equal(second, retried.Id);
+                Assert.Equal(1, retried.RetryCount);
+                await due.SaveAsync(new[] { second }, ReadOnlyMemory<OutboxRetry>.Empty);
+            }
+        }
+        // MarkProcessed keeps its completions as history; DeleteMessage removed its two messages. Ids 4 and 5 stay pending.
+        var split = db.Other is not null;
+        Assert.Equal(4, await CountAsync(db, db.Guard));
+        if (split) Assert.Equal(4, await CountAsync(db, db.Other!));
+        using (var store = Store(db, clock))
+        {
+            var purged = await store.PurgeAsync(DateTime.UtcNow.AddMinutes(1), DateTime.UtcNow.AddMinutes(1), DateTime.UtcNow, 100);
+            // Plain: the two processed rows go by row purge. Partitioned: their partition (today) ends after the cutoff, so
+            // nothing is deleted yet (rows live until their whole partition qualifies); yesterday's empty partition is dropped.
+            Assert.Equal(partitioned ? 0 : 2, purged.Processed);
+            Assert.Equal(partitioned ? 1 : 0, purged.PartitionsDropped);
+        }
+        Assert.Equal(partitioned ? 4 : 2, await CountAsync(db, db.Guard));
+        if (split) Assert.Equal(partitioned ? 4 : 2, await CountAsync(db, db.Other!));
+    }
+
+    private static ProductAddedEvent Message(DateTimeOffset at) => new()
+    {
+        Id = 1, Name = "p", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New(at),
+    };
+
+    private static async Task WriteAsync(Db db, string writer, TimeProvider clock, ProductAddedEvent message, TimeSpan? maxIdAge = null)
+    {
+        if (writer == "interceptor")
+        {
+            await using var context = OutboxContentColumnsTests.CreateContext(db.Layout, db.ConnectionString,
+                new OutboxSaveChangesInterceptor(Serializer, clock, maxIdAge: maxIdAge));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+            await context.SaveChangesAsync();
+            return;
+        }
+        IOutboxUnitOfWorkProvider provider = writer switch
+        {
+            "ef" when db.Layout == OutboxStorageLayout.Split => new EFCoreOutboxUnitOfWorkProvider<OutboxSplitDbContext>(
+                new OutboxContentColumnsTests.Factory<OutboxSplitDbContext>(() => (OutboxSplitDbContext)OutboxContentColumnsTests.CreateContext(db.Layout, db.ConnectionString)),
+                Serializer, clock, maxIdAge: maxIdAge),
+            "ef" => new EFCoreOutboxUnitOfWorkProvider<OutboxDbContext>(
+                new OutboxContentColumnsTests.Factory<OutboxDbContext>(() => OutboxContentColumnsTests.CreateContext(db.Layout, db.ConnectionString)),
+                Serializer, clock, maxIdAge: maxIdAge),
+            _ => new NpgsqlOutboxUnitOfWorkProvider(db.Source, Serializer, clock,
+                writerMode: writer == "array" ? OutboxWriterMode.Array : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch,
+                layout: db.Layout, maxIdAge: maxIdAge),
+        };
+        await using var unit = await provider.CreateUnitOfWorkAsync();
+        unit.AddOutboxMessage(message);
+        await unit.CommitAsync();
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task MaxIdAge_RejectsOldIdsOnEveryWritePath_AndAnIdBelowTheOldestPartitionRaises23514(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var age = TimeSpan.FromHours(1);
+        foreach (var writer in new[] { "v1", "array", "copy", "ef", "interceptor" })
+        {
+            var old = Message(clock.GetUtcNow() - age - TimeSpan.FromMilliseconds(1));
+            await Assert.ThrowsAsync<ArgumentException>(() => WriteAsync(db, writer, clock, old, age));
+            await WriteAsync(db, writer, clock, Message(clock.GetUtcNow() - age + TimeSpan.FromMilliseconds(1)), age);
+        }
+        Assert.Equal(5, await CountAsync(db, db.Guard));
+
+        // Raw SQL below the oldest partition: 23514, and neither Split table keeps a row.
+        var oldest = (await PartsAsync(db, db.Guard))[0];
+        var e = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync(db, OutboxMessageIds.New(oldest.LoTime.AddMilliseconds(-1))));
+        Assert.Equal("23514", e.SqlState);
+        foreach (var table in db.Sql.Tables) Assert.Equal(5, await CountAsync(db, table));
+    }
+
+    // ------------------------------------------------------------------ plans
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Plans_FreshIsAnOrderedAppend_DueIsAMergeAppend_SplitProbesOneRecordsPartition_AndCustomPlansLockOnlyTouchedPartitions(OutboxStorageLayout layout)
+    {
+        // 1 h partitions from the hour before now to 15 h ahead: 17 partitions, 15 of them seeded.
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 15);
+        var parts = await PartsAsync(db, db.Guard);
+        Assert.True(parts.Count >= 16);
+        var seeded = parts.Take(15).ToList();
+        foreach (var part in seeded)
+            await ExecuteAsync(db.Source, $"""
+                WITH r AS (SELECT outbox.id_upper_bound($1::timestamptz + (g * interval '1 ms')) AS base, g FROM generate_series(1, 400) g),
+                     ids AS (SELECT (left(base::text, 24) || lpad(to_hex(g), 12, '0'))::uuid AS id FROM r)
+                {(layout == OutboxStorageLayout.Split
+                    ? ", rec AS (INSERT INTO outbox.outbox_message_records (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids) " +
+                      "INSERT INTO outbox.outbox_message_state (id) SELECT id FROM ids"
+                    : "INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids")}
+                """, part.LoTime);
+        var state = db.Guard;
+        await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET next_retry_at = now() - interval '1 minute' WHERE retry_count = 0 AND random() < 0.05");
+        await ExecuteAsync(db.Source, $"ANALYZE outbox.{state}");
+        if (db.Other is not null) await ExecuteAsync(db.Source, $"ANALYZE outbox.{db.Other}");
+
+        async Task<string> ExplainAsync(string sql, int limit)
+        {
+            await using var connection = await db.Source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) " + sql, connection, transaction);
+            command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = limit });
+            var lines = new List<string>();
+            await using (var reader = await command.ExecuteReaderAsync())
+                while (await reader.ReadAsync()) lines.Add(reader.GetString(0));
+            await transaction.RollbackAsync();
+            return string.Join('\n', lines);
+        }
+
+        foreach (var limit in new[] { 1, 1000 })
+        {
+            var fresh = await ExplainAsync(db.Sql.FreshRead, limit);
+            Assert.Contains("Append", fresh, StringComparison.Ordinal);
+            Assert.DoesNotContain("Merge Append", fresh, StringComparison.Ordinal);
+            Assert.Contains("LockRows", fresh, StringComparison.Ordinal);
+        }
+        // The due claim reads each seeded partition's due index (a Merge Append, or a Sort over an Append for a small due
+        // backlog; the planner picks by cost). Only the empty partitions may be scanned sequentially. (A tiny records partition
+        // may be probed by a sequential scan; at production sizes the probe uses the PK, and run-time pruning holds either way.)
+        var duePlan = await ExplainAsync(db.Sql.DueRead, 1000);
+        Assert.Contains("next_retry_at_id_idx", duePlan, StringComparison.Ordinal);
+        foreach (var line in duePlan.Split('\n').Where(l => l.Contains($"Seq Scan on {db.Guard}_p", StringComparison.Ordinal)))
+            Assert.False(seeded.Any(part => line.Contains($"_p{part.LoTime:yyyyMMddHHmmss} ", StringComparison.Ordinal)), duePlan);
+        if (layout == OutboxStorageLayout.Split)
+        {
+            var split = await ExplainAsync(db.Sql.FreshRead, 1000);
+            Assert.Contains("Nested Loop", split, StringComparison.Ordinal);
+            Assert.DoesNotContain("Hash Join", split, StringComparison.Ordinal);
+            Assert.DoesNotContain("Merge Join", split, StringComparison.Ordinal);
+            Assert.Contains("never executed", split, StringComparison.Ordinal);
+        }
+
+        // Six executions of the prepared Retry over ids of one partition: with force_custom_plan only that partition is locked;
+        // with a generic plan, every one is (what the save batch's SET LOCAL prevents).
+        var ids = new List<Guid>();
+        await using (var pick = db.Source.CreateCommand($"SELECT id FROM outbox.{db.Guard}_p{seeded[3].LoTime:yyyyMMddHHmmss} LIMIT 10"))
+        await using (var reader = await pick.ExecuteReaderAsync())
+            while (await reader.ReadAsync()) ids.Add(reader.GetGuid(0));
+
+        async Task<long> LockedPartitionsAsync(string mode)
+        {
+            await using var connection = await db.Source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using (var set = new NpgsqlCommand($"SET LOCAL plan_cache_mode = {mode}", connection, transaction))
+                await set.ExecuteNonQueryAsync();
+            await using var retry = new NpgsqlCommand(db.Sql.Retry, connection, transaction);
+            retry.Parameters.Add(new NpgsqlParameter<Guid[]>("retry_ids", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid) { TypedValue = [.. ids] });
+            retry.Parameters.Add(new NpgsqlParameter<int[]>("retry_counts", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = new int[ids.Count] });
+            retry.Parameters.Add(new NpgsqlParameter<string[]>("retry_errors", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = ids.Select(_ => "x").ToArray() });
+            retry.Parameters.Add(new NpgsqlParameter<TimeSpan[]>("retry_delays", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Interval) { TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() });
+            await retry.PrepareAsync();
+            for (var i = 0; i < 6; i++) await retry.ExecuteNonQueryAsync();
+            await using var locks = new NpgsqlCommand("""
+                SELECT count(DISTINCT l.relation) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+                WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation' AND c.relkind = 'r' AND c.relname LIKE 'outbox\_message%\_p%'
+                """, connection, transaction);
+            var count = (long)(await locks.ExecuteScalarAsync())!;
+            await transaction.RollbackAsync();
+            return count;
+        }
+        Assert.Equal(1, await LockedPartitionsAsync("force_custom_plan"));
+        Assert.True(await LockedPartitionsAsync("force_generic_plan") >= parts.Count);
+    }
+
+    // ------------------------------------------------------------------ ensure
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Ensure_CreatesUpToTheLookahead_RecreatesDroppedOnes_RealignsToANewInterval_AndRacesSafely(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, TimeSpan.FromDays(1), ahead: 3);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var day = new OutboxPartitioning { Interval = TimeSpan.FromDays(1), Ahead = 3 };
+        using (var store = Store(db, clock, day))
+        {
+            Assert.Equal(0, (await Purge(store, clock)).PartitionsCreated);
+            Assert.True((await PartsAsync(db, db.Guard))[^1].HiTime >= clock.GetUtcNow().UtcDateTime.AddDays(3));
+
+            // The newest two partitions dropped by hand come back, contiguous.
+            var before = await PartsAsync(db, db.Guard);
+            foreach (var table in db.Sql.Tables)
+                foreach (var part in before.TakeLast(2))
+                    await ExecuteAsync(db.Source, $"DROP TABLE outbox.{table}_p{part.LoTime:yyyyMMddHHmmss}");
+            Assert.Equal(2 * db.Sql.Tables.Length, (await Purge(store, clock)).PartitionsCreated);
+            Assert.Equal(before.Select(p => (p.Lo, p.Hi)), (await PartsAsync(db, db.Guard)).Select(p => (p.Lo, p.Hi)));
+        }
+
+        // 1 day -> 6 h: four days later the new partitions start at the old newest bound and end on 6 h boundaries.
+        clock.Advance(TimeSpan.FromDays(4));
+        var newestBefore = (await PartsAsync(db, db.Guard))[^1].Hi;
+        var sixHours = new OutboxPartitioning { Interval = TimeSpan.FromHours(6), Ahead = 3 };
+        using (var a = Store(db, clock, sixHours))
+        using (var b = Store(db, clock, sixHours))
+        {
+            // Two instances at once: one creates, neither fails, no duplicates.
+            var results = await Task.WhenAll(Purge(a, clock).AsTask(), Purge(b, clock).AsTask());
+            Assert.True(results.Sum(r => r.PartitionsCreated) > 0);
+        }
+        foreach (var table in db.Sql.Tables)
+        {
+            var parts = await PartsAsync(db, table);
+            for (var i = 1; i < parts.Count; i++) Assert.Equal(parts[i - 1].Hi, parts[i].Lo);
+            var added = parts.SkipWhile(p => p.Hi != newestBefore).Skip(1).ToList();
+            Assert.NotEmpty(added);
+            Assert.All(added, p => Assert.Equal(TimeSpan.FromHours(6), p.HiTime - p.LoTime));
+            Assert.All(added, p => Assert.Equal(0, p.HiTime.Hour % 6));
+            Assert.True(parts[^1].HiTime >= clock.GetUtcNow().UtcDateTime.AddHours(18));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Ensure_AttachesWhileAClaimIsOpen_WithoutWaitingForIt(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, TimeSpan.FromDays(1), ahead: 3);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await InsertAsync(db, OutboxMessageIds.New(clock.GetUtcNow()));
+        using var store = Store(db, clock);
+        await using var claim = await store.ReadBatchAsync(10); // holds its row locks and its transaction open
+        Assert.Single(claim.Messages);
+        clock.Advance(TimeSpan.FromDays(2));
+        // A purge blocked by the claim's locks fails here instead of hanging the run.
+        var purged = await Purge(store, clock).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(purged.PartitionsCreated >= 2 * db.Sql.Tables.Length);
+    }
+
+    private static ValueTask<OutboxPurged> Purge(NpgsqlOutboxStore store, ManualClock clock, TimeSpan? processedRetention = null,
+        DateTime? failedBefore = null)
+    {
+        var now = clock.GetUtcNow().UtcDateTime;
+        return store.PurgeAsync(now - (processedRetention ?? TimeSpan.FromDays(7)), failedBefore ?? now - TimeSpan.FromDays(30), now - TimeSpan.FromDays(30), 1000);
+    }
+
+    // ------------------------------------------------------------------ retention
+
+    public static TheoryData<OutboxStorageLayout, OutboxCompletion> LayoutsAndCompletion() => new()
+    {
+        { OutboxStorageLayout.SingleTable, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.SingleTable, OutboxCompletion.DeleteMessage },
+        { OutboxStorageLayout.Split, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.Split, OutboxCompletion.DeleteMessage },
+    };
+
+    [Theory]
+    [MemberData(nameof(LayoutsAndCompletion))]
+    public async Task Retention_DropsOnlyPartitionsRetentionWouldEmpty_AndRowPurgesOnlyInsideExpiredOnes(OutboxStorageLayout layout, OutboxCompletion completion)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 9);
+        var t0 = DateTime.UtcNow;
+        var h0 = new DateTime(t0.Year, t0.Month, t0.Day, t0.Hour, 0, 0, DateTimeKind.Utc);
+        var state = db.Guard;
+
+        string Ts(DateTime t) => $"'{t:O}'::timestamptz";
+        var processed = $"processed_on_utc = {Ts(t0.AddHours(-1))}";
+        async Task<Guid> RowAsync(int hour, string set)
+        {
+            var id = OutboxMessageIds.New(h0.AddHours(hour).AddMinutes(30));
+            await InsertAsync(db, id);
+            if (set.Length > 0) await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET {set} WHERE id = $1", id);
+            return id;
+        }
+        await RowAsync(-1, processed);                                                             // only processed: dropped
+        var pending = await RowAsync(0, "");                                                       // fresh: kept
+        var unexpiredDeadLetter = await RowAsync(1, $"failed_permanently_on_utc = {Ts(t0)}, retry_count = 5");
+        await RowAsync(1, processed);                                                              // its neighbour: row-purged
+        await RowAsync(2, $"failed_permanently_on_utc = {Ts(t0.AddDays(-2))}, retry_count = 5");   // expired dead letter: dropped
+        var waiting = await RowAsync(3, $"next_retry_at = {Ts(t0.AddHours(5))}, retry_count = 1"); // waiting retry: kept
+        var young = await RowAsync(7, processed);                                                  // younger partition: untouched
+
+        var clock = new ManualClock(t0.AddHours(10));
+        var processedBefore = h0.AddHours(6);
+        var failedBefore = t0.AddDays(-1);
+        var p = new OutboxPartitioning { Interval = Hour, Ahead = 9 };
+        var before = await PartsAsync(db, state);
+        using var store = Store(db, clock, p, completion: completion);
+        var purged = await store.PurgeAsync(processedBefore, failedBefore, t0.AddDays(-30), 1000);
+
+        var keptHours = new[] { 0, 1, 3 };
+        var expected = before.Where(x => x.HiTime <= processedBefore && !keptHours.Contains((int)(x.LoTime - h0).TotalHours)).ToList();
+        Assert.Equal(expected.Count, purged.PartitionsDropped);
+        Assert.Equal(1, purged.Processed);
+        Assert.Equal(0, purged.Failed);
+        var after = await PartsAsync(db, state);
+        Assert.All(after, x => Assert.True(x.Attached && !x.Pending));
+        Assert.Empty(after.Select(x => x.Lo).Intersect(expected.Select(x => x.Lo)));
+        foreach (var id in new[] { pending, unexpiredDeadLetter, waiting })
+            Assert.Equal(1L, await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{state} WHERE id = $1", id));
+        Assert.Equal(1L, await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{db.Other ?? state} WHERE id = $1", young));
+        foreach (var table in db.Sql.Tables) Assert.Equal(4, await CountAsync(db, table));
+        if (db.Other is not null)
+            Assert.Equal((await PartsAsync(db, state)).Select(x => x.Lo), (await PartsAsync(db, db.Other)).Select(x => x.Lo));
+
+        // Once the dead letter expires, its partition goes too.
+        var again = await store.PurgeAsync(processedBefore, t0.AddHours(1), t0.AddDays(-30), 1000);
+        Assert.Equal(1, again.PartitionsDropped);
+        Assert.Equal(0L, await ScalarAsync<long>(db.Source, $"SELECT count(*) FROM outbox.{state} WHERE id = $1", unexpiredDeadLetter));
+    }
+
+    // ------------------------------------------------------------------ races and recovery
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task CancelledDetach_IsFinalizedAndDropped_ByTheNextPurge_AndAnOldReaderOnlyDelaysIt(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 4);
+        var t0 = DateTime.UtcNow;
+        var clock = new ManualClock(t0.AddHours(8));
+        var oldest = (await PartsAsync(db, db.Guard))[0];
+        var suffix = $"{oldest.LoTime:yyyyMMddHHmmss}";
+
+        // A blocker holds the parent, DETACH CONCURRENTLY waits on it, and is cancelled: the partition stays pending.
+        await using (var blocker = await db.Source.OpenConnectionAsync())
+        await using (var tx = await blocker.BeginTransactionAsync())
+        {
+            await using (var hold = new NpgsqlCommand($"SELECT count(*) FROM outbox.{db.Guard}", blocker, tx)) await hold.ExecuteScalarAsync();
+            await using var detacher = await db.Source.OpenConnectionAsync();
+            var pid = detacher.ProcessID;
+            var detach = Task.Run(async () =>
+            {
+                await using var command = new NpgsqlCommand($"ALTER TABLE outbox.{db.Guard} DETACH PARTITION outbox.{db.Guard}_p{suffix} CONCURRENTLY", detacher);
+                await command.ExecuteNonQueryAsync();
+            });
+            await WaitUntilAsync(db, $"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = {pid} AND wait_event_type = 'Lock')");
+            await ExecuteAsync(db.Source, $"SELECT pg_cancel_backend({pid})");
+            var cancelled = await Assert.ThrowsAsync<PostgresException>(() => detach);
+            Assert.Equal("57014", cancelled.SqlState);
+        }
+        Assert.True((await PartsAsync(db, db.Guard))[0].Pending);
+
+        using var store = Store(db, clock, new OutboxPartitioning { Interval = Hour, Ahead = 4 });
+        // An old REPEATABLE READ snapshot makes FINALIZE wait; the step is skipped (55P03 or 40P01), not the cycle. The cutoff
+        // makes the pending partition the only candidate.
+        await using (var reader = await db.Source.OpenConnectionAsync())
+        await using (var rr = await reader.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead))
+        {
+            await using (var read = new NpgsqlCommand("SELECT count(*) FROM outbox.inbox_messages", reader, rr)) await read.ExecuteScalarAsync();
+            await store.PurgeAsync(oldest.HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+            Assert.True((await PartsAsync(db, db.Guard)).Single(x => x.Lo == oldest.Lo).Pending);
+        }
+        var purged = await store.PurgeAsync(oldest.HiTime, t0.AddDays(-30), t0.AddDays(-30), 1000);
+        Assert.Equal(1, purged.PartitionsDropped);
+        Assert.DoesNotContain(await PartsAsync(db, db.Guard), x => x.Lo == oldest.Lo);
+        if (db.Other is not null) Assert.DoesNotContain(await PartsAsync(db, db.Other), x => x.Lo == oldest.Lo);
+    }
+
+    private static async Task WaitUntilAsync(Db db, string condition)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            if (await ScalarAsync<bool>(db.Source, condition)) return;
+            await Task.Delay(25);
+        }
+        Assert.Fail("Timed out waiting for: " + condition);
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task Standalone_WithPendingRows_IsReattachedAndDrained_AndEmptyOrOrphanedLeftoversAreDropped(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 6);
+        var t0 = DateTime.UtcNow;
+        var parts = await PartsAsync(db, db.Guard);
+        // Two adjacent partitions holding pending rows (one is a dead letter replayed while standalone), both detached.
+        var first = OutboxMessageIds.New(parts[0].LoTime.AddMinutes(1));
+        var second = OutboxMessageIds.New(parts[1].LoTime.AddMinutes(1));
+        await InsertAsync(db, first);
+        await InsertAsync(db, second);
+        await ExecuteAsync(db.Source, $"UPDATE outbox.{db.Guard} SET failed_permanently_on_utc = '2020-01-01', retry_count = 5 WHERE id = $1", second);
+        foreach (var part in parts.Take(3))
+            foreach (var table in db.Sql.Tables)
+                await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{part.LoTime:yyyyMMddHHmmss}");
+        // The replay commits into the standalone table (the race a detach window allows).
+        await ExecuteAsync(db.Source, $"UPDATE outbox.{db.Guard}_p{parts[1].LoTime:yyyyMMddHHmmss} SET failed_permanently_on_utc = NULL, retry_count = 0 WHERE id = $1", second);
+        string? orphanRecords = null;
+        if (db.Other is not null)
+        {
+            // Split leftovers: a records table whose state twin is gone is dropped.
+            orphanRecords = $"{db.Other}_p{parts[3].LoTime:yyyyMMddHHmmss}";
+            await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{db.Other} DETACH PARTITION outbox.{orphanRecords}");
+            await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{db.Guard} DETACH PARTITION outbox.{db.Guard}_p{parts[3].LoTime:yyyyMMddHHmmss}");
+            await ExecuteAsync(db.Source, $"DROP TABLE outbox.{db.Guard}_p{parts[3].LoTime:yyyyMMddHHmmss}");
+        }
+
+        var clock = new ManualClock(t0.AddHours(8));
+        using var store = Store(db, clock, new OutboxPartitioning { Interval = Hour, Ahead = 6 });
+        var purged = await store.PurgeAsync(t0.AddHours(5), t0.AddDays(-30), t0.AddDays(-30), 1000);
+        // parts[2] (empty) is dropped, and in Split the orphaned records table; parts[0] and parts[1] are back.
+        Assert.True(purged.PartitionsDropped >= (db.Other is null ? 1 : 2));
+        foreach (var table in db.Sql.Tables)
+        {
+            var now = await PartsAsync(db, table);
+            Assert.All(now, x => Assert.True(x.Attached));
+            Assert.Contains(now, x => x.Lo == parts[0].Lo);
+            Assert.Contains(now, x => x.Lo == parts[1].Lo);
+            Assert.DoesNotContain(now, x => x.Lo == parts[2].Lo);
+        }
+        if (orphanRecords is not null)
+            Assert.True(await ScalarAsync<bool>(db.Source, $"SELECT to_regclass('outbox.{orphanRecords}') IS NULL"));
+
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal([first, second], batch.Messages.Select(m => m.Id));
+    }
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task TwoStoresPurgingAtOnce_DropEveryEligiblePartitionOnce_AndLeaveNothingPending(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true, Hour, ahead: 6);
+        var t0 = DateTime.UtcNow;
+        var processedBefore = t0.AddHours(4);
+        var eligible = (await PartsAsync(db, db.Guard)).Count(x => x.HiTime <= processedBefore);
+        var clock = new ManualClock(t0.AddHours(8));
+        var p = new OutboxPartitioning { Interval = Hour, Ahead = 6 };
+        using var a = Store(db, clock, p);
+        using var b = Store(db, clock, p);
+        var results = await Task.WhenAll(
+            a.PurgeAsync(processedBefore, t0.AddDays(-30), t0.AddDays(-30), 1000).AsTask(),
+            b.PurgeAsync(processedBefore, t0.AddDays(-30), t0.AddDays(-30), 1000).AsTask());
+        var dropped = results.Sum(r => r.PartitionsDropped);
+        // A loser of a race skips (55000/42P01/55P03); whatever it skipped the next cycle finishes.
+        dropped += (await a.PurgeAsync(processedBefore, t0.AddDays(-30), t0.AddDays(-30), 1000)).PartitionsDropped;
+        Assert.Equal(eligible, dropped);
+        foreach (var table in db.Sql.Tables)
+            Assert.All(await PartsAsync(db, table), x => Assert.True(x.Attached && !x.Pending && x.HiTime > processedBefore));
+    }
+
+    // ------------------------------------------------------------------ startup and mismatch
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task SchemaCheck_ThrowsOnMismatches_LogsCriticalWhenUnmaintained_AndPurgeWarnsWithDefaults(OutboxStorageLayout layout)
+    {
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var plain = await CreateDatabaseAsync(layout, partitioned: false);
+        var logger = new ListLogger();
+
+        // The marker on a plain schema throws, at startup and at purge.
+        using (var configured = new NpgsqlPooledOutboxStore(plain.Source) { Layout = layout, Partitioning = new OutboxPartitioning() })
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() => configured.CheckSchemaAsync(true, logger, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => configured.PurgeAsync(DateTime.UtcNow, DateTime.UtcNow, DateTime.UtcNow, 10).AsTask());
+        }
+        // Plain and unconfigured: nothing.
+        using (var unconfigured = Store(plain, clock))
+            await unconfigured.CheckSchemaAsync(false, logger, default);
+        Assert.Empty(logger.Entries);
+
+        var db = await CreateDatabaseAsync(layout, partitioned: true);
+        // Partitioned, no cleanup and no marker: Critical. Declared: nothing.
+        using (var unmarked = new NpgsqlPooledOutboxStore(db.Source) { Layout = layout, TimeProvider = clock })
+        {
+            await unmarked.CheckSchemaAsync(false, logger, default);
+            Assert.Contains(logger.Entries, e => e.Level == LogLevel.Critical && e.Message.Contains("neither maintains", StringComparison.Ordinal));
+            logger.Entries.Clear();
+            await unmarked.CheckSchemaAsync(true, logger, default);
+            Assert.Empty(logger.Entries);
+
+            // Partitioning null on a partitioned schema: PurgeAsync maintains with the defaults and warns once.
+            var purging = new ListLogger();
+            using var defaults = new NpgsqlPooledOutboxStore(db.Source) { Layout = layout, TimeProvider = clock, Logger = purging };
+            await defaults.PurgeAsync(DateTime.UtcNow.AddDays(-7), DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(-30), 10);
+            await defaults.PurgeAsync(DateTime.UtcNow.AddDays(-7), DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(-30), 10);
+            Assert.Single(purging.Entries, e => e.Level == LogLevel.Warning);
+        }
+
+        // Headroom: with ensure suppressed (the maintenance lock held elsewhere) and the clock past the lookahead, purge logs
+        // Error, the startup check logs Critical, and an insert beyond the last partition raises 23514.
+        var late = new ManualClock(DateTimeOffset.UtcNow.AddDays(10)); // past the defaults store's 7-day lookahead
+        await using (var holder = await db.Source.OpenConnectionAsync())
+        await using (var tx = await holder.BeginTransactionAsync())
+        {
+            await using (var hold = new NpgsqlCommand($"SELECT pg_advisory_xact_lock({OutboxPartitioning.PartitionLockKey})", holder, tx))
+                await hold.ExecuteScalarAsync();
+            var purging = new ListLogger();
+            using var store = Store(db, late, logger: purging);
+            var purged = await store.PurgeAsync(DateTime.UtcNow.AddDays(-7), DateTime.UtcNow.AddDays(-30), DateTime.UtcNow.AddDays(-30), 10);
+            Assert.Equal(0, purged.PartitionsCreated);
+            Assert.Contains(purging.Entries, e => e.Level == LogLevel.Error && e.Message.Contains("headroom", StringComparison.Ordinal));
+            await store.CheckSchemaAsync(true, purging, default);
+            Assert.Contains(purging.Entries, e => e.Level == LogLevel.Critical);
+            var beyond = await Assert.ThrowsAsync<PostgresException>(() => InsertAsync(db, OutboxMessageIds.New(late.GetUtcNow())));
+            Assert.Equal("23514", beyond.SqlState);
+        }
+
+        // A DEFAULT partition throws.
+        await ExecuteAsync(db.Source, $"CREATE TABLE outbox.{db.Guard}_default PARTITION OF outbox.{db.Guard} DEFAULT");
+        using (var store = Store(db, clock))
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.CheckSchemaAsync(true, logger, default));
+
+        if (layout == OutboxStorageLayout.Split)
+        {
+            // Half-partitioned Split throws: only the state table is partitioned.
+            var half = await CreateDatabaseAsync(layout, partitioned: false);
+            await ExecuteAsync(half.Source, """
+                ALTER TABLE outbox.outbox_message_state RENAME TO outbox_message_state_plain;
+                CREATE TABLE outbox.outbox_message_state (LIKE outbox.outbox_message_state_plain) PARTITION BY RANGE (id);
+                """);
+            using var store = Store(half, clock);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.CheckSchemaAsync(true, logger, default));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SchemaCheck_FailsOnASplitSchemaWithoutItsFreshIndexOrWithTheLinkingForeignKey(bool partitioned)
+    {
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, partitioned);
+        var logger = new ListLogger();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        using (var store = Store(db, clock))
+            await store.CheckSchemaAsync(true, logger, default);
+
+        await ExecuteAsync(db.Source, "DROP INDEX outbox.\"IX_outbox_message_state_fresh\"");
+        using (var store = Store(db, clock))
+            Assert.Contains("IX_outbox_message_state_fresh", (await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.CheckSchemaAsync(true, logger, default))).Message);
+
+        await ExecuteAsync(db.Source, $"CREATE INDEX \"IX_outbox_message_state_fresh\" ON outbox.outbox_message_state (id) WHERE {OutboxSchema.FreshFilter}");
+        await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state ADD CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\" " +
+            "FOREIGN KEY (id) REFERENCES outbox.outbox_message_records (id)");
+        using (var store = Store(db, clock))
+            Assert.Contains("FK_outbox_message_state_outbox_message_records_id", (await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.CheckSchemaAsync(true, logger, default))).Message);
+
+        await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state DROP CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\"");
+        using (var store = Store(db, clock))
+            await store.CheckSchemaAsync(true, logger, default);
+    }
+
+    [Fact]
+    public async Task SchemaCheck_RunsAtHostStartup_AndFailsItOnAMarkerOverPlainTables()
+    {
+        var plain = await CreateDatabaseAsync(OutboxStorageLayout.SingleTable, partitioned: false);
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(Serializer);
+        services.AddNpgsqlOutboxServices(plain.Source);
+        services.AddOutboxPartitioning(runCleanupService: false);
+        await using var sp = services.BuildServiceProvider();
+        var check = sp.GetServices<IHostedService>().OfType<OutboxSchemaCheck>().Single();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => check.StartAsync(default));
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan by) => _now += by;
+    }
+
+    private sealed class ListLogger : ILogger
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel <= LogLevel.Debug) return;
+            lock (Entries) Entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
+}

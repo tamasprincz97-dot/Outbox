@@ -8,8 +8,8 @@
     <PackageId>Princz.Outbox</PackageId>
     <Version>1.2.0-preview.1</Version>
     <Authors>Tamás Princz</Authors>
-    <Description>Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL, MassTransit (RabbitMQ), and Redis.</Description>
-    <PackageTags>outbox;inbox;transactional;messaging;masstransit;rabbitmq;postgresql;redis;dotnet</PackageTags>
+    <Description>Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).</Description>
+    <PackageTags>outbox;inbox;transactional;messaging;masstransit;rabbitmq;postgresql;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
 
@@ -20,19 +20,14 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Ben.Demystifier" />
     <PackageReference Include="ByteAether.Ulid" />
     <PackageReference Include="CommunityToolkit.Diagnostics" />
-    <PackageReference Include="CommunityToolkit.HighPerformance" />
     <PackageReference Include="DotNext" />
-    <PackageReference Include="DotNext.IO" />
     <PackageReference Include="DotNext.Threading" />
-    <PackageReference Include="DotNext.Unsafe" />
-    <PackageReference Include="EFCore.BulkExtensions.PostgreSql" />
-    <PackageReference Include="KZDev.PerfUtils" />
-    <PackageReference Include="MassTransit.RabbitMQ" />
+    <PackageReference Include="MassTransit" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="MemoryPack" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design">
@@ -40,17 +35,6 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
     <PackageReference Include="Microsoft.Extensions.ObjectPool" />
-    <PackageReference Include="Pandatech.EFCore.PostgresExtensions" />
-    <PackageReference Include="Polly" />
-    <PackageReference Include="Polly.Contrib.WaitAndRetry" />
-    <PackageReference Include="RedLock.net" />
-    <PackageReference Include="ReflectionIT.HighPerformance" />
-    <PackageReference Include="Serilog.Extensions.Logging" />
-    <PackageReference Include="SerilogTimings" />
-    <PackageReference Include="StackExchange.Redis" />
-    <PackageReference Include="StringPool" />
-    <PackageReference Include="Ulid" />
-    <PackageReference Include="ZLinq" />
   </ItemGroup>
 
   <ItemGroup>

@@ -3,7 +3,8 @@ using Princz.Outbox.Test.TestContainers;
 
 namespace Princz.Outbox.Test.TestUtils.PostgreSql
 {
-    public sealed class TestDbInDocker : DbInDocker
+    public sealed class TestDbInDocker(Func<Testcontainers.PostgreSql.PostgreSqlBuilder, Testcontainers.PostgreSql.PostgreSqlBuilder>? configure = null)
+        : DbInDocker(configure)
     {
         public TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory { get; private set; } = null!;
 

@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Diagnostics;
 using System.Text.Json;
 using EricksonLopez.Outbox;
@@ -62,7 +63,7 @@ internal static class StorageComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -158,9 +159,9 @@ internal static class ProcessComparison
 
     private static Func<Task> Princz(byte[][] bodies)
     {
-        var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { OutboxProcessorBatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
-        return async () => Program.Assert((await dispatcher.DispatchAsync()).Published == BatchSize, "Princz: published count");
+        var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
+        return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }
 
     private static Func<Task> Erickson(byte[][] bodies)
@@ -224,20 +225,21 @@ internal static class ProcessComparison
 
     private sealed class NoopPublisher : IOutboxPublisher
     {
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => default;
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
     }
 
     /// <summary>Copies the messages into a pooled batch per read, as the real store does, and saves without I/O.</summary>
     private sealed class MemoryStore(OutboxStoredMessage[] messages) : IOutboxStore
     {
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => ValueTask.FromResult<IOutboxReadBatch>(new Batch(OutboxMessageBatch.CopyFrom(messages)));
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => default;
 
         private sealed class Batch(OutboxMessageBatch messages) : IOutboxReadBatch
         {
             public IReadOnlyList<OutboxStoredMessage> Messages => messages;
-            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures, CancellationToken ct = default) =>
                 ValueTask.FromResult(new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length));
             public ValueTask DisposeAsync() { messages.Dispose(); return default; }
         }
@@ -273,6 +275,7 @@ internal static class ProcessComparison
 internal static class InboxComparison
 {
     private const string Consumer = "comparison-consumer";
+    private const int PrinczConsumerId = 1;
 
     internal static async Task Run(int samples, int iterations, string root)
     {
@@ -311,11 +314,11 @@ internal static class InboxComparison
         [
             ("Princz-repository", "outbox.inbox_messages", async id =>
             {
-                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                await using var session = await repository.BeginProcessingAsync(id, PrinczConsumerId);
                 Program.Assert(session is not null, "Princz: first delivery rejected"); await session!.CommitAsync();
             }, async id =>
             {
-                await using var session = await repository.BeginProcessingAsync(id.ToString(), Consumer);
+                await using var session = await repository.BeginProcessingAsync(id, PrinczConsumerId);
                 Program.Assert(session is null, "Princz: duplicate accepted");
             }),
             ("EricksonLopez-checker", "erickson.messages_idempotency", id => Check(db, idempotency, id, expected: true), id => Check(db, idempotency, id, expected: false)),
@@ -410,7 +413,7 @@ internal static class InboxComparison
         public Task ReceiveFault(ReceiveContext context, Exception exception) { _fault = exception; _received.Release(); return Task.CompletedTask; }
     }
 
-    private sealed class PrinczInboxConsumer(IInboxService inbox, IInboxRepository repository, ILogger<InboxConsumer<ComparisonMessage>> logger) : InboxConsumer<ComparisonMessage>(inbox, repository, logger)
+    private sealed class PrinczInboxConsumer(IInboxRepository repository, ILogger<InboxConsumer<ComparisonMessage>> logger) : InboxConsumer<ComparisonMessage>(repository, logger)
     {
         internal static readonly StrongBox Calls = new();
         protected override Task ConsumeMessage(ComparisonMessage message, IInboxProcessingSession session, CancellationToken ct) { Interlocked.Increment(ref Calls.Value); return Task.CompletedTask; }

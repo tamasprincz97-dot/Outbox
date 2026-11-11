@@ -10,6 +10,28 @@ namespace Princz.Outbox.Test.TestCases;
 
 public sealed class SystemTextJsonWriterReuseTests
 {
+    /// <summary>The buffer path's writer takes its escaping and indentation from the serializer options, per instance.</summary>
+    [Fact]
+    public void BufferSerialization_HonoursTheEncoderAndIndentation_OfEachInstance()
+    {
+        var relaxed = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, WriteIndented = true,
+        });
+        var strict = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions());
+        var message = new Message(1, "<é>", null);
+        foreach (var serializer in new[] { relaxed, strict, relaxed })
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            serializer.Serialize(message, buffer);
+            Assert.Equal(serializer.Serialize(message).Content, buffer.WrittenSpan.ToArray());
+        }
+        var written = new ArrayBufferWriter<byte>();
+        relaxed.Serialize(message, written);
+        Assert.Contains("<é>", System.Text.Encoding.UTF8.GetString(written.WrittenSpan));
+        Assert.Contains("\n", System.Text.Encoding.UTF8.GetString(written.WrittenSpan));
+    }
+
     [Theory]
     [InlineData(512)]
     [InlineData(131072)]
@@ -22,15 +44,15 @@ public sealed class SystemTextJsonWriterReuseTests
         };
         var serializer = new SystemTextJsonOutboxSerializer(options);
         var message = new Message(42, new string('x', textLength) + "<é>\n", null);
-        var expected = serializer.Serialize(message);
+        var expected = serializer.Serialize(message).Content;
         var buffer = new ArrayBufferWriter<byte>();
 
         for (var i = 0; i < 3; i++)
         {
             buffer.Clear();
-            serializer.Serialize(message, buffer);
+            Assert.Equal(OutboxContentEncoding.None, serializer.Serialize(message, buffer));
             Assert.Equal(expected, buffer.WrittenSpan.ToArray());
-            Assert.Equal(message, serializer.Deserialize(buffer.WrittenSpan, typeof(Message)));
+            Assert.Equal(message, serializer.Deserialize(buffer.WrittenSpan, typeof(Message), OutboxContentFormat.Json, OutboxContentEncoding.None));
         }
 
         buffer.Clear();
@@ -39,7 +61,7 @@ public sealed class SystemTextJsonWriterReuseTests
         var next = message with { Id = 43 };
         serializer.Serialize(next, buffer);
         Assert.Equal(expected, buffer.WrittenSpan[..boundary].ToArray());
-        Assert.Equal(serializer.Serialize(next), buffer.WrittenSpan[boundary..].ToArray());
+        Assert.Equal(serializer.Serialize(next).Content, buffer.WrittenSpan[boundary..].ToArray());
     }
 
     [Theory]
@@ -86,7 +108,7 @@ public sealed class SystemTextJsonWriterReuseTests
 
         var output = new ArrayBufferWriter<byte>();
         serializer.Serialize(message, output);
-        Assert.Equal(message, serializer.Deserialize(output.WrittenSpan, typeof(Message)));
+        Assert.Equal(message, serializer.Deserialize(output.WrittenSpan, typeof(Message), OutboxContentFormat.Json, OutboxContentEncoding.None));
     }
 
     [Fact]

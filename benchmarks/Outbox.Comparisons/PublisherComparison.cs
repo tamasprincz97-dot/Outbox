@@ -78,7 +78,7 @@ internal static class PublisherComparison
                                 var input = Program.CreateMessages(batchSize, bytes);
                                 // Identical stored input and concurrency. Wire formats and receiver frameworks differ.
                                 var stored = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1,
-                                    JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0)).ToArray();
+                                    JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0, OutboxContentFormat.Json, OutboxContentEncoding.None)).ToArray();
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
                                 var delivered = await Publish(publisher, stored, receiver.Reader, parallelism);
                                 times[iteration] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
@@ -121,7 +121,7 @@ internal static class PublisherComparison
 
     private static async Task Operation(IOutboxPublisher publisher, ComparisonMessage[] input, ChannelReader<ComparisonMessage> receiver, int parallelism)
     {
-        var messages = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0)).ToArray();
+        var messages = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0, OutboxContentFormat.Json, OutboxContentEncoding.None)).ToArray();
         await Publish(publisher, messages, receiver, parallelism);
     }
 

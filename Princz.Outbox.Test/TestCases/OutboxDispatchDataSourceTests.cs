@@ -1,3 +1,4 @@
+﻿using Princz.Outbox.Utils;
 using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -16,7 +17,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// A trigger records, for every written outbox row, the session's application name and synchronous_commit.
 /// The application name tells the two data sources apart, so these tests read what PostgreSQL saw rather than library state.
 /// </summary>
-public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture), IAsyncLifetime
+public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout), IAsyncLifetime
 {
     private const string Main = "outbox-main";
     private const string Dispatch = "outbox-dispatch";
@@ -24,7 +25,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     public async Task InitializeAsync()
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("""
+        await db.Database.ExecuteSqlRawAsync($$"""
             CREATE TABLE IF NOT EXISTS outbox.write_audit (seq bigserial PRIMARY KEY, write text NOT NULL);
             CREATE OR REPLACE FUNCTION outbox.audit_write() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
@@ -32,28 +33,49 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
                 VALUES (TG_OP || ' ' || current_setting('application_name') || ' ' || current_setting('synchronous_commit'));
                 RETURN NULL;
             END $$;
-            DROP TRIGGER IF EXISTS audit_write ON outbox.outbox_messages;
-            CREATE TRIGGER audit_write AFTER INSERT OR UPDATE ON outbox.outbox_messages
+            DROP TRIGGER IF EXISTS audit_insert ON {{Tables.FirstInsert}};
+            DROP TRIGGER IF EXISTS audit_update ON {{Tables.State}};
+            CREATE TRIGGER audit_insert AFTER INSERT ON {{Tables.FirstInsert}}
                 FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
-            TRUNCATE outbox.outbox_messages, outbox.write_audit;
+            CREATE TRIGGER audit_update AFTER UPDATE ON {{Tables.State}}
+                FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
+            {{Tables.Truncate}}, outbox.write_audit;
             """);
     }
 
     public Task DisposeAsync() => Task.CompletedTask;
 
+    [Theory]
+    [InlineData(OutboxDispatchConnections.Pooled, 5)]
+    [InlineData(OutboxDispatchConnections.Lanes, 0)]
+    public void UseOutboxDispatchSettings_SizesThePoolToTheLanes_AndSkipsResetAndEnlistment(OutboxDispatchConnections connections, int minPoolSize)
+    {
+        var builder = new NpgsqlDataSourceBuilder("Host=unused;No Reset On Close=false;Enlist=true")
+            .UseOutboxDispatchSettings(concurrentBatches: 4, connections);
+        Assert.Equal(minPoolSize, builder.ConnectionStringBuilder.MinPoolSize);
+        // Four fresh lanes, the retry lane, and two spare.
+        Assert.Equal(7, builder.ConnectionStringBuilder.MaxPoolSize);
+        Assert.True(builder.ConnectionStringBuilder.NoResetOnClose);
+        Assert.False(builder.ConnectionStringBuilder.Enlist);
+        Assert.False(builder.ConnectionStringBuilder.Multiplexing);
+        Assert.Equal(30, builder.ConnectionStringBuilder.KeepAlive);
+        Assert.Equal("outbox-dispatcher", builder.ConnectionStringBuilder.ApplicationName);
+    }
+
     // Testcontainers starts PostgreSQL with synchronous_commit=off, so the durable source has to ask for "on" where a real server would default to it.
     private NpgsqlDataSource Source(string name, bool synchronousCommit = true)
     {
-        var builder = new NpgsqlDataSourceBuilder($"{TestDbContextFactory.ConnectionString};Application Name={name}");
+        var builder = new NpgsqlDataSourceBuilder($"{TestDbContextFactory.ConnectionString};Application Name={name}").UseOutboxDispatchSettings(concurrentBatches: 1, OutboxDispatchConnections.Pooled);
         builder.ConnectionStringBuilder.Options = $"-c synchronous_commit={(synchronousCommit ? "on" : "off")}";
         return builder.Build();
     }
 
-    private static ServiceProvider Provider(NpgsqlDataSource main, NpgsqlDataSource? dispatch, IOutboxPublisher? publisher = null)
+    private ServiceProvider Provider(NpgsqlDataSource main, NpgsqlDataSource? dispatch, IOutboxPublisher? publisher = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
+        services.AddOutboxStorageLayout(Layout);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         if (publisher is not null) services.AddSingleton(publisher);
         return services.BuildServiceProvider();
@@ -61,9 +83,9 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
 
     private static async Task SaveAsync(IServiceProvider provider, int count)
     {
-        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWork();
+        await using var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWorkAsync();
         for (var i = 0; i < count; i++)
-            unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = Guid.NewGuid() });
+            unit.AddOutboxMessage(new ProductAddedEvent { Id = i, Name = $"message-{i}", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
         await unit.CommitAsync();
     }
 
@@ -89,7 +111,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
             Assert.Equal(3, batch.Messages.Count);
             var ids = batch.Messages.Select(m => m.Id).ToArray();
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 1), await batch.SaveAsync(ids[..1],
-                new OutboxRetry[] { new(ids[1], 0, "temporary") }, [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)]));
+                new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
         }
 
         // Reading writes nothing and a released row is never touched, so only the two outcomes write.
@@ -105,7 +127,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
 
         var store = provider.GetRequiredService<IOutboxStore>();
         await using (var batch = await store.ReadBatchAsync(2))
-            Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default, [TimeSpan.FromMinutes(1)])).Completed);
+            Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default)).Completed);
 
         Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Main} on")], await WritesAsync());
     }
@@ -122,14 +144,14 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await using var scope = provider.CreateAsyncScope();
         var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         var result = await dispatcher.DispatchAsync();
-        Assert.Equal(new OutboxDispatchResult(5, 5, 5, 0, 0), result);
+        Assert.Equal(new OutboxDispatchResult(5, 5, 0, 0), result);
         Assert.Equal(default, await dispatcher.DispatchAsync());
 
         Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(5, $"UPDATE {Dispatch} off")], await WritesAsync());
         await using var db = TestDbContextFactory.CreateDbContext();
         var rows = await db.OutboxMessages.ToListAsync();
         Assert.Equal(5, rows.Count);
-        Assert.All(rows, m => { Assert.NotNull(m.ProcessedOnUtc); Assert.Null(m.LockedBy); });
+        Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
         Assert.Equal(rows.Select(m => m.Id).Order(), publisher.Ids.Order());
     }
 
@@ -146,7 +168,7 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
         await using (var batch = await store.ReadBatchAsync(1))
         {
             id = batch.Messages.Single().Id;
-            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal") }, [TimeSpan.FromMinutes(1)])).Retried);
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, 0, "terminal", null) })).Retried);
         }
         Assert.Equal(1, await store.ReplayAsync(id));
 
@@ -171,10 +193,22 @@ public sealed class OutboxDispatchDataSourceTests(TestDbInDockerFixture fixture)
     private sealed class RecordingPublisher : IOutboxPublisher
     {
         public ConcurrentBag<Guid> Ids { get; } = [];
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Ids.Add(message.Id);
-            return ValueTask.CompletedTask;
+            return new(OutboxPublishResult.Published);
         }
     }
 }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxDispatchDataSourceTests(LayoutDatabases databases) : OutboxDispatchDataSourceTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxDispatchDataSourceTests";
+}
+
+[Collection(SingleTableOutboxDispatchDataSourceTests.Name)]
+public sealed class SplitOutboxDispatchDataSourceTests(LayoutDatabases databases) : OutboxDispatchDataSourceTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxDispatchDataSourceTests.Name)]
+public sealed class OutboxDispatchDataSourceTestsCollection : ICollectionFixture<LayoutDatabases>;

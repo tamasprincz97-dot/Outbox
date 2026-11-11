@@ -1,41 +1,47 @@
+﻿using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+/// <summary>The store contract, run against every dispatch connection mode in both layouts.</summary>
+public abstract class OutboxStoreContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
-    private async Task<Guid[]> SeedAsync(int count, int size = 16)
+    private protected abstract NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed);
+
+    private protected async Task<Guid[]> SeedAsync(int count, int size = 16)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         var ids = new Guid[count];
         for (var i = 0; i < count; i++)
         {
             var payload = new byte[size];
             Array.Fill(payload, (byte)(i + 1));
-            ids[i] = Guid.NewGuid();
+            ids[i] = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - count));
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = ids[i], TypeId = 1, Content = payload, OccurredOnUtc = DateTime.UtcNow.AddSeconds(i - count)
+                Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = payload
             });
         }
         await db.SaveChangesAsync();
         return ids;
     }
 
-    private static readonly TimeSpan[] Intervals = [TimeSpan.FromMinutes(1)];
 
     [Fact]
-    public async Task ConcurrentReadsAndSaves_ReuseCommandsAcrossPhysicalConnectionsSafely()
+    public async Task ConcurrentReadsAndSaves_CompleteEveryMessageOnce()
     {
         var ids = await SeedAsync(64);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=8");
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = CreateStore(source);
         var completed = await Task.WhenAll(Enumerable.Range(0, 8).Select(async _ =>
         {
             var count = 0;
@@ -44,7 +50,7 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
                 await using var batch = await store.ReadBatchAsync(2);
                 if (batch.Messages.Count == 0) return count;
                 var batchIds = batch.Messages.Select(m => m.Id).ToArray();
-                count += (await batch.SaveAsync(batchIds, default, Intervals)).Completed;
+                count += (await batch.SaveAsync(batchIds, default)).Completed;
             }
         }));
         Assert.Equal(ids.Length, completed.Sum());
@@ -57,14 +63,12 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     {
         var ids = await SeedAsync(3, 8192);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = CreateStore(source);
         await using var first = await store.ReadBatchAsync(2);
         Assert.Equal(2, first.Messages.Count);
         Assert.Equal(ids[0], first.Messages[0].Id);
         Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
 
-        await using var verify = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(0, await verify.OutboxMessages.CountAsync(m => m.LockedBy != null || m.LeasedUntil != null));
         await using var second = await store.ReadBatchAsync(2);
         Assert.Single(second.Messages);
         Assert.Equal(ids[2], second.Messages[0].Id);
@@ -77,31 +81,36 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     {
         var ids = await SeedAsync(3);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
-        var intervals = new[] { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2) };
+        using var store = CreateStore(source);
         await using (var first = await store.ReadBatchAsync(3))
         {
             var saved = await first.SaveAsync(new[] { ids[2] }, new OutboxRetry[]
             {
-                new(ids[0], 0, "temporary"), new(ids[1], 0, "temporary")
-            }, intervals);
+                new(ids[0], 0, "temporary", TimeSpan.FromMinutes(1)), new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1))
+            });
             Assert.Equal(new OutboxSavedOutcomes(1, 2, 0), saved);
         }
+        // Waiting for their retry time: in neither lane yet.
         await using (var waiting = await store.ReadBatchAsync(3))
             Assert.Empty(waiting.Messages);
+        await using (var waiting = await store.ReadBatchAsync(3, OutboxReadLane.Due))
+            Assert.Empty(waiting.Messages);
         await using (var db = TestDbContextFactory.CreateDbContext())
-            await db.Database.ExecuteSqlRawAsync("UPDATE outbox.outbox_messages SET next_retry_at = NOW() - INTERVAL '1 second' WHERE processed_on_utc IS NULL");
-        await using (var retry = await store.ReadBatchAsync(3))
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = NOW() - INTERVAL '1 second' WHERE processed_on_utc IS NULL");
+        await using (var fresh = await store.ReadBatchAsync(3))
+            Assert.Empty(fresh.Messages);
+        await using (var retry = await store.ReadBatchAsync(3, OutboxReadLane.Due))
         {
             Assert.Equal(2, retry.Messages.Count);
             Assert.All(retry.Messages, m => Assert.Equal(1, m.RetryCount));
             Assert.Equal(2, (await retry.SaveAsync(default, new OutboxRetry[]
             {
-                new(ids[0], 1, "permanent"), new(ids[1], 1, "permanent")
-            }, intervals)).Retried);
+                new(ids[0], 1, "permanent", null), new(ids[1], 1, "permanent", null)
+            })).Retried);
         }
         Assert.Equal(2, (await store.GetDeadLettersAsync(10)).Count);
         Assert.Equal(1, await store.ReplayAsync(ids[0]));
+        // A replay clears next_retry_at, so the message rejoins the fresh lane.
         await using var replay = await store.ReadBatchAsync(3);
         var message = Assert.Single(replay.Messages);
         Assert.Equal(ids[0], message.Id);
@@ -109,14 +118,102 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         Assert.Equal(1, (await store.GetDeadLettersAsync(10)).Count);
     }
 
+    // N intervals = N attempts: the dispatcher's policy gives failure k the wait intervals[k-1] and the Nth failure no wait
+    // (dead letter), so the last interval is never waited. The store applies each RetryAfter as given.
+    [Fact]
+    public async Task Retry_WaitsTheIntervalOfEachCount_AndTheLastFailureDeadLetters()
+    {
+        var id = (await SeedAsync(1))[0];
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        TimeSpan[] intervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(10), TimeSpan.FromHours(1)];
+        for (var attempt = 0; attempt < intervals.Length; attempt++)
+        {
+            await using (var batch = await store.ReadBatchAsync(1, attempt == 0 ? OutboxReadLane.Fresh : OutboxReadLane.Due))
+            {
+                var message = Assert.Single(batch.Messages);
+                Assert.Equal(attempt, message.RetryCount);
+                Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(id, message.RetryCount, "failed", OutboxDispatcher.RetryAfter(message.RetryCount, intervals)) })).Retried);
+            }
+            await using var db = TestDbContextFactory.CreateDbContext();
+            var row = await db.OutboxMessages.AsNoTracking().SingleAsync();
+            Assert.Equal(attempt + 1, row.RetryCount);
+            if (attempt == intervals.Length - 1)
+            {
+                Assert.Null(row.NextRetryAt);
+                Assert.NotNull(row.FailedPermanentlyOnUtc);
+                break;
+            }
+            var wait = await db.Database.SqlQueryRaw<double>(
+                $"SELECT EXTRACT(EPOCH FROM next_retry_at - now())::float8 AS \"Value\" FROM {Tables.State}").SingleAsync();
+            Assert.InRange(wait, intervals[attempt].TotalSeconds - 5, intervals[attempt].TotalSeconds + 5);
+            Assert.Null(row.FailedPermanentlyOnUtc);
+            // Make it due without spending a retry.
+            await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second'");
+        }
+        Assert.Equal(id, Assert.Single(await store.GetDeadLettersAsync(10)).Id);
+    }
+
+    [Fact]
+    public async Task Lanes_ClaimOnlyTheirOwnRows_EvenBehindOlderRetries()
+    {
+        // Oldest first: 200 rows waiting for a retry, 50 retries already due, then 50 fresh rows. One write-ordered stream
+        // would reach the fresh rows only after walking every older retry.
+        var ids = await SeedAsync(300);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync($"""
+                WITH r AS (SELECT id, row_number() OVER (ORDER BY id) n FROM {Tables.State})
+                UPDATE {Tables.State} m SET retry_count = 1,
+                  next_retry_at = CASE WHEN r.n <= 200 THEN now() + interval '1 hour' ELSE now() - interval '1 minute' END
+                FROM r WHERE m.id = r.id AND r.n <= 250
+                """);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+
+        // Both held at once: neither lane waits behind the other's locks.
+        await using var fresh = await store.ReadBatchAsync(100);
+        await using var due = await store.ReadBatchAsync(100, OutboxReadLane.Due);
+
+        Assert.Equal(ids[250..], fresh.Messages.Select(m => m.Id));
+        Assert.All(fresh.Messages, m => Assert.Equal(0, m.RetryCount));
+        Assert.Equal(ids[200..250], due.Messages.Select(m => m.Id));
+        Assert.All(due.Messages, m => Assert.Equal(1, m.RetryCount));
+
+        // Dispatchable now: the oldest due retry, not the older rows still waiting.
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        var oldestDue = OutboxMessageIds.GetTimestamp(ids[200]).UtcDateTime;
+        Assert.Equal(oldestDue, (await store.GetBacklogAsync()).OldestPending);
+    }
+
+    [Fact]
+    public async Task Backlog_CapsTheDeadLetterCount()
+    {
+        const int Seeded = OutboxLayoutSql.DeadLetterCountCap + 1;
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+            const string Row = "gen_random_uuid(), 1, 4, 0, decode('00', 'hex')";
+            await db.Database.ExecuteSqlRawAsync(Tables.Layout == OutboxStorageLayout.Split
+                ? $"""
+                  INSERT INTO {Tables.FirstInsert} (id, type_id, content_format, content_encoding, content) SELECT {Row} FROM generate_series(1, {Seeded});
+                  INSERT INTO {Tables.State} (id, failed_permanently_on_utc) SELECT id, now() FROM {Tables.FirstInsert};
+                  """
+                : $"INSERT INTO {Tables.State} (id, type_id, content_format, content_encoding, content, failed_permanently_on_utc) SELECT {Row}, now() FROM generate_series(1, {Seeded})");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+
+        Assert.Equal(OutboxLayoutSql.DeadLetterCountCap, (await store.GetBacklogAsync()).DeadLetters);
+    }
+
     [Fact]
     public async Task ReleasedRows_AreImmediatelyReadable_WithoutSpendingARetry()
     {
         var ids = await SeedAsync(2);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = CreateStore(source);
         await using (var first = await store.ReadBatchAsync(2))
-            Assert.Equal(new OutboxSavedOutcomes(1, 0, 1), await first.SaveAsync(new[] { ids[0] }, default, Intervals));
+            Assert.Equal(new OutboxSavedOutcomes(1, 0, 1), await first.SaveAsync(new[] { ids[0] }, default));
         await using var next = await store.ReadBatchAsync(2);
         var released = Assert.Single(next.Messages);
         Assert.Equal(ids[1], released.Id);
@@ -125,6 +222,70 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         var row = await db.OutboxMessages.SingleAsync(m => m.Id == ids[1]);
         Assert.Null(row.NextRetryAt);
         Assert.Null(row.Error);
+    }
+
+    // Every completion mode in every layout.
+    [Theory]
+    [InlineData(OutboxCompletion.MarkProcessed)]
+    [InlineData(OutboxCompletion.DeleteMessage)]
+    public async Task Completion_UpdatesOrDeletesTheRow_AndRetriesAreUnchanged(OutboxCompletion completion)
+    {
+        var deleteOnComplete = completion != OutboxCompletion.MarkProcessed;
+        var ids = await SeedAsync(3);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source, completion);
+        // Mixed: one completion and one retry (not a dead letter) in a single save; the third row is released.
+        await using (var batch = await store.ReadBatchAsync(3))
+            Assert.Equal(new OutboxSavedOutcomes(1, 1, 1),
+                await batch.SaveAsync(new[] { ids[0] }, new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
+        // Completions only, on the store's next save command of that shape.
+        await using (var batch = await store.ReadBatchAsync(3))
+            Assert.Equal(1, (await batch.SaveAsync(new[] { ids[2] }, default)).Completed);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.AsNoTracking().ToDictionaryAsync(m => m.Id);
+        if (deleteOnComplete)
+            Assert.Equal([ids[1]], rows.Keys);
+        else
+            Assert.All(new[] { ids[0], ids[2] }, id => Assert.NotNull(rows[id].ProcessedOnUtc));
+        Assert.Equal(1, rows[ids[1]].RetryCount);
+        Assert.NotNull(rows[ids[1]].NextRetryAt);
+        Assert.Null(rows[ids[1]].ProcessedOnUtc);
+        // DeleteMessage removes the completed messages from both tables.
+        await db.Database.OpenConnectionAsync();
+        await using var count = new NpgsqlCommand($"SELECT count(*) FROM {Tables.FirstInsert}", (NpgsqlConnection)db.Database.GetDbConnection());
+        Assert.Equal((long)rows.Count, (long)(await count.ExecuteScalarAsync())!);
+    }
+
+    [Fact]
+    public async Task DeleteMessage_KeepsTheCountGuard_AndCommitsNothingOnAViolation()
+    {
+        var ids = await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source, OutboxCompletion.DeleteMessage);
+        await using (var batch = await store.ReadBatchAsync(2))
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default));
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync(
+                "CREATE FUNCTION outbox.test_skip_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
+                $"CREATE TRIGGER test_skip_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
+                $"WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_delete()");
+        try
+        {
+            // Only the second row's delete is suppressed, so the first one's would commit without the guard.
+            await using var batch = await store.ReadBatchAsync(2);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
+            Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        }
+        finally
+        {
+            await using var db = TestDbContextFactory.CreateDbContext();
+            await db.Database.ExecuteSqlRawAsync(
+                $"DROP TRIGGER IF EXISTS test_skip_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_delete()");
+        }
+        await using (var verify = TestDbContextFactory.CreateDbContext())
+            Assert.Equal(2, await verify.OutboxMessages.CountAsync());
+        await using var again = await store.ReadBatchAsync(2);
+        Assert.Equal(2, (await again.SaveAsync(ids, default)).Completed);
     }
 
     public static TheoryData<string> UnstorableErrors => new()
@@ -139,9 +300,9 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
     {
         var ids = await SeedAsync(1);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = CreateStore(source);
         await using (var batch = await store.ReadBatchAsync(1))
-            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(ids[0], 0, error) }, [TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1)])).Retried);
+            Assert.Equal(1, (await batch.SaveAsync(default, new OutboxRetry[] { new(ids[0], 0, error, TimeSpan.FromMinutes(2)) })).Retried);
         await using var db = TestDbContextFactory.CreateDbContext();
         var row = await db.OutboxMessages.SingleAsync();
         Assert.Equal(1, row.RetryCount);
@@ -154,7 +315,7 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         var ids = await SeedAsync(3, 8192);
         // Each held batch owns a connection, so two batches need two.
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=2;Timeout=2");
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = CreateStore(source);
         var first = await store.ReadBatchAsync(1);
         await using var second = await store.ReadBatchAsync(1);
         await first.DisposeAsync();
@@ -169,8 +330,221 @@ public sealed class OutboxStoreContractTests(TestDbInDockerFixture fixture) : Te
         canceled.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
         {
-            await using var unused = await store.ReadBatchAsync(1, canceled.Token);
+            await using var unused = await store.ReadBatchAsync(1, ct: canceled.Token);
         });
-        Assert.Equal(1, (await second.SaveAsync(new[] { ids[1] }, default, Intervals)).Completed);
+        Assert.Equal(1, (await second.SaveAsync(new[] { ids[1] }, default)).Completed);
+    }
+
+    [Fact]
+    public async Task StaleMessageList_NeverReadsTheNextBatch()
+    {
+        var ids = await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        var first = await store.ReadBatchAsync(1);
+        var stale = first.Messages;
+        Assert.Equal(ids[0], stale[0].Id);
+        await first.SaveAsync(new[] { ids[0] }, default);
+        await first.DisposeAsync();
+        // The second batch reuses the pooled buffers the stale list once read.
+        await using var second = await store.ReadBatchAsync(1);
+        Assert.Equal(ids[1], second.Messages[0].Id);
+        Assert.Empty(stale);
+        Assert.Throws<ObjectDisposedException>(() => stale[0]);
+    }
+
+    [Fact]
+    public async Task EmptyRead_ReturnsASharedEmptyBatch_AndGivesTheConnectionBack()
+    {
+        await SeedAsync(0);
+        // One connection: a second read succeeds only if the empty read gave it back.
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1;Timeout=2");
+        using var store = CreateStore(source);
+        var empty = await store.ReadBatchAsync(10);
+        Assert.Same(empty, await store.ReadBatchAsync(10));
+        Assert.Empty(empty.Messages);
+        Assert.Equal(new OutboxSavedOutcomes(0, 0, 0), await empty.SaveAsync(default, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await empty.SaveAsync(new[] { Guid.NewGuid() }, default));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await empty.SaveAsync(default, new OutboxRetry[] { new(Guid.NewGuid(), 0, "error", null) }));
+        await empty.DisposeAsync();
+        await empty.DisposeAsync();
+
+        var ids = await SeedAsync(1);
+        await using var batch = await store.ReadBatchAsync(10);
+        Assert.Equal(1, (await batch.SaveAsync(ids, default)).Completed);
+    }
+}
+
+public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, OutboxStorageLayout layout)
+    : OutboxStoreContractTests(databases, layout)
+{
+    private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
+        new NpgsqlPooledOutboxStore(source) { Completion = completion, Layout = Layout };
+}
+
+[Collection(Name)]
+public sealed class SingleTablePooledOutboxStoreContractTests(LayoutDatabases databases)
+    : PooledOutboxStoreContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "PooledOutboxStoreContract";
+}
+
+[Collection(SingleTablePooledOutboxStoreContractTests.Name)]
+public sealed class SplitPooledOutboxStoreContractTests(LayoutDatabases databases)
+    : PooledOutboxStoreContractTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTablePooledOutboxStoreContractTests.Name)]
+public sealed class PooledOutboxStoreContractCollection : ICollectionFixture<LayoutDatabases>;
+
+/// <summary>The EF registration path: lanes opened from clones of a DbContext's connection.</summary>
+public abstract class LaneFromDbContextOutboxStoreContractTests(LayoutDatabases databases, OutboxStorageLayout layout)
+    : OutboxStoreContractTests(databases, layout)
+{
+    private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
+        new NpgsqlLaneOutboxStore(TestDbContextFactory.CreateDbContext, lanes: 2) { Completion = completion, Layout = Layout };
+}
+
+[Collection(Name)]
+public sealed class SingleTableLaneFromDbContextOutboxStoreContractTests(LayoutDatabases databases)
+    : LaneFromDbContextOutboxStoreContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "LaneFromDbContextOutboxStoreContract";
+}
+
+[Collection(SingleTableLaneFromDbContextOutboxStoreContractTests.Name)]
+public sealed class SplitLaneFromDbContextOutboxStoreContractTests(LayoutDatabases databases)
+    : LaneFromDbContextOutboxStoreContractTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableLaneFromDbContextOutboxStoreContractTests.Name)]
+public sealed class LaneFromDbContextOutboxStoreContractCollection : ICollectionFixture<LayoutDatabases>;
+
+[Collection(Name)]
+public sealed class SingleTableLaneOutboxStoreContractTests(LayoutDatabases databases)
+    : LaneOutboxStoreContractTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "LaneOutboxStoreContract";
+}
+
+[Collection(SingleTableLaneOutboxStoreContractTests.Name)]
+public sealed class SplitLaneOutboxStoreContractTests(LayoutDatabases databases)
+    : LaneOutboxStoreContractTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableLaneOutboxStoreContractTests.Name)]
+public sealed class LaneOutboxStoreContractCollection : ICollectionFixture<LayoutDatabases>;
+
+public abstract class LaneOutboxStoreContractTests(LayoutDatabases databases, OutboxStorageLayout layout)
+    : OutboxStoreContractTests(databases, layout)
+{
+    private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
+        new NpgsqlLaneOutboxStore(source, lanes: 2) { Completion = completion, Layout = Layout };
+
+    private static NpgsqlConnection Connection(IOutboxReadBatch batch) => ((NpgsqlOutboxReadBatch)batch).Connection;
+    private static int Pid(IOutboxReadBatch batch) => Connection(batch).ProcessID;
+
+    private static async Task<long> PreparedCountAsync(IOutboxReadBatch batch)
+    {
+        await using var count = new NpgsqlCommand("SELECT count(*) FROM pg_prepared_statements", Connection(batch));
+        return (long)(await count.ExecuteScalarAsync())!;
+    }
+
+    [Fact]
+    public async Task Lane_IsReusedAcrossBatches_AndPreparesOnlyOnce()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        NpgsqlConnection first;
+        long prepared;
+        await using (var batch = await store.ReadBatchAsync(1))
+        {
+            first = Connection(batch);
+            await batch.SaveAsync(new[] { batch.Messages[0].Id }, default);
+            prepared = await PreparedCountAsync(batch);
+        }
+        // The pool would hand back the same backend too, but a new connection object: only a held lane is the same one.
+        await using var next = await store.ReadBatchAsync(1);
+        Assert.Same(first, Connection(next));
+        await next.SaveAsync(new[] { next.Messages[0].Id }, default);
+        Assert.Equal(prepared, await PreparedCountAsync(next));
+    }
+
+    [Fact]
+    public async Task EmptyRead_KeepsTheLane()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        NpgsqlConnection first;
+        await using (var batch = await store.ReadBatchAsync(1))
+        {
+            first = Connection(batch);
+            await batch.SaveAsync(ids, default);
+        }
+        await using (await store.ReadBatchAsync(1)) { }
+        var more = await SeedAsync(1);
+        await using var next = await store.ReadBatchAsync(1);
+        Assert.Same(first, Connection(next));
+        Assert.Equal(more[0], next.Messages[0].Id);
+    }
+
+    [Fact]
+    public async Task KilledLaneConnection_IsDropped_AndTheNextBatchSucceeds()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        int killed;
+        await using (var batch = await store.ReadBatchAsync(1)) killed = Pid(batch);
+        // The lane is idle now; its backend dies under it.
+        await using (var admin = await source.OpenConnectionAsync())
+        await using (var kill = new NpgsqlCommand($"SELECT pg_terminate_backend({killed}, 5000)", admin))
+            await kill.ExecuteNonQueryAsync();
+        // Npgsql notices the dead socket on the first use, so the first read after the kill fails; it must drop the lane.
+        await Assert.ThrowsAnyAsync<NpgsqlException>(async () => { await using var stale = await store.ReadBatchAsync(1); });
+        await using var next = await store.ReadBatchAsync(1);
+        Assert.NotEqual(killed, Pid(next));
+        Assert.Equal(1, (await next.SaveAsync(ids, default)).Completed);
+    }
+
+    [Fact]
+    public async Task BrokenLane_DropsEveryIdleLane_SoOnlyOneBatchFails()
+    {
+        var ids = await SeedAsync(1);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Application Name=lane-broken");
+        using var store = CreateStore(source);
+        // Two lanes idle at once, as after two concurrent batches.
+        var first = await store.ReadBatchAsync(1);
+        var second = await store.ReadBatchAsync(1);
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+        // A restart in miniature: every lane's backend dies while idle.
+        await using (var admin = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString))
+        await using (var kill = admin.CreateCommand("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = 'lane-broken'"))
+            await kill.ExecuteNonQueryAsync();
+        await Assert.ThrowsAnyAsync<NpgsqlException>(async () => { await using var stale = await store.ReadBatchAsync(1); });
+        // The other dead lane was dropped with the broken one, and not left in the pool; the next batch must not fail on it.
+        await using var next = await store.ReadBatchAsync(1);
+        Assert.Equal(1, (await next.SaveAsync(ids, default)).Completed);
+    }
+
+    [Fact]
+    public async Task IdleLanes_AreCappedAtTheLaneCount()
+    {
+        await SeedAsync(4);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Application Name=lane-cap");
+        using var store = CreateStore(source);
+        // Four batches at once need four lanes; only two (the lane count) stay open once they end.
+        var batches = new List<IOutboxReadBatch>();
+        for (var i = 0; i < 4; i++) batches.Add(await store.ReadBatchAsync(1));
+        foreach (var batch in batches) await batch.DisposeAsync();
+        // Dropped lanes go back to the data source's pool; Clear() closes those, leaving only the held lanes.
+        source.Clear();
+        await using var admin = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var count = admin.CreateCommand("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'lane-cap'");
+        // A closed session leaves pg_stat_activity a moment after the client lets go of it.
+        var open = 0L;
+        for (var attempt = 0; attempt < 50 && (open = (long)(await count.ExecuteScalarAsync())!) != 2; attempt++) await Task.Delay(100);
+        Assert.Equal(2L, open);
     }
 }

@@ -1,152 +1,132 @@
-using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
-using Princz.Outbox.Utils;
+using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
-/// <summary>What one drain achieved. Results already recorded stay valid when <paramref name="Error"/> is set.</summary>
-internal readonly record struct OutboxDrainResult(OutboxDispatchResult Result, bool MayHaveMore, Exception? Error);
-
 /// <summary>
-/// Overlaps a bounded number of read/publish/save cycles, each with its own DI scope and transaction.
-/// A shared gate caps total broker publications. Payload and row-lock ownership stay with each cycle.
+/// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.
+/// A singleton dispatcher serves every cycle; only a dispatcher registered per batch (scoped MassTransit publishing) gets a
+/// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
+/// can be in flight per pipeline; every instance adds its own.
 /// </summary>
-public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
+public sealed class OutboxPipeline
 {
-    // ponytail: bounds one drain so the worker still reports progress under sustained load; each boundary is one short barrier.
-    private const int BatchesPerDrain = 64;
+    private readonly IOptions<OutboxOptions> _options;
+    // Resolved on the first batch, not at startup, so building the pipeline does not build the publisher.
+    private readonly Lazy<OutboxDispatcher> _dispatcher;
 
-    /// <summary>Runs one finite wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles. The background worker uses a drain instead.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
+    {
+        _options = options;
+        // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
+        _dispatcher = new Lazy<OutboxDispatcher>(() =>
+        {
+            using var scope = scopeFactory.CreateScope();
+            // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
+            return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        }, LazyThreadSafetyMode.PublicationOnly);
+    }
+
+    /// <summary>Runs one wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles over fresh rows. The background worker uses a drain instead.</summary>
     public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
     {
-        var settings = options.Value;
-        if (settings.ConcurrentBatches is < 1 or > 4) ThrowHelper.ThrowInvalidOperationException("ConcurrentBatches must be between 1 and 4.");
-        using var gate = new SemaphoreSlim(settings.OutboxProcessorMaxParalleism);
-        using var isolation = new SemaphoreSlim(1);
-        var tasks = new Task<OutboxDispatchResult>[settings.ConcurrentBatches];
-        for (var i = 0; i < tasks.Length; i++) tasks[i] = RunBatchAsync(gate, isolation, ct).AsTask();
-        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        var batches = new Task<OutboxDispatchResult>[_options.Value.ConcurrentBatches];
+        // The batches are async I/O, so they start here without a thread-pool hop. The async wrapper turns an error thrown
+        // before the first await (resolving the dispatcher) into a faulted batch, so the other batches still finish.
+        for (var i = 0; i < batches.Length; i++)
+            batches[i] = RunBatchTaskAsync(ct);
+
+        // Every batch saves its outcome before an error surfaces, and a failure outranks a cancellation.
+        try { await Task.WhenAll(batches); }
+        catch when (Array.Find(batches, static b => b.IsFaulted) is { } failed)
+        {
+            ExceptionDispatchInfo.Throw(failed.Exception!.InnerException!);
+        }
+
         var total = default(OutboxDispatchResult);
-        foreach (var result in results) total = Add(total, result);
+        foreach (var batch in batches) total = Add(total, batch.Result);
         return total;
     }
 
     /// <summary>
-    /// Keeps up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes reading while batches come back full, so a slow
-    /// message delays only its own lane and sparse traffic costs one read. Every lane records its outcome before an error surfaces.
+    /// Keeps up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes reading fresh rows while batches come back full, so a slow
+    /// message delays only its own lane and sparse traffic costs one read. An outage or an error stops new reads; batches
+    /// already running still save their outcomes.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
     {
-        var settings = options.Value;
-        using var gate = new SemaphoreSlim(settings.OutboxProcessorMaxParalleism);
-        using var isolation = new SemaphoreSlim(1);
-        var sync = new object();
+        var settings = _options.Value;
+        var drainLock = new Lock();
         var total = default(OutboxDispatchResult);
-        var remaining = BatchesPerDrain;
-        var more = false;
-        var stop = false;
-        List<Exception>? errors = null;
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        Exception? error = null;
 
-        async ValueTask<bool> StepAsync()
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        async ValueTask<bool> TryDispatchNextBatchAsync()
         {
-            lock (sync)
+            // The only stop for an outage or an error: a lane asks here before every read, so it never reads past one.
+            lock (drainLock)
             {
-                if (stop || remaining == 0) return false;
-                remaining--;
+                if (error is not null || total.PublisherUnavailable) return false;
             }
-            OutboxDispatchResult result;
-            try { result = await RunBatchAsync(gate, isolation, ct).ConfigureAwait(false); }
+            try
+            {
+                var result = await RunBatchAsync(OutboxReadLane.Fresh, ct);
+                lock (drainLock) total = Add(total, result);
+                return MayHaveMore(result, settings.BatchSize);
+            }
             catch (Exception ex)
             {
-                lock (sync) { (errors ??= []).Add(ex); stop = true; }
+                // A real failure outranks a cancellation, as in DispatchAsync.
+                lock (drainLock)
+                {
+                    if (error is null || (error is OperationCanceledException && ex is not OperationCanceledException))
+                        error = ex;
+                }
                 return false;
             }
-            lock (sync)
-            {
-                total = Add(total, result);
-                more |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
-                stop |= result.PublisherUnavailable;
-            }
-            return !result.PublisherUnavailable && MayHaveMore(result, settings.OutboxProcessorBatchSize);
         }
 
-        async Task LaneAsync() { while (await StepAsync().ConfigureAwait(false)) { } }
+        async Task RunLaneAsync()
+        {
+            while (await TryDispatchNextBatchAsync()) { }
+        }
 
-        // Lanes start only after a read proves there is a backlog.
-        if (await StepAsync().ConfigureAwait(false))
+        // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
+        // start but stop at the gate before reading.
+        if (await TryDispatchNextBatchAsync())
         {
             var lanes = new Task[settings.ConcurrentBatches];
-            for (var i = 0; i < lanes.Length; i++) lanes[i] = LaneAsync();
-            await Task.WhenAll(lanes).ConfigureAwait(false);
+            for (var i = 0; i < lanes.Length; i++)
+                lanes[i] = RunLaneAsync();
+            await Task.WhenAll(lanes); // lanes report failures through `error`, never by throwing
         }
-        more |= remaining == 0;
-        var error = errors is null ? null : errors.Count == 1 ? errors[0] : new AggregateException(errors);
-        return new OutboxDrainResult(total, more, error);
+
+        // All lanes have finished, so total and error are no longer shared. An outage is the worker's to handle.
+        return new OutboxDrainResult(total, total.Released > 0, error);
     }
 
     /// <summary>
-    /// A partial batch means no other row was eligible and unlocked, so another read would come back empty. New commits signal
-    /// the notifier. Released rows, zero-delay retries and an outage all still need another pass.
+    /// A partial batch means no other row of its lane was eligible and unlocked, so another read would come back empty. New
+    /// commits signal the notifier. Released rows still need another pass; retried rows leave for the due lane, which the
+    /// retry worker polls. It looks only at rows: the drain stops on an outage itself. A full batch counts only if it made
+    /// progress: one that published, failed and released nothing held only rows of unknown types, which the next read would
+    /// return again, so the drain waits for the next signal or poll and leaves them to a process that knows them.
     /// </summary>
     internal static bool MayHaveMore(in OutboxDispatchResult result, int batchSize) =>
-        result.Acquired >= batchSize || result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
+        result.Released > 0 || (result.Acquired >= batchSize && result.Acknowledged + result.Retried > 0);
 
     private static OutboxDispatchResult Add(in OutboxDispatchResult a, in OutboxDispatchResult b) => new(
-        a.Acquired + b.Acquired, a.Published + b.Published, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
+        a.Acquired + b.Acquired, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
-    private async ValueTask<OutboxDispatchResult> RunBatchAsync(SemaphoreSlim gate, SemaphoreSlim isolation, CancellationToken ct)
-    {
-        await using var scope = scopeFactory.CreateAsyncScope();
-        var services = scope.ServiceProvider;
-        var store = services.GetRequiredService<IOutboxStore>();
-        var publisher = new LimitedPublisher(services.GetRequiredService<IOutboxPublisher>(), gate, isolation, options.Value.OutboxProcessorMaxParalleism);
-        var dispatcher = new OutboxDispatcher(store, publisher, options,
-            services.GetRequiredService<ILogger<OutboxDispatcher>>());
-        return await dispatcher.DispatchAsync(ct).ConfigureAwait(false);
-    }
+    private async Task<OutboxDispatchResult> RunBatchTaskAsync(CancellationToken ct) => await RunBatchAsync(OutboxReadLane.Fresh, ct);
 
-    private sealed class LimitedPublisher(IOutboxPublisher inner, SemaphoreSlim gate, SemaphoreSlim isolation, int parallelism) : IOutboxPublisher
-    {
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            try { await gate.WaitAsync(ct).ConfigureAwait(false); }
-            catch (OperationCanceledException ex) { OutboxThrowHelper.ThrowPublishDeferred(ex); }
-            try { await inner.PublishAsync(message, ct).ConfigureAwait(false); }
-            finally { gate.Release(); }
-        }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-
-        public async ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default)
-        {
-            var acquired = 0;
-            var isolated = false;
-            try
-            {
-                try
-                {
-                    await isolation.WaitAsync(ct).ConfigureAwait(false);
-                    isolated = true;
-                    for (; acquired < parallelism; acquired++) await gate.WaitAsync(ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException ex) { OutboxThrowHelper.ThrowPublishDeferred(ex); }
-                await inner.PublishIsolatedAsync(message, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                if (acquired > 0) gate.Release(acquired);
-                if (isolated) isolation.Release();
-            }
-        }
-    }
+    /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
+    internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
+        _dispatcher.Value.DispatchAsync(lane, ct);
 }

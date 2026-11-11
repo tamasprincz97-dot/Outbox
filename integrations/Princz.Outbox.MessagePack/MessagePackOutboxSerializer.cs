@@ -1,110 +1,199 @@
 using System.Buffers;
 using System.Text.Json;
 using MessagePack;
+using MessagePack.Formatters;
 using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Princz.Outbox.Serialization.MessagePack;
 
-/// <summary>Versioned MessagePack with optional LZ4. Unmarked existing rows require their original serializer as a fallback.</summary>
+/// <summary>Which formatters write Guid, decimal and DateTime.</summary>
+public enum MessagePackOutboxResolver
+{
+    /// <summary>The options' resolver (StandardResolver, with its source-generated formatters, by default). Stored as
+    /// <see cref="OutboxContentFormat.MessagePack"/>: any MessagePack reader decodes it.</summary>
+    Standard,
+    /// <summary>NativeGuidResolver, NativeDecimalResolver and NativeDateTimeResolver ahead of the options' resolver: smaller and
+    /// faster, but the bytes are .NET memory layouts, so only a .NET reader on a little-endian machine decodes them. Stored as
+    /// <see cref="OutboxContentFormat.MessagePackNative"/>.</summary>
+    Native,
+}
+
+/// <summary>Plain MessagePack by default; with <c>useLz4</c>, LZ4 block arrays for payloads of at least <c>lz4MinBytes</c>.</summary>
+/// <remarks>
+/// The body is plain MessagePack (or an Lz4BlockArray extension) that any MessagePack reader understands: the format and the
+/// compression live in the row's <c>content_format</c> and <c>content_encoding</c> columns. Rows of another format (for example
+/// rows still pending when the application switched serializers) go to <c>legacySerializer</c>.
+/// </remarks>
 public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 {
-    public const string ContentType = "application/vnd.princz.outbox.messagepack";
-    private static ReadOnlySpan<byte> Magic => "PBOXMPK\0"u8;
-    private const int HeaderLength = 10;
+    public const string ContentType = OutboxContentTypes.MessagePack;
+    /// <summary>Below this size LZ4 costs more CPU than it saves on the wire.</summary>
+    public const int DefaultLz4MinBytes = 1024;
     // The default scratch pool does not retain large UTF-8 size hints.
     private static readonly MessagePackSerializerOptions RabbitMqDefaults = ContractlessStandardResolver.Options
         .WithPool(new SequencePool(Environment.ProcessorCount * 2, ArrayPool<byte>.Shared));
     private readonly MessagePackSerializerOptions _plain;
     private readonly MessagePackSerializerOptions _compressed;
+    // Readers of the other resolver's rows: a serializer reads both MessagePack formats.
+    private readonly MessagePackSerializerOptions _otherPlain;
+    private readonly MessagePackSerializerOptions _otherCompressed;
+    // Compresses an already serialized body, so large payloads are serialized only once.
+    private readonly MessagePackSerializerOptions _compressRaw;
     private readonly IOutboxSerializer? _legacy;
-    private readonly bool _useCompression;
+    private readonly long _lz4MinBytes;
 
-    public MessagePackOutboxSerializer(bool useLz4 = true, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+    public MessagePackOutboxSerializer(bool useLz4 = false, IOutboxSerializer? legacySerializer = null,
+        MessagePackSerializerOptions? options = null, int lz4MinBytes = DefaultLz4MinBytes,
+        MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
     {
-        var selected = (options ?? MessagePackSerializerOptions.Standard).WithSecurity(MessagePackSecurity.UntrustedData);
+        ArgumentOutOfRangeException.ThrowIfNegative(lz4MinBytes);
+        var standard = (options ?? MessagePackSerializerOptions.Standard).WithSecurity(MessagePackSecurity.UntrustedData);
+        var native = standard.WithResolver(CompositeResolver.Create(NativeGuidResolver.Instance, NativeDecimalResolver.Instance,
+            NativeDateTimeResolver.Instance, standard.Resolver));
+        var (selected, other) = resolver == MessagePackOutboxResolver.Native ? (native, standard) : (standard, native);
+        Format = resolver == MessagePackOutboxResolver.Native ? OutboxContentFormat.MessagePackNative : OutboxContentFormat.MessagePack;
         _plain = selected.WithCompression(MessagePackCompression.None);
         _compressed = selected.WithCompression(MessagePackCompression.Lz4BlockArray);
-        _useCompression = useLz4;
+        _otherPlain = other.WithCompression(MessagePackCompression.None);
+        _otherCompressed = other.WithCompression(MessagePackCompression.Lz4BlockArray);
+        _compressRaw = _compressed.WithResolver(CompositeResolver.Create(new IMessagePackFormatter[] { RawBodyFormatter.Instance }, Array.Empty<IFormatterResolver>()));
+        _lz4MinBytes = useLz4 ? lz4MinBytes : long.MaxValue;
         _legacy = legacySerializer;
     }
 
-    /// <summary>Creates the direct RabbitMQ default with pooled MessagePack/LZ4, public POCO support and legacy JSON decoding.</summary>
+    /// <summary>Creates the direct RabbitMQ default with pooled MessagePack/LZ4, public POCO support and JSON decoding of rows another serializer wrote.</summary>
     /// <remarks>Supply the original legacy serializer for custom JSON settings. Explicit MessagePack options, including their pool, are preserved.</remarks>
-    public static MessagePackOutboxSerializer CreateRabbitMqDefault(bool useLz4 = true,
-        IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+    public static MessagePackOutboxSerializer CreateRabbitMqDefault(bool useLz4 = false,
+        IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null, int lz4MinBytes = DefaultLz4MinBytes,
+        MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
         => new(useLz4,
             legacySerializer ?? new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)),
-            options ?? RabbitMqDefaults);
+            options ?? RabbitMqDefaults, lz4MinBytes, resolver);
+
+    /// <summary><see cref="OutboxContentFormat.MessagePack"/>, or <see cref="OutboxContentFormat.MessagePackNative"/> with the native resolver.</summary>
+    public OutboxContentFormat Format { get; }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, System.Diagnostics.StackTraceHidden]
     private static void ThrowInvalidData(string message) => throw new InvalidDataException(message);
 
-    private MessagePackSerializerOptions WriteOptions => _useCompression ? _compressed : _plain;
-    public string GetContentType(ReadOnlySpan<byte> data) => data.StartsWith(Magic)
-        ? ContentType
-        : _legacy?.GetContentType(data) ?? "application/octet-stream";
+    /// <summary>Known formats map through <see cref="OutboxContentTypes"/>; a custom format through the legacy serializer.</summary>
+    public string GetContentType(OutboxContentFormat format) =>
+        OutboxContentTypes.ContentType(format) ?? _legacy?.GetContentType(format) ?? OutboxContentTypes.OctetStream;
 
-    public byte[] Serialize<T>(T payload)
+    public OutboxSerializedContent Serialize<T>(T payload)
     {
         var writer = new ArrayBufferWriter<byte>();
-        Serialize(payload, writer);
-        return writer.WrittenSpan.ToArray();
+        var encoding = Serialize(payload, writer);
+        return new(writer.WrittenSpan.ToArray(), encoding);
     }
 
-    public void Serialize<T>(T payload, IBufferWriter<byte> writer)
+    public OutboxContentEncoding Serialize<T>(T payload, IBufferWriter<byte> writer)
     {
-        FillHeader(writer.GetSpan(HeaderLength));
-        writer.Advance(HeaderLength);
-        MessagePackSerializer.Serialize(writer, payload, WriteOptions);
-    }
-
-    public byte[] Serialize(object message, Type type)
-    {
-        var payload = MessagePackSerializer.Serialize(type, message, WriteOptions);
-        var result = new byte[HeaderLength + payload.Length];
-        FillHeader(result);
-        payload.CopyTo(result, HeaderLength);
-        return result;
-    }
-
-    private void FillHeader(Span<byte> header)
-    {
-        Magic.CopyTo(header);
-        header[8] = 1;
-        header[9] = _useCompression ? (byte)1 : (byte)0;
-    }
-
-    public object? Deserialize(ReadOnlySpan<byte> data, Type type) => DeserializeMemory(data.ToArray(), type);
-    public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type)
-    {
-        if (!data.Span.StartsWith(Magic))
+        if (_lz4MinBytes == long.MaxValue)
         {
-            if (_legacy is not null) return _legacy.DeserializeMemory(data, type);
-            ThrowInvalidData("Unmarked outbox payload; configure its original legacy serializer.");
+            MessagePackSerializer.Serialize(writer, payload, _plain);
+            return OutboxContentEncoding.None;
         }
-        if (data.Length < HeaderLength || data.Span[8] != 1 || data.Span[9] > 1)
-            ThrowInvalidData("Unsupported or truncated outbox MessagePack header.");
-        return MessagePackSerializer.Deserialize(type, data[HeaderLength..], data.Span[9] == 1 ? _compressed : _plain);
+        // Compression depends on the body size, so serialize into per-thread scratch first.
+        var scratch = RentScratch();
+        MessagePackSerializer.Serialize(scratch, payload, _plain);
+        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
+        ReturnScratch(scratch);
+        return encoding;
+    }
+
+    public OutboxSerializedContent Serialize(object message, Type type)
+    {
+        var writer = new ArrayBufferWriter<byte>();
+        var scratch = RentScratch();
+        MessagePackSerializer.Serialize(type, scratch, message, _plain);
+        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
+        ReturnScratch(scratch);
+        return new(writer.WrittenSpan.ToArray(), encoding);
+    }
+
+    // One scratch buffer per thread. Serializing never re-enters this serializer, so a thread uses it once at a time.
+    [ThreadStatic] private static ArrayBufferWriter<byte>? t_scratch;
+    private const int RetainedScratchBytes = 1 << 20;
+
+    private static ArrayBufferWriter<byte> RentScratch()
+    {
+        var scratch = t_scratch ?? new ArrayBufferWriter<byte>(4096);
+        t_scratch = null;
+        return scratch;
+    }
+
+    private static void ReturnScratch(ArrayBufferWriter<byte> scratch)
+    {
+        // An oversized buffer is dropped rather than kept for the thread's lifetime.
+        if (scratch.Capacity > RetainedScratchBytes) return;
+        scratch.ResetWrittenCount();
+        t_scratch = scratch;
+    }
+
+    private OutboxContentEncoding WriteBody(ReadOnlySequence<byte> body, IBufferWriter<byte> writer)
+    {
+        if (body.Length >= _lz4MinBytes)
+        {
+            MessagePackSerializer.Serialize(writer, new RawBody(body), _compressRaw);
+            return OutboxContentEncoding.MessagePackLz4BlockArray;
+        }
+        foreach (var segment in body) writer.Write(segment.Span);
+        return OutboxContentEncoding.None;
+    }
+
+    private readonly record struct RawBody(ReadOnlySequence<byte> Bytes);
+
+    // Copies already serialized MessagePack bytes as-is so the LZ4 options can compress them.
+    private sealed class RawBodyFormatter : IMessagePackFormatter<RawBody>
+    {
+        public static readonly RawBodyFormatter Instance = new();
+        public void Serialize(ref MessagePackWriter writer, RawBody value, MessagePackSerializerOptions options)
+        {
+            foreach (var segment in value.Bytes) writer.WriteRaw(segment.Span);
+        }
+        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => throw new NotSupportedException();
+    }
+
+    public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+        DeserializeMemory(data.ToArray(), type, format, encoding);
+
+    public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
+    {
+        if (format is OutboxContentFormat.MessagePack or OutboxContentFormat.MessagePackNative)
+        {
+            if (encoding is not (OutboxContentEncoding.None or OutboxContentEncoding.MessagePackLz4BlockArray))
+                ThrowInvalidData($"Unsupported MessagePack content encoding {encoding}.");
+            var own = format == Format;
+            return MessagePackSerializer.Deserialize(type, data, encoding == OutboxContentEncoding.None
+                ? own ? _plain : _otherPlain
+                : own ? _compressed : _otherCompressed);
+        }
+        if (_legacy is not null) return _legacy.DeserializeMemory(data, type, format, encoding);
+        ThrowInvalidData($"Content stored as {format} needs a legacy serializer for that format.");
+        return null;
     }
 }
 
 public static class MessagePackOutboxServiceCollectionExtensions
 {
-    /// <summary>Registers the direct RabbitMQ default: versioned MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
+    /// <summary>Registers the direct RabbitMQ default: MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
     /// <remarks>First serializer registration wins. Pass the resolved serializer to the RabbitMQ publisher options as well.</remarks>
     public static IServiceCollection AddRabbitMqOutboxSerializer(this IServiceCollection services,
-        bool useLz4 = true, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+        bool useLz4 = false, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null,
+        int lz4MinBytes = MessagePackOutboxSerializer.DefaultLz4MinBytes, MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
     {
-        services.TryAddSingleton<IOutboxSerializer>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4, legacySerializer, options));
+        services.TryAddSingleton<IOutboxSerializer>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4, legacySerializer, options, lz4MinBytes, resolver));
         return services;
     }
 
     public static IServiceCollection AddMessagePackOutboxSerializer(this IServiceCollection services,
-        bool useLz4 = true, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null)
+        bool useLz4 = false, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null,
+        int lz4MinBytes = MessagePackOutboxSerializer.DefaultLz4MinBytes, MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
     {
-        services.TryAddSingleton<IOutboxSerializer>(new MessagePackOutboxSerializer(useLz4, legacySerializer, options));
+        services.TryAddSingleton<IOutboxSerializer>(new MessagePackOutboxSerializer(useLz4, legacySerializer, options, lz4MinBytes, resolver));
         return services;
     }
 }

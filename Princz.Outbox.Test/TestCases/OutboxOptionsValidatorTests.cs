@@ -1,0 +1,163 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Npgsql;
+using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Options;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+public class OutboxOptionsValidatorTests
+{
+    private static readonly OutboxOptionsValidator Validator = new();
+
+    [Fact]
+    public void Defaults_AreValid() => Assert.True(Validator.Validate(null, new OutboxOptions()).Succeeded);
+
+    [Fact]
+    public void IntervalLongerThanATimerAccepts_IsRejected()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromDays(50) });
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.PollInterval), result.FailureMessage);
+        Assert.True(Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromDays(49) }).Succeeded);
+    }
+
+    [Fact]
+    public void NegativeMaxIdClockSkew_IsRejected_AndZeroIsAllowed()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { MaxIdClockSkew = TimeSpan.FromSeconds(-1) });
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.MaxIdClockSkew), result.FailureMessage);
+        Assert.True(Validator.Validate(null, new OutboxOptions { MaxIdClockSkew = TimeSpan.Zero }).Succeeded);
+        Assert.Equal(TimeSpan.FromMinutes(1), new OutboxOptions().MaxIdClockSkew);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveRetryPollInterval_IsRejected(int seconds)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { RetryPollInterval = TimeSpan.FromSeconds(seconds) });
+
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.RetryPollInterval), result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(nameof(OutboxOptions.ProcessedRetentionDuration), 0)]
+    [InlineData(nameof(OutboxOptions.ProcessedRetentionDuration), -1)]
+    [InlineData(nameof(OutboxOptions.FailedRetentionDuration), 0)]
+    [InlineData(nameof(OutboxOptions.InboxRetentionDuration), 0)]
+    [InlineData(nameof(OutboxOptions.InboxRetentionDuration), -1)]
+    public void NonPositiveRetention_IsRejected(string option, int days)
+    {
+        var options = new OutboxOptions();
+        typeof(OutboxOptions).GetProperty(option)!.SetValue(options, TimeSpan.FromDays(days));
+
+        var result = Validator.Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Contains(option, result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    [InlineData(OutboxOptions.MaxConcurrentBatches, true)]
+    [InlineData(OutboxOptions.MaxConcurrentBatches + 1, false)]
+    public void ConcurrentBatches_IsBounded(int concurrentBatches, bool valid)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { ConcurrentBatches = concurrentBatches });
+
+        Assert.Equal(valid, result.Succeeded);
+        if (!valid) Assert.Contains(nameof(OutboxOptions.ConcurrentBatches), result.FailureMessage);
+    }
+
+    [Fact]
+    public void Defaults_PollEveryFiveSeconds_AndCleanEveryFiveMinutes()
+    {
+        var options = new OutboxOptions();
+        Assert.Equal(TimeSpan.FromSeconds(5), options.PollInterval);
+        Assert.Equal(TimeSpan.FromMinutes(5), options.CleanupInterval);
+        Assert.Equal(100, options.BatchSize);
+        Assert.Equal(16, options.PublishParallelism);
+    }
+
+    [Fact]
+    public void SubSecondPollInterval_IsAllowed()
+        => Assert.True(Validator.Validate(null, new OutboxOptions { PollInterval = TimeSpan.FromMilliseconds(100) }).Succeeded);
+
+    [Theory]
+    [InlineData(nameof(OutboxOptions.PollInterval), 0)]
+    [InlineData(nameof(OutboxOptions.PollInterval), -1)]
+    [InlineData(nameof(OutboxOptions.CleanupInterval), 0)]
+    [InlineData(nameof(OutboxOptions.CleanupInterval), -1)]
+    public void NonPositiveInterval_IsRejected(string option, int seconds)
+    {
+        var options = new OutboxOptions();
+        typeof(OutboxOptions).GetProperty(option)!.SetValue(options, TimeSpan.FromSeconds(seconds));
+
+        var result = Validator.Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be positive.", result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(0, nameof(OutboxOptions.BatchSize))]
+    [InlineData(OutboxOptions.MaxBatchSize + 1, nameof(OutboxOptions.BatchSize))]
+    public void BatchSize_IsBounded(int batchSize, string option)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { BatchSize = batchSize });
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be between 1 and {OutboxOptions.MaxBatchSize}.", result.FailureMessage);
+    }
+
+    [Fact]
+    public void NonPositivePublishParallelism_IsRejected()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { PublishParallelism = 0 });
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.", result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData("outbox", true)]
+    [InlineData("_orders_1", true)]
+    [InlineData("Outbox", false)]
+    [InlineData("1outbox", false)]
+    [InlineData("out-box", false)]
+    [InlineData("", false)]
+    public void NotifyChannel_MustBeALowercaseIdentifier(string channel, bool valid)
+    {
+        Assert.Equal(valid, NpgsqlOutboxNotifier.IsValidChannel(channel));
+    }
+
+    [Fact]
+    public async Task AddOutboxListenNotify_ReplacesTheNotifier()
+    {
+        using var source = NpgsqlDataSource.Create("Host=unused");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddOutboxProcessorBackgroundService()
+            .AddOutboxListenNotify(source, "orders_outbox")
+            .AddOutboxDispatcher();
+        await using var provider = services.BuildServiceProvider();
+
+        var notifier = Assert.IsType<NpgsqlOutboxNotifier>(provider.GetRequiredService<IOutboxNotifier>());
+        Assert.Equal("orders_outbox", notifier.Channel);
+        Assert.Throws<ArgumentException>(() => new ServiceCollection().AddOutboxListenNotify(source, "Bad Channel"));
+    }
+
+    [Fact]
+    public void InboxRetentionShorterThanReplayWindow_IsRejected()
+    {
+        var options = new OutboxOptions { FailedRetentionDuration = TimeSpan.FromDays(30), InboxRetentionDuration = TimeSpan.FromDays(7) };
+
+        var result = Validator.Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Contains(nameof(OutboxOptions.InboxRetentionDuration), result.FailureMessage);
+    }
+}

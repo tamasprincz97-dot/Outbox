@@ -15,12 +15,18 @@ namespace Princz.Outbox.Outbox.Database
         /// <see cref="DbContext.OnModelCreating(ModelBuilder)"/> when the context implements
         /// <see cref="IOutboxDbContext"/> directly instead of deriving from <see cref="OutboxDbContext"/>.
         /// </summary>
+        /// <param name="modelBuilder">The model builder.</param>
+        /// <param name="layout">
+        /// The outbox table layout. EF caches one model per context type, so pass a per-type constant. The store, writer and
+        /// retention that <c>AddOutboxServices</c> builds read the layout from this model.
+        /// </param>
         /// <returns>The same <see cref="ModelBuilder"/> instance for chaining.</returns>
-        public static ModelBuilder AddOutboxEntities(this ModelBuilder modelBuilder)
+        public static ModelBuilder AddOutboxEntities(this ModelBuilder modelBuilder,
+            Storage.OutboxStorageLayout layout = Storage.OutboxStorageLayout.SingleTable)
         {
             ArgumentNullException.ThrowIfNull(modelBuilder);
 
-            modelBuilder.ApplyConfiguration(new OutboxMessageConfiguration());
+            modelBuilder.ApplyConfiguration(new OutboxMessageConfiguration(layout));
             modelBuilder.ApplyConfiguration(new OutboxMessageEntityTypeConfiguration());
             modelBuilder.ApplyConfiguration(new InboxMessageConfiguration());
 

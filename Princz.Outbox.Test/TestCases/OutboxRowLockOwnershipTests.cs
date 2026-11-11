@@ -1,3 +1,6 @@
+﻿using Princz.Outbox.Test.TestUtils;
+using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,19 +17,19 @@ using Xunit;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>Ownership is a transaction's row locks: nothing about a batch is written until its outcomes commit.</summary>
-public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
     private static readonly TimeSpan[] OneRetry = [TimeSpan.FromMinutes(1)];
 
     private async Task<Guid[]> SeedAsync(int count)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         var ids = new Guid[count];
         for (var i = 0; i < count; i++)
         {
-            ids[i] = Guid.NewGuid();
-            db.OutboxMessages.Add(new OutboxMessageEntity { Id = ids[i], TypeId = 1, Content = [(byte)(i + 1)], OccurredOnUtc = DateTime.UtcNow.AddSeconds(i - count) });
+            ids[i] = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - count));
+            db.OutboxMessages.Add(new OutboxMessageEntity { Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)(i + 1)] });
         }
         await db.SaveChangesAsync();
         return ids;
@@ -36,7 +39,7 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await using var connection = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
         await connection.OpenAsync();
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM outbox.outbox_messages WHERE " + predicate, connection);
+        await using var command = new NpgsqlCommand($"SELECT count(*) FROM {Tables.State} WHERE " + predicate, connection);
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
@@ -56,30 +59,28 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     [Fact]
     public async Task ConcurrentReads_OwnDisjointEligibleRows_WithoutWaiting()
     {
-        await SeedAsync(7);
-        await SqlAsync("""
-            WITH rows AS (SELECT id, row_number() OVER (ORDER BY occurred_on_utc, id) n FROM outbox.outbox_messages)
-            UPDATE outbox.outbox_messages m SET
-              locked_by = CASE WHEN r.n = 5 THEN 'legacy-worker' END,
-              leased_until = CASE WHEN r.n = 5 THEN clock_timestamp() + interval '5 minutes' END,
-              next_retry_at = CASE WHEN r.n = 6 THEN clock_timestamp() + interval '5 minutes' END,
-              failed_permanently_on_utc = CASE WHEN r.n = 7 THEN clock_timestamp() END
+        await SeedAsync(6);
+        await SqlAsync($"""
+            WITH rows AS (SELECT id, row_number() OVER (ORDER BY id) n FROM {Tables.State})
+            UPDATE {Tables.State} m SET
+              next_retry_at = CASE WHEN r.n = 5 THEN clock_timestamp() + interval '5 minutes' END,
+              failed_permanently_on_utc = CASE WHEN r.n = 6 THEN clock_timestamp() END
             FROM rows r WHERE m.id = r.id
             """);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using var first = await store.ReadBatchAsync(2);
         var started = Stopwatch.GetTimestamp();
-        await using var second = await store.ReadBatchAsync(10);
+        await using var second = await store.ReadBatchAsync(10).AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.True(Stopwatch.GetElapsedTime(started) < TimeSpan.FromSeconds(5), "SKIP LOCKED must not wait for the first batch");
         Assert.Equal(2, first.Messages.Count);
         Assert.Equal(2, second.Messages.Count);
         Assert.Empty(Ids(first).Intersect(Ids(second)));
 
-        await first.SaveAsync(Ids(first), default, OneRetry);
-        await second.SaveAsync(Ids(second), default, OneRetry);
+        await first.SaveAsync(Ids(first), default);
+        await second.SaveAsync(Ids(second), default);
         Assert.Equal(4, await CountAsync("processed_on_utc IS NOT NULL"));
-        Assert.Equal(3, await CountAsync("processed_on_utc IS NULL"));
+        Assert.Equal(2, await CountAsync("processed_on_utc IS NULL"));
     }
 
     [Fact]
@@ -87,10 +88,10 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(2);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         var held = await store.ReadBatchAsync(10);
         Assert.Equal(2, held.Messages.Count);
-        Assert.Equal(0, await CountAsync("locked_by IS NOT NULL OR leased_until IS NOT NULL OR processed_on_utc IS NOT NULL"));
+        Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         await using (var other = await store.ReadBatchAsync(10)) Assert.Empty(other.Messages);
 
         await held.DisposeAsync();
@@ -103,10 +104,10 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(3);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
-            var saved = await batch.SaveAsync(new[] { ids[0] }, new[] { new OutboxRetry(ids[1], 0, "boom") }, OneRetry);
+            var saved = await batch.SaveAsync(new[] { ids[0] }, new[] { new OutboxRetry(ids[1], 0, "boom", null) });
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 1), saved);
         }
         Assert.Equal(1, await CountAsync($"id = '{ids[0]}' AND processed_on_utc IS NOT NULL"));
@@ -120,14 +121,14 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using (var batch = await store.ReadBatchAsync(10))
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default, OneRetry));
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default, OneRetry));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
         }
         await using (var batch = await store.ReadBatchAsync(10))
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, new[] { new OutboxRetry(ids[0], 0, "x") }, OneRetry));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, new[] { new OutboxRetry(ids[0], 0, "x", null) }));
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL OR retry_count > 0"));
         await using var after = await store.ReadBatchAsync(10);
         Assert.Single(after.Messages);
@@ -143,38 +144,38 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         try
         {
             await using var source = Source();
-            using var store = new NpgsqlOutboxStore(source);
+            using var store = PooledStore(source);
             await using (var batch = await store.ReadBatchAsync(10))
             {
                 // Only the second row's update is suppressed, so the first one's would commit without the guard.
-                await SqlAsync($"CREATE TRIGGER test_skip_update BEFORE UPDATE ON outbox.outbox_messages FOR EACH ROW WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_update()");
-                var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default, OneRetry));
+                await SqlAsync($"CREATE TRIGGER test_skip_update BEFORE UPDATE ON {Tables.State} FOR EACH ROW WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_update()");
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
                 Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
             }
             Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         }
-        finally { await SqlAsync("DROP TRIGGER IF EXISTS test_skip_update ON outbox.outbox_messages; DROP FUNCTION outbox.test_skip_update()"); }
+        finally { await SqlAsync($"DROP TRIGGER IF EXISTS test_skip_update ON {Tables.State}; DROP FUNCTION outbox.test_skip_update()"); }
     }
 
     [Fact]
     public async Task DeferredCommitFailure_ReturnsNoAcknowledgement_AndTheMessageIsSentAgain()
     {
         await SeedAsync(1);
-        await SqlAsync("""
+        await SqlAsync($"""
             CREATE FUNCTION outbox.test_reject_commit() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN RAISE EXCEPTION 'injected deferred commit failure' USING ERRCODE = '23514'; END $$;
-            CREATE CONSTRAINT TRIGGER test_reject_commit AFTER UPDATE ON outbox.outbox_messages
+            CREATE CONSTRAINT TRIGGER test_reject_commit AFTER UPDATE ON {Tables.State}
             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION outbox.test_reject_commit()
             """);
         var publisher = new CountingPublisher();
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         try
         {
             var error = await Assert.ThrowsAsync<PostgresException>(async () => await Dispatcher(store, publisher).DispatchAsync());
             Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
         }
-        finally { await SqlAsync("DROP TRIGGER test_reject_commit ON outbox.outbox_messages; DROP FUNCTION outbox.test_reject_commit()"); }
+        finally { await SqlAsync($"DROP TRIGGER test_reject_commit ON {Tables.State}; DROP FUNCTION outbox.test_reject_commit()"); }
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
 
         var redelivered = await Dispatcher(store, publisher).DispatchAsync();
@@ -190,12 +191,12 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using var batch = await store.ReadBatchAsync(10);
         await using (var abort = new NpgsqlCommand("SELECT 1 / 0", ((NpgsqlOutboxReadBatch)batch).Connection))
             await Assert.ThrowsAsync<PostgresException>(() => abort.ExecuteNonQueryAsync());
         var confirmed = confirm ? Ids(batch) : [];
-        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(confirmed, default, OneRetry));
+        var error = await Assert.ThrowsAsync<PostgresException>(async () => await batch.SaveAsync(confirmed, default));
         Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, error.SqlState);
     }
 
@@ -204,15 +205,15 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         var ids = await SeedAsync(1);
         await using var source = Source();
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using (var lost = await store.ReadBatchAsync(10))
         {
             await SqlAsync($"SELECT pg_terminate_backend({((NpgsqlOutboxReadBatch)lost).Connection.ProcessID}, 5000)");
-            await Assert.ThrowsAnyAsync<Exception>(async () => await lost.SaveAsync(ids, default, OneRetry));
+            await Assert.ThrowsAnyAsync<Exception>(async () => await lost.SaveAsync(ids, default));
         }
         Assert.Equal(0, await CountAsync("processed_on_utc IS NOT NULL"));
         await using var replacement = await store.ReadBatchAsync(10);
-        Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await replacement.SaveAsync(ids, default, OneRetry));
+        Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await replacement.SaveAsync(ids, default));
     }
 
     [Fact]
@@ -220,29 +221,29 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         await SeedAsync(1);
         await using var source = Source(maxPool: 1);
-        using var store = new NpgsqlOutboxStore(source);
+        using var store = PooledStore(source);
         await using (var blocker = await source.OpenConnectionAsync())
         {
             // Holds the only connection, so a read waits in the pool until its token fires.
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: deadline.Token));
         }
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, new CancellationToken(true)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: new CancellationToken(true)));
 
         await using (var tableLock = new NpgsqlConnection(TestDbContextFactory.ConnectionString))
         {
             await tableLock.OpenAsync();
             await using var transaction = await tableLock.BeginTransactionAsync();
-            await using (var command = new NpgsqlCommand("LOCK TABLE outbox.outbox_messages IN ACCESS EXCLUSIVE MODE", tableLock, transaction))
+            await using (var command = new NpgsqlCommand($"LOCK TABLE {Tables.State} IN ACCESS EXCLUSIVE MODE", tableLock, transaction))
                 await command.ExecuteNonQueryAsync();
             // SKIP LOCKED skips row locks, not a table lock, so only cancellation ends this wait.
             using var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await store.ReadBatchAsync(10, ct: deadline.Token));
         }
 
         var held = await store.ReadBatchAsync(10);
         Assert.Single(held.Messages);
-        await held.SaveAsync(Ids(held), default, OneRetry);
+        await held.SaveAsync(Ids(held), default);
         await held.DisposeAsync();
         // An empty read gives its connection back before the caller disposes, so this second read can open the only one.
         var empty = await store.ReadBatchAsync(10);
@@ -252,9 +253,9 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     }
 
     [Fact]
-    public async Task OverlappingBatches_EachHoldTheirOwnTransaction_WithinThePublishLimit()
+    public async Task OverlappingBatches_EachHoldTheirOwnTransaction_WithinTheirOwnPublishLimit()
     {
-        await SeedAsync(8);
+        await SeedAsync(12);
         const string name = "row-lock-overlap";
         await using var source = Source(maxPool: 4, name: name);
         var publisher = new GatedPublisher();
@@ -262,19 +263,21 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         services.AddLogging();
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source);
-        services.Configure<OutboxOptions>(o => { o.OutboxProcessorBatchSize = 2; o.ConcurrentBatches = 4; o.OutboxProcessorMaxParalleism = 3; });
+        services.AddOutboxStorageLayout(Layout);
+        services.Configure<OutboxOptions>(o => { o.BatchSize = 3; o.ConcurrentBatches = 4; o.PublishParallelism = 2; });
         await using var provider = services.BuildServiceProvider();
         var dispatch = provider.GetRequiredService<OutboxPipeline>().DispatchAsync().AsTask();
 
+        // Four batches of three, each limited to two publishes: 4 × 2 in flight, beyond any single batch's limit.
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-        while (await CountSessionsAsync(name, "idle in transaction") < 4) await Task.Delay(20, deadline.Token);
-        Assert.Equal(3, publisher.InFlight);
+        while (publisher.InFlight < 8 || await CountSessionsAsync(name, "idle in transaction") < 4) await Task.Delay(20, deadline.Token);
+        Assert.Equal(8, publisher.InFlight);
         publisher.Release();
         var result = await dispatch;
 
-        Assert.Equal(8, result.Acknowledged);
-        Assert.True(publisher.MaxInFlight <= 3);
-        Assert.Equal(8, await CountAsync("processed_on_utc IS NOT NULL"));
+        Assert.Equal(12, result.Acknowledged);
+        Assert.Equal(8, publisher.MaxInFlight);
+        Assert.Equal(12, await CountAsync("processed_on_utc IS NOT NULL"));
         Assert.Equal(0, await CountSessionsAsync(name, "idle in transaction"));
     }
 
@@ -295,10 +298,10 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
     {
         private int _published;
         internal int Published => _published;
-        public ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             Interlocked.Increment(ref _published);
-            return ValueTask.CompletedTask;
+            return new(OutboxPublishResult.Published);
         }
     }
 
@@ -310,13 +313,26 @@ public sealed class OutboxRowLockOwnershipTests(TestDbInDockerFixture fixture) :
         internal int InFlight => Volatile.Read(ref _inFlight);
         internal int MaxInFlight => Volatile.Read(ref _max);
         internal void Release() => _release.TrySetResult();
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var now = Interlocked.Increment(ref _inFlight);
             int seen;
             while (now > (seen = Volatile.Read(ref _max)) && Interlocked.CompareExchange(ref _max, now, seen) != seen) { }
             try { await _release.Task.WaitAsync(ct); }
             finally { Interlocked.Decrement(ref _inFlight); }
+            return OutboxPublishResult.Published;
         }
     }
 }
+
+[Collection(Name)]
+public sealed class SingleTableOutboxRowLockOwnershipTests(LayoutDatabases databases) : OutboxRowLockOwnershipTests(databases, OutboxStorageLayout.SingleTable)
+{
+    internal const string Name = "OutboxRowLockOwnershipTests";
+}
+
+[Collection(SingleTableOutboxRowLockOwnershipTests.Name)]
+public sealed class SplitOutboxRowLockOwnershipTests(LayoutDatabases databases) : OutboxRowLockOwnershipTests(databases, OutboxStorageLayout.Split);
+
+[CollectionDefinition(SingleTableOutboxRowLockOwnershipTests.Name)]
+public sealed class OutboxRowLockOwnershipTestsCollection : ICollectionFixture<LayoutDatabases>;

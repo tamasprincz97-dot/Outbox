@@ -7,48 +7,60 @@ namespace Princz.Outbox.Serialization
 {
     public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
     {
-        public const string ContentType = "application/json";
-        public string GetContentType(ReadOnlySpan<byte> data) => ContentType;
+        public const string ContentType = OutboxContentTypes.Json;
+        public OutboxContentFormat Format => OutboxContentFormat.Json;
 
-        private static readonly JsonWriterOptions DefaultWriterOptions = new()
-        {
-            Indented = false,
-            SkipValidation = true
-        };
-        private static readonly ObjectPool<Utf8JsonWriter> Writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy());
 
-        public object? Deserialize(ReadOnlySpan<byte> data, Type type)
+        private readonly JsonSerializerOptions _options = jsonSerializerOptions;
+
+        // The writer's options win over the serializer options for escaping and indentation, so they come from them: the buffer
+        // path then writes the same bytes as SerializeToUtf8Bytes. One pool per instance, because each has its own options.
+        private readonly ObjectPool<Utf8JsonWriter> _writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy(new JsonWriterOptions
         {
-            return JsonSerializer.Deserialize(data, type, jsonSerializerOptions);
+            Encoder = jsonSerializerOptions.Encoder,
+            Indented = jsonSerializerOptions.WriteIndented,
+            IndentCharacter = jsonSerializerOptions.IndentCharacter,
+            IndentSize = jsonSerializerOptions.IndentSize,
+            NewLine = jsonSerializerOptions.NewLine,
+            MaxDepth = jsonSerializerOptions.MaxDepth,
+            SkipValidation = true,
+        }));
+
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
+        {
+            if (format != OutboxContentFormat.Json || encoding != OutboxContentEncoding.None)
+                ThrowHelper.ThrowInvalidDataException($"The JSON serializer cannot read content stored as {format}/{encoding}.");
+            return JsonSerializer.Deserialize(data, type, _options);
         }
 
-        public byte[] Serialize<T>(T outboxMessagePayload)
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload)
         {
-            return JsonSerializer.SerializeToUtf8Bytes(outboxMessagePayload, jsonSerializerOptions);
+            return new(JsonSerializer.SerializeToUtf8Bytes(outboxMessagePayload, _options), OutboxContentEncoding.None);
         }
 
-        public void Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
         {
-            var jsonWriter = Writers.Get();
+            var jsonWriter = _writers.Get();
             try
             {
                 jsonWriter.Reset(bufferWriter);
-                JsonSerializer.Serialize(jsonWriter, outboxMessagePayload, jsonSerializerOptions);
+                JsonSerializer.Serialize(jsonWriter, outboxMessagePayload, _options);
             }
             finally
             {
-                Writers.Return(jsonWriter);
+                _writers.Return(jsonWriter);
             }
+            return OutboxContentEncoding.None;
         }
 
-        public byte[] Serialize(object message, Type type)
+        public OutboxSerializedContent Serialize(object message, Type type)
         {
-            return JsonSerializer.SerializeToUtf8Bytes(message, type, jsonSerializerOptions);
+            return new(JsonSerializer.SerializeToUtf8Bytes(message, type, _options), OutboxContentEncoding.None);
         }
 
-        private sealed class WriterPolicy : PooledObjectPolicy<Utf8JsonWriter>
+        private sealed class WriterPolicy(JsonWriterOptions options) : PooledObjectPolicy<Utf8JsonWriter>
         {
-            public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, DefaultWriterOptions);
+            public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, options);
 
             public override bool Return(Utf8JsonWriter writer)
             {

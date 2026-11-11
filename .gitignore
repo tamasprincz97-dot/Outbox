@@ -39,7 +39,6 @@
 .vs/*
 **/.vs/*
 **/Docker/postgres/Data/*
-**/Docker/Redis/*
 **/Docker/rabbitmq/*
 
 **/.postgres
@@ -61,3 +60,9 @@ Tests/IQR.Tests/TestsReport/**
 **/ad-hoc-coverage/**
 docker-compose.local.yml
 /Domain/MemoryPackLogs
+
+# Benchmark output stays local: BenchmarkDotNet artifacts, logs and experiment results
+**/BenchmarkDotNet.Artifacts/
+graphify-out/
+*.log
+benchmarks/Experiments/*/results*/

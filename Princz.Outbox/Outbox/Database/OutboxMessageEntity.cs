@@ -1,116 +1,182 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+using Princz.Outbox.Serialization;
 
 namespace Princz.Outbox.Outbox.Database
 {
-    [EntityTypeConfiguration(typeof(OutboxMessageConfiguration))]
     public sealed class OutboxMessageEntity
     {
+        /// <summary>A time-ordered id (ULID or UUIDv7): its first 48 bits are the enqueue time; no separate time column exists.</summary>
         public Guid Id { get; set; }
+        /// <summary>An <see cref="OutboxMessageEntityType"/> id. No foreign key: every writer stores only registered ids.</summary>
         public required int TypeId { get; set; }
-        public OutboxMessageEntityType? Type { get; set; }
         public required byte[] Content { get; set; }
-        public DateTime OccurredOnUtc { get; set; }
+        /// <summary>The serializer that produced <see cref="Content"/>. Required: the column has no default.</summary>
+        public required OutboxContentFormat ContentFormat { get; set; }
+        /// <summary>The transformation applied on top of <see cref="ContentFormat"/>. Required: the column has no default.</summary>
+        public required OutboxContentEncoding ContentEncoding { get; set; }
+        /// <summary>The W3C traceparent of the Activity that enqueued the row (55 characters); null when none was recorded.</summary>
+        public string? TraceParent { get; set; }
+        /// <summary>Business correlation (<see cref="Interface.IOutboxCorrelated"/>); null for events without one.</summary>
+        public Guid? CorrelationId { get; set; }
         public DateTime? ProcessedOnUtc { get; set; }
         public string? Error { get; set; }
         public int RetryCount { get; set; }           // incremented on each failed publish attempt
-        public string? LockedBy { get; set; }         // instanceId that holds the current lease
-        public DateTimeOffset? LeasedUntil { get; set; }   // lease expiry; null = not leased
-        public DateTimeOffset? NextRetryAt { get; set; }   // null = ready; set after failure
-        public DateTime? FailedPermanentlyOnUtc { get; set; }  // set after MaxRetries exhausted
+        public DateTime? NextRetryAt { get; set; }   // UTC; null = ready; set after failure
+        public DateTime? FailedPermanentlyOnUtc { get; set; }  // set when the last of OutboxOptions.MaxAttempts fails
     }
 
-    public sealed class OutboxMessageConfiguration : IEntityTypeConfiguration<OutboxMessageEntity>
+    /// <summary>
+    /// Maps <see cref="OutboxMessageEntity"/> in the given layout. Applied by
+    /// <see cref="ModelBuilderExtensions.AddOutboxEntities(ModelBuilder, Storage.OutboxStorageLayout)"/>; the entity carries no
+    /// <c>[EntityTypeConfiguration]</c>, so a split model never picks up the single-table mapping.
+    /// </summary>
+    public sealed class OutboxMessageConfiguration(Storage.OutboxStorageLayout layout = Storage.OutboxStorageLayout.SingleTable)
+        : IEntityTypeConfiguration<OutboxMessageEntity>
     {
+        // A W3C traceparent is always 55 characters: 00-{32 hex trace id}-{16 hex span id}-{2 hex flags}.
+        private const string TraceParentCheck = "traceparent IS NULL OR octet_length(traceparent) = 55";
+
         public void Configure(EntityTypeBuilder<OutboxMessageEntity> builder)
         {
             builder.HasKey(e => e.Id);
 
+            if (layout == Storage.OutboxStorageLayout.Split)
+            {
+                // Split by mutability. Records (main fragment) holds what never changes after insert, plus the CHECKs. State
+                // (split fragment) holds what dispatch updates, plus the lane indexes. EF's linking FK (state.id -> records.id)
+                // and the fresh index, which EF would also put on records, are fixed by OutboxSchema.PostCreateSql: no foreign
+                // keys exist in the outbox tables, and the writers insert both rows in one statement or transaction.
+                builder.ToTable("outbox_message_records", "outbox", t =>
+                {
+                    t.HasCheckConstraint("CK_outbox_message_records_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+                    t.HasCheckConstraint("CK_outbox_message_records_traceparent", TraceParentCheck);
+                });
+                builder.SplitToTable("outbox_message_state", "outbox", t =>
+                {
+                    t.Property(e => e.Id);
+                    t.Property(e => e.ProcessedOnUtc);
+                    t.Property(e => e.NextRetryAt);
+                    t.Property(e => e.FailedPermanentlyOnUtc);
+                    t.Property(e => e.RetryCount);
+                    t.Property(e => e.Error);
+                });
+            }
+            else if (layout == Storage.OutboxStorageLayout.SingleTable)
+            {
+                // Backstop for every writer, raw SQL included: an empty id would collide with every other empty id.
+                builder.ToTable("outbox_messages", "outbox", t =>
+                {
+                    t.HasCheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+                    t.HasCheckConstraint("CK_outbox_messages_traceparent", TraceParentCheck);
+                });
+            }
+            else CommunityToolkit.Diagnostics.ThrowHelper.ThrowArgumentOutOfRangeException(nameof(layout));
+
+            // Column order is "column tetris": 8-byte columns first, then 4- and 2-byte ones (type_id, the two smallints, then
+            // retry_count, still 4-aligned), then variable-length ones, so no alignment padding sits between them.
             builder.Property(e => e.Id)
                 .HasColumnName("id")
-                .ValueGeneratedNever();
-
-            builder.ToTable("outbox_messages", "outbox");
-
-            builder.Property(e => e.Id)
-                .HasColumnName("id")
+                .HasColumnOrder(0)
                 .HasColumnType("uuid")
-                .HasColumnOrder(0);
-
-            builder.Property(e => e.OccurredOnUtc)
-                .HasColumnName("occurred_on_utc")
-                .HasColumnType("timestamptz")
-                .HasColumnOrder(1)
-                .IsRequired(true);
+                .ValueGeneratedNever();
 
             builder.Property(e => e.ProcessedOnUtc)
                 .HasColumnName("processed_on_utc")
+                .HasColumnOrder(1)
                 .HasColumnType("timestamptz")
-                .HasColumnOrder(2)
                 .IsRequired(false);
 
             builder.Property(e => e.TypeId)
                 .HasColumnName("type_id")
+                .HasColumnOrder(4)
                 .HasColumnType("integer")
-                .HasColumnOrder(3)
                 .IsRequired(true);
+
+            // Immutable, so on records under Split, right after type_id. NOT NULL with no default: every writer sends both.
+            builder.Property(e => e.ContentFormat)
+                .HasColumnName("content_format")
+                .HasColumnOrder(5)
+                .HasColumnType("smallint")
+                .IsRequired();
+
+            builder.Property(e => e.ContentEncoding)
+                .HasColumnName("content_encoding")
+                .HasColumnOrder(6)
+                .HasColumnType("smallint")
+                .IsRequired();
+
+            // Immutable and nullable, so on records under Split; a NULL costs no bytes (it fits the tuple header's null bitmap).
+            builder.Property(e => e.CorrelationId)
+                .HasColumnName("correlation_id")
+                .HasColumnOrder(9)
+                .HasColumnType("uuid")
+                .IsRequired(false);
+
+            builder.Property(e => e.TraceParent)
+                .HasColumnName("traceparent")
+                .HasColumnOrder(10)
+                .HasColumnType("text")
+                .IsRequired(false);
 
             builder.Property(e => e.Error)
                 .HasColumnName("error")
+                .HasColumnOrder(8)
                 .HasColumnType("text")
-                .HasColumnOrder(4)
                 .IsRequired(false);
 
             builder.Property(e => e.RetryCount)
                 .HasColumnName("retry_count")
+                .HasColumnOrder(7)
                 .HasColumnType("integer")
                 .HasDefaultValue(0)
                 .IsRequired();
 
-            builder.Property(e => e.LockedBy)
-                .HasColumnName("locked_by")
-                .HasColumnType("text")
-                .IsRequired(false);
-
-            builder.Property(e => e.LeasedUntil)
-                .HasColumnName("leased_until")
-                .HasColumnType("timestamptz")
-                .IsRequired(false);
-
             builder.Property(e => e.NextRetryAt)
                 .HasColumnName("next_retry_at")
+                .HasColumnOrder(2)
                 .HasColumnType("timestamptz")
                 .IsRequired(false);
 
             builder.Property(e => e.FailedPermanentlyOnUtc)
                 .HasColumnName("failed_permanently_on_utc")
+                .HasColumnOrder(3)
                 .HasColumnType("timestamptz")
                 .IsRequired(false);
 
             builder.Property(e => e.Content)
                 .HasColumnName("content")
+                .HasColumnOrder(11)
                 .HasColumnType("bytea")
-                .HasColumnOrder(5)
                 .IsRequired(true);
 
-            // Payload bytes belong in the heap: wide INCLUDE values can exceed the index tuple limit.
-            builder.HasIndex(e => new { e.OccurredOnUtc, e.Id })
-                .HasDatabaseName("IX_outbox_messages_pending")
-                .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL");
+            // Two dispatch streams, so neither claim walks past the other's rows (experiment E1): fresh rows in id (= write
+            // time) order, and rows waiting for a retry in due order. Payload bytes belong in the heap: wide INCLUDE values can
+            // exceed the index tuple limit. Retention walks the primary key by id range, so there is no processed index.
+            var prefix = layout == Storage.OutboxStorageLayout.Split ? "IX_outbox_message_state" : "IX_outbox_messages";
+            // Under Split the fresh index is (id) on state, which EF cannot express (it maps an index to every fragment
+            // holding its key columns, and id is on records too): OutboxSchema.PostCreateSql creates it.
+            if (layout == Storage.OutboxStorageLayout.SingleTable)
+                builder.HasIndex(e => e.Id)
+                    .HasDatabaseName($"{prefix}_fresh")
+                    .HasFilter(Storage.OutboxSchema.FreshFilter);
 
-            // Retention deletes and dead-letter reads would otherwise scan the whole table.
-            builder.HasIndex(e => e.ProcessedOnUtc)
-                .HasDatabaseName("IX_outbox_messages_processed")
-                .HasFilter("processed_on_utc IS NOT NULL");
+            builder.HasIndex(e => new { e.NextRetryAt, e.Id })
+                .HasDatabaseName($"{prefix}_due")
+                .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL");
 
             builder.HasIndex(e => new { e.FailedPermanentlyOnUtc, e.Id })
-                .HasDatabaseName("IX_outbox_messages_dead_letters")
+                .HasDatabaseName($"{prefix}_dead_letters")
                 .HasFilter("failed_permanently_on_utc IS NOT NULL");
 
-            builder.HasOne(e => e.Type)
-                .WithMany()
-                .HasForeignKey(e => e.TypeId)
-                .OnDelete(DeleteBehavior.Restrict);
+            // Storage parameters (REVISION 6). Npgsql puts an entity's storage parameters on every table it maps to, so under
+            // Split the model carries only what both tables share (vacuum_truncate off); OutboxSchema.PostCreateSql adds the
+            // churn table's autovacuum settings to state.
+            if (layout == Storage.OutboxStorageLayout.SingleTable)
+                foreach (var (name, value) in Storage.OutboxSchema.ChurnStorageParameters)
+                    builder.HasStorageParameter(name, value);
+            else
+                builder.HasStorageParameter("vacuum_truncate", false);
         }
     }
 }

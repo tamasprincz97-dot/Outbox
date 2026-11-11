@@ -1,6 +1,7 @@
+﻿using Princz.Outbox.Serialization;
+using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
-using Microsoft.EntityFrameworkCore.Migrations;
 using Npgsql;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -11,7 +12,7 @@ namespace Princz.Outbox.Test.TestCases;
 public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
 {
     [Fact]
-    public async Task UpgradeFromPreviousSchema_PreservesPendingRowsAndAcceptsLargeNewMessages()
+    public async Task MigratedDatabase_OrdersColumnsWithoutAlignmentPadding()
     {
         var database = new TestDbInDocker();
         await database.InitializeAsync();
@@ -19,24 +20,13 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
         {
             var options = new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(database.ConnectionString).Options;
             await using var db = new OutboxDbContext(options);
-            var migrator = db.GetService<IMigrator>();
-            await migrator.MigrateAsync("20260603000000_AddLeaseColumnsAndInboxTable");
-            await db.Database.ExecuteSqlRawAsync("INSERT INTO outbox.outbox_message_types (assembly_qualified_type_name) VALUES ('upgrade')");
-            var existingId = Guid.NewGuid();
-            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO outbox.outbox_messages (id, type_id, occurred_on_utc, content) VALUES ({existingId}, {1}, {DateTime.UtcNow}, {new byte[] { 4, 5, 6 }})");
-            await migrator.MigrateAsync();
-            Assert.Equal(new byte[] { 4, 5, 6 }, (await db.OutboxMessages.SingleAsync(m => m.Id == existingId)).Content);
-            db.OutboxMessageTypes.Add(new OutboxMessageEntityType { Id = 42, AssemblyQualifiedTypeName = "explicit-after-upgrade" });
-            await db.SaveChangesAsync();
-            var content = new byte[131072];
-            new Random(457).NextBytes(content);
-            db.OutboxMessages.Add(new OutboxMessageEntity
-            {
-                Id = Guid.NewGuid(), TypeId = 42, OccurredOnUtc = DateTime.UtcNow, Content = content
-            });
-            await db.SaveChangesAsync();
-            Assert.Equal(2, await db.OutboxMessages.CountAsync());
-            Assert.Empty(await db.Database.GetPendingMigrationsAsync());
+            await db.Database.MigrateAsync();
+            // Column tetris: 8-byte columns, then 4- and 2-byte ones (type_id 4 + two smallints 2 + 2 keep retry_count
+            // 4-aligned), then the nullable uuid and the variable-length ones (uuid is char-aligned, so it adds no padding).
+            var columns = await db.Database.SqlQueryRaw<string>(
+                "SELECT attname::text AS \"Value\" FROM pg_attribute WHERE attrelid = 'outbox.outbox_messages'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum")
+                .ToListAsync();
+            Assert.Equal(["id", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "type_id", "content_format", "content_encoding", "retry_count", "error", "correlation_id", "traceparent", "content"], columns);
         }
         finally { await database.DisposeAsync(); }
     }
@@ -57,7 +47,7 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
             new Random(457).NextBytes(content);
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = Guid.NewGuid(), TypeId = 42, OccurredOnUtc = DateTime.UtcNow, Content = content
+                Id = OutboxMessageIds.New(), TypeId = 42, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = content
             });
             await db.SaveChangesAsync();
             Assert.Equal(content, (await db.OutboxMessages.SingleAsync()).Content);
@@ -77,11 +67,61 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
             await db.Database.MigrateAsync();
             Assert.False(db.Database.HasPendingModelChanges());
             var indexes = await db.Database.SqlQueryRaw<string>("SELECT indexname AS \"Value\" FROM pg_indexes WHERE schemaname = 'outbox'").ToListAsync();
-            Assert.Contains("IX_outbox_messages_processed", indexes);
+            // Retention walks the primary key by id range (REVISION 6): no processed index.
+            Assert.DoesNotContain("IX_outbox_messages_processed", indexes);
             Assert.Contains("IX_outbox_messages_dead_letters", indexes);
             Assert.Contains("IX_inbox_messages_processed", indexes);
+            Assert.Contains("IX_outbox_messages_fresh", indexes);
+            Assert.Contains("IX_outbox_messages_due", indexes);
+            Assert.DoesNotContain("IX_outbox_messages_pending", indexes);
         }
         finally { await database.DisposeAsync(); }
+    }
+
+    // §6 test 10, Split: column order of both tables, every index on state with its predicate, no foreign key, no type_id
+    // index, and the model matches the migration set. (The migrated and EnsureCreated catalogs are compared in
+    // OutboxPhysicalSchemaTests.)
+    [Fact]
+    public async Task MigratedSplitDatabase_ColumnsIndexesAndModel()
+    {
+        await using var administrator = new NpgsqlConnection(TestDbContextFactory.ConnectionString);
+        await administrator.OpenAsync();
+        var name = "regression_split_" + Guid.NewGuid().ToString("N");
+        await using (var create = new NpgsqlCommand($"CREATE DATABASE {name}", administrator))
+            await create.ExecuteNonQueryAsync();
+        try
+        {
+            var options = new DbContextOptionsBuilder<OutboxSplitDbContext>()
+                .UseNpgsql(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString) { Database = name }.ConnectionString).Options;
+            await using (var db = new OutboxSplitDbContext(options))
+            {
+                await db.Database.MigrateAsync();
+                Assert.False(db.Database.HasPendingModelChanges());
+                async Task<List<string>> ListAsync(string sql) => await db.Database.SqlQueryRaw<string>(sql).ToListAsync();
+                string Columns(string table) =>
+                    $"SELECT attname::text AS \"Value\" FROM pg_attribute WHERE attrelid = 'outbox.{table}'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum";
+                Assert.Equal(["id", "type_id", "content_format", "content_encoding", "correlation_id", "traceparent", "content"],
+                    await ListAsync(Columns("outbox_message_records")));
+                Assert.Equal(["id", "processed_on_utc", "next_retry_at", "failed_permanently_on_utc", "retry_count", "error"],
+                    await ListAsync(Columns("outbox_message_state")));
+                Assert.Equal(
+                [
+                    "CREATE INDEX \"IX_outbox_message_state_dead_letters\" ON outbox.outbox_message_state USING btree (failed_permanently_on_utc, id) WHERE (failed_permanently_on_utc IS NOT NULL)",
+                    "CREATE INDEX \"IX_outbox_message_state_due\" ON outbox.outbox_message_state USING btree (next_retry_at, id) WHERE ((processed_on_utc IS NULL) AND (failed_permanently_on_utc IS NULL) AND (next_retry_at IS NOT NULL))",
+                    "CREATE INDEX \"IX_outbox_message_state_fresh\" ON outbox.outbox_message_state USING btree (id) WHERE ((processed_on_utc IS NULL) AND (failed_permanently_on_utc IS NULL) AND (next_retry_at IS NULL))",
+                    "CREATE UNIQUE INDEX \"PK_outbox_message_state\" ON outbox.outbox_message_state USING btree (id) WITH (fillfactor='100')",
+                ], await ListAsync("SELECT indexdef AS \"Value\" FROM pg_indexes WHERE schemaname = 'outbox' AND tablename = 'outbox_message_state' ORDER BY indexname COLLATE \"C\""));
+                Assert.Equal(["PK_outbox_message_records"],
+                    await ListAsync("SELECT indexname::text AS \"Value\" FROM pg_indexes WHERE schemaname = 'outbox' AND tablename = 'outbox_message_records'"));
+                Assert.Empty(await ListAsync("SELECT conname::text AS \"Value\" FROM pg_constraint WHERE connamespace = 'outbox'::regnamespace AND contype = 'f'"));
+            }
+        }
+        finally
+        {
+            NpgsqlConnection.ClearAllPools();
+            await using var drop = new NpgsqlCommand($"DROP DATABASE {name} WITH (FORCE)", administrator);
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 
     [Theory]
@@ -91,53 +131,17 @@ public sealed class OutboxStorageRegressionTests(TestDbInDockerFixture fixture) 
     {
         var content = new byte[size];
         new Random(457).NextBytes(content);
-        var id = Guid.NewGuid();
+        var id = OutboxMessageIds.New();
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = id, TypeId = 1, OccurredOnUtc = DateTime.UtcNow, Content = content
+                Id = id, TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = content
             });
             await db.SaveChangesAsync();
         }
 
         await using var verify = TestDbContextFactory.CreateDbContext();
         Assert.Equal(content, (await verify.OutboxMessages.SingleAsync(m => m.Id == id)).Content);
-    }
-
-    [Fact]
-    public async Task LegacyReader_DifferentDataSources_NeverReturnsAnotherDatabaseRows()
-    {
-        var other = new TestDbInDockerFixture();
-        await other.InitializeAsync();
-        OutboxDbMethods.DrainPool();
-        try
-        {
-            await using (var db = TestDbContextFactory.CreateDbContext())
-            {
-                await db.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages");
-                db.OutboxMessages.Add(new OutboxMessageEntity
-                {
-                    Id = Guid.NewGuid(), TypeId = 1, OccurredOnUtc = DateTime.UtcNow, Content = [1, 2, 3]
-                });
-                await db.SaveChangesAsync();
-            }
-
-            await using var sourceA = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            await using var sourceB = NpgsqlDataSource.Create(other.TestDbInDocker.TestDbContextFactory.ConnectionString);
-            using (var first = await OutboxDbMethods.QueryUnprocessedOutboxMessages(sourceA, 10, CancellationToken.None))
-            {
-                foreach (var message in first.GetArrayWithActualContent()) message.Dispose();
-                Assert.Equal(1, first.ActualCount);
-            }
-            using var second = await OutboxDbMethods.QueryUnprocessedOutboxMessages(sourceB, 10, CancellationToken.None);
-            foreach (var message in second.GetArrayWithActualContent()) message.Dispose();
-            Assert.Equal(0, second.ActualCount);
-        }
-        finally
-        {
-            OutboxDbMethods.DrainPool();
-            await other.DisposeAsync();
-        }
     }
 }

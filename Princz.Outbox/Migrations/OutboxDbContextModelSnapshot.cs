@@ -24,24 +24,32 @@ namespace Princz.Outbox.Migrations
 
             modelBuilder.Entity("Princz.Outbox.Inbox.InboxMessageEntity", b =>
                 {
-                    b.Property<string>("MessageId")
-                        .HasColumnType("text")
-                        .HasColumnName("message_id");
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("message_id")
+                        .HasColumnOrder(1);
 
-                    b.Property<string>("ConsumerType")
-                        .HasColumnType("text")
-                        .HasColumnName("consumer_type");
+                    b.Property<int>("ConsumerId")
+                        .HasColumnType("integer")
+                        .HasColumnName("consumer_id")
+                        .HasColumnOrder(2);
 
                     b.Property<DateTime>("ProcessedOnUtc")
+                        .ValueGeneratedOnAdd()
                         .HasColumnType("timestamptz")
-                        .HasColumnName("processed_on_utc");
+                        .HasColumnName("processed_on_utc")
+                        .HasColumnOrder(0)
+                        .HasDefaultValueSql("clock_timestamp()");
 
-                    b.HasKey("MessageId", "ConsumerType");
+                    b.HasKey("MessageId", "ConsumerId");
 
                     b.HasIndex("ProcessedOnUtc")
                         .HasDatabaseName("IX_inbox_messages_processed");
 
-                    b.ToTable("inbox_messages", "outbox");
+                    b.ToTable("inbox_messages", "outbox", t =>
+                        {
+                            t.HasCheckConstraint("CK_inbox_messages_message_id_not_empty", "message_id <> '00000000-0000-0000-0000-000000000000'::uuid");
+                        });
                 });
 
             modelBuilder.Entity("Princz.Outbox.Outbox.Database.OutboxMessageEntity", b =>
@@ -55,65 +63,90 @@ namespace Princz.Outbox.Migrations
                         .IsRequired()
                         .HasColumnType("bytea")
                         .HasColumnName("content")
+                        .HasColumnOrder(11);
+
+                    b.Property<short>("ContentEncoding")
+                        .HasColumnType("smallint")
+                        .HasColumnName("content_encoding")
+                        .HasColumnOrder(6);
+
+                    b.Property<short>("ContentFormat")
+                        .HasColumnType("smallint")
+                        .HasColumnName("content_format")
                         .HasColumnOrder(5);
+
+                    b.Property<Guid?>("CorrelationId")
+                        .HasColumnType("uuid")
+                        .HasColumnName("correlation_id")
+                        .HasColumnOrder(9);
 
                     b.Property<string>("Error")
                         .HasColumnType("text")
                         .HasColumnName("error")
-                        .HasColumnOrder(4);
+                        .HasColumnOrder(8);
 
                     b.Property<DateTime?>("FailedPermanentlyOnUtc")
                         .HasColumnType("timestamptz")
-                        .HasColumnName("failed_permanently_on_utc");
+                        .HasColumnName("failed_permanently_on_utc")
+                        .HasColumnOrder(3);
 
-                    b.Property<DateTimeOffset?>("LeasedUntil")
+                    b.Property<DateTime?>("NextRetryAt")
                         .HasColumnType("timestamptz")
-                        .HasColumnName("leased_until");
-
-                    b.Property<string>("LockedBy")
-                        .HasColumnType("text")
-                        .HasColumnName("locked_by");
-
-                    b.Property<DateTimeOffset?>("NextRetryAt")
-                        .HasColumnType("timestamptz")
-                        .HasColumnName("next_retry_at");
-
-                    b.Property<DateTime>("OccurredOnUtc")
-                        .HasColumnType("timestamptz")
-                        .HasColumnName("occurred_on_utc")
-                        .HasColumnOrder(1);
+                        .HasColumnName("next_retry_at")
+                        .HasColumnOrder(2);
 
                     b.Property<DateTime?>("ProcessedOnUtc")
                         .HasColumnType("timestamptz")
                         .HasColumnName("processed_on_utc")
-                        .HasColumnOrder(2);
+                        .HasColumnOrder(1);
 
                     b.Property<int>("RetryCount")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
                         .HasDefaultValue(0)
-                        .HasColumnName("retry_count");
+                        .HasColumnName("retry_count")
+                        .HasColumnOrder(7);
+
+                    b.Property<string>("TraceParent")
+                        .HasColumnType("text")
+                        .HasColumnName("traceparent")
+                        .HasColumnOrder(10);
 
                     b.Property<int>("TypeId")
                         .HasColumnType("integer")
                         .HasColumnName("type_id")
-                        .HasColumnOrder(3);
+                        .HasColumnOrder(4);
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ProcessedOnUtc")
-                        .HasDatabaseName("IX_outbox_messages_processed")
-                        .HasFilter("processed_on_utc IS NOT NULL");
+                    b.HasIndex("Id")
+                        .HasDatabaseName("IX_outbox_messages_fresh")
+                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL");
 
                     b.HasIndex("FailedPermanentlyOnUtc", "Id")
                         .HasDatabaseName("IX_outbox_messages_dead_letters")
                         .HasFilter("failed_permanently_on_utc IS NOT NULL");
 
-                    b.HasIndex("OccurredOnUtc", "Id")
-                        .HasDatabaseName("IX_outbox_messages_pending")
-                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL");
+                    b.HasIndex("NextRetryAt", "Id")
+                        .HasDatabaseName("IX_outbox_messages_due")
+                        .HasFilter("processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL");
 
-                    b.ToTable("outbox_messages", "outbox");
+                    b.ToTable("outbox_messages", "outbox", t =>
+                        {
+                            t.HasCheckConstraint("CK_outbox_messages_id_not_empty", "id <> '00000000-0000-0000-0000-000000000000'");
+
+                            t.HasCheckConstraint("CK_outbox_messages_traceparent", "traceparent IS NULL OR octet_length(traceparent) = 55");
+                        });
+
+                    b
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_analyze_scale_factor", 0)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_analyze_threshold", 1000)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_cost_delay", 0)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_insert_scale_factor", 0)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_insert_threshold", 1000)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_scale_factor", 0)
+                        .HasAnnotation("Npgsql:StorageParameter:autovacuum_vacuum_threshold", 1000)
+                        .HasAnnotation("Npgsql:StorageParameter:vacuum_truncate", false);
                 });
 
             modelBuilder.Entity("Princz.Outbox.Outbox.Database.OutboxMessageEntityType", b =>
@@ -132,17 +165,6 @@ namespace Princz.Outbox.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("outbox_message_types", "outbox");
-                });
-
-            modelBuilder.Entity("Princz.Outbox.Outbox.Database.OutboxMessageEntity", b =>
-                {
-                    b.HasOne("Princz.Outbox.Outbox.Database.OutboxMessageEntityType", "Type")
-                        .WithMany()
-                        .HasForeignKey("TypeId")
-                        .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
-
-                    b.Navigation("Type");
                 });
 #pragma warning restore 612, 618
         }

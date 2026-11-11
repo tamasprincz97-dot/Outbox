@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><RunAnalyzers>false</RunAnalyzers>
+    <RootNamespace>Outbox.E6</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../Princz.Outbox/Princz.Outbox.csproj" />
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+  <ItemGroup><Compile Include="../Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" /></ItemGroup>
+</Project>

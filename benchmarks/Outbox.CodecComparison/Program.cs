@@ -163,7 +163,7 @@ internal static class Program
                         for (var i = workerIndex; i < count; i += concurrency)
                         {
                             writer.Reset(); codec.Write(writer);
-                            await publisher.PublishAsync(new OutboxStoredMessage(ids[i], 9110, writer.WrittenMemory, 0), ct);
+                            await publisher.PublishAsync(new OutboxStoredMessage(ids[i], 9110, writer.WrittenMemory, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), ct);
                         }
                     }
                 }
@@ -244,8 +244,10 @@ internal static class Program
     private sealed class Codec<T>(IOutboxSerializer serializer, T payload, string contentType) : ICodec where T : IPayload
     {
         public string ContentType => contentType;
-        public void Write(IBufferWriter<byte> writer) => serializer.Serialize(payload, writer);
-        public IPayload Decode(ReadOnlyMemory<byte> bytes) => (IPayload)serializer.DeserializeMemory(bytes, typeof(T))!;
+        // The payload is fixed, so every write applies the same encoding.
+        private OutboxContentEncoding _encoding;
+        public void Write(IBufferWriter<byte> writer) => _encoding = serializer.Serialize(payload, writer);
+        public IPayload Decode(ReadOnlyMemory<byte> bytes) => (IPayload)serializer.DeserializeMemory(bytes, typeof(T), serializer.Format, _encoding)!;
     }
     private sealed class ReusableWriter : IBufferWriter<byte>, IDisposable
     {

@@ -1,105 +1,84 @@
-using System.Runtime.CompilerServices;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Princz.Outbox.Logging;
+using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Telemetry;
 using Princz.Outbox.Outbox.Options;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
+/// <summary>
+/// The fresh lane: waits for a signal (a commit, the poll timer or startup), then drains fresh rows until nothing is left.
+/// A broker outage and a worker error each pause with a growing delay on the registered clock before the next attempt.
+/// Retries are <see cref="OutboxRetryService"/>'s.
+/// </summary>
 internal sealed class OutboxBackgroundService(
-    IServiceScopeFactory serviceScopeFactory,
     IOptions<OutboxOptions> outboxOptions,
     ILogger<OutboxBackgroundService> logger,
-    OutboxNotifier? notifier = null,
-    OutboxPipeline? pipeline = null,
-    TimeProvider? timeProvider = null) : Microsoft.Extensions.Hosting.BackgroundService
+    IOutboxNotifier notifier,
+    OutboxPipeline pipeline,
+    TimeProvider? timeProvider = null,
+    IOutboxStore? store = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
-    private readonly OutboxNotifier _notifier = notifier ?? new OutboxNotifier();
-    private readonly OutboxPipeline _pipeline = pipeline ?? new OutboxPipeline(serviceScopeFactory, outboxOptions);
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private int _totalIterations;
-    private int _totalProcessedMessages;
+    private long _totalIterations;
+    private long _totalProcessedMessages;
     private int _consecutiveOutages;
-
-    public void SignalNewMessages() => _notifier.SignalNewMessages();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var poller = PollAsync(lifetime.Token);
-        _notifier.SignalNewMessages();
+        _ = PollAsync(stoppingToken); // ends only when the host stops
+        notifier.Wake(); // drain any backlog left from before startup
+        var consecutiveErrors = 0;
         try
         {
-            var consecutiveErrors = 0;
-            while (!stoppingToken.IsCancellationRequested)
+            while (true)
             {
-                await _notifier.WaitAsync(stoppingToken).ConfigureAwait(false);
+                await notifier.WaitAsync(stoppingToken);
                 try
                 {
-                    bool mayHaveMore;
-                    do
-                    {
-                        mayHaveMore = await ProcessBatchAsync(stoppingToken).ConfigureAwait(false);
-                        if (_consecutiveOutages > 0)
-                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(1 << Math.Min(_consecutiveOutages - 1, 5), 30)), _timeProvider, stoppingToken).ConfigureAwait(false);
-                    } while (mayHaveMore && !stoppingToken.IsCancellationRequested);
+                    await DrainUntilIdleAsync(stoppingToken);
                     consecutiveErrors = 0;
                 }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
                 {
                     OutboxLogger.LogProcessorTickFailed(logger, ex, ++consecutiveErrors);
-                    await Task.Delay(TimeSpan.FromSeconds(Math.Min(consecutiveErrors * 2, 30)), _timeProvider, stoppingToken).ConfigureAwait(false);
-                    _notifier.SignalNewMessages();
+                    // A stop cancels the delay, which ends the loop below.
+                    await Task.Delay(GetErrorDelay(consecutiveErrors), _timeProvider, stoppingToken);
+                    notifier.Wake(); // drain again without waiting for the poll
                 }
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-            OutboxLogger.LogOperationCancelled(logger);
-        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
-            await lifetime.CancelAsync().ConfigureAwait(false);
-            try { await poller.ConfigureAwait(false); }
-            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
             OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
     }
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
-    private async ValueTask PollAsync(CancellationToken cancellationToken)
+    private async Task DrainUntilIdleAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(_options.OutboxProcessorFrequencySeconds), _timeProvider);
-        while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            _notifier.SignalNewMessages();
-    }
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-
-    private async ValueTask<bool> ProcessBatchAsync(CancellationToken cancellationToken)
-    {
-        OutboxLogger.LogStartingIteration(logger, ++_totalIterations);
-        OutboxDispatchResult result;
         bool mayHaveMore;
-        Exception? error = null;
-        if (_options.ConcurrentBatches > 1)
+        do
         {
-            (result, mayHaveMore, error) = await _pipeline.DrainAsync(cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await using var scope = serviceScopeFactory.CreateAsyncScope();
-            result = await scope.ServiceProvider.GetRequiredService<OutboxDispatcher>().DispatchAsync(cancellationToken).ConfigureAwait(false);
-            mayHaveMore = OutboxPipeline.MayHaveMore(result, _options.OutboxProcessorBatchSize);
-        }
-        _totalProcessedMessages += result.Published;
-        OutboxLogger.LogIterationCompleted(logger, _totalIterations, result.Published, _totalProcessedMessages);
+            mayHaveMore = await DrainOnceAsync(ct);
+            // A drain stops at an outage without spending retries; wait before reading the same rows again.
+            if (_consecutiveOutages > 0)
+                await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, ct);
+        } while ((mayHaveMore || _consecutiveOutages > 0) && !ct.IsCancellationRequested);
+    }
+
+    private async Task<bool> DrainOnceAsync(CancellationToken ct)
+    {
+        var (result, mayHaveMore, error) = await pipeline.DrainAsync(ct);
+        _totalProcessedMessages += result.Acknowledged;
+        OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
         if (result.PublisherUnavailable)
             OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
-        else if (_consecutiveOutages > 0)
+        // A failed read says nothing about the broker, so only a clean drain ends an outage.
+        else if (_consecutiveOutages > 0 && error is null)
         {
             OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
             _consecutiveOutages = 0;
@@ -107,5 +86,42 @@ internal sealed class OutboxBackgroundService(
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         return mayHaveMore;
     }
-}
 
+    /// <summary>Linear backoff after a worker error: 2, 4 ... 30 seconds.</summary>
+    internal static TimeSpan GetErrorDelay(int consecutiveErrors) => TimeSpan.FromSeconds(Math.Min(2 * consecutiveErrors, 30));
+
+    /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
+    internal static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
+        TimeSpan.FromSeconds(consecutiveOutages >= 6 ? 30 : 1 << (consecutiveOutages - 1));
+
+    private async Task PollAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(_options.PollInterval, _timeProvider);
+        while (await timer.WaitForNextTickAsync(ct))
+        {
+            notifier.Wake();
+            await RefreshOldestPendingAgeAsync(ct);
+        }
+    }
+
+    private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
+    private DateTimeOffset _oldestPendingRefreshedAt = DateTimeOffset.MinValue;
+
+    /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
+    internal async Task RefreshOldestPendingAgeAsync(CancellationToken ct)
+    {
+        if (store is null) return;
+        var now = _timeProvider.GetUtcNow();
+        if (now - _oldestPendingRefreshedAt < OldestPendingRefreshInterval) return;
+        _oldestPendingRefreshedAt = now;
+        try
+        {
+            var (oldest, deadLetters) = await store.GetBacklogAsync(ct);
+            OutboxInstrumentation.OldestPendingAgeSeconds =
+                oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
+            if (deadLetters is { } count) OutboxInstrumentation.DeadLetterCount = count;
+        }
+        // ponytail: a failed refresh keeps the last value and is not logged; the drain hits the same database and logs it.
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
+    }
+}

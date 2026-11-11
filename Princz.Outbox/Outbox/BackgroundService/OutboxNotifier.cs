@@ -1,8 +1,9 @@
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
 namespace Princz.Outbox.Outbox.BackgroundService;
 
-/// <summary>A bounded notification channel shared by producers and the local worker.</summary>
+/// <summary>A bounded in-process notification channel shared by producers and the local worker. The default notifier.</summary>
 public sealed class OutboxNotifier : IOutboxNotifier
 {
     private readonly Channel<byte> _channel = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
@@ -14,6 +15,6 @@ public sealed class OutboxNotifier : IOutboxNotifier
 
     public void SignalNewMessages() => _channel.Writer.TryWrite(0);
 
-    internal ValueTask<byte> WaitAsync(CancellationToken cancellationToken) =>
-        _channel.Reader.ReadAsync(cancellationToken);
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask WaitAsync(CancellationToken ct) => await _channel.Reader.ReadAsync(ct);
 }

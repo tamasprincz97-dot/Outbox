@@ -12,6 +12,13 @@ namespace Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities
         public FirstMicroserviceDbContext(DbContextOptions<FirstMicroserviceDbContext> options)
             : base(options) { }
 
+        /// <summary>For the per-layout test contexts, which EF models separately.</summary>
+        protected FirstMicroserviceDbContext(DbContextOptions options)
+            : base(options) { }
+
+        // Tier 2: OUTBOX_TEST_LAYOUT picks the layout every suite that is not parameterized over layouts runs against.
+        protected override Princz.Outbox.Outbox.Storage.OutboxStorageLayout StorageLayout => Princz.Outbox.Test.TestUtils.TestLayout.Current;
+
         public virtual DbSet<Product> Products { get; set; }
     }
 }

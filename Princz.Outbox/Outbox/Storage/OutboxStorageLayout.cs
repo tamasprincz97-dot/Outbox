@@ -1,0 +1,380 @@
+using CommunityToolkit.Diagnostics;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
+using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Serialization;
+
+namespace Princz.Outbox.Outbox.Storage;
+
+/// <summary>Physical table layout of the PostgreSQL outbox. Must match the schema (outbox.sql or outbox-split.sql).</summary>
+public enum OutboxStorageLayout
+{
+    /// <summary>outbox.outbox_messages: state and payload in one row. Default.</summary>
+    SingleTable = 0,
+    /// <summary>outbox.outbox_message_records (written once: id, type_id, content_format, content_encoding, correlation_id,
+    /// traceparent, content) +
+    /// outbox.outbox_message_state (what dispatch updates).</summary>
+    Split = 1,
+}
+
+/// <summary>What the dispatcher does with a published message. Registration: <c>AddOutboxCompletion</c>.</summary>
+public enum OutboxCompletion
+{
+    /// <summary>Set processed_on_utc; rows stay until retention. Both layouts. Default.</summary>
+    MarkProcessed = 0,
+    /// <summary>Delete the whole message (both tables under Split). No processed history.</summary>
+    DeleteMessage = 1,
+}
+
+/// <summary>
+/// Every statement whose text depends on the layout. Contract every instance keeps:
+/// <list type="bullet">
+/// <item>FreshRead/DueRead: $1 = limit; columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
+/// content_format smallint, content_encoding smallint, traceparent text NULL, correlation_id uuid NULL), the first seven never
+/// NULL; only state rows are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
+/// <item>Complete/DeleteMessage/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays
+/// (a NULL delay dead-letters the row); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
+/// <item>Insert (one batch command per message, one text for every row): $1 id uuid, $2 type_id int, $3 content_format
+/// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea.
+/// InsertUnnest: @ids @types @encodings @traceparents @correlations @contents, and the scalar @format.</item>
+/// <item>Ordering: ids are time-ordered (ULID or UUIDv7, checked by every writer), so the fresh lane claims ORDER BY id and
+/// the due lane ORDER BY next_retry_at, id. No time column is stored: the enqueue time is <see cref="MessageTimeSql"/>.</item>
+/// <item>PurgeProcessed/PurgeFailed: $1 cutoff timestamptz, $2 limit int, $3 exclusive upper id bound uuid (all
+/// ones when the tables are not partitioned; see <see cref="OutboxPartitioning"/>), $4 resume-after id uuid (the zero uuid
+/// first). They walk the primary key by id range (below <see cref="OutboxSchema.IdUpperBoundSql"/> of the cutoff: a message
+/// is processed or dead-lettered after its id time) in id order, and return one row (the id) per message deleted; the caller
+/// passes the largest as the next $4, so a purge run walks the rows it keeps once, not once per batch.</item>
+/// <item>Retry and the Split DeleteMessage carry a redundant <c>id = ANY(...)</c> qual, so a custom plan prunes partitions.</item>
+/// <item>No foreign keys: every statement that removes a message deletes both tables explicitly, state, then records. A record
+/// row is deleted only by a statement that first deleted or holds its state row.</item>
+/// </list>
+/// </summary>
+internal sealed class OutboxLayoutSql
+{
+    internal required OutboxStorageLayout Layout { get; init; }
+    internal required string FreshRead { get; init; }
+    internal required string DueRead { get; init; }
+    internal required string Complete { get; init; }
+    internal required string DeleteMessage { get; init; }
+    internal required string Retry { get; init; }
+    internal required string DeadLetters { get; init; }
+    internal required string Replay { get; init; }
+    internal required string OldestPending { get; init; }
+    internal required string Insert { get; init; }
+    internal required string InsertUnnest { get; init; }
+    /// <summary>Executed in order inside the unit's transaction.</summary>
+    internal required CopyTarget[] Copy { get; init; }
+    internal required string PurgeProcessed { get; init; }
+    internal required string PurgeFailed { get; init; }
+    /// <summary>Outbox-owned tables in insert order (tests, harness, TRUNCATE).</summary>
+    internal required string[] Tables { get; init; }
+
+    // Each purge statement locks the rows it picks and skips locked ones, so cleanup on several instances takes different
+    // rows instead of queuing on the same oldest ones. MATERIALIZED runs the pick once: inlined, the LIMIT could be evaluated
+    // again and delete rows it never locked.
+    internal const string InboxPurgeSql =
+        "WITH picked AS MATERIALIZED (SELECT ctid FROM outbox.inbox_messages " +
+        "WHERE processed_on_utc < $1 LIMIT $2 FOR UPDATE SKIP LOCKED) " +
+        "DELETE FROM outbox.inbox_messages i USING picked WHERE i.ctid = picked.ctid";
+
+    // One claim per lane, each over its own partial index (IX_outbox_messages_fresh, IX_outbox_messages_due). NO KEY UPDATE
+    // is enough for the UPDATE outcomes, which never change the key. With DeleteMessage the save's DELETE upgrades the
+    // lock to FOR UPDATE, which conflicts only with FOR KEY SHARE (foreign keys; the outbox tables have none). statement_timestamp(), unlike clock_timestamp(), is stable within the statement, so the planner can bound the
+    // due scan instead of filtering every waiting row. Dividing by zero in the save statements raises an error inside the
+    // transaction, so the COMMIT later in the same command never runs.
+    /// <summary>The dead-letter gauge counts at most this many rows, so its query stays bounded; the gauge saturates here.</summary>
+    internal const int DeadLetterCountCap = 10001;
+
+    internal static readonly OutboxLayoutSql Single = new()
+    {
+        Layout = OutboxStorageLayout.SingleTable,
+        FreshRead = """
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id
+            FROM outbox.outbox_messages
+            WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+            ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
+            """,
+        DueRead = """
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id
+            FROM outbox.outbox_messages
+            WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+              AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+            ORDER BY next_retry_at, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
+            """,
+        Complete = """
+            WITH updated AS (
+                UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
+                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                RETURNING id
+            )
+            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
+            """,
+        // OutboxCompletion.DeleteMessage: same guard, but the row is gone instead of waiting for cleanup.
+        DeleteMessage = """
+            WITH deleted AS (
+                DELETE FROM outbox.outbox_messages
+                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                RETURNING id
+            )
+            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
+            """,
+        Retry = """
+            WITH updated AS (
+                UPDATE outbox.outbox_messages m
+                SET retry_count = r.count + 1, error = r.error,
+                    next_retry_at = clock_timestamp() + r.delay,
+                    failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
+                FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
+                WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
+                RETURNING m.id
+            )
+            SELECT 1 / CASE WHEN count(*) = cardinality(@retry_ids::uuid[]) THEN 1 ELSE 0 END FROM updated
+            """,
+        DeadLetters = """
+            SELECT id, type_id, retry_count, error, failed_permanently_on_utc
+            FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL
+            ORDER BY failed_permanently_on_utc, id LIMIT $1
+            """,
+        Replay = """
+            UPDATE outbox.outbox_messages SET retry_count = 0, error = NULL, next_retry_at = NULL,
+                failed_permanently_on_utc = NULL
+            WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+            """,
+        // Two index probes. Fresh: the first entry of IX_outbox_messages_fresh. Due: the first entry of IX_outbox_messages_due,
+        // the retry due longest, in claim order. Retries still waiting are not dispatchable, so they do not count.
+        // Ids are time-ordered, so the time of the lowest fresh id is the oldest fresh row.
+        // ponytail: the due half is the retry due longest, not the oldest due id; min() over the due range would scan the
+        // whole due backlog on every refresh. The second column is the dead-letter count (the outbox.dead_letters gauge), an
+        // index-only count over IX_outbox_messages_dead_letters, capped at DeadLetterCountCap rows so each refresh stays bounded.
+        OldestPending = $"""
+            SELECT LEAST(
+                (SELECT {MessageTimeSql("id")} FROM outbox.outbox_messages
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+                 ORDER BY id LIMIT 1),
+                (SELECT {MessageTimeSql("id")} FROM outbox.outbox_messages
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+                 ORDER BY next_retry_at, id LIMIT 1)),
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
+            """,
+        Insert = "INSERT INTO outbox.outbox_messages " +
+            "(id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
+            "VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        InsertUnnest = """
+            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+            SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+            FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
+                @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)
+            """,
+        Copy =
+        [
+            new("COPY outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
+                "FROM STDIN (FORMAT BINARY)", CopyColumns.Record),
+        ],
+        PurgeProcessed = Purge("outbox.outbox_messages", "processed_on_utc"),
+        PurgeFailed = Purge("outbox.outbox_messages", "failed_permanently_on_utc"),
+        Tables = ["outbox_messages"],
+    };
+
+    // The claims read the record through CROSS JOIN LATERAL (... LIMIT 1): the LIMIT keeps the planner from pulling the
+    // subquery up into a join, so it is always a parameterized nested loop on the records PK (with run-time pruning when the
+    // tables are partitioned), never a hash or merge join over every records row at large batch sizes.
+    // Split by mutability. Records (id, type_id, content) is written once and never updated; state holds
+    // what dispatch changes and carries the lane indexes. There is no foreign key between them: the writers insert both rows
+    // in one statement or transaction, so every state row has its record and the claim's join never drops one. Claims lock
+    // only state rows (inside a MATERIALIZED CTE, so the LIMIT and the lock run once over the lane index) and read records
+    // unlocked. Writes go records first. Deletes go state, then records, explicitly.
+    internal static readonly OutboxLayoutSql Split = new()
+    {
+        Layout = OutboxStorageLayout.Split,
+        FreshRead = """
+            WITH c AS MATERIALIZED (
+                SELECT id, retry_count FROM outbox.outbox_message_state
+                WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+                ORDER BY id LIMIT $1
+                FOR NO KEY UPDATE SKIP LOCKED)
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+            FROM c CROSS JOIN LATERAL (
+                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+                FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
+            """,
+        DueRead = """
+            WITH c AS MATERIALIZED (
+                SELECT id, retry_count FROM outbox.outbox_message_state
+                WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+                  AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+                ORDER BY next_retry_at, id LIMIT $1
+                FOR NO KEY UPDATE SKIP LOCKED)
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+            FROM c CROSS JOIN LATERAL (
+                SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+                FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
+            """,
+        Complete = """
+            WITH updated AS (
+                UPDATE outbox.outbox_message_state SET processed_on_utc = clock_timestamp()
+                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                RETURNING id)
+            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
+            """,
+        DeleteMessage = """
+            WITH deleted AS (
+                DELETE FROM outbox.outbox_message_state
+                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                RETURNING id
+            ), records AS (
+                DELETE FROM outbox.outbox_message_records r USING deleted WHERE r.id = deleted.id AND r.id = ANY(@completed::uuid[]))
+            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
+            """,
+        // The record is untouched, and on exhaustion it stays for replay.
+        Retry = """
+            WITH updated AS (
+                UPDATE outbox.outbox_message_state m
+                SET retry_count = r.count + 1, error = r.error,
+                    next_retry_at = clock_timestamp() + r.delay,
+                    failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
+                FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
+                WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
+                RETURNING m.id)
+            SELECT 1 / CASE WHEN count(*) = cardinality(@retry_ids::uuid[]) THEN 1 ELSE 0 END FROM updated
+            """,
+        DeadLetters = """
+            SELECT s.id, r.type_id, s.retry_count, s.error, s.failed_permanently_on_utc
+            FROM outbox.outbox_message_state s JOIN outbox.outbox_message_records r ON r.id = s.id
+            WHERE s.failed_permanently_on_utc IS NOT NULL
+            ORDER BY s.failed_permanently_on_utc, s.id LIMIT $1
+            """,
+        Replay = """
+            UPDATE outbox.outbox_message_state SET retry_count = 0, error = NULL, next_retry_at = NULL, failed_permanently_on_utc = NULL
+            WHERE id = $1 AND failed_permanently_on_utc IS NOT NULL AND processed_on_utc IS NULL
+            """,
+        // The time of the first entry of each lane index: no join, no column (the same shape as SingleTable's).
+        // The second column counts dead letters over IX_outbox_message_state_dead_letters, capped like SingleTable's.
+        OldestPending = $"""
+            SELECT LEAST(
+                (SELECT {MessageTimeSql("id")} FROM outbox.outbox_message_state
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+                 ORDER BY id LIMIT 1),
+                (SELECT {MessageTimeSql("id")} FROM outbox.outbox_message_state
+                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+                 ORDER BY next_retry_at, id LIMIT 1)),
+                (SELECT count(*) FROM (SELECT 1 FROM outbox.outbox_message_state WHERE failed_permanently_on_utc IS NOT NULL LIMIT {DeadLetterCountCap}) d)
+            """,
+        Insert = """
+            WITH r AS (INSERT INTO outbox.outbox_message_records
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+                VALUES ($1, $2, $3, $4, $5, $6, $7))
+            INSERT INTO outbox.outbox_message_state (id) VALUES ($1)
+            """,
+        InsertUnnest = """
+            WITH r AS (
+                INSERT INTO outbox.outbox_message_records
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+                SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+                FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
+                    @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content))
+            INSERT INTO outbox.outbox_message_state (id) SELECT * FROM unnest(@ids::uuid[])
+            """,
+        Copy =
+        [
+            new("COPY outbox.outbox_message_records (id, type_id, content_format, content_encoding, correlation_id, traceparent, content) " +
+                "FROM STDIN (FORMAT BINARY)", CopyColumns.Record),
+            new("COPY outbox.outbox_message_state (id) FROM STDIN (FORMAT BINARY)", CopyColumns.Id),
+        ],
+        // State first, then the records of the state rows actually deleted; the ids come from state, so a missing record
+        // cannot shorten the batch and end the keyset walk early.
+        PurgeProcessed = SplitPurge("processed_on_utc"),
+        PurgeFailed = SplitPurge("failed_permanently_on_utc"),
+        Tables = ["outbox_message_records", "outbox_message_state"],
+    };
+
+    // Keyset over the primary key: the id range bounds the scan, and only rows the time column says are past the cutoff go.
+    private static string Purge(string table, string column) => $"""
+        WITH picked AS MATERIALIZED (
+            SELECT id FROM {table}
+            WHERE id > $4 AND id < LEAST({OutboxSchema.IdUpperBoundSql("$1")}, $3)
+              AND {column} IS NOT NULL AND {column} < $1
+            ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
+        DELETE FROM {table} m USING picked WHERE m.id = picked.id RETURNING m.id
+        """;
+
+    private static string SplitPurge(string column) => $"""
+        WITH picked AS MATERIALIZED (
+            SELECT id FROM outbox.outbox_message_state
+            WHERE id > $4 AND id < LEAST({OutboxSchema.IdUpperBoundSql("$1")}, $3)
+              AND {column} IS NOT NULL AND {column} < $1
+            ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED
+        ), gone AS (
+            DELETE FROM outbox.outbox_message_state m USING picked WHERE m.id = picked.id RETURNING m.id
+        ), records AS (
+            DELETE FROM outbox.outbox_message_records r USING gone WHERE r.id = gone.id AND r.id > $4 AND r.id < $3)
+        SELECT id FROM gone
+        """;
+
+    /// <summary>The save statement of one completion mode.</summary>
+    internal string CompleteSql(OutboxCompletion completion) => completion switch
+    {
+        OutboxCompletion.MarkProcessed => Complete,
+        OutboxCompletion.DeleteMessage => DeleteMessage,
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(completion)),
+    };
+
+    /// <summary>Throws on a completion mode that is not defined.</summary>
+    internal static void Validate(OutboxCompletion completion)
+    {
+        if (!Enum.IsDefined(completion)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(completion));
+    }
+
+    /// <summary>
+    /// The SQL time (timestamptz, ms precision) of a time-ordered uuid expression: the same instant as
+    /// <see cref="Utils.OutboxMessageIds.GetTimestamp"/>, and the body of the migrations' <c>outbox.message_time(id)</c>.
+    /// Runtime statements inline it, so a schema made by EnsureCreated (which has no function) works too.
+    /// </summary>
+    internal static string MessageTimeSql(string id) =>
+        $"to_timestamp(('x' || left(encode(uuid_send({id}), 'hex'), 12))::bit(48)::bigint / 1000.0)";
+
+    /// <summary>CREATE OR REPLACE of <c>outbox.message_time(id uuid)</c>, which both migration sets run.</summary>
+    internal static readonly string MessageTimeFunctionSql =
+        "CREATE OR REPLACE FUNCTION outbox.message_time(id uuid) RETURNS timestamptz LANGUAGE sql IMMUTABLE PARALLEL SAFE " +
+        $"RETURN {MessageTimeSql("id")};";
+
+    internal static OutboxLayoutSql For(OutboxStorageLayout layout) => layout switch
+    {
+        OutboxStorageLayout.SingleTable => Single,
+        OutboxStorageLayout.Split => Split,
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<OutboxLayoutSql>(nameof(layout)),
+    };
+
+    internal string ReadSql(OutboxReadLane lane) => lane == OutboxReadLane.Due ? DueRead : FreshRead;
+
+    /// <summary>
+    /// Which layout an EF model maps: the main table of <see cref="OutboxMessageEntity"/> (records under Split). Throws for any
+    /// other mapping, for example a context derived from <see cref="OutboxDbContext"/> whose <c>OnModelCreating</c> skips the
+    /// base call and so falls back to EF's conventions: the store's SQL would read tables EF never writes.
+    /// </summary>
+    internal static OutboxStorageLayout LayoutOf(IModel model)
+    {
+        var entity = model.FindEntityType(typeof(OutboxMessageEntity));
+        var (schema, table) = (entity?.GetSchema(), entity?.GetTableName());
+        if (schema == "outbox" && table == "outbox_messages") return OutboxStorageLayout.SingleTable;
+        if (schema == "outbox" && table == "outbox_message_records") return OutboxStorageLayout.Split;
+        return ThrowHelper.ThrowInvalidOperationException<OutboxStorageLayout>(entity is null
+            ? $"The model does not map {nameof(OutboxMessageEntity)}; call modelBuilder.AddOutboxEntities(layout)."
+            : $"{nameof(OutboxMessageEntity)} is mapped to {schema ?? "(default schema)"}.{table}, not to the outbox tables. Call "
+              + "modelBuilder.AddOutboxEntities(layout), or base.OnModelCreating in a context derived from OutboxDbContext.");
+    }
+}
+
+/// <summary>The columns one COPY target writes.</summary>
+internal enum CopyColumns : byte
+{
+    /// <summary>The id alone: the Split state row.</summary>
+    Id,
+    /// <summary>Every immutable column, in this order: id, type_id, content_format, content_encoding, correlation_id,
+    /// traceparent, content. The whole single-table row, or the Split record.</summary>
+    Record,
+}
+
+/// <summary>One binary COPY statement of a layout's writer and the columns it takes.</summary>
+internal readonly record struct CopyTarget(string Sql, CopyColumns Columns);

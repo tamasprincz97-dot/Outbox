@@ -1,12 +1,12 @@
-using CommunityToolkit.Diagnostics;
+﻿using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Princz.Outbox.Telemetry;
 
 namespace Princz.Outbox.EFCore
 {
@@ -15,7 +15,7 @@ namespace Princz.Outbox.EFCore
     /// Register via optionsBuilder.AddInterceptors(...). Prefer the context-bound overloads
     /// when an async flow uses more than one DbContext.
     /// </summary>
-    public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor
+    public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor, IDbTransactionInterceptor
     {
         // Nodes are immutable so additions in a child ExecutionContext cannot mutate its parent.
         // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
@@ -24,13 +24,27 @@ namespace Princz.Outbox.EFCore
 
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
-        private readonly IOutboxMessageIdGenerator _idGenerator;
+        private readonly TimeSpan _maxIdClockSkew;
+        private readonly TimeSpan? _maxIdAge;
+        private readonly Outbox.BackgroundService.IOutboxNotifier? _notifier;
 
-        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, IOutboxMessageIdGenerator idGenerator)
+        /// <param name="serializer">Serializes the pending messages at save.</param>
+        /// <param name="timeProvider">The clock the id check (<see cref="Outbox.Options.OutboxOptions.MaxIdClockSkew"/>) uses.</param>
+        /// <param name="maxIdClockSkew">Defaults to <see cref="Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew"/>.</param>
+        /// <param name="maxIdAge">See <see cref="Outbox.Options.OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
+        /// <param name="notifier">
+        /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
+        /// transaction started through the context commits. A transaction that is committed outside EF (an enlisted
+        /// <c>DbTransaction</c>, a <c>TransactionScope</c>) gives no signal, so its messages wait for the worker's poll.
+        /// </param>
+        public OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
+            TimeSpan? maxIdAge = null, Outbox.BackgroundService.IOutboxNotifier? notifier = null)
         {
+            _notifier = notifier;
             _serializer = serializer;
             _timeProvider = timeProvider;
-            _idGenerator = idGenerator;
+            _maxIdClockSkew = maxIdClockSkew ?? Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew;
+            _maxIdAge = maxIdAge;
         }
 
         /// <summary>
@@ -44,8 +58,9 @@ namespace Princz.Outbox.EFCore
         /// <summary>Buffers a message by runtime type for the next save in this async flow.</summary>
         public static void AddPendingMessage(Type messageType, object message)
         {
-            ValidateMessage(messageType, message);
-            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message)), TrimConsumedHead());
+            var id = ValidateMessage(messageType, message);
+            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message, id,
+                OutboxEventId.CurrentTraceParent())), TrimConsumedHead());
         }
 
         /// <summary>
@@ -61,23 +76,25 @@ namespace Princz.Outbox.EFCore
             ArgumentNullException.ThrowIfNull(dbContext);
             if (dbContext is not IOutboxDbContext)
                 ThrowHelper.ThrowArgumentException(nameof(dbContext), $"The context must implement {nameof(IOutboxDbContext)}.");
-            ValidateMessage(messageType, message);
+            var id = ValidateMessage(messageType, message);
             var state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
             lock (state)
             {
                 state.ResetForLease(dbContext.ContextId);
-                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message)));
+                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent())));
             }
         }
 
-        private static void ValidateMessage(Type messageType, object message)
+        /// <summary>Returns the message's id, read once here so a retried save writes the same row id.</summary>
+        private static Guid ValidateMessage(Type messageType, object message)
         {
             ArgumentNullException.ThrowIfNull(messageType);
             ArgumentNullException.ThrowIfNull(message);
-            if (message is not IOutboxEvent)
-                ThrowHelper.ThrowArgumentException(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
+            if (message is not IOutboxEvent outboxEvent)
+                return ThrowHelper.ThrowArgumentException<Guid>(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
             if (!messageType.IsInstanceOfType(message))
                 ThrowHelper.ThrowArgumentException(nameof(message), "The message must be assignable to its declared message type.");
+            return OutboxEventId.Of(outboxEvent);
         }
 
         public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
@@ -98,15 +115,51 @@ namespace Princz.Outbox.EFCore
 
         public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
         {
-            FinishSave(eventData.Context, succeeded: true);
+            SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
             return result;
         }
 
         public override ValueTask<int> SavedChangesAsync(
             SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
         {
-            FinishSave(eventData.Context, succeeded: true);
+            SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
             return ValueTask.FromResult(result);
+        }
+
+        public void TransactionCommitted(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData) =>
+            SignalIfSavedIn(eventData);
+
+        public Task TransactionCommittedAsync(System.Data.Common.DbTransaction transaction, TransactionEndEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            SignalIfSavedIn(eventData);
+            return Task.CompletedTask;
+        }
+
+        /// <summary>Signals now when EF committed the save itself; inside a transaction, when that transaction commits.</summary>
+        private void SignalOrDefer(DbContext? context, int saved)
+        {
+            if (saved == 0 || _notifier is null) return;
+            if (context!.Database.CurrentTransaction is not { } transaction) Signal();
+            else if (Contexts.TryGetValue(context, out var state))
+                lock (state) state.SavedIn = transaction.TransactionId;
+        }
+
+        private void SignalIfSavedIn(TransactionEndEventData eventData)
+        {
+            if (_notifier is null || eventData.Context is not { } context || !Contexts.TryGetValue(context, out var state)) return;
+            lock (state)
+            {
+                if (state.SavedIn != eventData.TransactionId) return;
+                state.SavedIn = null;
+            }
+            Signal();
+        }
+
+        private void Signal()
+        {
+            // The rows are committed, so a notifier that throws must not fail the save; the poll still finds them.
+            try { _notifier!.SignalNewMessages(); } catch (Exception) { }
         }
 
         public override void SaveChangesFailed(DbContextErrorEventData eventData) =>
@@ -167,14 +220,23 @@ namespace Princz.Outbox.EFCore
             try
             {
                 var now = _timeProvider.GetUtcNow();
+                var format = _serializer.Format;
+                // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
+                foreach (var (_, item) in attempt.Messages)
+                    OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
                 foreach (var (_, item) in attempt.Messages)
                 {
+                    var (content, encoding) = _serializer.Serialize(item.Message, item.MessageType);
                     var entity = new OutboxMessageEntity
                     {
-                        Id = _idGenerator.GenerateNewMessageId(now),
-                        OccurredOnUtc = now.UtcDateTime,
+                        Id = item.Id,
                         TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
-                        Content = _serializer.Serialize(item.Message, item.MessageType),
+                        Content = content,
+                        ContentFormat = format,
+                        ContentEncoding = encoding,
+                        // Captured when the message was added, which is its enqueue: the save may run under another Activity.
+                        TraceParent = item.TraceParent,
+                        CorrelationId = OutboxEventId.CorrelationOf(item.Message),
                     };
                     // Register before tracking so a tracking error also releases every created entity.
                     attempt.AddedMessages.Add(entity);
@@ -188,16 +250,19 @@ namespace Princz.Outbox.EFCore
             }
         }
 
-        private static void FinishSave(DbContext? dbContext, bool succeeded)
+        /// <summary>Ends the save attempt; returns how many messages it saved (0 when it failed or had none).</summary>
+        private static int FinishSave(DbContext? dbContext, bool succeeded)
         {
             if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
-                return;
+                return 0;
 
+            int saved;
             lock (state)
             {
                 var attempt = state.Attempt;
                 if (attempt is null)
-                    return;
+                    return 0;
+                saved = succeeded ? attempt.Messages.Count : 0;
                 state.Attempt = null;
                 foreach (var (pending, _) in attempt.Messages)
                 {
@@ -208,6 +273,8 @@ namespace Princz.Outbox.EFCore
                 }
                 if (succeeded)
                 {
+                    // Saved, not necessarily committed: an enclosing transaction may still roll back.
+                    OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
                     state.Pending.RemoveAll(static item => item.IsConsumed);
                 }
                 else
@@ -217,6 +284,7 @@ namespace Princz.Outbox.EFCore
                 }
             }
             Pending.Value = TrimConsumedHead();
+            return saved;
         }
 
         private static AmbientNode? TrimConsumedHead()
@@ -234,6 +302,8 @@ namespace Princz.Outbox.EFCore
             private DbContextId _contextId = contextId;
             public List<PendingMessage> Pending { get; } = [];
             public SaveAttempt? Attempt { get; set; }
+            /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
+            public Guid? SavedIn { get; set; }
 
             public void ResetForLease(DbContextId currentContextId)
             {
@@ -247,6 +317,7 @@ namespace Princz.Outbox.EFCore
                         pending.Release(attempt);
                 Pending.Clear();
                 Attempt = null;
+                SavedIn = null;
                 _contextId = currentContextId;
             }
         }
@@ -294,5 +365,6 @@ namespace Princz.Outbox.EFCore
         }
     }
 
-    internal sealed record OutboxPendingMessage(Type MessageType, object Message);
+    /// <summary>A pending message; TraceParent is the traceparent of the Activity recorded when it was added.</summary>
+    internal sealed record OutboxPendingMessage(Type MessageType, object Message, Guid Id, string? TraceParent);
 }

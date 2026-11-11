@@ -1,3 +1,4 @@
+using Princz.Outbox.Serialization;
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,18 +18,6 @@ public sealed class OutboxDrainAndMetricsTests
 {
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
 
-    [Fact]
-    public void SingleDispatcherRegistration_IsRejected()
-    {
-        using var source = NpgsqlDataSource.Create("Host=unused");
-        var services = new ServiceCollection();
-
-        var error = Assert.Throws<ArgumentException>(() => services.AddNpgsqlOutboxServices(source, singleDispatcher: true));
-
-        Assert.Equal("singleDispatcher", error.ParamName);
-        Assert.Empty(services);
-    }
-
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
@@ -36,7 +25,7 @@ public sealed class OutboxDrainAndMetricsTests
     {
         var store = new Store(0);
         await using var provider = Worker(store, new Publisher(), o => o.ConcurrentBatches = concurrentBatches);
-        var worker = provider.GetServices<IHostedService>().Single();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
         await worker.StartAsync(default);
         await store.WaitForReadsAsync(1);
         await Task.Delay(100);
@@ -58,8 +47,8 @@ public sealed class OutboxDrainAndMetricsTests
     {
         var store = new Store(1050);
         var publisher = new Publisher();
-        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = concurrentBatches; o.OutboxProcessorBatchSize = 10; o.OutboxProcessorMaxParalleism = 8; });
-        var worker = provider.GetServices<IHostedService>().Single();
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = concurrentBatches; o.BatchSize = 10; o.PublishParallelism = 8; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
         await worker.StartAsync(default);
         await store.WaitForCompletedAsync(1050);
         await worker.StopAsync(default);
@@ -73,7 +62,7 @@ public sealed class OutboxDrainAndMetricsTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var publisher = new Publisher { Hold = position => position == 2 ? release.Task : Task.CompletedTask };
         var store = new Store(20);
-        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.OutboxProcessorBatchSize = 1; });
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 1; });
         var drain = provider.GetRequiredService<OutboxPipeline>().DrainAsync(default);
 
         // A wave barrier would stop at the first wave containing the held message.
@@ -81,14 +70,82 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.False(drain.IsCompleted);
         release.SetResult();
 
-        Assert.Equal(20, (await drain).Result.Acknowledged);
+        Assert.Equal(20, (await drain.AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Result.Acknowledged);
+    }
+
+    [Fact]
+    public async Task DispatchWave_WaitsForSiblingAfterBatchFailure()
+    {
+        var siblingStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSibling = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publisher = new Publisher
+        {
+            Hold = position =>
+            {
+                if (position == 1)
+                    return Task.CompletedTask;
+
+                siblingStarted.SetResult();
+                return releaseSibling.Task;
+            }
+        };
+        var store = new Store(2) { FailSaveAt = 1 };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 1; });
+        var dispatch = provider.GetRequiredService<OutboxPipeline>().DispatchAsync().AsTask();
+        try
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            await siblingStarted.Task.WaitAsync(patience.Token);
+            while (!store.Batches.Any(batch => batch.Disposed))
+                await Task.Delay(5, patience.Token);
+
+            Assert.False(dispatch.IsCompleted);
+        }
+        finally
+        {
+            releaseSibling.SetResult();
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => dispatch.WaitAsync(Patience));
+        Assert.Equal("database rejected the outcome", error.Message);
+        Assert.Equal(2, publisher.Published);
+        Assert.All(store.Batches, batch => Assert.True(batch.Disposed));
+    }
+
+    [Fact]
+    public async Task RetryLane_DrainsDueRows_WhileAFreshBacklogWaits_AndNeverTakesFreshRows()
+    {
+        var store = new Store(50) { Due = 25 };
+        await using var provider = Worker(store, new Publisher(), o => { o.BatchSize = 10; o.RetryPollInterval = TimeSpan.FromMilliseconds(10); });
+        var retries = provider.GetServices<IHostedService>().OfType<OutboxRetryService>().Single();
+
+        await retries.StartAsync(default);
+        await store.WaitForCompletedAsync(25);
+        await retries.StopAsync(default);
+
+        Assert.Equal(0, store.Due);
+        Assert.Equal(50, store.Remaining);
+    }
+
+    [Fact]
+    public async Task RetryLane_SurvivesAFailedBatch_AndKeepsPolling()
+    {
+        var store = new Store(0) { Due = 20, FailSaveAt = 1 };
+        await using var provider = Worker(store, new Publisher(), o => { o.BatchSize = 10; o.RetryPollInterval = TimeSpan.FromMilliseconds(10); });
+        var retries = provider.GetServices<IHostedService>().OfType<OutboxRetryService>().Single();
+
+        await retries.StartAsync(default);
+        // The first batch's save fails; after the error delay (2 s) the next poll takes the other ten.
+        await store.WaitForCompletedAsync(10);
+        Assert.False(retries.ExecuteTask!.IsCompleted);
+        await retries.StopAsync(default);
     }
 
     [Fact]
     public async Task Drain_FailedLaneKeepsSiblingOutcomes()
     {
         var store = new Store(10) { FailSaveAt = 3 };
-        await using var provider = Worker(store, new Publisher(), o => { o.ConcurrentBatches = 2; o.OutboxProcessorBatchSize = 1; });
+        await using var provider = Worker(store, new Publisher(), o => { o.ConcurrentBatches = 2; o.BatchSize = 1; });
 
         var result = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(default);
 
@@ -97,29 +154,33 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Theory]
-    [InlineData(100, 0, 0, false, true)]
-    [InlineData(99, 0, 0, false, false)]
-    [InlineData(1, 1, 0, false, true)]
-    [InlineData(1, 0, 1, false, true)]
-    [InlineData(1, 0, 0, true, true)]
-    public void MayHaveMore_StopsOnlyOnAPartialCleanBatch(int acquired, int released, int retried, bool unavailable, bool expected)
+    [InlineData(100, 100, 0, 0, false, true)]
+    [InlineData(99, 99, 0, 0, false, false)]
+    [InlineData(1, 0, 1, 0, false, true)]
+    // Retried rows leave the fresh lane for the due lane, which the retry worker polls.
+    [InlineData(1, 0, 0, 1, false, false)]
+    // A full batch of them means the lane moved on, so more may wait behind.
+    [InlineData(100, 0, 0, 100, false, true)]
+    // A full batch that published, failed and released nothing held only rows of unknown types. The next read would return
+    // the same rows, so the drain stops instead of reading them in a tight loop; a process that knows the types takes them.
+    [InlineData(100, 0, 0, 0, false, false)]
+    // An outage is the worker's to wait out, so it does not ask for another read.
+    [InlineData(1, 0, 0, 0, true, false)]
+    public void MayHaveMore_StopsOnAPartialCleanBatch_AndOnAFullBatchWithoutProgress(
+        int acquired, int acknowledged, int released, int retried, bool unavailable, bool expected)
     {
-        var result = new OutboxDispatchResult(acquired, 0, 0, retried, released, unavailable);
+        var result = new OutboxDispatchResult(acquired, acknowledged, retried, released, unavailable);
         Assert.Equal(expected, OutboxPipeline.MayHaveMore(result, 100));
     }
 
+    // Default intervals [5 s, 30 s, 2 min, 10 min, 30 min]: 5 attempts. The metric and the RetryAfter handed to the store
+    // come from one rule, and the last interval is never waited.
     [Theory]
-    [InlineData("{\"a\":1}", "application/json")]
-    [InlineData("[1]", "application/json")]
-    [InlineData("PBOXMPK\0", "application/octet-stream")]
-    [InlineData("", "application/octet-stream")]
-    public void UnconfiguredContentType_DoesNotCallBinaryJson(string body, string expected) =>
-        Assert.Equal(expected, RabbitMqOutboxPublisher.UnconfiguredContentType(System.Text.Encoding.UTF8.GetBytes(body)));
-
-    [Theory]
-    [InlineData(4, 1)]
-    [InlineData(3, 0)]
-    public async Task FailedPublish_CountsOnlyExhaustedMessagesAsPermanentFailures(int retryCount, long expected)
+    [InlineData(0, 5_000)]
+    [InlineData(3, 600_000)]
+    [InlineData(4, null)]
+    [InlineData(9, null)]
+    public async Task FailedPublish_HandsTheStoreThePolicyDelay_AndCountsOnlyDeadLetters(int retryCount, int? delayMs)
     {
         using var metric = new Measured("outbox.messages_failed_permanently");
         var store = new Store(1) { RetryCount = retryCount };
@@ -127,7 +188,21 @@ public sealed class OutboxDrainAndMetricsTests
 
         await dispatcher.DispatchAsync();
 
-        Assert.Equal(expected, metric.Total);
+        var failure = Assert.Single(Assert.Single(store.Batches).Failures!);
+        Assert.Equal(retryCount, failure.RetryCount);
+        Assert.Equal(delayMs is { } ms ? TimeSpan.FromMilliseconds(ms) : (TimeSpan?)null, failure.RetryAfter);
+        Assert.Equal(delayMs is null ? 1L : 0L, metric.Total);
+    }
+
+    [Fact]
+    public void RetryAfter_NIntervalsAllowNAttempts()
+    {
+        TimeSpan[] intervals = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3)];
+        Assert.Equal(TimeSpan.FromSeconds(1), OutboxDispatcher.RetryAfter(0, intervals));
+        Assert.Equal(TimeSpan.FromSeconds(2), OutboxDispatcher.RetryAfter(1, intervals));
+        Assert.Null(OutboxDispatcher.RetryAfter(2, intervals));
+        Assert.Null(OutboxDispatcher.RetryAfter(3, intervals));
+        Assert.Null(OutboxDispatcher.RetryAfter(0, [TimeSpan.FromSeconds(1)]));
     }
 
     [Fact]
@@ -182,6 +257,32 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     [Fact]
+    public async Task UnknownType_IsCountedAndReleasedWithoutARetry_AndLeavesNoWorkBehind()
+    {
+        using var unknown = new Measured("outbox.unknown_type");
+        var store = new Store(2);
+        var dispatcher = new OutboxDispatcher(store, new Publisher { UnknownTypeId = 987654 }, Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal(new OutboxDispatchResult(2, 0, 0, 0, false), result);
+        Assert.False(OutboxPipeline.MayHaveMore(result, new OutboxOptions().BatchSize));
+        Assert.Equal(2, unknown.Total);
+        var batch = Assert.Single(store.Batches);
+        Assert.Empty(batch.Confirmed!);
+        Assert.Empty(batch.Failures!);
+    }
+
+    [Fact]
+    public async Task MassTransitPublisher_ReportsUnknownType_ForAnUnregisteredTypeId()
+    {
+        var publisher = new MassTransitOutboxPublisher(null!, null!);
+        var message = new OutboxStoredMessage(Guid.NewGuid(), 987654, new byte[8], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+        Assert.Equal(OutboxPublishStatus.UnknownType, (await publisher.PublishAsync(message)).Status);
+    }
+
+    [Fact]
     public async Task FailedSave_Throws_RecordsARollback_AndCountsNothingAsRetried()
     {
         using var rollback = new Measured("outbox.rollback_duration");
@@ -204,7 +305,7 @@ public sealed class OutboxDrainAndMetricsTests
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddOutboxDispatcher();
         services.AddOutboxProcessorBackgroundService();
-        services.Configure<OutboxOptions>(o => { o.OutboxProcessorFrequencySeconds = 3600; o.PublishBatchTimeout = TimeSpan.FromMinutes(1); configure?.Invoke(o); });
+        services.Configure<OutboxOptions>(o => { o.PollInterval = TimeSpan.FromHours(1); o.PublishBatchTimeout = TimeSpan.FromMinutes(1); configure?.Invoke(o); });
         return services.BuildServiceProvider();
     }
 
@@ -236,27 +337,34 @@ public sealed class OutboxDrainAndMetricsTests
         private int _published;
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
+        public int? UnknownTypeId { get; init; }
         public int Published => Volatile.Read(ref _published);
 
-        public async ValueTask PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var position = Interlocked.Increment(ref _position);
             if (Fail) throw new InvalidOperationException("rejected");
+            if (UnknownTypeId is not null) return OutboxPublishResult.UnknownType;
             if (Hold is not null) await Hold(position);
             await Task.Yield();
             Interlocked.Increment(ref _published);
+            return OutboxPublishResult.Published;
         }
     }
 
     private sealed class Store(int initial) : IOutboxStore
     {
         private int _remaining = initial;
+        private int _due;
         private int _reads;
         private int _completed;
         private int _saves;
         public int RetryCount { get; init; }
         public int FailSaveAt { get; init; }
         public int Reads => Volatile.Read(ref _reads);
+        public int Remaining => Volatile.Read(ref _remaining);
+        /// <summary>Rows only the due lane hands out.</summary>
+        public int Due { get => Volatile.Read(ref _due); init => _due = value; }
         public ConcurrentQueue<FakeOutboxReadBatch> Batches { get; } = new();
 
         public void Add(int count) => Interlocked.Add(ref _remaining, count);
@@ -274,18 +382,19 @@ public sealed class OutboxDrainAndMetricsTests
             while (Volatile.Read(ref _completed) < count) await Task.Delay(5, patience.Token);
         }
 
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
             Interlocked.Increment(ref _reads);
+            ref var rowsLeft = ref lane == OutboxReadLane.Due ? ref _due : ref _remaining;
             int take;
             while (true)
             {
-                var remaining = Volatile.Read(ref _remaining);
+                var remaining = Volatile.Read(ref rowsLeft);
                 take = Math.Min(remaining, batchSize);
-                if (Interlocked.CompareExchange(ref _remaining, remaining - take, remaining) == remaining) break;
+                if (Interlocked.CompareExchange(ref rowsLeft, remaining - take, remaining) == remaining) break;
             }
             var rows = new OutboxStoredMessage[take];
-            for (var i = 0; i < take; i++) rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], RetryCount);
+            for (var i = 0; i < take; i++) rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
             var batch = new FakeOutboxReadBatch(rows, (saved, _) =>
             {
                 if (Interlocked.Increment(ref _saves) == FailSaveAt) throw new InvalidOperationException("database rejected the outcome");
@@ -298,5 +407,6 @@ public sealed class OutboxDrainAndMetricsTests
 
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => ValueTask.FromResult<IReadOnlyList<OutboxDeadLetter>>([]);
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => ValueTask.FromResult(0);
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => default;
     }
 }

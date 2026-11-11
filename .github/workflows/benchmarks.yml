@@ -33,7 +33,7 @@ jobs:
     timeout-minutes: 120
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.11-alpine
         env:
           POSTGRES_PASSWORD: outbox_compare
           POSTGRES_DB: outbox_compare
@@ -42,7 +42,7 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 5s --health-retries 20
       rabbitmq:
-        image: rabbitmq:4-alpine
+        image: rabbitmq:4.4-alpine
         env:
           RABBITMQ_DEFAULT_USER: compare
           RABBITMQ_DEFAULT_PASS: compare
@@ -74,16 +74,21 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          WAIVED: ${{ contains(github.event.pull_request.labels.*.name, 'benchmark-base-broken') }}
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           git worktree add ../base "$BASE_SHA"
           if [ -f ../base/benchmarks/Outbox.Comparisons/run-ci.sh ]; then
-            # A broken base must not block the pull request that fixes it, so this run then compares nothing.
             if ! bash ../base/benchmarks/Outbox.Comparisons/run-ci.sh "$GITHUB_WORKSPACE/baseline" > base.log 2>&1; then
               tail -100 base.log
               rm -rf baseline
-              echo "::warning::The base commit could not be measured, so the allocation gate was not applied."
+              # A broken base must not block the pull request that fixes it, but only a label lets a run compare nothing.
+              if [ "$WAIVED" != "true" ]; then
+                echo "::error::The base commit could not be measured, so the allocation gate cannot run. Add the 'benchmark-base-broken' label to waive it."
+                exit 1
+              fi
+              echo "::warning::The base commit could not be measured (waived by label), so the allocation gate was not applied."
             fi
           else
             echo "::notice::The base commit has no comparison script, so nothing will be compared."
@@ -103,15 +108,22 @@ jobs:
           bash benchmarks/Outbox.Comparisons/run-ci.sh results > current.log 2>&1 || { tail -100 current.log; exit 1; }
 
       - name: Report and compare
+        env:
+          POSTGRES: ${{ job.services.postgres.id }}
+          RABBITMQ: ${{ job.services.rabbitmq.id }}
         run: |
           set -euo pipefail
           status=0
           python3 benchmarks/Outbox.Comparisons/compare_results.py results results/report.md --baseline baseline || status=$?
-          # A failure has to reproduce, because one cell jumps on identical code. See compare_results.py.
+          # A failure has to reproduce, because one cell jumps on identical code. Both commits are measured again and each
+          # side keeps its lower reading, so the second chance favours neither. See compare_results.py.
           if [ "$status" = 1 ]; then
             status=0
+            bash benchmarks/Outbox.Comparisons/reset-ci.sh "$POSTGRES" "$RABBITMQ"
+            bash ../base/benchmarks/Outbox.Comparisons/run-ci.sh "$GITHUB_WORKSPACE/baseline-recheck" > base-recheck.log 2>&1 || { tail -100 base-recheck.log; exit 1; }
+            bash benchmarks/Outbox.Comparisons/reset-ci.sh "$POSTGRES" "$RABBITMQ"
             bash benchmarks/Outbox.Comparisons/run-ci.sh recheck > recheck.log 2>&1 || { tail -100 recheck.log; exit 1; }
-            python3 benchmarks/Outbox.Comparisons/compare_results.py results results/report.md --baseline baseline --recheck recheck || status=$?
+            python3 benchmarks/Outbox.Comparisons/compare_results.py results results/report.md --baseline baseline --recheck recheck --baseline-recheck baseline-recheck || status=$?
           fi
           if [ -f results/report.md ]; then cat results/report.md >> "$GITHUB_STEP_SUMMARY"; fi
           exit "$status"
@@ -124,7 +136,9 @@ jobs:
           path: |
             results/
             baseline/
+            baseline-recheck/
             recheck/
             base.log
+            base-recheck.log
             current.log
             recheck.log

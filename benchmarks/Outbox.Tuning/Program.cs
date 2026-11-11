@@ -31,7 +31,7 @@ public partial class Event : IOutboxEvent
     [Key(1)] public string Text { get; set; } = "";
 }
 
-internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Compatibility,
+internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Batch,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
     bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0);
 
@@ -149,7 +149,7 @@ internal static class Program
         await Sql(source, "UPDATE outbox.outbox_messages SET processed_on_utc=NULL; ANALYZE outbox.outbox_messages");
         await using var connection = await source.OpenConnectionAsync();
         await using var transaction = await connection.BeginTransactionAsync();
-        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + NpgsqlOutboxStore.ReadSql, connection, transaction);
+        await using var command = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, WAL, FORMAT JSON) " + OutboxLayoutSql.Single.FreshRead, connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = 100 });
         var plan = (string)(await command.ExecuteScalarAsync())!;
         await File.WriteAllTextAsync(Path.Combine(output, "read-plan.json"), plan);
@@ -173,14 +173,13 @@ internal static class Program
         }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
-        foreach (var writer in new[] { OutboxWriterMode.Compatibility, OutboxWriterMode.Prepared, OutboxWriterMode.Array, OutboxWriterMode.Copy })
+        foreach (var writer in new[] { OutboxWriterMode.Batch, OutboxWriterMode.Array, OutboxWriterMode.Copy })
             yield return new($"writer-{writer}-b{batch}", Writer: writer, Batch: batch);
         if (stage is "all" or "dispatch")
         {
             foreach (var batch in new[] { 16, 64, 256 }) yield return new($"batch-{batch}", Batch: batch);
             foreach (var p in new[] { 4, 16, 32, 64 }) yield return new($"parallel-{p}", Parallelism: p);
             foreach (var channels in new[] { 1, 8 }) yield return new($"channels-{channels}", Parallelism: 32, Channels: channels);
-            yield return new("prepared-p32", Writer: OutboxWriterMode.Prepared, Parallelism: 32);
             yield return new("async-commit", Parallelism: 32, AsyncCommit: true);
             yield return new("overlap-1", Parallelism: 32, WorkBatches: 2);
             yield return new("overlap-2", Parallelism: 32, WorkBatches: 2, ConcurrentBatches: 2);
@@ -195,7 +194,6 @@ internal static class Program
             foreach (var batch in new[] { 1, 100 })
             {
                 yield return new($"baseline-b{batch}", Batch: batch);
-                yield return new($"prepared-b{batch}", Writer: OutboxWriterMode.Prepared, Batch: batch, Parallelism: 32);
                 yield return new($"array-b{batch}", Writer: OutboxWriterMode.Array, Batch: batch, Parallelism: 32);
             }
             yield return new("group-baseline", WorkBatches: 4);
@@ -246,7 +244,7 @@ internal static class Program
         {
             try
             {
-                var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event))!;
+                var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!;
                 if (!expectedPayloads.TryGetValue(message.OutboxMessageId, out var expectedText) || message.Text != expectedText)
                     throw new InvalidOperationException("Consumer decoded the wrong payload.");
                 await receiver.BasicAckAsync(delivery.DeliveryTag, false);
@@ -264,7 +262,7 @@ internal static class Program
         services.AddNpgsqlOutboxServices(source, dispatchDataSource: dispatchSource, writerMode: config.Writer);
         services.Configure<OutboxOptions>(o =>
         {
-            o.OutboxProcessorBatchSize = config.Batch; o.OutboxProcessorMaxParalleism = config.Parallelism;
+            o.BatchSize = config.Batch; o.PublishParallelism = config.Parallelism;
             o.ConcurrentBatches = config.ConcurrentBatches;
         });
         await using var provider = services.BuildServiceProvider();
@@ -282,10 +280,10 @@ internal static class Program
             var saveStart = Stopwatch.GetTimestamp();
             for (var group = 0; group < config.WorkBatches; group++)
             {
-                await using var unit = await producer.CreateUnitOfWork();
+                await using var unit = await producer.CreateUnitOfWorkAsync();
                 foreach (var message in input)
                 {
-                    message.OutboxMessageId = Guid.NewGuid();
+                    message.OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
                     expected.Add(message.OutboxMessageId);
                     expectedPayloads.Add(message.OutboxMessageId, message.Text);
                     unit.AddOutboxMessage(message);

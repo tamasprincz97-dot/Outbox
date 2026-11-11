@@ -37,14 +37,14 @@ internal sealed class CommandPoolAdapter(NpgsqlDataSource db):Adapter(db)
     {
         private readonly List<Guid> _ids=[];private readonly List<DateTimeOffset> _timestamps=[];private readonly List<int> _types=[];private readonly List<ReadOnlyMemory<byte>> _payloads=[];private readonly List<(int Offset,int Length)> _offsets=[];
         private readonly NpgsqlParameter<List<Guid>> _idParameter;private readonly NpgsqlParameter<List<DateTimeOffset>> _timeParameter;private readonly NpgsqlParameter<List<int>> _typeParameter;private readonly NpgsqlParameter<List<ReadOnlyMemory<byte>>> _payloadParameter;
-        public InsertSlot():base("insert into outbox.outbox_messages(id,occurred_on_utc,type_id,content) select * from unnest($1::uuid[],$2::timestamptz[],$3::integer[],$4::bytea[])")
+        public InsertSlot():base("insert into outbox.outbox_messages(id,type_id,content,content_format,content_encoding) select u.id,u.t,u.c,1,0 from unnest($1::uuid[],$2::timestamptz[],$3::integer[],$4::bytea[]) as u(id,ts,t,c)")
         {_idParameter=Add<List<Guid>>(NpgsqlDbType.Array|NpgsqlDbType.Uuid);_timeParameter=Add<List<DateTimeOffset>>(NpgsqlDbType.Array|NpgsqlDbType.TimestampTz);_typeParameter=Add<List<int>>(NpgsqlDbType.Array|NpgsqlDbType.Integer);_payloadParameter=Add<List<ReadOnlyMemory<byte>>>(NpgsqlDbType.Array|NpgsqlDbType.Bytea);}
         internal void Bind(ComparisonMessage[] messages,PoolingArrayBufferWriter<byte> buffer)
         {
             _idParameter.TypedValue=_ids;_timeParameter.TypedValue=_timestamps;_typeParameter.TypedValue=_types;_payloadParameter.TypedValue=_payloads;
             foreach(var m in messages)
             {
-                _ids.Add(Guid.NewGuid());_timestamps.Add(DateTimeOffset.UtcNow);_types.Add(1);var offset=buffer.WrittenCount;
+                _ids.Add(Princz.Outbox.Utils.OutboxMessageIds.New());_timestamps.Add(DateTimeOffset.UtcNow);_types.Add(1);var offset=buffer.WrittenCount;
                 using(var writer=new Utf8JsonWriter(buffer))JsonSerializer.Serialize(writer,m,Program.Json);
                 _offsets.Add((offset,buffer.WrittenCount-offset));
             }

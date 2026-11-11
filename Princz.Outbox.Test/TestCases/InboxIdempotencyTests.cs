@@ -1,4 +1,4 @@
-using Princz.Outbox.Inbox;
+﻿using Princz.Outbox.Inbox;
 using Princz.Outbox.Inbox.Repository;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -12,26 +12,24 @@ using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using StackExchange.Redis;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases
 {
     public class InboxIdempotencyTests : InboxDurableTestBase
     {
-        public InboxIdempotencyTests(CombinedDbRedisFixture fixture) : base(fixture)
+        public InboxIdempotencyTests(TestDbInDockerFixture fixture) : base(fixture)
         {
         }
 
         private sealed class CountingInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -39,14 +37,13 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         private sealed class FirstProductAddedInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -54,14 +51,13 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         private sealed class SecondProductAddedInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 Interlocked.Increment(ref CallCount);
                 return Task.CompletedTask;
@@ -71,14 +67,13 @@ namespace Princz.Outbox.Test.TestCases
         /// <summary>Throws on the first handler invocation, then succeeds — to exercise the
         /// "handler failed → processing transaction rolled back → redelivery reprocesses" path.</summary>
         private sealed class FailOnceInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static int CallCount;
             public static void Reset() => Interlocked.Exchange(ref CallCount, 0);
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 var attempt = Interlocked.Increment(ref CallCount);
                 if (attempt == 1)
@@ -135,9 +130,9 @@ namespace Princz.Outbox.Test.TestCases
 
             // Assert — exactly one dedup record in DB
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(CountingInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }
@@ -168,7 +163,10 @@ namespace Princz.Outbox.Test.TestCases
 
             // Act
             await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
+            Assert.True(await harness.GetConsumerHarness<FirstProductAddedInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
+            Assert.True(await harness.GetConsumerHarness<SecondProductAddedInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
 
             // Assert
             Assert.Equal(1, FirstProductAddedInboxConsumer.CallCount);
@@ -176,74 +174,12 @@ namespace Princz.Outbox.Test.TestCases
 
             using var dbContext = TestDbContextFactory.CreateDbContext();
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString())
-                .Select(x => x.ConsumerType)
+                .Where(x => x.MessageId == outboxMessageId)
+                .Select(x => x.ConsumerId)
                 .OrderBy(x => x)
                 .ToListAsync();
 
-            Assert.Equal(
-                [
-                    typeof(FirstProductAddedInboxConsumer).FullName!,
-                    typeof(SecondProductAddedInboxConsumer).FullName!,
-                ],
-                rows);
-        }
-
-        [Fact]
-        public async Task RedisUnavailable_FallsBackToDb_HandlerRuns()
-        {
-            // Arrange — build a provider with a broken Redis so the fast-path always fails
-            // syncTimeout=200 ensures commands fail fast rather than waiting the default 5s
-            await using var badMux = ConnectionMultiplexer.Connect(
-                "localhost:1,abortConnect=false,connectTimeout=100,syncTimeout=200");
-
-            var services = new ServiceCollection();
-            services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);
-            services.AddOutboxServices<FirstMicroserviceDbContext>();
-            services.AddInboxServices<FirstMicroserviceDbContext>(badMux);
-            services.AddSingleton(TimeProvider.System);
-            services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
-            services.Configure<OutboxOptions>(opts =>
-            {
-                opts.OutboxProcessorBatchSize = 100;
-                opts.OutboxProcessorFrequencySeconds = 5;
-                opts.OutboxProcessorMaxParalleism = 4;
-            });
-            services.AddMassTransitTestHarness(cfg =>
-            {
-                cfg.AddConsumer<CountingInboxConsumer>();
-                cfg.SetTestTimeouts(TimeSpan.FromSeconds(30));
-            });
-
-            await using var sp = services.BuildServiceProvider();
-            CountingInboxConsumer.Reset();
-
-            var harness = sp.GetRequiredService<ITestHarness>();
-            await harness.Start();
-
-            var outboxMessageId = Guid.NewGuid();
-            var evt = new ProductAddedEvent
-            {
-                Id = Random.Shared.Next(1, int.MaxValue),
-                Name = "redis-down-test",
-                CreationDate = DateTime.UtcNow,
-                OutboxMessageId = outboxMessageId
-            };
-
-            // Act
-            await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
-
-            // Assert — handler ran despite Redis being unavailable
-            Assert.Equal(1, CountingInboxConsumer.CallCount);
-
-            // Assert — durable DB dedup record was written
-            using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
-            var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
-                .ToListAsync();
-            Assert.Single(rows);
+            Assert.Equal(new[] { InboxConsumerId.Of(typeof(FirstProductAddedInboxConsumer)), InboxConsumerId.Of(typeof(SecondProductAddedInboxConsumer)) }.Order(), rows);
         }
 
         [Fact]
@@ -267,7 +203,8 @@ namespace Princz.Outbox.Test.TestCases
 
             // Act — first delivery
             await harness.Bus.Publish(evt);
-            await harness.InactivityTask;
+            Assert.True(await harness.GetConsumerHarness<CountingInboxConsumer>().Consumed
+                .Any<ProductAddedEvent>(x => x.Context.Message.OutboxMessageId == outboxMessageId));
 
             // Assert — handler ran once after first delivery
             Assert.Equal(1, CountingInboxConsumer.CallCount);
@@ -276,9 +213,8 @@ namespace Princz.Outbox.Test.TestCases
             using var duplicates = ListenForDuplicates();
             await harness.Bus.Publish(evt);
 
-            // Deterministically wait until the redelivery is detected as a duplicate. The previous
-            // approach re-awaited the already-completed InactivityTask, which returned instantly and
-            // let the assertion pass before the second delivery was even consumed (false confidence).
+            // Wait until the redelivery is detected as a duplicate; the first delivery's Consumed record
+            // would already match, so it cannot tell the second one apart.
             var detected = await duplicates.WaitForAtLeastAsync(1, TimeSpan.FromSeconds(15));
             Assert.True(detected, "Expected the redelivery to be detected and rejected as a duplicate.");
 
@@ -286,9 +222,9 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(1, CountingInboxConsumer.CallCount);
 
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(CountingInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(CountingInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }
@@ -326,9 +262,9 @@ namespace Princz.Outbox.Test.TestCases
 
             // Assert — exactly one durable dedup row remains, from the successful attempt.
             using var dbContext = TestDbContextFactory.CreateDbContext();
-            var consumerTypeName = typeof(FailOnceInboxConsumer).FullName!;
+            var consumerId = InboxConsumerId.Of(typeof(FailOnceInboxConsumer));
             var rows = await dbContext.InboxMessages
-                .Where(x => x.MessageId == outboxMessageId.ToString() && x.ConsumerType == consumerTypeName)
+                .Where(x => x.MessageId == outboxMessageId && x.ConsumerId == consumerId)
                 .ToListAsync();
             Assert.Single(rows);
         }

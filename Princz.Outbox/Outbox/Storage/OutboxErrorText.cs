@@ -4,7 +4,16 @@ namespace Princz.Outbox.Outbox.Storage;
 
 internal static class OutboxErrorText
 {
-    private const int MaxLength = 4000;
+    /// <summary>The longest <c>error</c> stored on a row, in characters. Every retry rewrites the state row, so the text stays
+    /// short enough not to be TOASTed; the full exception goes to the log only.</summary>
+    internal const int MaxLength = 2048;
+
+    /// <summary>What a failed publish stores: <c>"{exception type}: {message}"</c>, capped at <see cref="MaxLength"/>.</summary>
+    internal static string Describe(Exception error)
+    {
+        var text = $"{error.GetType().FullName}: {error.Message}";
+        return text.Length > MaxLength ? text[..MaxLength] : text;
+    }
 
     /// <summary>
     /// PostgreSQL text rejects NUL and Npgsql rejects unpaired surrogates, which truncation can create.
@@ -14,6 +23,7 @@ internal static class OutboxErrorText
     {
         var text = error.Replace("\0", string.Empty);
         if (text.Length > MaxLength) text = text[..MaxLength];
-        return Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text));
+        // Only text with a surrogate can hold an unpaired one; the round trip replaces those with U+FFFD.
+        return text.AsSpan().ContainsAnyInRange('\uD800', '\uDFFF') ? Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)) : text;
     }
 }

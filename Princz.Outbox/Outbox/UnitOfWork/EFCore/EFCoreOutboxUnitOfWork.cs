@@ -1,7 +1,6 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
@@ -16,28 +15,31 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IDbContextTransaction _dbTransaction;
         private readonly T _context;
         private readonly IOutboxSerializer _outboxSerializer;
-        private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
         private readonly TimeProvider _timeProvider;
+        private readonly TimeSpan _maxIdClockSkew;
+        private readonly TimeSpan? _maxIdAge;
 
         // State tracking
         private readonly OutboxWriterLifetime _lifetime = new();
         private readonly IOutboxNotifier? _notifier;
-        private bool _hasMessages;
+        private int _messages;
 
         public EFCoreOutboxUnitOfWork(
             T dbContext,
             IDbContextTransaction dbTransaction,
             IOutboxSerializer serializer,
-            IOutboxMessageIdGenerator idGenerator,
             TimeProvider timeProvider,
-            IOutboxNotifier? notifier = null)
+            IOutboxNotifier? notifier = null,
+            TimeSpan? maxIdClockSkew = null,
+            TimeSpan? maxIdAge = null)
         {
             _context = dbContext;
             _dbTransaction = dbTransaction;
             _outboxSerializer = serializer;
-            _outboxMessageIdGenerator = idGenerator;
             _timeProvider = timeProvider;
             _notifier = notifier;
+            _maxIdClockSkew = maxIdClockSkew ?? Options.OutboxOptions.DefaultMaxIdClockSkew;
+            _maxIdAge = maxIdAge;
         }
 
         public void AddOutboxMessage<TK>(TK message) where TK : IOutboxEvent
@@ -45,17 +47,22 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
             _lifetime.EnsureActive();
             var outboxMessage = CreateOutboxMessageObject(message);
             _context.OutboxMessages.Add(outboxMessage);
-            _hasMessages = true;
+            _messages++;
         }
 
         public OutboxMessageEntity CreateOutboxMessageObject<TK>(TK message) where TK : IOutboxEvent
         {
+            var id = OutboxEventId.ForEnqueue(message, _timeProvider.GetUtcNow(), _maxIdClockSkew, _maxIdAge);
+            var (content, encoding) = _outboxSerializer.Serialize(message);
             return new OutboxMessageEntity()
             {
-                Id = _outboxMessageIdGenerator.GenerateNewMessageId(),
-                OccurredOnUtc = _timeProvider.GetUtcNow().UtcDateTime,
+                Id = id,
                 TypeId = MessageTypeHelper.GetIdFromType<TK>(),
-                Content = _outboxSerializer.Serialize(message)
+                Content = content,
+                ContentFormat = _outboxSerializer.Format,
+                ContentEncoding = encoding,
+                TraceParent = OutboxEventId.CurrentTraceParent(),
+                CorrelationId = OutboxEventId.CorrelationOf(message),
             };
         }
 
@@ -69,14 +76,14 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
                 {
                     await _context.SaveChangesAsync(ct);
                     await _dbTransaction.CommitAsync(ct);
-                    _lifetime.Committed(_notifier, _hasMessages);
+                    _lifetime.Committed(_notifier, _messages);
                 }
                 catch { _lifetime.CommitFailed(); throw; }
             }
             finally { _lifetime.Operation.Release(); }
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask DisposeAsync()
         {
             await _lifetime.Operation.WaitAsync();

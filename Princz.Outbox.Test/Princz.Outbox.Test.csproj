@@ -9,9 +9,10 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Serilog.Extensions.Logging" />
     <PackageReference Include="Testcontainers.PostgreSql" />
+    <PackageReference Include="MassTransit.RabbitMQ" />
     <PackageReference Include="Testcontainers.RabbitMq" />
-    <PackageReference Include="Testcontainers.Redis" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -22,6 +23,7 @@
   <ItemGroup>
     <ProjectReference Include="..\Princz.Outbox\Princz.Outbox.csproj" />
     <ProjectReference Include="../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
+    <ProjectReference Include="../integrations/Princz.Outbox.Zstd/Princz.Outbox.Zstd.csproj" />
     <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

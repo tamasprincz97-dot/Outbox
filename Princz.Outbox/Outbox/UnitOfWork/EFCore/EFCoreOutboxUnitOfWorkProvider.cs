@@ -1,6 +1,5 @@
 ﻿using Princz.Outbox.Outbox.Database;
 using System.Runtime.CompilerServices;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Princz.Outbox.Outbox.BackgroundService;
@@ -13,32 +12,35 @@ namespace Princz.Outbox.Outbox.UnitOfWork.EFCore
         private readonly IDbContextFactory<T> _dbFactory;
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
-        private readonly IOutboxMessageIdGenerator _outboxMessageIdGenerator;
         private readonly IOutboxNotifier? _notifier;
+        private readonly TimeSpan? _maxIdClockSkew;
+        private readonly TimeSpan? _maxIdAge;
 
         public EFCoreOutboxUnitOfWorkProvider(
             IDbContextFactory<T> dbFactory,
             IOutboxSerializer serializer,
-            IOutboxMessageIdGenerator outboxMessageIdGenerator,
             TimeProvider timeProvider,
-            IOutboxNotifier? notifier = null)
+            IOutboxNotifier? notifier = null,
+            TimeSpan? maxIdClockSkew = null,
+            TimeSpan? maxIdAge = null)
         {
             _dbFactory = dbFactory;
             _serializer = serializer;
-            _outboxMessageIdGenerator = outboxMessageIdGenerator;
             _timeProvider = timeProvider;
             _notifier = notifier;
+            _maxIdClockSkew = maxIdClockSkew;
+            _maxIdAge = maxIdAge;
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
 
-        public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWork()
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWorkAsync(CancellationToken ct = default)
         {
-            var context = await _dbFactory.CreateDbContextAsync();
+            var context = await _dbFactory.CreateDbContextAsync(ct);
             try
             {
-                var transaction = await context.Database.BeginTransactionAsync();
+                var transaction = await context.Database.BeginTransactionAsync(ct);
                 return new EFCoreOutboxUnitOfWork<T>(context, transaction, _serializer,
-                    _outboxMessageIdGenerator, _timeProvider, _notifier);
+                    _timeProvider, _notifier, _maxIdClockSkew, _maxIdAge);
             }
             catch
             {

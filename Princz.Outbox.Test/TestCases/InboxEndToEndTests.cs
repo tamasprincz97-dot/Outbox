@@ -1,7 +1,6 @@
-using Princz.Outbox.Inbox;
+﻿using Princz.Outbox.Inbox;
 using Princz.Outbox.Inbox.Repository;
 using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -17,19 +16,18 @@ namespace Princz.Outbox.Test.TestCases
 {
     public class InboxEndToEndTests : InboxDurableTestBase
     {
-        public InboxEndToEndTests(CombinedDbRedisFixture fixture) : base(fixture)
+        public InboxEndToEndTests(TestDbInDockerFixture fixture) : base(fixture)
         {
         }
 
         private sealed class E2EInboxConsumer(
-            IInboxService inboxService,
             IInboxRepository inboxRepository,
             ILogger<InboxConsumer<ProductAddedEvent>> logger)
-            : InboxConsumer<ProductAddedEvent>(inboxService, inboxRepository, logger)
+            : InboxConsumer<ProductAddedEvent>(inboxRepository, logger)
         {
             public static readonly List<int> ReceivedIds = new();
             public static void Reset() { lock (ReceivedIds) ReceivedIds.Clear(); }
-            protected override Task ConsumeMessage(ProductAddedEvent message)
+            protected override Task ConsumeMessage(ProductAddedEvent message, IInboxProcessingSession session, CancellationToken ct)
             {
                 lock (ReceivedIds) ReceivedIds.Add(message.Id);
                 return Task.CompletedTask;
@@ -40,18 +38,18 @@ namespace Princz.Outbox.Test.TestCases
         public async Task InboxConsumer_EndToEnd_ThroughMassTransitHarness()
         {
             // Arrange
-            var sp = BuildInboxServiceProvider(cfg => cfg.AddConsumer<E2EInboxConsumer>());
+            await using var sp = BuildInboxServiceProvider(cfg => cfg.AddConsumer<E2EInboxConsumer>());
 
             E2EInboxConsumer.Reset();
 
-            var dbService = sp.GetRequiredService<IOutboxDbService<FirstMicroserviceDbContext>>();
+            var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
-            using var setupContext = dbService.CreateDbContext();
-            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+            using var setupContext = dbFactory.CreateDbContext();
+            await setupContext.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE outbox.inbox_messages");
             await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products");
 
-            var (entities, events) = await TestDataFactory.CreateTestData(dbService, count: 3);
+            var (entities, events) = await TestDataFactory.CreateTestData(dbFactory, count: 3);
             _ = entities; // suppress unused warning
 
             var harness = sp.GetRequiredService<ITestHarness>();
@@ -64,10 +62,12 @@ namespace Princz.Outbox.Test.TestCases
                 var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
                 var publishedCount = await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-                Assert.Equal(3, publishedCount.Published);
+                Assert.Equal(3, publishedCount.Acknowledged);
 
-                // Wait for all consumers to finish processing
-                await harness.InactivityTask;
+                // Wait until the consumer has finished each message.
+                var consumer = harness.GetConsumerHarness<E2EInboxConsumer>();
+                foreach (var e in events)
+                    Assert.True(await consumer.Consumed.Any<ProductAddedEvent>(x => x.Context.Message.Id == e.Id));
 
                 // Assert — all 3 messages received exactly once by E2EInboxConsumer
                 int receivedCount;
@@ -78,7 +78,7 @@ namespace Princz.Outbox.Test.TestCases
                 Assert.Equal(3, receivedCount);
 
                 // All 3 outbox messages must have ProcessedOnUtc set
-                using var assertContext = dbService.CreateDbContext();
+                using var assertContext = dbFactory.CreateDbContext();
                 var outboxMessages = await assertContext.OutboxMessages.ToListAsync();
                 Assert.Equal(3, outboxMessages.Count);
                 Assert.True(outboxMessages.All(m => m.ProcessedOnUtc != null),

@@ -1,5 +1,6 @@
 using CommunityToolkit.Diagnostics;
 using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Telemetry;
 
 namespace Princz.Outbox.Outbox.UnitOfWork;
 
@@ -20,10 +21,14 @@ internal sealed class OutboxWriterLifetime
     internal void CommitFailed() => Volatile.Write(ref _state, 3);
     internal bool BeginDispose() => Interlocked.Exchange(ref _state, 4) != 4;
 
-    internal void Committed(IOutboxNotifier? notifier, bool hasMessages)
+    /// <summary>Marks the unit committed, counts its <paramref name="messages"/> as enqueued and wakes the dispatcher.</summary>
+    internal void Committed(IOutboxNotifier? notifier, int messages)
     {
         Volatile.Write(ref _state, 2);
-        if (!hasMessages || notifier is null)
+        if (messages == 0)
+            return;
+        OutboxInstrumentation.MessagesEnqueued.Add(messages);
+        if (notifier is null)
             return;
         try { notifier.SignalNewMessages(); }
         catch (Exception)

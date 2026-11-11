@@ -1,11 +1,11 @@
-using System.Linq;
+﻿using System.Linq;
 using Princz.Outbox.EFCore;
 using Princz.Outbox.Inbox;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Outbox.UnitOfWork.EFCore;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils;
@@ -44,7 +44,8 @@ namespace Princz.Outbox.Test.TestCases
             protected override void OnModelCreating(ModelBuilder modelBuilder)
             {
                 base.OnModelCreating(modelBuilder);
-                modelBuilder.AddOutboxEntities();
+                // Tier 2: the fixture database is built in TestLayout.Current, so this context maps the same layout.
+                modelBuilder.AddOutboxEntities(TestLayout.Current);
             }
 
             protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
@@ -71,29 +72,32 @@ namespace Princz.Outbox.Test.TestCases
             services.AddSingleton(TimeProvider.System);
             services.Configure<OutboxOptions>(o =>
             {
-                o.OutboxProcessorBatchSize = 100;
-                o.OutboxProcessorFrequencySeconds = 5;
-                o.OutboxProcessorMaxParalleism = 1;
+                o.BatchSize = 100;
+                o.PollInterval = TimeSpan.FromSeconds(5);
+                o.PublishParallelism = 1;
             });
             await using var sp = services.BuildServiceProvider();
 
-            var dbService = sp.GetRequiredService<IOutboxDbService<BringYourOwnDbContext>>();
+            var dbFactory = sp.GetRequiredService<IDbContextFactory<BringYourOwnDbContext>>();
 
             // Isolate from other tests sharing this container.
-            using (var truncate = dbService.CreateDbContext())
+            using (var truncate = dbFactory.CreateDbContext())
             {
-                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+                await truncate.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             }
 
             var entity = TestDataFactory.CreateRandomTestEntity();
             var evt = TestDataFactory.CreateTestEntityCreatedEvent(entity);
 
-            // Act — write via the DbService through the bring-your-own context.
+            // Act — write via the EF Core unit of work through the bring-your-own context.
             OutboxMessageEntity written;
-            using (var writeContext = dbService.CreateDbContext())
+            var writeContext = dbFactory.CreateDbContext();
+            await using (var unitOfWork = new EFCoreOutboxUnitOfWork<BringYourOwnDbContext>(writeContext,
+                await writeContext.Database.BeginTransactionAsync(), TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
             {
-                written = dbService.AddOutboxMessage(writeContext, evt);
-                await writeContext.SaveChangesAsync();
+                unitOfWork.AddOutboxMessage(evt);
+                written = writeContext.OutboxMessages.Local.Single();
+                await unitOfWork.CommitAsync();
             }
 
             // Act — read back through the scoped store, which runs on its own factory-created context.
@@ -108,13 +112,13 @@ namespace Princz.Outbox.Test.TestCases
                 Assert.Equal(written.TypeId, read.TypeId);
                 Assert.Equal(written.Content, read.Content.ToArray());
 
-                // One scoped context holds one transaction, so a second batch on it must be refused, not interleaved.
-                await Assert.ThrowsAsync<InvalidOperationException>(async () => await store.ReadBatchAsync(10));
+                // Every batch gets its own context and transaction, so a second read runs beside the first and skips its locked row.
+                await using (var second = await store.ReadBatchAsync(10)) Assert.Empty(second.Messages);
 
-                Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default, [TimeSpan.FromMinutes(1)]));
+                Assert.Equal(new OutboxSavedOutcomes(1, 0, 0), await batch.SaveAsync(new[] { read.Id }, default));
             }
 
-            using var verify = dbService.CreateDbContext();
+            using var verify = dbFactory.CreateDbContext();
             var row = await verify.OutboxMessages.SingleAsync(m => m.Id == written.Id);
             Assert.NotNull(row.ProcessedOnUtc);
             Assert.Equal(0, row.RetryCount);
@@ -141,8 +145,8 @@ namespace Princz.Outbox.Test.TestCases
 
         /// <summary>
         /// A consumer's own entity (NOT part of the outbox schema) that carries a foreign key. Used to
-        /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> only suppresses the FK
-        /// index on the outbox entity and leaves every other entity's automatic FK index intact.
+        /// prove that <see cref="OutboxModelConventions.AddOutboxConventions"/> creates no automatic FK
+        /// index on any entity, the consumer's own included.
         /// </summary>
         public sealed class ConsumerParent
         {
@@ -189,27 +193,17 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
-        public void AddOutboxConventions_DoesNotSuppressForeignKeyIndexesOnConsumerOwnEntities()
+        public void AddOutboxConventions_CreatesNoForeignKeyIndexAnywhereInTheModel()
         {
-            // Regression guard for the model-wide FK-index-suppression flaw: AddOutboxConventions must
-            // remove the FK index ONLY for OutboxMessageEntity. A consumer's own entity with a foreign
-            // key (ConsumerChild.ParentId) must still receive its automatic FK index, while the outbox
-            // entity must still have NO type_id FK index.
+            // Owner decision: no automatic FK index on any entity, the consumer's own included.
             using var context = new ByoContextWithOwnForeignKey(
                 new DbContextOptionsBuilder<ByoContextWithOwnForeignKey>()
                     .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
 
-            var childEntity = context.Model.FindEntityType(typeof(ConsumerChild))!;
-            var childIndexes = childEntity.GetIndexes()
-                .Select(i => string.Join(",", i.Properties.Select(p => p.GetColumnName())))
-                .ToList();
-
-            // The consumer's own FK column keeps its automatic index — proving the suppression is scoped.
-            Assert.Contains(childEntity.GetForeignKeys().Single().Properties.Single().GetColumnName(), childIndexes);
-
-            // And the outbox entity is still NOT FK-indexed on type_id.
-            var outboxIndexes = DescribeOutboxMessageIndexes(context);
-            Assert.DoesNotContain("type_id", string.Join(";", outboxIndexes));
+            var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
+            Assert.Single(child.GetForeignKeys());
+            Assert.Empty(child.GetIndexes());
+            Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
         }
 
         [Fact]
@@ -223,8 +217,9 @@ namespace Princz.Outbox.Test.TestCases
 
             using var byoContext = new BringYourOwnDbContext(
                 new DbContextOptionsBuilder<BringYourOwnDbContext>().UseNpgsql(connectionString).Options);
-            using var outboxContext = new OutboxDbContext(
-                new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options);
+            using DbContext outboxContext = TestLayout.Current == OutboxStorageLayout.Split
+                ? new OutboxSplitDbContext(new DbContextOptionsBuilder<OutboxSplitDbContext>().UseNpgsql(connectionString).Options)
+                : new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(connectionString).Options);
 
             var byoIndexes = DescribeOutboxMessageIndexes(byoContext);
             var outboxIndexes = DescribeOutboxMessageIndexes(outboxContext);
@@ -233,6 +228,55 @@ namespace Princz.Outbox.Test.TestCases
 
             // Be explicit that neither model indexes the FK column on its own.
             Assert.DoesNotContain("type_id", string.Join(";", byoIndexes));
+        }
+
+        /// <summary>The README's main route: a business context derived from <see cref="OutboxDbContext"/> with its own FK.</summary>
+        public sealed class DerivedContextWithOwnForeignKey : OutboxDbContext
+        {
+            public DerivedContextWithOwnForeignKey(DbContextOptions<DerivedContextWithOwnForeignKey> options) : base(options) { }
+
+            public DbSet<ConsumerParent> Parents { get; set; } = null!;
+            public DbSet<ConsumerChild> Children { get; set; } = null!;
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder)
+            {
+                base.OnModelCreating(modelBuilder);
+                modelBuilder.Entity<ConsumerChild>().HasOne(c => c.Parent).WithMany().HasForeignKey(c => c.ParentId);
+            }
+        }
+
+        [Fact]
+        public void DerivedOutboxDbContext_CreatesNoForeignKeyIndexOnItsOwnEntities()
+        {
+            using var context = new DerivedContextWithOwnForeignKey(
+                new DbContextOptionsBuilder<DerivedContextWithOwnForeignKey>()
+                    .UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x").Options);
+
+            var child = context.Model.FindEntityType(typeof(ConsumerChild))!;
+            Assert.Single(child.GetForeignKeys());
+            Assert.Empty(child.GetIndexes());
+            Assert.DoesNotContain("type_id", string.Join(";", DescribeOutboxMessageIndexes(context)));
+        }
+
+        /// <summary>Overrides OnModelCreating without the base call, so EF maps the outbox entity by convention.</summary>
+        public sealed class DerivedContextWithoutBaseCall : OutboxDbContext
+        {
+            public DerivedContextWithoutBaseCall(DbContextOptions<DerivedContextWithoutBaseCall> options) : base(options) { }
+
+            protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.Entity<ConsumerParent>();
+        }
+
+        [Fact]
+        public async Task DerivedOutboxDbContext_WithoutBaseOnModelCreating_FailsAtStoreResolve()
+        {
+            var services = new ServiceCollection();
+            services.AddDbContextFactory<DerivedContextWithoutBaseCall>(o =>
+                o.UseNpgsql("Host=localhost;Database=model_only;Username=x;Password=x"));
+            services.AddOutboxServices<DerivedContextWithoutBaseCall>();
+            await using var sp = services.BuildServiceProvider();
+
+            var error = Assert.Throws<InvalidOperationException>(() => sp.GetRequiredService<IOutboxStore>());
+            Assert.Contains("base.OnModelCreating", error.Message);
         }
 
         private static List<string> DescribeOutboxMessageIndexes(DbContext context)
@@ -255,8 +299,7 @@ namespace Princz.Outbox.Test.TestCases
             // concrete OutboxDbContext, so a BYO context silently wrote ZERO outbox rows on SaveChanges.
             var interceptor = new OutboxSaveChangesInterceptor(
                 TestDataFactory.JsonOutboxSerializer,
-                TimeProvider.System,
-                new CysharpUlidMessageIdGenerator());
+                TimeProvider.System);
 
             BringYourOwnDbContext CreateContextWithInterceptor()
             {
@@ -270,7 +313,7 @@ namespace Princz.Outbox.Test.TestCases
             // Isolate from other tests sharing this container.
             using (var truncate = CreateContextWithInterceptor())
             {
-                await truncate.Database.ExecuteSqlRawAsync("TRUNCATE outbox.outbox_messages CASCADE");
+                await truncate.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
             }
 
             var entity = TestDataFactory.CreateRandomTestEntity();

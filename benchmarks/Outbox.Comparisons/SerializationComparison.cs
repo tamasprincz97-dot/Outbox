@@ -11,7 +11,6 @@ using Npgsql;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
@@ -94,7 +93,7 @@ internal static class SerializationComparison
         consumer.ReceivedAsync += async (_, _) => await received.Writer.WriteAsync(true);
         await reader.BasicConsumeAsync(Queue, autoAck: true, consumer);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = Queue, ChannelCount = 4 });
-        var store = new NpgsqlOutboxStore(db);
+        var store = new NpgsqlPooledOutboxStore(db);
         var raw = new List<Sample>(); var footprints = new List<Footprint>();
         try
         {
@@ -103,12 +102,12 @@ internal static class SerializationComparison
                 foreach (var row in rows) footprints.Add(await Measure(db, row, payloadBytes));
                 foreach (var batchSize in new[] { 1, 100 })
                 {
-                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { OutboxProcessorBatchSize = batchSize, OutboxProcessorMaxParalleism = 64 }), NullLogger<OutboxDispatcher>.Instance);
+                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = 64 }), NullLogger<OutboxDispatcher>.Instance);
                     for (var sample = 0; sample < samples; sample++)
                         foreach (var row in rows.OrderBy(_ => Random.Shared.Next()))
                         {
                             await Prepare(db, row);
-                            var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, new ByteAetherUlidMessageIdGenerator(), TimeProvider.System);
+                            var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
                             double saveTicks = 0, dispatchTicks = 0; long saveAllocated = 0, dispatchAllocated = 0;
                             // The rows at 512 B store identical bytes, yet whichever ran first after a cell changed measured up to 1.17x slower.
                             for (var i = -WarmOperations; i < iterations; i++)
@@ -116,7 +115,7 @@ internal static class SerializationComparison
                                 if (i == 0) { saveTicks = dispatchTicks = 0; saveAllocated = dispatchAllocated = 0; }
                                 var messages = Enumerable.Range(0, batchSize).Select(_ => CreateOrder(payloadBytes)).ToArray();
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
-                                await using (var unit = await provider.CreateUnitOfWork())
+                                await using (var unit = await provider.CreateUnitOfWorkAsync())
                                 {
                                     foreach (var message in messages) unit.AddOutboxMessage(message);
                                     await unit.CommitAsync();
@@ -147,10 +146,10 @@ internal static class SerializationComparison
     private static async Task<Footprint> Measure(NpgsqlDataSource db, Row row, int payloadBytes)
     {
         await Prepare(db, row);
-        var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, new ByteAetherUlidMessageIdGenerator(), TimeProvider.System);
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
         for (var saved = 0; saved < SizeRows; saved += 100)
         {
-            await using var unit = await provider.CreateUnitOfWork();
+            await using var unit = await provider.CreateUnitOfWorkAsync();
             for (var i = 0; i < 100; i++) unit.AddOutboxMessage(CreateOrder(payloadBytes));
             await unit.CommitAsync();
         }
@@ -160,14 +159,15 @@ internal static class SerializationComparison
         var (content, stored, table) = (reader.GetDouble(0), reader.GetDouble(1), reader.GetDouble(2));
 
         var order = CreateOrder(payloadBytes);
-        var bytes = row.Serializer.Serialize(order);
-        var decoded = (OrderPlaced)row.Serializer.Deserialize(bytes, typeof(OrderPlaced))!;
+        var (bytes, encoding) = row.Serializer.Serialize(order);
+        var format = row.Serializer.Format;
+        var decoded = (OrderPlaced)row.Serializer.Deserialize(bytes, typeof(OrderPlaced), format, encoding)!;
         var roundTrips = JsonSerializer.Serialize(decoded, Program.Json) == JsonSerializer.Serialize(order, Program.Json);
         Program.Assert(roundTrips, $"{row.Name}: payload changed in a round trip");
         // Earlier rows would otherwise pay to tier up the JIT code that later rows share.
-        for (var i = 0; i < 20 * DecodeLoops; i++) row.Serializer.Deserialize(bytes, typeof(OrderPlaced));
+        for (var i = 0; i < 20 * DecodeLoops; i++) row.Serializer.Deserialize(bytes, typeof(OrderPlaced), format, encoding);
         var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
-        for (var i = 0; i < DecodeLoops; i++) row.Serializer.Deserialize(bytes, typeof(OrderPlaced));
+        for (var i = 0; i < DecodeLoops; i++) row.Serializer.Deserialize(bytes, typeof(OrderPlaced), format, encoding);
         var seconds = Stopwatch.GetElapsedTime(start).TotalSeconds; var allocated = GC.GetTotalAllocatedBytes(true) - before;
         var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length;
         var result = new Footprint(row.Name, payloadBytes, jsonBytes, content, stored, table, DecodeLoops / seconds, (double)allocated / DecodeLoops, roundTrips);
@@ -186,7 +186,7 @@ internal static class SerializationComparison
     private static OrderPlaced CreateOrder(int payloadBytes)
     {
         var random = new Random(17893 + payloadBytes);
-        var order = new OrderPlaced { OutboxMessageId = Guid.NewGuid(), CustomerId = new Guid(random.NextInt64().ToString("x32")), PlacedAtUtc = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc), Status = "PaymentAuthorized", Currency = "EUR", Total = 1234.56m, ShippingAddress = "Example Street 12, 1051 Budapest, Hungary" };
+        var order = new OrderPlaced { OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New(), CustomerId = new Guid(random.NextInt64().ToString("x32")), PlacedAtUtc = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc), Status = "PaymentAuthorized", Currency = "EUR", Total = 1234.56m, ShippingAddress = "Example Street 12, 1051 Budapest, Hungary" };
         var lines = new List<OrderLine>();
         // Lines are added until the JSON form reaches the requested size, so every format encodes the same event.
         while (JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length < payloadBytes)
@@ -201,10 +201,12 @@ internal static class SerializationComparison
 
     private sealed class MessagePackOutboxSerializer(MessagePackSerializerOptions options) : IOutboxSerializer
     {
-        public byte[] Serialize<T>(T payload) => MessagePackSerializer.Serialize(payload, options);
-        public void Serialize<T>(T payload, IBufferWriter<byte> writer) => MessagePackSerializer.Serialize(writer, payload, options);
-        public byte[] Serialize(object message, Type type) => MessagePackSerializer.Serialize(type, message, options);
-        public object? Deserialize(ReadOnlySpan<byte> data, Type type) => MessagePackSerializer.Deserialize(type, data.ToArray(), options);
+        // The options carry the compression, so the encoding column stays None for this comparison codec.
+        public OutboxContentFormat Format => OutboxContentFormat.MessagePack;
+        public OutboxSerializedContent Serialize<T>(T payload) => new(MessagePackSerializer.Serialize(payload, options), OutboxContentEncoding.None);
+        public OutboxContentEncoding Serialize<T>(T payload, IBufferWriter<byte> writer) { MessagePackSerializer.Serialize(writer, payload, options); return OutboxContentEncoding.None; }
+        public OutboxSerializedContent Serialize(object message, Type type) => new(MessagePackSerializer.Serialize(type, message, options), OutboxContentEncoding.None);
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) => MessagePackSerializer.Deserialize(type, data.ToArray(), options);
     }
 
     private enum Codec { ZLib, Brotli }
@@ -212,13 +214,16 @@ internal static class SerializationComparison
     /// <summary>Compresses another serializer's bytes after a 4 byte uncompressed length.</summary>
     private sealed class CompressingSerializer(IOutboxSerializer inner, Codec codec) : IOutboxSerializer
     {
-        public byte[] Serialize<T>(T payload) { var writer = new ArrayBufferWriter<byte>(); Serialize(payload, writer); return writer.WrittenSpan.ToArray(); }
-        public byte[] Serialize(object message, Type type) => Compress(inner.Serialize(message, type));
-        public void Serialize<T>(T payload, IBufferWriter<byte> writer)
+        // A custom format (>= 1000): the compression is part of the body, not a stored encoding.
+        public OutboxContentFormat Format => (OutboxContentFormat)(1000 + (int)codec);
+        public OutboxSerializedContent Serialize<T>(T payload) { var writer = new ArrayBufferWriter<byte>(); Serialize(payload, writer); return new(writer.WrittenSpan.ToArray(), OutboxContentEncoding.None); }
+        public OutboxSerializedContent Serialize(object message, Type type) => new(Compress(inner.Serialize(message, type).Content), OutboxContentEncoding.None);
+        public OutboxContentEncoding Serialize<T>(T payload, IBufferWriter<byte> writer)
         {
             var plain = new ArrayBufferWriter<byte>();
             inner.Serialize(payload, plain);
             writer.Write(Compress(plain.WrittenSpan));
+            return OutboxContentEncoding.None;
         }
         private byte[] Compress(ReadOnlySpan<byte> plain)
         {
@@ -228,7 +233,7 @@ internal static class SerializationComparison
             else { using var brotli = new BrotliStream(output, CompressionLevel.Fastest, leaveOpen: true); brotli.Write(plain); }
             return output.ToArray();
         }
-        public object? Deserialize(ReadOnlySpan<byte> data, Type type)
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
         {
             var length = BitConverter.ToInt32(data);
             var buffer = ArrayPool<byte>.Shared.Rent(length);
@@ -237,7 +242,7 @@ internal static class SerializationComparison
                 using var input = new MemoryStream(data[4..].ToArray());
                 using Stream decoder = codec == Codec.ZLib ? new ZLibStream(input, CompressionMode.Decompress) : new BrotliStream(input, CompressionMode.Decompress);
                 decoder.ReadExactly(buffer, 0, length);
-                return inner.Deserialize(buffer.AsSpan(0, length), type);
+                return inner.Deserialize(buffer.AsSpan(0, length), type, inner.Format, OutboxContentEncoding.None);
             }
             finally { ArrayPool<byte>.Shared.Return(buffer); }
         }

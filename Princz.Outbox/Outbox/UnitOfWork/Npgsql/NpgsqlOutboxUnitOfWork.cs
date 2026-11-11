@@ -1,55 +1,91 @@
+﻿using System.Buffers;
 using System.Runtime.CompilerServices;
 using DotNext.Buffers;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Npgsql;
 using NpgsqlTypes;
+using Microsoft.Extensions.ObjectPool;
 using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 {
+    /// <summary>
+    /// Writes outbox messages on the caller's transaction. It owns what it is given: disposing it disposes
+    /// <paramref name="connection"/> and <paramref name="bufferWriter"/>.
+    /// </summary>
     public sealed class NpgsqlOutboxUnitOfWork(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         IOutboxSerializer serializer,
-        IOutboxMessageIdGenerator messageIdGenerator,
         BufferWriter<byte> bufferWriter,
         TimeProvider timeProvider,
-        IOutboxNotifier? notifier = null) : INpgsqlOutboxUnitOfWork
+        IOutboxNotifier? notifier = null,
+        TimeSpan? maxIdClockSkew = null,
+        TimeSpan? maxIdAge = null) : INpgsqlOutboxUnitOfWork
     {
-        private readonly List<OutboxContentMetadata> _outboxMessages = new();
+        private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? Options.OutboxOptions.DefaultMaxIdClockSkew;
+
+        // Rented, as the row metadata of a 100-message unit grew a List through about 18 KB of arrays per commit.
+        private OutboxContentMetadata[] _rows = [];
+        private int _count;
 
         private readonly OutboxWriterLifetime _lifetime = new();
 
         /// <summary>Sends COMMIT in the insert's round trip. See <see cref="Options.OutboxOptions.CommitWithInsert"/>.</summary>
         internal bool CommitWithInsert { get; init; }
 
+        /// <summary>Writes the rows with binary COPY instead of a batch of inserts.</summary>
+        internal bool UseBinaryCopy { get; init; }
+
         public NpgsqlConnection Connection { get { _lifetime.EnsureActive(); return connection; } }
         public NpgsqlTransaction Transaction { get { _lifetime.EnsureActive(); return transaction; } }
 
-        private const string _insertSql = "INSERT INTO outbox.outbox_messages " +
-                "(id, occurred_on_utc, type_id, content) " +
-                "VALUES($1, $2, $3, $4);";
+        /// <summary>The table layout the rows are written to.</summary>
+        internal OutboxLayoutSql Sql { get; init; } = OutboxLayoutSql.Single;
+
+        /// <summary>The provider's pooled batches (Batch mode); without one, each commit builds and disposes its own.</summary>
+        internal ObjectPool<NpgsqlBatchWriteBuffer>? Buffers { get; init; }
 
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
-            var timestamp = timeProvider.GetUtcNow();
+            var id = OutboxEventId.ForEnqueue(message, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
             var offset = bufferWriter.WrittenCount;
 
-            serializer.Serialize(message, bufferWriter);
+            var encoding = serializer.Serialize(message, bufferWriter);
 
             var size = bufferWriter.WrittenCount - offset;
 
-            _outboxMessages.Add(new OutboxContentMetadata(
-                messageId: messageIdGenerator.GenerateNewMessageId(timestamp),
-                timeStamp: timestamp,
+            if (_count == _rows.Length) GrowRows();
+            _rows[_count++] = new OutboxContentMetadata(
+                messageId: id,
                 typeId: MessageTypeHelper.GetIdFromType<T>(),
                 offset: offset,
-                size: size
-                ));
+                size: size,
+                encoding: encoding,
+                traceParent: OutboxEventId.CurrentTraceParent(),
+                correlationId: OutboxEventId.CorrelationOf(message)
+                );
+        }
+
+        private void GrowRows()
+        {
+            var next = ArrayPool<OutboxContentMetadata>.Shared.Rent(Math.Max(16, _rows.Length * 2));
+            _rows.AsSpan(0, _count).CopyTo(next);
+            ReturnRows();
+            _rows = next;
+        }
+
+        /// <summary>Cleared first: a row holds its traceparent string.</summary>
+        private void ReturnRows()
+        {
+            if (_rows.Length == 0) return;
+            Array.Clear(_rows, 0, _count);
+            ArrayPool<OutboxContentMetadata>.Shared.Return(_rows);
+            _rows = [];
         }
 
         public async Task CommitAsync(CancellationToken ct = default)
@@ -60,30 +96,25 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 _lifetime.BeginCommit();
                 try
                 {
-                    if (_outboxMessages.Count > 0)
+                    if (_count > 0 && UseBinaryCopy)
+                        await WriteCopyAsync(connection, Sql, serializer.Format, _rows.AsMemory(0, _count), bufferWriter.WrittenMemory, ct);
+                    else if (_count > 0)
                     {
-                        ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
-                        await using var batch = connection.CreateBatch();
-                        foreach (var message in _outboxMessages)
+                        var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql);
+                        try
                         {
-                            var command = batch.CreateBatchCommand();
-                            command.CommandText = _insertSql;
-                            command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.MessageId });
-                            command.Parameters.Add(new NpgsqlParameter<DateTimeOffset> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = message.TimeStamp });
-                            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = message.TypeId });
-                            command.Parameters.Add(new NpgsqlParameter<ReadOnlyMemory<byte>>
-                            {
-                                NpgsqlDbType = NpgsqlDbType.Bytea,
-                                TypedValue = totalBuffer.Slice(message.Offset, message.Size)
-                            });
-                            batch.BatchCommands.Add(command);
+                            var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
+                            await batch.PrepareAsync(ct);
+                            await batch.ExecuteNonQueryAsync(ct);
                         }
-                        if (CommitWithInsert) batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
-                        await batch.PrepareAsync(ct);
-                        await batch.ExecuteNonQueryAsync(ct);
+                        finally
+                        {
+                            if (Buffers is null) buffer.Dispose();
+                            else Buffers.Return(buffer);
+                        }
                     }
-                    if (!CommitWithInsert || _outboxMessages.Count == 0) await transaction.CommitAsync(ct);
-                    _lifetime.Committed(notifier, _outboxMessages.Count > 0);
+                    if (!CommitWithInsert || _count == 0) await transaction.CommitAsync(ct);
+                    _lifetime.Committed(notifier, _count);
                 }
                 catch
                 {
@@ -93,8 +124,38 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
             }
             finally { _lifetime.Operation.Release(); }
         }
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 
+        /// <summary>
+        /// Writes the rows with binary COPY, one COPY per target of the layout, in order; each row's payload is its slice of
+        /// <paramref name="content"/>, stored with <paramref name="format"/> and the row's own encoding.
+        /// </summary>
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        internal static async ValueTask WriteCopyAsync(NpgsqlConnection connection, OutboxLayoutSql sql, OutboxContentFormat format,
+            ReadOnlyMemory<OutboxContentMetadata> rows, ReadOnlyMemory<byte> content, CancellationToken ct)
+        {
+            foreach (var target in sql.Copy)
+            {
+                await using var importer = await connection.BeginBinaryImportAsync(target.Sql, ct);
+                for (var index = 0; index < rows.Length; index++)
+                {
+                    var message = rows.Span[index];
+                    await importer.StartRowAsync(ct);
+                    await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
+                    if (target.Columns == CopyColumns.Id) continue;
+                    await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
+                    await importer.WriteAsync((short)format, NpgsqlDbType.Smallint, ct);
+                    await importer.WriteAsync((short)message.Encoding, NpgsqlDbType.Smallint, ct);
+                    if (message.CorrelationId is { } correlationId) await importer.WriteAsync(correlationId, NpgsqlDbType.Uuid, ct);
+                    else await importer.WriteNullAsync(ct);
+                    if (message.TraceParent is { } traceParent) await importer.WriteAsync(traceParent, NpgsqlDbType.Text, ct);
+                    else await importer.WriteNullAsync(ct);
+                    await importer.WriteAsync(content.Slice(message.Offset, message.Size), NpgsqlDbType.Bytea, ct);
+                }
+                await importer.CompleteAsync(ct);
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask DisposeAsync()
         {
             await _lifetime.Operation.WaitAsync();
@@ -105,7 +166,11 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 finally
                 {
                     try { await connection.DisposeAsync(); }
-                    finally { (bufferWriter as IDisposable)?.Dispose(); }
+                    finally
+                    {
+                        try { (bufferWriter as IDisposable)?.Dispose(); }
+                        finally { ReturnRows(); _count = 0; }
+                    }
                 }
             }
             finally { _lifetime.Operation.Release(); }

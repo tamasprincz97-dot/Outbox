@@ -12,14 +12,11 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using System.Buffers;
-using DotNext.Buffers;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
 using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
@@ -71,7 +68,7 @@ internal static class Program
         await using var db = NpgsqlDataSource.Create(ConnectionString);
         Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
         Assert(await Scalar(db, "show fsync") == "on", "fsync must be on");
-        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, true), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new PrinczAdapter(db, commitWithInsert: true, name: "PrinczOneTrip"), new PrinczAdapter(db, array: true, commitWithInsert: true, name: "PrinczArrayOneTrip"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
+        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new PrinczAdapter(db, commitWithInsert: true, name: "PrinczOneTrip"), new PrinczAdapter(db, array: true, commitWithInsert: true, name: "PrinczArrayOneTrip"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
             new WolverineNativeAdapter(db, WolverineNativeMode.Publish, "Wolverine-native-publish"), new WolverineNativeAdapter(db, WolverineNativeMode.PublishThenEnlist, "Wolverine-native-publish-batched"), new WolverineNativeAdapter(db, WolverineNativeMode.StoreBatch, "Wolverine-native-store-batch")];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new CommandPoolAdapter(db)];
@@ -111,7 +108,7 @@ internal static class Program
                             await Save(output, "samples.json", raw);
                         }
                 }
-            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers", correctness = checks, limitations = ProducerLimitations, packages = new { MassTransit = "8.5.7", WolverineFxPostgresql = "6.59.1", WolverineFxRabbitMQ = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
+            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, serverGC = System.Runtime.GCSettings.IsServerGC, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers", correctness = checks, limitations = ProducerLimitations, packages = new { MassTransit = "8.5.7", WolverineFxPostgresql = "6.59.1", WolverineFxRabbitMQ = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
             await Save(output, "summary.json", raw.GroupBy(x => (x.Library, x.PayloadBytes, x.BatchSize)).Select(g => new { g.Key.Library, g.Key.PayloadBytes, g.Key.BatchSize, MedianMessagesPerSecond = Median(g.Select(x => x.MessagesPerSecond)), MedianMeanMilliseconds = Median(g.Select(x => x.MeanMilliseconds)), MedianP95Milliseconds = Median(g.Select(x => x.P95Milliseconds)), MedianAllocatedBytesPerOperation = Median(g.Select(x => x.AllocatedBytesPerOperation)), MinMessagesPerSecond = g.Min(x => x.MessagesPerSecond), MaxMessagesPerSecond = g.Max(x => x.MessagesPerSecond) }));
         }
         finally { foreach (var a in adapters.Reverse()) await a.DisposeAsync(); }
@@ -137,7 +134,11 @@ internal static class Program
     private sealed record Sample(string Library, string Boundary, int PayloadBytes, int BatchSize, int SampleNumber, int Iterations, double ElapsedSeconds, double MessagesPerSecond, double MeanMilliseconds, double P95Milliseconds, double AllocatedBytesPerOperation, double[] SortedLatencyMilliseconds);
 }
 
-public sealed record ComparisonMessage(Guid OutboxMessageId, string Data) : IOutboxEvent;
+public sealed record ComparisonMessage(Guid OutboxMessageId, string Data) : IOutboxEvent
+{
+    /// <summary>Settable so the Princz adapter can give each write a new id without copying the message inside the clock.</summary>
+    public Guid OutboxMessageId { get; set; } = OutboxMessageId;
+}
 
 internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
 {
@@ -175,36 +176,34 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false) : Adapter(db)
+internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false) : Adapter(db)
 {
     private NpgsqlOutboxUnitOfWorkProvider _provider = null!;
     private IOutboxStore _store = null!;
     private readonly SystemTextJsonOutboxSerializer _serializer = new(Program.Json);
-    private readonly ByteAetherUlidMessageIdGenerator _generator = new();
-    public override string Name => name ?? (copy ? "PrinczCopy" : array ? "PrinczArray" : v2 ? "PrinczV2" : "Princz");
+    public override string Name => name ?? (copy ? "PrinczCopy" : array ? "PrinczArray" : "Princz");
     protected override string Table => "outbox.outbox_messages";
     protected override string PayloadSelect => $"select content from {Table} limit 1";
     public override async Task Initialize()
     {
         await using var ctx = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(Db).Options); await ctx.Database.MigrateAsync();
         await using var cmd = Db.CreateCommand("insert into outbox.outbox_message_types(id,assembly_qualified_type_name) values(1,$1) on conflict do nothing"); cmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = typeof(ComparisonMessage).AssemblyQualifiedName! }); await cmd.ExecuteNonQueryAsync();
-        MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, _generator, TimeProvider.System, null, useArrayInsert: array, useBinaryCopy: copy, commitWithInsert: commitWithInsert);
-        _store = customStore ?? new NpgsqlOutboxStore(Db);
+        MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, TimeProvider.System, null, copy ? OutboxWriterMode.Copy : array ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: commitWithInsert);
+        _store = customStore ?? new NpgsqlPooledOutboxStore(Db);
     }
     public override async Task Write(ComparisonMessage[] messages, bool commit)
     {
-        if (!v2) { await using var uow = await _provider.CreateUnitOfWork(); foreach (var m in messages) uow.AddOutboxMessage(m); if (commit) await uow.CommitAsync(); }
-        else
-        {
-            var buffer = new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared); var conn = await Db.OpenConnectionAsync(); var tx = await conn.BeginTransactionAsync();
-            await using var uow = new NpgsqlOutboxUnitOfWorkV2(conn, tx, _serializer, _generator, buffer, TimeProvider.System);
-            foreach (var m in messages) uow.AddOutboxMessage(m); if (commit) await uow.CommitAsync();
-        }
+        // The harness writes the same messages repeatedly, and an event's id is its row id, so each write needs fresh ids.
+        // Set in place: the caller keeps the stored id, which the broker lane checks deliveries against, and a copy per
+        // message (about 4 KB per batch of 100) is not charged to the library's write.
+        await using var uow = await _provider.CreateUnitOfWorkAsync();
+        foreach (var m in messages) { m.OutboxMessageId = Guid.CreateVersion7(); uow.AddOutboxMessage(m); }
+        if (commit) await uow.CommitAsync();
     }
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
     public override async Task<object> ReadBatch(int batchSize, CancellationToken ct)
     {
-        var batch = await _store.ReadBatchAsync(batchSize, ct); var messages = batch.Messages;
+        var batch = await _store.ReadBatchAsync(batchSize, ct: ct); var messages = batch.Messages;
         if (messages.Count != batchSize) { await batch.DisposeAsync(); Program.Assert(false, $"{Name}: acquired count"); }
         var ids = new Guid[messages.Count];
         for (var i = 0; i < ids.Length; i++) ids[i] = messages[i].Id;
@@ -213,20 +212,20 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool v2 = false, bool a
     public override async Task CompleteBatch(object read, CancellationToken ct)
     {
         var (batch, ids) = ((IOutboxReadBatch, Guid[]))read;
-        await using (batch) Program.Assert((await batch.SaveAsync(ids, default, [], ct)).Completed == ids.Length, $"{Name}: completed count");
+        await using (batch) Program.Assert((await batch.SaveAsync(ids, default, ct)).Completed == ids.Length, $"{Name}: completed count");
     }
     public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         if (dispatcher is not null)
         {
             var result = await dispatcher(_store, batchSize).DispatchAsync(ct);
-            Program.Assert(result.Acquired == batchSize && result.Published == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
+            Program.Assert(result.Acquired == batchSize && result.Acknowledged == batchSize, $"{Name}: dispatched {result}");
             return;
         }
-        await using var batch = await _store.ReadBatchAsync(batchSize, ct); var messages = batch.Messages;
+        await using var batch = await _store.ReadBatchAsync(batchSize, ct: ct); var messages = batch.Messages;
         Program.Assert(messages.Count == batchSize, $"{Name}: acquired count"); var ids = new Guid[messages.Count];
         for (var i = 0; i < messages.Count; i++) { ids[i] = messages[i].Id; await publisher.Publish(JsonSerializer.Deserialize<ComparisonMessage>(messages[i].Content.Span, Program.Json)!, ct); }
-        Program.Assert((await batch.SaveAsync(ids, default, [], ct)).Completed == batchSize, $"{Name}: completed count");
+        Program.Assert((await batch.SaveAsync(ids, default, ct)).Completed == batchSize, $"{Name}: completed count");
     }
     public override ValueTask DisposeAsync() { (_store as IDisposable)?.Dispose(); return ValueTask.CompletedTask; }
     protected override string PendingCountSql => $"select count(*) from {Table} where processed_on_utc is null";

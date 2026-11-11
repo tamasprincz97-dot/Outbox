@@ -4,25 +4,61 @@ namespace Princz.Outbox.Outbox.Options
 {
     public sealed class OutboxOptions
     {
-        /// <summary>How often the outbox processor polls for new messages, in seconds. Default: 5.</summary>
-        public int OutboxProcessorFrequencySeconds { get; set; } = 5;
+        /// <summary>
+        /// How often the fresh-lane worker polls for new messages when no signal woke it. Default: 5 seconds; sub-second values
+        /// are allowed (an empty poll is one index probe). A commit in the same process, or through
+        /// <see cref="BackgroundService.NpgsqlOutboxNotifier"/> in another one, wakes the worker without waiting for the poll.
+        /// </summary>
+        public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
 
         /// <summary>
-        /// Maximum number of messages published concurrently per processor instance. Default: 4.
+        /// How often cleanup purges retained rows and maintains partitions. Default: 5 minutes. Partitioning needs its
+        /// partitions ahead (Interval × Ahead) to cover <see cref="MaxIdClockSkew"/> plus two of these.
+        /// </summary>
+        public TimeSpan CleanupInterval { get; set; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Maximum number of messages one batch publishes concurrently. Default: 16.
+        /// Measured in experiment E3 (docs/performance/experiments-2026-11-08.md): 16 published 2.0x the messages per second of 4,
+        /// with confirm p99 at 1.2 ms against 0.85 ms. Duplicates after a broker stall grow with this value
+        /// (median 16 at 16, 8 at 4), and above 32 the throughput gain is small while the p99.9 tail grows.
+        /// Overlapping batches do not share this limit; see <see cref="ConcurrentBatches"/>.
         /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
-        /// Raising it speeds batches, but a broker stall after a success charges a retry to everything in flight.
+        /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
+        /// each of its messages still in flight. A batch with nothing confirmed counts as an outage and spends no retries.
         /// A closed channel republishes what was in flight on it.
         /// </summary>
-        public int OutboxProcessorMaxParalleism { get; set; } = 4;
-
-        /// <summary>Number of messages read per processor cycle. Default: 100.</summary>
-        public int OutboxProcessorBatchSize { get; set; } = 100;
+        public int PublishParallelism { get; set; } = 16;
 
         /// <summary>
-        /// Number of overlapping dispatch batches. Each has its own scope and holds one database connection while it publishes,
-        /// so the dispatch connection pool needs at least this many connections. Total in-flight publishes remain bounded by OutboxProcessorMaxParalleism.
+        /// Number of messages read per processor cycle. Default: 100. Allowed: 1 to <see cref="MaxBatchSize"/>; 100 to 1000 is
+        /// the useful range. A batch holds its row locks and connection until every message in it is published.
+        /// </summary>
+        public int BatchSize { get; set; } = 100;
+
+        /// <summary>Upper bound for <see cref="BatchSize"/>, the same as the cleanup batch.</summary>
+        public const int MaxBatchSize = 1000;
+
+        /// <summary>
+        /// Number of overlapping dispatch batches. Default: 1. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
+        /// Each holds one database connection while it publishes, so the dispatch connection pool needs at
+        /// least this many connections. Each batch applies PublishParallelism on its own, so one pipeline can have up to
+        /// ConcurrentBatches × PublishParallelism publishes in flight. That bound is per pipeline: across a deployment it is
+        /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
+        /// A broker stall is classified per batch: a batch with nothing confirmed spends no retries, and a batch that had a confirmed
+        /// publish charges a retry to its own messages still in flight.
+        /// An interrupted message is republished through <see cref="BackgroundService.IOutboxPublisher.PublishAloneAsync"/>;
+        /// <see cref="BackgroundService.RabbitMqOutboxPublisher"/> holds back every other send, from all batches, while it runs.
         /// </summary>
         public int ConcurrentBatches { get; set; } = 1;
+
+        /// <summary>
+        /// Upper bound for <see cref="ConcurrentBatches"/>. The connection pool does not bound the work: every batch's task is created
+        /// before it waits for a connection, so tasks, queued work, pending confirms and memory grow with this setting, not with the pool.
+        /// Sixteen batches already hold 16 transactions open (pinning vacuum) and 16 × batch size locked rows per instance; past that,
+        /// one dispatch database and broker channel stop gaining throughput, so more instances are the better way to scale.
+        /// </summary>
+        public const int MaxConcurrentBatches = 16;
 
         /// <summary>
         /// Sends COMMIT in the same round trip as the outbox insert, for the Npgsql writers other than binary COPY. Default: false.
@@ -39,35 +75,91 @@ namespace Princz.Outbox.Outbox.Options
         /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
         /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
         /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
+        /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
         /// </summary>
         public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
-        /// <summary>Retry delay intervals. Length determines max retry count. After exhaustion, message is dead-lettered.</summary>
+        /// <summary>
+        /// How often the retry lane looks for retries whose time has come. Default: 1 second. Each poll dispatches due retries one
+        /// batch at a time until a batch comes back short, on its own connection, beside the fresh drain. A retry is therefore
+        /// sent up to this long after its <see cref="RetryIntervals"/> delay; a zero delay retries on the next poll.
+        /// </summary>
+        public TimeSpan RetryPollInterval { get; set; } = TimeSpan.FromSeconds(1);
+
+        /// <summary>
+        /// Retry delays. N entries allow N publish attempts in all, the first one included. After failed attempt k (k &lt; N) the
+        /// message waits entry k (1-based); when attempt N fails it is dead-lettered (failed_permanently_on_utc is set) at once, so
+        /// the last entry is never waited. The default allows 5 attempts with waits of 5 s, 30 s, 2 min and 10 min. One entry
+        /// means a single attempt and no retry.
+        /// </summary>
         public TimeSpan[] RetryIntervals { get; set; } = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30)];
 
-        /// <summary>Max retries derived from RetryIntervals.Length. After this, failed_permanently_on_utc is set.</summary>
-        public int MaxRetries => RetryIntervals.Length;
+        /// <summary>Publish attempts before a message is dead-lettered, the first one included: <c>RetryIntervals.Length</c>.</summary>
+        public int MaxAttempts => RetryIntervals.Length;
 
+        /// <summary>
+        /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Has no effect with
+        /// <c>AddOutboxCompletion(OutboxCompletion.DeleteMessage)</c>, which deletes a message as soon as it is published.
+        /// </summary>
         public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
+
+        /// <summary>
+        /// How long dead-lettered outbox rows are kept. Default: 30 days.
+        /// This is the replay window: ReplayAsync can resend any dead letter still stored.
+        /// </summary>
         public TimeSpan FailedRetentionDuration { get; set; } = TimeSpan.FromDays(30);
-        public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(7);
+
+        /// <summary>
+        /// How long processed inbox rows are kept for deduplication. Default: 30 days.
+        /// Must be at least <see cref="FailedRetentionDuration"/>: a replayed message whose inbox row was already deleted is processed twice.
+        /// </summary>
+        public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(30);
+
+        /// <summary>Default of <see cref="MaxIdClockSkew"/>, also used by writers built without options.</summary>
+        public static readonly TimeSpan DefaultMaxIdClockSkew = TimeSpan.FromMinutes(1);
+
+        /// <summary>
+        /// How far into the future (by this process's <see cref="TimeProvider"/>) a message id's time may lie at enqueue.
+        /// Default: 1 minute. Every writer rejects ids outside [2020-01-01, now + this]; see
+        /// <see cref="Interface.IOutboxEvent.OutboxMessageId"/>. It bounds how far a producer whose clock runs ahead can push
+        /// its rows behind (in claim order) or in front of others.
+        /// </summary>
+        public TimeSpan MaxIdClockSkew { get; set; } = DefaultMaxIdClockSkew;
+
+        /// <summary>
+        /// Oldest id time accepted at enqueue (now - MaxIdAge, by this process's <see cref="TimeProvider"/>). Null (the default)
+        /// keeps only the 2020-01-01 floor. <c>AddOutboxPartitioning</c> sets it to 1 day when null, so an old id fails at enqueue
+        /// with an <see cref="ArgumentException"/> instead of with 23514 (no partition) inside the business transaction.
+        /// </summary>
+        public TimeSpan? MaxIdAge { get; set; }
     }
 
     internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
     {
         public ValidateOptionsResult Validate(string? name, OutboxOptions options)
         {
-            if (options.OutboxProcessorBatchSize <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorBatchSize)} must be greater than 0.");
+            if (options.BatchSize is < 1 or > OutboxOptions.MaxBatchSize)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.BatchSize)} must be between 1 and {OutboxOptions.MaxBatchSize}.");
 
-            if (options.ConcurrentBatches is < 1 or > 4)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and 4.");
+            if (options.ConcurrentBatches is < 1 or > OutboxOptions.MaxConcurrentBatches)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and {OutboxOptions.MaxConcurrentBatches}.");
 
-            if (options.OutboxProcessorFrequencySeconds <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorFrequencySeconds)} must be greater than 0.");
+            if (options.MaxIdClockSkew < TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdClockSkew)} must be nonnegative.");
 
-            if (options.OutboxProcessorMaxParalleism <= 0)
-                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.OutboxProcessorMaxParalleism)} must be greater than 0.");
+            if (options.MaxIdAge <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.");
+
+            if (options.PollInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PollInterval)} must be positive.");
+
+            if (options.CleanupInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.CleanupInterval)} must be positive.");
+
+            if (options.PublishParallelism <= 0)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.");
 
             if (options.BatchReadTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.BatchReadTimeout)} must be positive.");
@@ -75,8 +167,35 @@ namespace Princz.Outbox.Outbox.Options
             if (options.PublishBatchTimeout <= TimeSpan.Zero)
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");
 
+            if (options.RetryPollInterval <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be positive.");
+
             if (options.RetryIntervals is not { Length: > 0 } || options.RetryIntervals.Any(static interval => interval < TimeSpan.Zero))
                 return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryIntervals)} must contain nonnegative retry delays.");
+
+            // A zero or negative retention puts the cleanup cutoff at or after now, so cleanup deletes rows the moment they finish.
+            if (options.ProcessedRetentionDuration <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ProcessedRetentionDuration)} must be positive.");
+
+            if (options.FailedRetentionDuration <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.FailedRetentionDuration)} must be positive.");
+
+            if (options.InboxRetentionDuration <= TimeSpan.Zero)
+                return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.InboxRetentionDuration)} must be positive.");
+
+            // A replayed dead letter must still find its inbox row, or the consumer processes it a second time.
+            if (options.InboxRetentionDuration < options.FailedRetentionDuration)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.InboxRetentionDuration)} must be at least {nameof(OutboxOptions.FailedRetentionDuration)}, the window in which dead letters can be replayed.");
+
+            // PeriodicTimer, Task.Delay and CancelAfter accept at most uint.MaxValue - 1 milliseconds (about 49.7 days). A longer
+            // value would fail later, inside the worker.
+            var longestTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+            if (options.PollInterval > longestTimer || options.CleanupInterval > longestTimer || options.RetryPollInterval > longestTimer
+                || options.BatchReadTimeout > longestTimer || options.PublishBatchTimeout > longestTimer)
+                return ValidateOptionsResult.Fail(
+                    $"{nameof(OutboxOptions.PollInterval)}, {nameof(OutboxOptions.CleanupInterval)}, {nameof(OutboxOptions.RetryPollInterval)}, " +
+                    $"{nameof(OutboxOptions.BatchReadTimeout)} and {nameof(OutboxOptions.PublishBatchTimeout)} must each be at most {longestTimer.TotalDays:0.#} days.");
 
             return ValidateOptionsResult.Success;
         }

@@ -1,5 +1,7 @@
 # Handoff: beating Wolverine, and a fair benchmark
 
+> **Historical.** A dated snapshot; paths, commits and results are stale. Current state: [README](../../README.md) and [release notes](../performance/release-notes.md).
+
 Written 2026-11-03 for an agent with no access to the original conversation. Everything here is either checked in this repository or marked as unverified.
 
 ## Goal
