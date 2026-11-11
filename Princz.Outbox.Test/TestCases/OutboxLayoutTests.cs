@@ -403,56 +403,73 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
     [Fact]
     public async Task SteadyStateReadAndSave_AllocatesTheSameInBothLayouts()
     {
-        var single = await PerBatchAllocationAsync(OutboxStorageLayout.SingleTable);
-        var split = await PerBatchAllocationAsync(OutboxStorageLayout.Split);
+        await using var single = new AllocationLoop(databases.Factory(OutboxStorageLayout.SingleTable), OutboxStorageLayout.SingleTable);
+        await using var split = new AllocationLoop(databases.Factory(OutboxStorageLayout.Split), OutboxStorageLayout.Split);
+        // The rounds alternate between the layouts and are compared in pairs. The process-wide counter also sees work that
+        // earlier tests left running and Npgsql's continuations, and whether an await completes synchronously depends on I/O
+        // timing; measured one layout after the other, that moved a single layout by up to 640 B on the same code. Adjacent
+        // rounds share those conditions, so the median of the paired differences cancels them.
+        var differences = new List<double>();
+        double lastSingle = 0, lastSplit = 0;
+        for (var round = 0; round < 9; round++)
+        {
+            lastSingle = await single.RoundAsync();
+            lastSplit = await split.RoundAsync();
+            if (round > 0) differences.Add(lastSplit - lastSingle); // round 0 warms the pool, the prepared statements and the JIT
+        }
+        differences.Sort();
+        var difference = differences[differences.Count / 2];
+        var size = Math.Max(lastSingle, lastSplit);
         // ponytail: process-wide byte counter, so allow 3% (about 50 B of a ~1.7 KB batch). One extra object per message
         // (>= 24 B x 10 = 240 B) is above it; a per-thread counter would be exact but misses the work Npgsql continues on pool
         // threads.
-        Assert.True(Math.Abs(single - split) <= Math.Max(single, split) * 0.03,
-            $"Per batch: SingleTable {single:F0} B, Split {split:F0} B.");
+        Assert.True(Math.Abs(difference) <= size * 0.03,
+            $"Per batch, Split minus SingleTable: median {difference:F0} B of about {size:F0} B; pairs {string.Join(", ", differences.Select(d => d.ToString("F0")))}.");
     }
 
-
-    private async Task<double> PerBatchAllocationAsync(OutboxStorageLayout layout)
+    /// <summary>One layout's warm read-and-complete loop: each round stores 1,000 rows, then reads and completes them in batches of 10.</summary>
+    private sealed class AllocationLoop(Princz.Outbox.Test.TestContainers.TestDbContextFactory<FirstMicroserviceDbContext> factory, OutboxStorageLayout layout) : IAsyncDisposable
     {
-        const int batches = 100, size = 10;
-        var factory = databases.Factory(layout);
-        await using var source = NpgsqlDataSource.Create(factory.ConnectionString + ";Maximum Pool Size=1");
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
-        var provider = new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider(source,
-            TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Outbox.UnitOfWork.Npgsql.OutboxWriterMode.Array, layout: layout);
-        var tables = OutboxTestTables.For(layout);
-        var measured = new List<double>();
-        for (var round = 0; round < 9; round++)
+        private const int Batches = 100, Size = 10;
+        private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(factory.ConnectionString + ";Maximum Pool Size=1");
+        private readonly OutboxTestTables _tables = OutboxTestTables.For(layout);
+        private readonly Guid[] _ids = new Guid[Size];
+        private NpgsqlPooledOutboxStore? _store;
+        private Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider? _provider;
+
+        /// <summary>Bytes allocated per batch in this round.</summary>
+        public async Task<double> RoundAsync()
         {
-            await using (var connection = await source.OpenConnectionAsync())
-            await using (var truncate = new NpgsqlCommand(tables.Truncate, connection))
+            _store ??= new NpgsqlPooledOutboxStore(_source) { Layout = layout };
+            _provider ??= new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider(_source,
+                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Outbox.UnitOfWork.Npgsql.OutboxWriterMode.Array, layout: layout);
+            await using (var connection = await _source.OpenConnectionAsync())
+            await using (var truncate = new NpgsqlCommand(_tables.Truncate, connection))
                 await truncate.ExecuteNonQueryAsync();
-            await using (var unit = await provider.CreateUnitOfWorkAsync())
+            await using (var unit = await _provider.CreateUnitOfWorkAsync())
             {
-                for (var i = 0; i < batches * size; i++)
+                for (var i = 0; i < Batches * Size; i++)
                     unit.AddOutboxMessage(new ExampleServices.IntegrationEvents.ProductAddedEvent
                     {
                         Id = i, Name = "parity", CreationDate = DateTime.UnixEpoch, OutboxMessageId = OutboxMessageIds.New(),
                     });
                 await unit.CommitAsync();
             }
-            var ids = new Guid[size];
             var before = GC.GetTotalAllocatedBytes(precise: true);
-            for (var b = 0; b < batches; b++)
+            for (var b = 0; b < Batches; b++)
             {
-                await using var batch = await store.ReadBatchAsync(size);
-                for (var i = 0; i < size; i++) ids[i] = batch.Messages[i].Id;
-                await batch.SaveAsync(ids, default);
+                await using var batch = await _store.ReadBatchAsync(Size);
+                for (var i = 0; i < Size; i++) _ids[i] = batch.Messages[i].Id;
+                await batch.SaveAsync(_ids, default);
             }
-            var perBatch = (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)batches;
-            if (round > 0) measured.Add(perBatch); // round 0 warms the pool, the prepared statements and the JIT
+            return (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)Batches;
         }
-        // The lowest round: the counter also sees whatever earlier tests left running in this process (connection recovery,
-        // timers), which only ever adds bytes. With the median that background work made the layouts differ by up to 450 B on
-        // the same code. Whether an await completes synchronously also varies by round, and the lowest round is its best
-        // case in both layouts alike.
-        return measured.Min();
+
+        public async ValueTask DisposeAsync()
+        {
+            _store?.Dispose();
+            await _source.DisposeAsync();
+        }
     }
 }
 
