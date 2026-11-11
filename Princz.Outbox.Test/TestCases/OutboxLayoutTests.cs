@@ -405,9 +405,9 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
     {
         var single = await PerBatchAllocationAsync(OutboxStorageLayout.SingleTable);
         var split = await PerBatchAllocationAsync(OutboxStorageLayout.Split);
-        // ponytail: process-wide byte counter, so allow 3% (about 120 B of a ~4.1 KB batch; the medians measured within 80 B
-        // of each other, in either direction). One extra object per message (>= 24 B x 10 = 240 B) is above it; a per-thread counter would
-        // be exact but misses the work Npgsql continues on pool threads.
+        // ponytail: process-wide byte counter, so allow 3% (about 50 B of a ~1.7 KB batch). One extra object per message
+        // (>= 24 B x 10 = 240 B) is above it; a per-thread counter would be exact but misses the work Npgsql continues on pool
+        // threads.
         Assert.True(Math.Abs(single - split) <= Math.Max(single, split) * 0.03,
             $"Per batch: SingleTable {single:F0} B, Split {split:F0} B.");
     }
@@ -423,7 +423,7 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
             TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Outbox.UnitOfWork.Npgsql.OutboxWriterMode.Array, layout: layout);
         var tables = OutboxTestTables.For(layout);
         var measured = new List<double>();
-        for (var round = 0; round < 6; round++)
+        for (var round = 0; round < 9; round++)
         {
             await using (var connection = await source.OpenConnectionAsync())
             await using (var truncate = new NpgsqlCommand(tables.Truncate, connection))
@@ -448,10 +448,11 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
             var perBatch = (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)batches;
             if (round > 0) measured.Add(perBatch); // round 0 warms the pool, the prepared statements and the JIT
         }
-        // The median round: whether an await completes synchronously (no state machine box) depends on I/O timing, so single
-        // rounds vary both ways.
-        measured.Sort();
-        return measured[measured.Count / 2];
+        // The lowest round: the counter also sees whatever earlier tests left running in this process (connection recovery,
+        // timers), which only ever adds bytes. With the median that background work made the layouts differ by up to 450 B on
+        // the same code. Whether an await completes synchronously also varies by round, and the lowest round is its best
+        // case in both layouts alike.
+        return measured.Min();
     }
 }
 
