@@ -56,4 +56,5 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Run every benchmark once
-        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError
+        # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
+        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600
