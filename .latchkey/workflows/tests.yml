@@ -1,0 +1,40 @@
+name: Build and regression tests
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+latchkey:
+  schema: 1
+jobs:
+  tests:
+    runs-on: small
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        layout:
+          - SingleTable
+          - Split
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+    steps:
+      - name: Build solution
+        run: |
+          dotnet build Princz.Outbox.sln -c Release
+          dotnet build benchmarks/Outbox.Tuning -c Release
+      - name: Test with disposable PostgreSQL and RabbitMQ
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
+  benchmarks-dry:
+    runs-on: small
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+    steps:
+      - name: Run every benchmark once
+        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError
