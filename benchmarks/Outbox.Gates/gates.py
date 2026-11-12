@@ -3,21 +3,24 @@
 
   gates.py run OUTPUT --head-comparisons DLL --base-comparisons DLL --head-tuning DLL [--rounds 10] [--steps a,b]
   gates.py report RESULTS OUTPUT_MD [--host-class shared|dedicated|bare-metal] [--bdn DIR]
-  gates.py experiments OUTPUT_MD [--e12 DIR] [--e3 DIR]
+  gates.py experiments OUTPUT_MD --e3-base DIR --e3 DIR [--e3-batch DIR]
+  gates.py pending
 
 run: every round measures each arm of each step once, in its own process, and the order of the arms turns with the
 round, so A and B are interleaved and a slow minute of the host lands on both. Builds happen before, never during.
 report: exit 0 when every gate could be judged (met or not), 2 when a measurement is missing or failed.
+experiments: duplicates after a broker stall (E3), this build against the base commit.
+pending: says whether STEPS and CHECKS hold anything, so the workflow can skip a run that would measure nothing.
 
 The rule: A and B interleaved, at least five rounds, and the ratio of B to A judged round by round. A difference is
 shown when B is ahead in every round and the median of the per-round ratios is at least what the host class can show:
 5% on shared vCPUs, 3% on dedicated cores, 1% on tuned bare metal. A slow minute of the host lands on both arms of a
-round and leaves their ratio alone. B1's three process-lane speed checks allow one round in ten behind (ahead_share
-0.9): on the hosted runner that lane lost one or two rounds in every run to a slow base-side or fast other-side
-sample while its median gain was 7% to 19%, and the owner keeps B1. Arms that are not measured in pairs (BenchmarkDotNet launches, E12 repetitions)
-keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a difference above the noise floor, the
-larger spread ((max - min) / median) of the two arms. Absolute times are never judged: the plan's absolute targets
-were read on another machine. Standard library only.
+round and leaves their ratio alone. A check can allow a share of the rounds behind (ahead_share; 0.9 is nine of ten,
+and still every round of five): on the hosted runner one lane lost one or two rounds of ten in most runs to a single
+slow or fast sample while its median gain was 7% to 19%. Arms that are not measured in pairs (BenchmarkDotNet
+launches) keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a difference above the noise
+floor, the larger spread ((max - min) / median) of the two arms. Absolute times are never judged: a plan's absolute
+targets were read on another machine. Standard library only.
 """
 import argparse
 import csv
@@ -40,104 +43,26 @@ PLAN = "docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md"
 DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare"
 
 # ---- What one round runs. An arm is one process: a build ("base" or "head") and, where the lane can filter, one row.
+#   Step("process", "comparisons", ["--process", "--iterations", "40"], "process", [Arm("base", None), Arm("head", None)])
+# harness is "comparisons" or "tuning"; lane is the folder the harness writes its samples.json into; delayed=True runs the
+# step through delay_proxy.py.
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
-STEPS = [
-    Step("process", "comparisons", ["--process", "--iterations", "40"], "process", [Arm("base", None), Arm("head", None)]),
-    Step("inbox", "comparisons", ["--inbox", "--iterations", "20"], "", [Arm("base", None), Arm("head", None)]),
-    Step("endtoend", "comparisons", ["--broker", "--iterations", "10"], "endtoend",
-         [Arm("base", "PrinczDispatcher-p64"), Arm("head", "PrinczDispatcher-p64"), Arm("head", "PrinczDispatcher-p64-batch"),
-          Arm("head", "PrinczDispatcher-p16"), Arm("head", "PrinczDispatcher-p16-batch")]),
-    Step("publishers", "comparisons", ["--publishers", "--iterations", "10"], "publishers", [Arm("head", None)]),
-    Step("storage", "comparisons", ["--storage", "--iterations", "10"], "",
-         [Arm("head", "Princz-delete"), Arm("head", "EricksonLopez"), Arm("head", "Wolverine"), Arm("head", "Princz")]),
-    # Through delay_proxy.py: the saved round trip has to cost something (plan item C2).
-    Step("chain", "tuning", ["--stage", "chain", "--payloads", "512", "--iterations", "20"], "chain",
-         [Arm("head", "drain-unchained-cb1"), Arm("head", "drain-chained-cb1"), Arm("head", "drain-unchained-cb4"), Arm("head", "drain-chained-cb4")],
-         delayed=True),
-]
+STEPS = []
 
 # ---- What decides an item. A cell is (step, build, lane, row, payload bytes, batch); payload None takes the lane's only one.
+# A BenchmarkDotNet cell is ("bdn", job, method).
+#   Check("B1", "Process lane, 512 B: this build against the base commit", "rate", "faster",
+#         ("process", "base", "process", "Princz", 512, 100), ("process", "head", "process", "Princz", 512, 100))
 # rule: faster (B must beat A), not_slower (B must not lose to A), alloc_not_above (lowest samples).
 # ahead_share: the share of rounds a faster check needs B ahead in; 1.0 is every round.
 Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share", defaults=(True, 0.0, 1.0))
-B1_AHEAD_SHARE = 0.9
-ITEMS = {
-    "B1": "The dispatcher's own in-flight window instead of Parallel.ForAsync",
-    "C1": "Batch publish path (IOutboxBatchPublisher, RabbitMqOutboxPublisher)",
-    "C2": "Save and next claim in one round trip (SaveAndReadNextAsync)",
-    "E1": "Inbox duplicate returns before its rollback finishes",
-    "A1": "Delete on complete as the like-for-like completion row",
-}
 
-
-def _process(build, row):
-    return ("process", build, "process", row, 512, 100)
-
-
-def _endtoend(build, row):
-    return ("endtoend", build, "endtoend", row, 512, 100)
-
-
-def _publishers(row):
-    return ("publishers", "head", "publishers", row, 512, 100)
-
-
-def _complete(row):
-    return ("storage", "head", "complete", row, 512, 100)
-
-
-def _inbox(build, lane, row):
-    return ("inbox", build, lane, row, None, 1)
-
-
-def _chain(row):
-    return ("chain", "head", "chain", row, 512, 100)
-
-
-CHECKS = [
-    Check("B1", "Process lane, 512 B: this build against the base commit", "rate", "faster", _process("base", "Princz"), _process("head", "Princz"),
-          ahead_share=B1_AHEAD_SHARE),
-    Check("B1", "Process lane, 512 B: past the Wolverine row", "rate", "faster", _process("head", "Wolverine-envelope"), _process("head", "Princz"),
-          ahead_share=B1_AHEAD_SHARE),
-    Check("B1", "Process lane, 512 B: past the Slim row", "rate", "faster", _process("head", "SlimMessageBus-replica"), _process("head", "Princz"),
-          ahead_share=B1_AHEAD_SHARE),
-    Check("B1", "Process lane, 512 B: allocation per batch not above the base commit's", "alloc", "alloc_not_above", _process("base", "Princz"), _process("head", "Princz")),
-    # The base commit has no parallelism-16 row, so the window is priced at 64. Both rows publish message by message.
-    Check("B1", "End to end, 512 B x 100, parallelism 64: not below the base commit", "rate", "not_slower",
-          _endtoend("base", "PrinczDispatcher-p64"), _endtoend("head", "PrinczDispatcher-p64")),
-    Check("B1", "BenchmarkDotNet, publishes that complete later: not slower than the base commit", "ns", "not_slower",
-          ("bdn", "base", "AsynchronousPublish"), ("bdn", "head", "AsynchronousPublish")),
-    Check("B1", "BenchmarkDotNet, publishes that complete at once: against the base commit", "ns", "faster",
-          ("bdn", "base", "SynchronousPublish"), ("bdn", "head", "SynchronousPublish"), required=False),
-
-    Check("C1", "Publisher lane, 512 B x 100: the batch path at 16 reaches the per-message rate at 64", "rate", "not_slower",
-          _publishers("RabbitMQ.Client-confirmed-raw-p64"), _publishers("RabbitMQ.Client-confirmed-raw-batch-p16")),
-    Check("C1", "Publisher lane, 512 B x 100: no more allocation than per message at 16", "alloc", "alloc_not_above",
-          _publishers("RabbitMQ.Client-confirmed-raw-p16"), _publishers("RabbitMQ.Client-confirmed-raw-batch-p16")),
-    Check("C1", "End to end, 512 B x 100, parallelism 16: batch path against its per-message twin", "rate", "not_slower",
-          _endtoend("head", "PrinczDispatcher-p16"), _endtoend("head", "PrinczDispatcher-p16-batch")),
-    Check("C1", "End to end, 512 B x 100, parallelism 64: batch path against its per-message twin", "rate", "not_slower",
-          _endtoend("head", "PrinczDispatcher-p64"), _endtoend("head", "PrinczDispatcher-p64-batch")),
-    Check("C1", "Publisher lane, 512 B x 100: the batch path at 16 against per message at 16", "rate", "faster",
-          _publishers("RabbitMQ.Client-confirmed-raw-p16"), _publishers("RabbitMQ.Client-confirmed-raw-batch-p16"), required=False),
-
-    Check("C2", "Drain, 512 B x 100, one lane, delayed database: chained at least 10% above unchained", "rate", "faster",
-          _chain("drain-unchained-cb1"), _chain("drain-chained-cb1"), min_gain=0.10),
-    Check("C2", "Drain, 512 B x 100, four lanes, delayed database: chained against unchained", "rate", "faster",
-          _chain("drain-unchained-cb4"), _chain("drain-chained-cb4"), required=False, min_gain=0.10),
-
-    Check("E1", "Inbox duplicate: at or below Wolverine-store in the same round", "time", "not_slower",
-          _inbox("head", "inbox-duplicate", "Wolverine-store"), _inbox("head", "inbox-duplicate", "Princz-repository")),
-    Check("E1", "Inbox duplicate: this build against the base commit", "time", "faster",
-          _inbox("base", "inbox-duplicate", "Princz-repository"), _inbox("head", "inbox-duplicate", "Princz-repository"), required=False),
-    Check("E1", "Inbox first delivery: not slower than the base commit", "time", "not_slower",
-          _inbox("base", "inbox-first", "Princz-repository"), _inbox("head", "inbox-first", "Princz-repository"), required=False),
-
-    Check("A1", "Complete, 512 B x 100: Princz-delete at or below Wolverine", "time", "not_slower", _complete("Wolverine"), _complete("Princz-delete")),
-    Check("A1", "Complete, 512 B x 100: Princz-delete at or below Erickson", "time", "not_slower", _complete("EricksonLopez"), _complete("Princz-delete")),
-    Check("A1", "Complete, 512 B x 100: Princz-delete against Princz (mark processed)", "time", "faster", _complete("Princz"), _complete("Princz-delete"), required=False),
-]
+# Nothing waits for a decision. The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12:
+# docs/performance/decision-gates-2026-11-12.md has the runs and the decisions, and this file's history has their
+# steps and checks. An undecided change adds its item here, its arms to STEPS and its checks to CHECKS.
+ITEMS = {}
+CHECKS = []
 
 MET, NOT_SHOWN, WORSE, UNCLEAR, MISSING = "met", "not shown", "worse", "unclear", "not measured"
 HIGHER_IS_BETTER = {"rate": True, "time": False, "alloc": False, "ns": False}
@@ -318,7 +243,9 @@ def render(results, failures, host, bdn_table, read_split, noise):
              "Read B against A round by round, not the absolute numbers. **gate met**: every required check passed, the change earned its place. "
              "**worse**: a required check lost in every round. **gate not met**: no harm shown and no gain shown, on this host. "
              "**not measured**: a measurement is missing or failed.", ""]
-    lines += ["| Item | Change | Verdict | Why |", "| --- | --- | --- | --- |"]
+    if not ITEMS:
+        lines += ["Nothing waits for a decision: `ITEMS` and `CHECKS` in `gates.py` are empty.", ""]
+    lines += ["| Item | Change | Verdict | Why |", "| --- | --- | --- | --- |"] if ITEMS else []
     for item, title in ITEMS.items():
         verdicts = [(c, v) for c, v in results if c.item == item]
         verdict = item_verdict(verdicts)
@@ -401,71 +328,65 @@ def report(args):
 
 
 # ---------------------------------------------------------------------------------------------------------- experiments
-def _floats(rows, column):
-    return {i: float(r[column]) for i, r in enumerate(rows) if r.get(column) not in (None, "")}
+def stall_runs(directory):
+    """{parallelism: [(duplicates, retries charged)]} of one E3 results folder. Processes that failed are left out."""
+    runs = {}
+    path = Path(directory) / "runs.csv" if directory else None
+    for r in csv.DictReader(open(path, encoding="utf-8")) if path and path.is_file() else []:
+        if not r.get("error") and r.get("stall_duplicates", "") != "":
+            runs.setdefault(int(r["parallelism"]), []).append((int(r["stall_duplicates"]), int(r.get("stall_retries_charged") or 0)))
+    return runs
+
+
+def judge_stall(parallelism, base, candidate):
+    """base and candidate: [(duplicates, retries charged)] at one parallelism. Returns (state, text).
+
+    A stall leaves the messages in flight to be sent again: PublishParallelism duplicates. When the stalled batch already
+    had a confirmed publish, each of them is also charged a retry (OutboxOptions.PublishParallelism), and the count is
+    twice the parallelism. Both builds do this, and five runs can miss the second case, so a candidate that reached it
+    where the base commit did not is unclear, not worse.
+    """
+    if len(base) < MIN_SAMPLES or len(candidate) < MIN_SAMPLES:
+        return MISSING, f"{len(base)} and {len(candidate)} runs, {MIN_SAMPLES} each are needed"
+    high_base, high = max(d for d, _ in base), max(d for d, _ in candidate)
+    if high <= high_base:
+        return MET, f"highest {high}, the base commit's is {high_base}"
+    if high <= 2 * parallelism:
+        return UNCLEAR, f"highest {high}, the base commit's is {high_base}: the base commit's runs did not reach the case that charges retries"
+    return WORSE, f"highest {high}, the base commit's is {high_base}, and above twice the parallelism"
 
 
 def experiments(args):
-    """A2 from E12's runs.csv and wal_records.csv, and C1's stall clause from E3's runs.csv."""
-    lines = ["# Decision gates: experiments", ""]
-    incomplete = False
-    if args.e12:
-        runs = [r for r in csv.DictReader(open(Path(args.e12) / "runs.csv", encoding="utf-8")) if r["retry"] == "0" and r["cb"] == "1" and not r["run_error"]]
-        records = {}
-        records_file = Path(args.e12) / "wal_records.csv"
-        for r in csv.DictReader(open(records_file, encoding="utf-8")) if records_file.is_file() else []:
-            records.setdefault(r["run"], {})[r["record"]] = (int(r["count"]), int(r["record_bytes"]))
-
-        def of(arm, payload):
-            return [r for r in runs if r["arm"] == arm and r["payload"] == payload]
-
-        lines += ["## A2: fillfactor on the table dispatch updates", "",
-                  "Ship rule: WAL per message at least 25% below `L1-U` at 256 B and at 1 KiB with ranges apart, claim p99 at most 1.1x, size at the end at most 1.25x (medians).", "",
-                  "| Arm | Payload | WAL B/msg | against L1-U | Claim p99 ms | x L1-U | Size at end | x L1-U | Heap UPDATE record B | Heap LOCK per UPDATE | Result |",
-                  "| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |"]
-        ships, unmeasured = {}, False
-        for arm in ("L1-U", "L1-UF", "L1-UF60", "L1-UF70"):
-            for payload in ("256", "1k", "M"):
-                rows, control = of(arm, payload), of("L1-U", payload)
-                if not rows:
-                    continue
-                wal, claim, size = _floats(rows, "wal_bytes_per_msg"), _floats(rows, "claim_p99_ms"), _floats(rows, "size_end_bytes")
-                update = [records[r["run"]]["Heap/UPDATE"] for r in rows if "Heap/UPDATE" in records.get(r["run"], {})]
-                locks = [records[r["run"]]["Heap/LOCK"][0] / records[r["run"]]["Heap/UPDATE"][0] for r in rows if {"Heap/UPDATE", "Heap/LOCK"} <= records.get(r["run"], {}).keys()]
-                record_size = f"{statistics.median(b / n for n, b in update):,.0f}" if update else ""
-                lock_share = f"{statistics.median(locks):.2f}" if locks else ""
-                median = lambda values: statistics.median(values.values())
-                if arm == "L1-U" or not control:
-                    lines.append(f"| {arm} | {payload} | {describe(wal, 'alloc')} | | {median(claim):.2f} | | {median(size):,.0f} | | {record_size} | {lock_share} | control |")
-                    continue
-                check = Check("A2", "", "alloc", "faster", None, None, min_gain=0.25)
-                verdict = judge(check, _floats(control, "wal_bytes_per_msg"), wal, 0.0, paired=False)
-                claim_ratio = median(claim) / median(_floats(control, "claim_p99_ms"))
-                size_ratio = median(size) / median(_floats(control, "size_end_bytes"))
-                passed = verdict.state == MET and claim_ratio <= 1.1 and size_ratio <= 1.25
-                if payload != "M":
-                    ships.setdefault(arm, []).append(passed)
-                    unmeasured |= verdict.state == MISSING
-                lines.append(f"| {arm} | {payload} | {describe(wal, 'alloc')} | {verdict.state}: {verdict.text} | {median(claim):.2f} | {claim_ratio:.2f} | "
-                             f"{median(size):,.0f} | {size_ratio:.2f} | {record_size} | {lock_share} | {'**passes**' if passed else 'fails'}{'' if payload != 'M' else ' (not part of the rule)'} |")
-        winners = [arm for arm, cells in ships.items() if len(cells) == 2 and all(cells)]
-        incomplete |= unmeasured or not ships
-        lines += ["", f"**A2: {'not measured' if unmeasured or not ships else 'gate met by ' + ', '.join(winners) if winners else 'gate not met'}.** "
-                  "If no arm passes, the last two columns say why: an UPDATE record near the row size and more than one LOCK per UPDATE mean the new versions left their pages.", ""]
-    if args.e3:
-        rows = [r for r in csv.DictReader(open(Path(args.e3) / "runs.csv", encoding="utf-8")) if not r["error"] and r["stall_duplicates"] != ""]
-        lines += ["## C1: duplicates after a broker stall (E3)", "",
-                  "Rule: with the batch path, a stall duplicates no more messages than `PublishParallelism`.", "",
-                  "| Parallelism | Runs | Duplicates, highest | Result |", "| ---: | ---: | ---: | --- |"]
-        for parallelism in sorted({int(r["parallelism"]) for r in rows}):
-            duplicates = [int(r["stall_duplicates"]) for r in rows if int(r["parallelism"]) == parallelism]
-            enough = len(duplicates) >= MIN_SAMPLES
-            incomplete |= not enough
-            state = MISSING if not enough else MET if max(duplicates) <= parallelism else WORSE
-            lines.append(f"| {parallelism} | {len(duplicates)} | {max(duplicates)} | **{state}** |")
-        lines.append("")
+    """Duplicates after a broker stall, from E3's runs.csv: this build, and this build's batch path, against the base commit."""
+    base = stall_runs(args.e3_base)
+    candidates = [("pull request", stall_runs(args.e3))] + ([("pull request, BatchPublish", stall_runs(args.e3_batch))] if args.e3_batch else [])
+    lines = ["# Decision gates: experiments", "",
+             "## Duplicates after a broker stall (E3)", "",
+             "Rule: the highest count of a build is not above the base commit's at the same `PublishParallelism`. "
+             "Duplicates are the messages in flight plus the retries charged, so a build's runs give the parallelism or twice it. "
+             "**unclear**: above the base commit's highest but within twice the parallelism, so the base commit's runs did not reach the charged case.", "",
+             "| Parallelism | Build | Runs | Duplicates | Runs that charged retries | Result |", "| ---: | --- | ---: | --- | ---: | --- |"]
+    incomplete = not base or not candidates[0][1]
+    for parallelism in sorted(set(base) | {p for _, runs in candidates for p in runs}):
+        control = base.get(parallelism, [])
+        rows = [("base commit", control, None)] + [(name, runs.get(parallelism, []), judge_stall(parallelism, control, runs.get(parallelism, []))) for name, runs in candidates]
+        for name, runs, verdict in rows:
+            incomplete |= verdict is not None and verdict[0] == MISSING
+            counts = ", ".join(str(d) for d, _ in sorted(runs))
+            charged = sum(1 for _, c in runs if c > 0)
+            lines.append(f"| {parallelism} | {name} | {len(runs)} | {counts} | {charged} | {'control' if verdict is None else f'**{verdict[0]}**: {verdict[1]}'} |")
+    lines.append("")
+    if incomplete:
+        lines += ["**Not measured:** a build has no runs, or fewer than five at a parallelism.", ""]
     Path(args.output).write_text("\n".join(lines), encoding="utf-8")
     return 2 if incomplete else 0
+
+
+def pending(args):
+    """Prints what a workflow run would measure: lanes (any step), bdn (any check on a BenchmarkDotNet cell)."""
+    print(f"lanes={'true' if STEPS else 'false'}")
+    print(f"bdn={'true' if any(c.a[0] == 'bdn' or c.b[0] == 'bdn' for c in CHECKS) else 'false'}")
+    return 0
 
 
 # ---------------------------------------------------------------------------------------------------------- running
@@ -578,7 +499,7 @@ def main():
     r.add_argument("--steps", default="")
     r.add_argument("--delay-ms", type=float, default=0.25)
     r.add_argument("--proxy-port", type=int, default=55440)
-    r.add_argument("--read-split", type=int, default=500, help="iterations of the read-split probe after the rounds, 0 to skip")
+    r.add_argument("--read-split", type=int, default=0, help="iterations of the read-split probe after the rounds, 0 to skip")
     r.set_defaults(action=run)
     p = commands.add_parser("report")
     p.add_argument("results")
@@ -588,9 +509,11 @@ def main():
     p.set_defaults(action=report)
     e = commands.add_parser("experiments")
     e.add_argument("output")
-    e.add_argument("--e12")
-    e.add_argument("--e3")
+    e.add_argument("--e3-base", help="E3 results of the base commit")
+    e.add_argument("--e3", help="E3 results of this build, default path")
+    e.add_argument("--e3-batch", help="E3 results of this build with --batch-publish")
     e.set_defaults(action=experiments)
+    commands.add_parser("pending").set_defaults(action=pending)
     args = parser.parse_args()
     return args.action(args)
 

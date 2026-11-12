@@ -24,8 +24,17 @@ With C1 off by default, the end-to-end rows changed names. In everything below, 
 the batch path and the `-permessage` rows were the per-message control. Now the plain rows are per message and the batch
 path is `-p16-batch` and `-p64-batch`.
 
-The checks of these items are still in `CHECKS` of `gates.py`. `benchmarks/Outbox.Gates/README.md` says a decided item
-leaves it; that removal has not been made.
+Further decisions of the same day:
+
+- The checks of these items left `gates.py`: its `STEPS`, `ITEMS` and `CHECKS` are empty, and the gates job is skipped
+  until an undecided change adds to them. The E12 sweep left the experiments job with A2.
+- The stall test stays, judged against the base commit in the same job (see "Run #6").
+- Two allocation ideas are rejected (see "Other measurements").
+- What stayed unmeasured is in [not-measured-2026-11-12.md](not-measured-2026-11-12.md).
+
+Commit names: the branch was rewritten after these runs. Run #9's head `46fa161` was the commit that added
+`.claude/skills`; it is now on the branch `chore/claude-skills`, and the library it measured is that of `61d3dc2`. Run
+#10's head `7c14bc2` and its parent `737f023` are one commit now, `3c2c439`. `bf46e2f` is `7cc8112`.
 
 ## Runs
 
@@ -223,8 +232,13 @@ is twice the parallelism. The rule coded from the plan's clause was "no more dup
 Leads from the shared 4-vCPU VM, two repetitions each at parallelism 16: `main` gave 16 duplicates with 0 charged and
 32 with 16 charged; the default path of `7c14bc2` gave 32 with 16 charged twice. So `main` has the doubled case too.
 Whether this branch reaches it more often is not shown: E3 of 2026-11-08 had 16 as its median at parallelism 16 and
-called the charged retries "usually 0", on another machine. Open: judge the stall against `main` in the same job, or
-allow twice the parallelism.
+called the charged retries "usually 0", on another machine.
+
+Decided: the stall is judged against the base commit in the same job. The experiments job now runs E3 on the base
+commit, on this build and on this build with `--batch-publish`, five repetitions each, and `gates.py experiments`
+compares the highest counts: met when not above the base commit's, unclear when above it but within twice the
+parallelism (the base commit's five runs can miss the charged case), worse beyond that. That job has not run on GitHub
+yet.
 
 The 1.79x slowdown of the fixed window when publishes complete later (a local lead, above) is not there in run #9
 either: ratio 1.01. Its allocation on that path is 1.50x the base's, as in runs #4 and #5, and no check covers it.
@@ -293,34 +307,32 @@ times as ratios). Not committed.
 
 The time-limit sources are about 63% of the 688 B a warm batch still allocates and about 2% of its time. The comment in
 `OutboxDispatcher` rejects reuse because of a `TryReset` race; `TryReset` returns false once cancellation was requested,
-but a publisher that keeps the token past its publish would see a later batch's cancellation. Neither change was made.
+but a publisher that keeps the token past its publish would see a later batch's cancellation. Neither change was made,
+and the owner rejected both on 2026-11-12 ([remaining-ideas.md](remaining-ideas.md), section 5).
 
 A scan of the thirteen library files the pull request touches for known .NET performance patterns found nothing else:
 all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per-batch buffers rented and returned.
 
 ## Not measured, not verified
 
-- A2 (fillfactor) and C1's stall clause: see "Open".
+The full list, per item, with what each would take: [not-measured-2026-11-12.md](not-measured-2026-11-12.md). About
+these runs in particular:
+
 - Nothing ran on a quiet or dedicated machine. Every verdict above is from a shared two-CPU runner.
 - `host.sh tune` and `restore`, CPU pinning and the `perf stat` instruction counts were never exercised: no bare metal
   and no performance counters on the hosts used.
 - ResultsComparer is not used. It reads BenchmarkDotNet files only; `gates.py` does that comparison for the lanes.
-- The Split layout suite was not run locally for the window fix. CI ran it (766 tests, both layouts green on
-  `6e237ce`).
+- The Split layout suite was not run locally for the window fix or for the two options. CI ran it (green on `6e237ce`
+  and on `7c14bc2`).
+- The reworked workflow (the gates job skipped while nothing is pending, the stall comparison against the base commit)
+  has not run: GitHub stopped starting jobs for this repository on 2026-11-12 at about 12:34 UTC. Every job of every
+  workflow failed within seconds, before a runner was assigned and with no log, the re-run included.
 
 ## Open
 
-1. **The stall rule** in `gates.py` needs a decision (see "Run #6"). Until then its verdict does not count.
-2. **The label `benchmark-experiments` was removed** once run #6 had started, so a push no longer cancels or
-   restarts the three-hour job. Add it again for another run.
-3. **B1** meets its gate in two of four runs under the nine-of-ten rule. A quieter runner (repository variable
-   `BENCHMARK_RUNNER`, with `BENCHMARK_HOST_CLASS`) would settle the other two. Its allocation when publishes complete
-   later (1.5x the base's) is not covered by any check.
-4. **C1** is an option now (`BatchPublish`). Run #6 measured its stall behaviour while it was the default path; how
-   often it charges retries against the per-message path of the same build is not measured (E3 takes
-   `--batch-publish`).
-5. **C2** is an option now (`ClaimWithSave`). A round trip of 1 ms or more, where it should pay, is not measured.
-6. **The 8 KB read cells** allocate by socket timing (above). Whether fewer payload reads can be made to wait (a
-   larger Npgsql read buffer, for one) is not measured.
-7. The plan's own open questions are unchanged: whether `DeleteMessage` may be the headline completion row (A1 says it
-   wins on these runners), and an in-process figure for the README.
+1. **CI does not start.** The reason is on the run page of the failed jobs; an Actions minutes or spending limit is
+   the usual cause of a job that fails before a runner is assigned.
+2. **The stall comparison** has to run once on GitHub (label `benchmark-experiments`, about 15 minutes).
+3. **B1** is kept. Under nine of ten its gate was met in runs #4 and #9 and missed in #5, #7 and #10 with eight
+   rounds of ten.
+4. Everything unmeasured: [not-measured-2026-11-12.md](not-measured-2026-11-12.md).

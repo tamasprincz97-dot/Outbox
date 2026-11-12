@@ -6,11 +6,62 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gates  # noqa: E402
 
 SHARED = gates.HOST_CLASSES["shared"]
+
+
+def _cell(step, lane=None):
+    return lambda build, row, payload=512, batch=100: (step, build, lane or step, row, payload, batch)
+
+
+_process, _endtoend, _publishers, _complete, _chain = _cell("process"), _cell("endtoend"), _cell("publishers"), _cell("storage", "complete"), _cell("chain")
+
+
+def _inbox(build, lane, row):
+    return ("inbox", build, lane, row, None, 1)
+
+
+# The items the report tests judge. They are the checks of plan 2026-11-11 as they stood before its items were decided,
+# kept here so the report is tested on checks of every kind while gates.CHECKS is empty.
+SAMPLE_ITEMS = {
+    "B1": "The dispatcher's own in-flight window instead of Parallel.ForAsync",
+    "C1": "Batch publish path",
+    "C2": "Save and next claim in one round trip",
+    "E1": "Inbox duplicate returns before its rollback finishes",
+    "A1": "Delete on complete as the like-for-like completion row",
+}
+Check = gates.Check
+SAMPLE_CHECKS = [
+    Check("B1", "Process lane: this build against the base commit", "rate", "faster", _process("base", "Princz"), _process("head", "Princz"), ahead_share=0.9),
+    Check("B1", "Process lane: past the Wolverine row", "rate", "faster", _process("head", "Wolverine-envelope"), _process("head", "Princz")),
+    Check("B1", "Process lane: allocation per batch not above the base commit's", "alloc", "alloc_not_above", _process("base", "Princz"), _process("head", "Princz")),
+    Check("B1", "End to end, parallelism 64: not below the base commit", "rate", "not_slower",
+          _endtoend("base", "PrinczDispatcher-p64"), _endtoend("head", "PrinczDispatcher-p64")),
+    Check("B1", "BenchmarkDotNet, publishes that complete later: not slower than the base commit", "ns", "not_slower",
+          ("bdn", "base", "AsynchronousPublish"), ("bdn", "head", "AsynchronousPublish")),
+    Check("B1", "BenchmarkDotNet, publishes that complete at once: against the base commit", "ns", "faster",
+          ("bdn", "base", "SynchronousPublish"), ("bdn", "head", "SynchronousPublish"), required=False),
+    Check("C1", "Publisher lane: the batch path at 16 reaches the per-message rate at 64", "rate", "not_slower",
+          _publishers("head", "RabbitMQ.Client-confirmed-raw-p64"), _publishers("head", "RabbitMQ.Client-confirmed-raw-batch-p16")),
+    Check("C1", "Publisher lane: no more allocation than per message at 16", "alloc", "alloc_not_above",
+          _publishers("head", "RabbitMQ.Client-confirmed-raw-p16"), _publishers("head", "RabbitMQ.Client-confirmed-raw-batch-p16")),
+    Check("C1", "End to end, parallelism 16: batch path against its per-message twin", "rate", "not_slower",
+          _endtoend("head", "PrinczDispatcher-p16"), _endtoend("head", "PrinczDispatcher-p16-batch")),
+    Check("C2", "Drain, one lane, delayed database: chained at least 10% above unchained", "rate", "faster",
+          _chain("head", "drain-unchained-cb1"), _chain("head", "drain-chained-cb1"), min_gain=0.10),
+    Check("C2", "Drain, four lanes, delayed database: chained against unchained", "rate", "faster",
+          _chain("head", "drain-unchained-cb4"), _chain("head", "drain-chained-cb4"), required=False, min_gain=0.10),
+    Check("E1", "Inbox duplicate: at or below Wolverine-store in the same round", "time", "not_slower",
+          _inbox("head", "inbox-duplicate", "Wolverine-store"), _inbox("head", "inbox-duplicate", "Princz-repository")),
+    Check("E1", "Inbox first delivery: not slower than the base commit", "time", "not_slower",
+          _inbox("base", "inbox-first", "Princz-repository"), _inbox("head", "inbox-first", "Princz-repository"), required=False),
+    Check("A1", "Complete: Princz-delete at or below Wolverine", "time", "not_slower", _complete("head", "Wolverine"), _complete("head", "Princz-delete")),
+    Check("A1", "Complete: Princz-delete at or below Erickson", "time", "not_slower", _complete("head", "EricksonLopez"), _complete("head", "Princz-delete")),
+]
 
 
 def check(rule, metric="rate", required=True, min_gain=0.0, ahead_share=1.0):
@@ -46,13 +97,6 @@ class JudgeTests(unittest.TestCase):
     def test_nine_in_ten_still_means_every_round_of_five(self):
         a = rounds(100, 101, 99, 100, 102)
         self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster", ahead_share=0.9), a, rounds(120, 121, 98, 122, 120), SHARED).state)
-
-    def test_only_b1_speed_checks_allow_a_round_behind(self):
-        relaxed = [c for c in gates.CHECKS if c.ahead_share < 1.0]
-        self.assertEqual({"B1"}, {c.item for c in relaxed})
-        self.assertEqual({"faster"}, {c.rule for c in relaxed})
-        self.assertEqual(3, len(relaxed))
-        self.assertTrue(all(c.a[0] != "bdn" for c in relaxed))
 
     def test_a_drifting_host_does_not_hide_a_gain_every_round_shows(self):
         # The host slowed down between rounds, so the two ranges overlap widely, but B is 20% ahead in every round.
@@ -137,6 +181,10 @@ class ReportTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        for name, value in (("ITEMS", SAMPLE_ITEMS), ("CHECKS", SAMPLE_CHECKS)):
+            patch = mock.patch.object(gates, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def write_run(self, step, round_number, arm, build, lane, rows, exit_code=0):
         arm_dir = self.root / "rounds" / step / f"round-{round_number:02d}" / arm
@@ -213,6 +261,13 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertIn("| B1 | The dispatcher's own in-flight window instead of Parallel.ForAsync | **gate not met** |", text)
 
+    def test_nothing_waiting_is_a_clean_report(self):
+        with mock.patch.object(gates, "ITEMS", {}), mock.patch.object(gates, "CHECKS", []):
+            code, text = self.report()
+        self.assertEqual(0, code)
+        self.assertIn("Nothing waits for a decision", text)
+        self.assertNotIn("| Item |", text)
+
     def test_a_crashed_benchmark_makes_its_item_not_measured(self):
         self.write_every_step()
         self.write_bdn(head_failed=True)
@@ -242,51 +297,73 @@ class ExperimentTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def experiments(self, e12=None, e3=None):
+    def write_e3(self, name, runs):
+        """runs: {parallelism: [(duplicates, retries charged)]}, plus one failed process that must not count."""
+        directory = self.root / name
+        directory.mkdir()
+        rows = ["rep,parallelism,stall_retries_charged,stall_duplicates,error"]
+        rows += [f"{rep},{parallelism},{charged},{duplicates}," for parallelism, values in runs.items() for rep, (duplicates, charged) in enumerate(values, 1)]
+        rows.append("9,16,0,999,the child process failed")
+        (directory / "runs.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return str(directory)
+
+    def experiments(self, base, head, batch=None):
         class Args:
             output = str(self.root / "experiments.md")
 
-        Args.e12, Args.e3 = e12, e3
+        Args.e3_base, Args.e3, Args.e3_batch = base, head, batch
         return gates.experiments(Args), (self.root / "experiments.md").read_text(encoding="utf-8")
 
-    def write_e12(self, wal):
-        """wal: {arm: WAL bytes per message}; five repetitions per arm at 256 B and 1 KiB."""
-        directory = self.root / "e12"
-        directory.mkdir()
-        lines, records = ["run,arm,payload,retry,cb,wal_bytes_per_msg,claim_p99_ms,size_end_bytes,run_error"], ["run,record,count,record_bytes,fpi_bytes,combined_bytes"]
-        for arm, value in wal.items():
-            for payload in ("256", "1k"):
-                for rep in range(1, 6):
-                    run = f"rep{rep}-{arm}-{payload}"
-                    lines.append(f"{run},{arm},{payload},0,1,{value + rep},2.0,{1000000 if arm == 'L1-U' else 1200000},")
-                    records += [f'"{run}","Heap/UPDATE",100,{60000 if arm == "L1-U" else 14000},0,0', f'"{run}","Heap/LOCK",{200 if arm == "L1-U" else 105},5400,0,0']
-        # A cell of another shape and a failed run must not count.
-        lines += ["rep1-L1-U-256-cb4,L1-U,256,0,4,1,1,1,", "rep9-L1-UF-256,L1-UF,256,0,1,1,1,1,timeout"]
-        (directory / "runs.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        (directory / "wal_records.csv").write_text("\n".join(records) + "\n", encoding="utf-8")
-        return str(directory)
-
-    def test_a2_ships_the_arm_that_saves_a_quarter_of_the_wal(self):
-        code, text = self.experiments(e12=self.write_e12({"L1-U": 1000, "L1-UF": 700, "L1-UF70": 900}))
+    def test_stall_duplicates_as_on_the_base_commit_are_met(self):
+        # Run #6 and main: 16 without charged retries, 32 with them.
+        base = self.write_e3("base", {16: [(16, 0), (32, 16), (32, 16), (16, 0), (32, 16)], 64: [(128, 64)] * 5})
+        head = self.write_e3("head", {16: [(32, 16)] * 5, 64: [(100, 36), (128, 64), (121, 57), (128, 64), (128, 64)]})
+        code, text = self.experiments(base, head)
         self.assertEqual(0, code)
-        self.assertIn("**A2: gate met by L1-UF.**", text)
-        self.assertIn("| L1-UF70 | 256 |", text)
-        self.assertIn("| 140 | 1.05 |", text)  # the UPDATE record size and the locks per update of L1-UF
+        self.assertIn("| 16 | base commit | 5 | 16, 16, 32, 32, 32 | 3 | control |", text)
+        self.assertIn("| 16 | pull request | 5 | 32, 32, 32, 32, 32 | 5 | **met**: highest 32, the base commit's is 32 |", text)
+        self.assertIn("| 64 | pull request | 5 | 100, 121, 128, 128, 128 | 5 | **met**", text)
 
-    def test_a2_not_met_when_no_arm_saves_enough(self):
-        code, text = self.experiments(e12=self.write_e12({"L1-U": 1000, "L1-UF": 970}))
+    def test_a_base_that_missed_the_charged_case_leaves_it_unclear(self):
+        base = self.write_e3("base", {16: [(16, 0)] * 5})
+        head = self.write_e3("head", {16: [(16, 0), (32, 16), (16, 0), (16, 0), (16, 0)]})
+        code, text = self.experiments(base, head)
         self.assertEqual(0, code)
-        self.assertIn("**A2: gate not met.**", text)
+        self.assertIn("**unclear**: highest 32, the base commit's is 16", text)
 
-    def test_stall_duplicates_must_stay_within_the_window(self):
-        directory = self.root / "e3"
-        directory.mkdir()
-        rows = ["rep,parallelism,stall_duplicates,error"] + [f"{rep},16,{12 + rep}," for rep in range(1, 6)] + [f"{rep},64,{60 + rep}," for rep in range(1, 6)]
-        (directory / "runs.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
-        code, text = self.experiments(e3=str(directory))
+    def test_more_than_twice_the_parallelism_is_worse(self):
+        base = self.write_e3("base", {16: [(32, 16)] * 5})
+        head = self.write_e3("head", {16: [(32, 16)] * 4 + [(48, 16)]})
+        batch = self.write_e3("batch", {16: [(32, 16)] * 5})
+        code, text = self.experiments(base, head, batch)
         self.assertEqual(0, code)
-        self.assertIn("| 16 | 5 | 17 | **worse** |", text)
-        self.assertIn("| 64 | 5 | 65 | **worse** |", text)
+        self.assertIn("| 16 | pull request | 5 | 32, 32, 32, 32, 48 | 5 | **worse**", text)
+        self.assertIn("| 16 | pull request, BatchPublish | 5 | 32, 32, 32, 32, 32 | 5 | **met**", text)
+
+    def test_fewer_than_five_runs_or_a_missing_build_decide_nothing(self):
+        base = self.write_e3("base", {16: [(32, 16)] * 5})
+        code, text = self.experiments(base, self.write_e3("head", {16: [(32, 16)] * 4}))
+        self.assertEqual(2, code)
+        self.assertIn("**not measured**: 5 and 4 runs", text)
+        code, _ = self.experiments(None, self.write_e3("head2", {16: [(32, 16)] * 5}))
+        self.assertEqual(2, code)
+
+
+class PendingTests(unittest.TestCase):
+    def pending(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gates.pending(None)
+        return out.getvalue().split()
+
+    def test_nothing_is_pending_today(self):
+        self.assertEqual(["lanes=false", "bdn=false"], self.pending())
+
+    def test_steps_and_benchmark_checks_are_reported(self):
+        with mock.patch.object(gates, "STEPS", [object()]), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):
+            self.assertEqual(["lanes=true", "bdn=true"], self.pending())
 
 
 if __name__ == "__main__":

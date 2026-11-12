@@ -2,7 +2,8 @@ name: Decision gates
 
 # Measures the changes that wait for a decision (benchmarks/Outbox.Gates/README.md) and reports, per plan item, whether
 # its gate was met. It runs on a pull request that carries the label `benchmark-gates`, or that changes the gates
-# themselves; the long experiments (E12 fillfactor sweep, E3 stall) need the label `benchmark-experiments`.
+# themselves, and only while gates.py holds steps or checks. The stall comparison (E3, this build against the base
+# commit) needs the label `benchmark-experiments`.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -15,7 +16,7 @@ on:
         description: Delay added in front of PostgreSQL for the chain step, in ms each way (a round trip costs twice this more)
         default: '0.25'
       experiments:
-        description: Also run the E12 fillfactor sweep and the E3 stall test (about 3 hours)
+        description: Also run the E3 stall comparison against the base commit (about 15 minutes)
         type: boolean
         default: false
 
@@ -38,8 +39,13 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       gates: ${{ steps.decide.outputs.gates }}
+      bdn: ${{ steps.decide.outputs.bdn }}
       experiments: ${{ steps.decide.outputs.experiments }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: benchmarks/Outbox.Gates
+
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -66,9 +72,18 @@ jobs:
               if grep -qE '^(benchmarks/Outbox\.Gates/|\.github/workflows/gates\.yml$)' <<< "$files"; then gates=true; fi
             fi
           fi
+          # Nothing to measure while gates.py holds no step and no check: every item was decided.
+          pending=$(python3 benchmarks/Outbox.Gates/gates.py pending)
+          bdn=false
+          grep -qx 'bdn=true' <<< "$pending" && bdn=true
+          if [ "$gates" = true ] && ! grep -q '=true' <<< "$pending"; then
+            gates=false
+            echo "::notice::Nothing waits for a decision in gates.py, so the gates job is skipped."
+          fi
           echo "gates=$gates" >> "$GITHUB_OUTPUT"
+          echo "bdn=$bdn" >> "$GITHUB_OUTPUT"
           echo "experiments=$experiments" >> "$GITHUB_OUTPUT"
-          echo "gates=$gates experiments=$experiments"
+          echo "gates=$gates bdn=$bdn experiments=$experiments"
 
   gates:
     needs: decide
@@ -154,6 +169,7 @@ jobs:
 
       # A benchmark that fails is the report's to say, with the other results beside it.
       - name: Old and new library in one BenchmarkDotNet session
+        if: needs.decide.outputs.bdn == 'true'
         working-directory: benchmarks/Outbox.Gates
         env:
           OUTBOX_GATES_BASE_ROOT: ${{ env.BASE_ROOT }}
@@ -181,14 +197,24 @@ jobs:
     needs: decide
     if: needs.decide.outputs.experiments == 'true'
     runs-on: ${{ vars.BENCHMARK_RUNNER || 'ubuntu-24.04' }}
-    timeout-minutes: 330
+    timeout-minutes: 90
     concurrency:
       group: gate-experiments-${{ github.ref }}
       cancel-in-progress: true
-    env:
-      OUTBOX_COMPARISON_CONNECTION: Host=127.0.0.1;Port=55434;Database=outbox_compare;Username=postgres;Password=outbox_compare
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: outbox_compare
+          POSTGRES_DB: outbox_compare
+        ports: ['127.0.0.1:55432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -200,52 +226,48 @@ jobs:
           key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
           restore-keys: nuget-${{ runner.os }}-
 
-      # Not a service container: E12 needs server settings, and wal_keep_size keeps the measured window's WAL readable.
-      - name: Start the experiment database
+      - name: Check out the base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          docker run -d --name outbox-gates-e12 -p 127.0.0.1:55434:5432 -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare \
-            postgres:17.11-alpine -c shared_preload_libraries=pg_stat_statements -c pg_stat_statements.track=all -c track_io_timing=on \
-            -c checkpoint_timeout=30s -c max_wal_size=4GB -c wal_keep_size=4GB -c wal_compression=off -c wal_level=replica
-          for attempt in $(seq 30); do docker exec outbox-gates-e12 pg_isready -U postgres -d outbox_compare && break; sleep 2; done
-          docker exec outbox-gates-e12 pg_isready -U postgres -d outbox_compare
+          if [ -z "$BASE_SHA" ]; then
+            git fetch --no-tags origin "${{ github.event.repository.default_branch }}"
+            BASE_SHA=$(git merge-base FETCH_HEAD HEAD)
+          fi
+          git worktree add ../base "$BASE_SHA"
+          echo "BASE_ROOT=$(realpath ../base)" >> "$GITHUB_ENV"
 
-      - name: Build the experiments
+      - name: Build E3 of both commits
         run: |
           set -euo pipefail
           flock "$BENCHMARK_LOCK" bash -euo pipefail -c '
-            dotnet build benchmarks/Experiments/e12-split-layout -c Release --artifacts-path artifacts/gates/e12 -v minimal
-            dotnet build benchmarks/Experiments/e3-parallelism -c Release --artifacts-path artifacts/gates/e3 -v minimal'
+            dotnet build benchmarks/Experiments/e3-parallelism -c Release --artifacts-path artifacts/gates/e3 -v minimal
+            dotnet build "$BASE_ROOT/benchmarks/Experiments/e3-parallelism" -c Release --artifacts-path artifacts/gates/e3-base -v minimal'
 
       - name: Host noise before measuring
         run: bash benchmarks/Outbox.Gates/host.sh check
 
-      # Plan item A2: the control and the three fillfactor arms, five interleaved repetitions each.
-      - name: Fillfactor sweep (E12)
+      # Duplicates after a broker stall: the base commit, this build, and this build's batch path (OutboxOptions.BatchPublish).
+      # Each run starts its own RabbitMQ and pauses it; five repetitions per arm.
+      - name: Broker stall (E3), base commit and pull request
         run: |
           set -euo pipefail
           mkdir -p results
-          flock "$BENCHMARK_LOCK" dotnet artifacts/gates/e12/bin/E12.SplitLayout/release/E12.SplitLayout.dll \
-            --arms L1-U,L1-UF,L1-UF60,L1-UF70 --payloads 256,1k,M --reps 5 --pg-container outbox-gates-e12 --output "$PWD/results/e12" > results/e12.log 2>&1 \
-            || { tail -100 results/e12.log; exit 1; }
-
-      # Plan item C1: duplicates after a broker stall must stay within PublishParallelism on the batch path.
-      - name: Broker stall (E3)
-        run: |
-          set -euo pipefail
-          flock "$BENCHMARK_LOCK" dotnet artifacts/gates/e3/bin/e3-parallelism/release/e3-parallelism.dll \
-            --batch-publish --arms 16,64 --reps 5 --budget-minutes 40 --output "$PWD/results/e3" > results/e3.log 2>&1 \
-            || { tail -100 results/e3.log; exit 1; }
+          e3() { # name, assembly, extra arguments
+            flock "$BENCHMARK_LOCK" dotnet "$2" "${@:3}" --arms 16,64 --reps 5 --budget-minutes 20 --output "$PWD/results/$1" > "results/$1.log" 2>&1 \
+              || { tail -100 "results/$1.log"; exit 1; }
+          }
+          e3 e3-base artifacts/gates/e3-base/bin/e3-parallelism/release/e3-parallelism.dll
+          e3 e3 artifacts/gates/e3/bin/e3-parallelism/release/e3-parallelism.dll
+          e3 e3-batch artifacts/gates/e3/bin/e3-parallelism/release/e3-parallelism.dll --batch-publish
 
       - name: Report
         if: always()
         run: |
           set -euo pipefail
           status=0
-          args=()
-          [ -f results/e12/runs.csv ] && args+=(--e12 results/e12)
-          [ -f results/e3/runs.csv ] && args+=(--e3 results/e3)
-          python3 benchmarks/Outbox.Gates/gates.py experiments results/experiments.md "${args[@]}" || status=$?
+          python3 benchmarks/Outbox.Gates/gates.py experiments results/experiments.md --e3-base results/e3-base --e3 results/e3 --e3-batch results/e3-batch || status=$?
           cat results/experiments.md >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 

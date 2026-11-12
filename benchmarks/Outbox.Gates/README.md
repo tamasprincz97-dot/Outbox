@@ -1,50 +1,54 @@
 # Decision gates
 
-Measures the changes that are implemented but not yet decided, and says per plan item whether its gate was met. The
-items and their gates come from `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md`; the entries they
-decide are under "Not yet measured" in `docs/performance/release-notes.md`.
+Measures the changes that are implemented but not yet decided, and says per plan item whether its gate was met.
 
 CI runs it as the workflow **Decision gates** (`.github/workflows/gates.yml`) and writes the report to the run's
 summary and to the `decision-gates-<run>` artifact.
 
+## What waits for a decision
+
+Nothing. `STEPS`, `ITEMS` and `CHECKS` in `gates.py` are empty, so the gates job is skipped.
+
+The items of `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md` (B1, C1, C2, E1, A1, A2) were measured here
+in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
+`docs/performance/decision-gates-2026-11-12.md`; what stayed unmeasured is in
+`docs/performance/not-measured-2026-11-12.md`. Their steps and checks are in this file's history before that date.
+
+One comparison still runs, on the label `benchmark-experiments`: duplicates after a broker stall (E3), this build and
+its batch path (`OutboxOptions.BatchPublish`) against the base commit. See "The stall comparison".
+
+## Adding an undecided change
+
+Give the change a control in the same build (`.claude/rules/benchmarks.md`), then in `gates.py`:
+
+- its item in `ITEMS`: `"B1": "The dispatcher's own in-flight window instead of Parallel.ForAsync"`;
+- one `Step` per harness run in `STEPS`, with an arm per process:
+  `Step("process", "comparisons", ["--process", "--iterations", "40"], "process", [Arm("base", None), Arm("head", None)])`.
+  `Arm("head", "PrinczDispatcher-p64")` filters a lane to one row; `delayed=True` runs the step through `delay_proxy.py`;
+- its checks in `CHECKS`, each naming cell A (the control) and cell B (the candidate):
+  `Check("B1", "Process lane, 512 B: this build against the base commit", "rate", "faster", ("process", "base", "process", "Princz", 512, 100), ("process", "head", "process", "Princz", 512, 100))`.
+  A cell is (step, build, lane, row, payload bytes, batch); a BenchmarkDotNet cell is `("bdn", job, method)`.
+
+Rules are `faster`, `not_slower` and `alloc_not_above`. `required=False` makes a check supporting; `min_gain` is the
+gate's own figure; `ahead_share=0.9` allows one round in ten behind.
+
 ## When it runs
 
-- On a pull request that carries the label `benchmark-gates`, on every push. About 45 minutes: ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty.
-- On a pull request that changes this folder or the workflow, without a label.
-- The long experiments (E12 fillfactor sweep for A2, E3 broker stall for C1) on the label `benchmark-experiments`. About 3 hours.
+- On a pull request that carries the label `benchmark-gates`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
+- On a pull request that changes this folder or the workflow, without a label, under the same condition.
+- The stall comparison on the label `benchmark-experiments`. About 15 minutes.
 - A label keeps its runs going on every later push. Remove it once the report is in.
 - By hand from the Actions tab (`workflow_dispatch`), once the workflow is on the default branch.
-
-## What is measured
-
-Each round runs every arm once, each in its own process, and the order of the arms turns with the round. Ten rounds by default.
-
-| Item | A (control) | B (candidate) | Harness | Gate |
-| --- | --- | --- | --- | --- |
-| B1 window | base commit | pull request | `Outbox.Comparisons --process`, `--broker`; BenchmarkDotNet `DispatchBenchmarks` | Process lane at 512 B ahead of the base commit and past the Wolverine and Slim rows; allocation per batch not above; end to end not below; a publisher that completes later not slower |
-| C1 batch publish (`OutboxOptions.BatchPublish`) | `RabbitMQ.Client-confirmed-raw-p64`, `-p16`, `PrinczDispatcher-p16`, `-p64` | `RabbitMQ.Client-confirmed-raw-batch-p16`, `PrinczDispatcher-p16-batch`, `-p64-batch` | `--publishers`, `--broker` | The batch path at 16 reaches the per-message rate at 64 with no more allocation than per message at 16; end to end not below its twin. E3 with `--batch-publish`: duplicates after a stall within `PublishParallelism` |
-| C2 chained claim (`OutboxOptions.ClaimWithSave`) | `drain-unchained-cb1` | `drain-chained-cb1` | `Outbox.Tuning --stage chain` through `delay_proxy.py` | Drain rate at least 10% higher where a database round trip costs 0.5 ms or more |
-| E1 inbox duplicate | `Wolverine-store`; base commit | `Princz-repository` | `--inbox` | Duplicate at or below Wolverine-store in the same round |
-| A1 delete on complete | `Wolverine`, `EricksonLopez` | `Princz-delete` | `--storage` | Complete at 512 B x 100 at or below both |
-| A2 fillfactor | `L1-U` | `L1-UF`, `L1-UF60`, `L1-UF70` | E12 | WAL per message at least 25% below at 256 B and 1 KiB, claim p99 at most 1.1x, size at the end at most 1.25x |
-| D1 read split | | | `Outbox.Tuning --read-split` | No verdict: the split is printed, direct and through the delay |
-
-Two gates differ from the plan's wording, both because the plan's numbers were read on another machine:
-
-- B1's "at or above 1.1M msg/s" is judged as what it stood for, past the Wolverine and Slim rows of the same round.
-- B1's end-to-end check uses parallelism 64, because the base commit has no parallelism-16 row. `PrinczDispatcher-p64` publishes message by message in both builds, so the pair prices the window alone. Until `BatchPublish` became an option on 2026-11-12, the pull request's per-message rows were named `-permessage` and its `-p16` and `-p64` rows ran the batch path; the write-ups of that day use those names.
-
-The gates' other clauses are tests, not measurements (`OutboxChainedReadTests`, `InboxDuplicateRollbackTests`, `RabbitMqBatchPublishTests`), and run in the test workflow.
 
 ## How a difference is judged
 
 Both arms of a lane check are measured in the same rounds, so each round gives one ratio of B to A, and the ratios are judged. A slow minute of the host lands on both arms of a round and leaves their ratio alone; it widens both arms' ranges, which is why the hosted runner (two logical CPUs shared with PostgreSQL and RabbitMQ) decided almost nothing on ranges.
 
-- **Shown** means B is ahead in every round and the median of the per-round ratios is at least what the host class can show: 5% on shared vCPUs (`shared`, the hosted runner), 3% on dedicated cores (`dedicated`), 1% on tuned bare metal (`bare-metal`), or the gate's own figure where it has one (10% for C2).
-- **B1's process-lane speed checks allow one round in ten behind** (`ahead_share` 0.9 on the check; nine of ten rounds, and still every round of five). On the hosted runner that lane lost one or two rounds in every run after the first while its median gain was 7% to 19%, and the owner keeps B1. The median must still reach the threshold. Every other check needs every round.
+- **Shown** means B is ahead in every round and the median of the per-round ratios is at least what the host class can show: 5% on shared vCPUs (`shared`, the hosted runner), 3% on dedicated cores (`dedicated`), 1% on tuned bare metal (`bare-metal`), or the gate's own figure where it has one.
+- **A check can allow one round in ten behind** (`ahead_share` 0.9; nine of ten rounds, and still every round of five). On the hosted runner B1's process lane lost one or two rounds in most runs while its median gain was 7% to 19%. The median must still reach the threshold.
 - **At least five rounds** that measured both arms. Ten by default.
 - **Ratios, not absolute times.** The report prints the median of the per-round changes, their range, and in how many rounds B was ahead.
-- **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) with a noise floor on top: the larger spread of the two arms, `(max - min) / median`. That is the BenchmarkDotNet session, which runs every launch of one job before the other's, and E12's arms.
+- **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) with a noise floor on top: the larger spread of the two arms, `(max - min) / median`. That is the BenchmarkDotNet session, which runs every launch of one job before the other's.
 - **Allocation** compares the lowest sample of each arm, with 1% tolerance: a one-off buffer only ever pushes a sample up.
 
 Results per check: **met**; **not shown** (B not ahead in enough rounds, or ahead but by less than is needed); **worse** (B behind in every round by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in every round); **not measured**.
@@ -52,6 +56,18 @@ Results per check: **met**; **not shown** (B not ahead in enough rounds, or ahea
 Verdict per item: **gate met** when every required check is met; **worse** when a required check lost; **gate not met** otherwise; **not measured** when a required measurement is missing or failed. Only "not measured" fails the workflow: a gate that is not met is a result.
 
 The workflow measures; the owner decides. A verdict from a shared runner with steal above about 1% deserves a second run before a change is dropped.
+
+## The stall comparison
+
+E3 (`benchmarks/Experiments/e3-parallelism`) pauses its own RabbitMQ during a batch and counts the messages that arrive twice. The job runs it three times, five repetitions each at `PublishParallelism` 16 and 64: the base commit, this build, and this build with `--batch-publish`.
+
+- A stall leaves the messages in flight to be sent again, so a run gives `PublishParallelism` duplicates. When the stalled batch already had a confirmed publish, each of them is also charged a retry, and the run gives twice that. Both builds do this.
+- **met**: the build's highest count is not above the base commit's.
+- **unclear**: above the base commit's highest but within twice the parallelism. Five runs can miss the charged case, so the base commit's runs did not reach it.
+- **worse**: above the base commit's highest and above twice the parallelism.
+- **not measured**: a build has fewer than five runs at a parallelism. This fails the job.
+
+The report lists every run's count and in how many runs retries were charged, so a build that reaches the charged case more often shows, although no rule judges how often.
 
 ## Keeping the noise down
 
@@ -85,17 +101,30 @@ cd ../..
 python3 benchmarks/Outbox.Gates/gates.py report artifacts/gates/results artifacts/gates/results/report.md --host-class shared --bdn artifacts/gates/results/bdn
 ```
 
-One round takes about two minutes; `--steps process,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either.
+With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. One round takes about two minutes; `--steps process,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
 
 `OUTBOX_GATES_JOB=dry` (or `short`) makes the BenchmarkDotNet session a dry run; `--job Dry` on the command line would add a third job instead of changing the two.
 
+The stall comparison, with the same PostgreSQL (E3 starts its own RabbitMQ):
+
+```bash
+dotnet build benchmarks/Experiments/e3-parallelism -c Release --artifacts-path artifacts/gates/e3
+dotnet build ../outbox-base/benchmarks/Experiments/e3-parallelism -c Release --artifacts-path artifacts/gates/e3-base
+e3=bin/e3-parallelism/release/e3-parallelism.dll
+dotnet artifacts/gates/e3-base/$e3 --arms 16,64 --reps 5 --output "$PWD/artifacts/gates/results/e3-base"
+dotnet artifacts/gates/e3/$e3 --arms 16,64 --reps 5 --output "$PWD/artifacts/gates/results/e3"
+dotnet artifacts/gates/e3/$e3 --batch-publish --arms 16,64 --reps 5 --output "$PWD/artifacts/gates/results/e3-batch"
+python3 benchmarks/Outbox.Gates/gates.py experiments artifacts/gates/results/experiments.md \
+  --e3-base artifacts/gates/results/e3-base --e3 artifacts/gates/results/e3 --e3-batch artifacts/gates/results/e3-batch
+```
+
 ## Files
 
-- `gates.py`: `run` (the rounds), `report` (the verdicts), `experiments` (A2 from E12's `runs.csv` and `wal_records.csv`, C1's stall clause from E3's `runs.csv`). The steps and checks are the two tables at its top.
-- `test_gates.py`: `python3 benchmarks/Outbox.Gates/test_gates.py`.
-- `delay_proxy.py`: adds a fixed delay per direction in front of PostgreSQL for the chain step (0.25 ms each way by default, `--delay-ms`). The proxy costs time of its own, so trust the round trip the report's D1 section measured through it, not the nominal value.
+- `gates.py`: `run` (the rounds), `report` (the verdicts), `experiments` (the stall comparison from E3's `runs.csv`), `pending` (whether there is anything to measure). The steps and checks are the two tables at its top.
+- `test_gates.py`: `python3 benchmarks/Outbox.Gates/test_gates.py`. Its report tests carry their own sample checks, so they do not depend on what is pending.
+- `delay_proxy.py`: adds a fixed delay per direction in front of PostgreSQL for a delayed step (0.25 ms each way by default, `--delay-ms`). The proxy costs time of its own: an empty round trip through it measured 0.76 ms at the default.
 - `host.sh`: `check`, `tune`, `restore`.
-- `Outbox.Gates.csproj`, `Program.cs`, `DispatchBenchmarks.cs`: the BenchmarkDotNet session. `OutboxLibraryRoot` selects the checkout whose library a job builds against, so the benchmark source must compile against both commits.
+- `Outbox.Gates.csproj`, `Program.cs`, `DispatchBenchmarks.cs`: the BenchmarkDotNet session. `OutboxLibraryRoot` selects the checkout whose library a job builds against, so the benchmark source must compile against both commits. The workflow runs it only while a check reads a `bdn` cell.
 
 ## When an item is decided
 
