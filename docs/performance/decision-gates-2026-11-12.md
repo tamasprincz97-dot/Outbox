@@ -4,10 +4,10 @@ What the "Decision gates" workflow measured for the items of plan `docs/superpow
 that wait for a decision, what else the work turned up, and what is still open. How the workflow works is in
 `benchmarks/Outbox.Gates/README.md`.
 
-Status: decided, see "Decisions". C1 and C2 missed their gates in all four runs. E1 and A1 met theirs in all four. B1 met its gate in runs #4
-and #9 and missed it in #5 and #7, under the rule that now allows its process lane one round in ten behind (see "Runs
-#7 and #9, and B1's rule"). A2 and C1's stall clause were running on GitHub when this was written (see "Open"); the
-owner's quiet-host measurement of A2 is in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md).
+Status: decided, see "Decisions". C1 and C2 missed their gates in all five runs. E1 and A1 met theirs in all five. B1
+met its gate in runs #4 and #9 and missed it in #5, #7 and #10, under the rule that now allows its process lane one round in ten behind (see "Runs
+#7 and #9, and B1's rule"). A2 missed its gate on GitHub too, and the stall rule turned out to be wrong (see "Run
+#6"); the owner's quiet-host measurement of A2 is in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md).
 
 ## Decisions (owner, 2026-11-12)
 
@@ -169,6 +169,63 @@ Every other check keeps "every round". Re-judged from the four artifacts:
 
 So the relaxed rule changes one verdict, run #9. Runs #5 and #7 still miss it with eight rounds of ten.
 
+### Run #10, after the decisions
+
+[Run #10](https://github.com/tamasprincz97-dot/Outbox/actions/runs/43212616775) measured `7c14bc2`, where C1 and C2 are
+options and the end-to-end rows have their new names (AMD EPYC 9V74, 10 rounds, 5 BenchmarkDotNet launches).
+
+| Check | Run #10 |
+|---|---|
+| B1 process lane against the base commit | +8.7%, ahead in 8 of 10: not shown under nine of ten |
+| B1 process lane past Wolverine, past Slim | +266% and +158%, 10 of 10 each |
+| B1 allocation per batch | 1,168 B to 688 B |
+| B1 end to end at parallelism 64, default rows of both builds | +5.8%, 6 of 10 (not below) |
+| B1 publishes complete later (BenchmarkDotNet) | level, 4.8% better by medians inside a 4.7% noise floor |
+| B1 publishes complete at once (BenchmarkDotNet) | 33.6% faster, ranges apart |
+| C1 batch path at 16 against per message at 64 | -18.0%, 1 of 10 |
+| C1 `-p16-batch` against `-p16`, `-p64-batch` against `-p64` | +12.6% (7 of 10), +12.2% (8 of 10) |
+| C2 chained against unchained, one lane, delayed | -1.3%, 5 of 10 |
+| E1 duplicate against Wolverine-store | +35.4%, 10 of 10 |
+| A1 `Princz-delete` against Wolverine, against Erickson | +15.3% (9 of 10), +46.6% (10 of 10) |
+
+Verdicts as in runs #5 and #7: B1, C1 and C2 not met, E1 and A1 met. Over the five runs B1's process lane was ahead of
+the base commit in 10, 8, 8, 9 and 8 rounds of ten, with a median gain of 7% to 35%.
+
+## Run #6: A2 and the stall test
+
+[Run #6](https://github.com/tamasprincz97-dot/Outbox/actions/runs/43185039435), job `experiments`, on `6e237ce`: hosted
+runner, 2 logical CPUs (Intel Xeon 6975P-C for E3), about two hours. It was the first run of that job on GitHub.
+
+**A2 (E12, 5 repetitions per arm, `checkpoint_timeout=30s`): gate not met.** It agrees with the quiet-host run.
+
+| Arm | WAL per message against `L1-U`, 256 B | 1 KiB | Size at end, 1 KiB | Claim p99, 1 KiB | Heap UPDATE record, 1 KiB |
+|---|---|---|---|---|---|
+| `L1-U` (100) | 1,149 B | 2,692 B | 265 MB | 0.91 ms | 881 B |
+| `L1-UF70` | -5.4% | -3.2% | 1.21x | 0.98x | 366 B |
+| `L1-UF60` | -3.6% | -2.1% | 1.46x | 1.11x | 205 B |
+| `L1-UF` (50) | -5.9% | -4.8% | 1.92x | 1.10x | 86 B |
+
+The gate asks 25% less WAL at both sizes with the size at most 1.25x. At 256 B the control's own samples spread 21%
+(915 to 1,155 B), so nothing was shown there; at 1 KiB the ranges are apart and the gain is 2% to 5%.
+
+**C1's stall clause (E3, 5 repetitions per arm): the rule in `gates.py` is wrong, so its "worse" says nothing about C1.**
+The run predates `OutboxOptions.BatchPublish`, so the batch path was the path measured.
+
+| Parallelism | Duplicates after the stall | Retries charged |
+|---|---|---|
+| 16 | 32, 32, 32, 32, 16 | 16, 16, 16, 16, 0 |
+| 64 | 128, 121, 128, 100, 128 | 64, 57, 64, 36, 64 |
+
+In every run the duplicates are the parallelism plus the retries charged. A stall after the batch had a confirmed
+publish charges a retry to each message in flight (documented on `OutboxOptions.PublishParallelism`), and then the count
+is twice the parallelism. The rule coded from the plan's clause was "no more duplicates than `PublishParallelism`".
+
+Leads from the shared 4-vCPU VM, two repetitions each at parallelism 16: `main` gave 16 duplicates with 0 charged and
+32 with 16 charged; the default path of `7c14bc2` gave 32 with 16 charged twice. So `main` has the doubled case too.
+Whether this branch reaches it more often is not shown: E3 of 2026-11-08 had 16 as its median at parallelism 16 and
+called the charged retries "usually 0", on another machine. Open: judge the stall against `main` in the same job, or
+allow twice the parallelism.
+
 The 1.79x slowdown of the fixed window when publishes complete later (a local lead, above) is not there in run #9
 either: ratio 1.01. Its allocation on that path is 1.50x the base's, as in runs #4 and #5, and no check covers it.
 
@@ -253,18 +310,15 @@ all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per
 
 ## Open
 
-1. **A2 and the stall test are running**: [run #6](https://github.com/tamasprincz97-dot/Outbox/actions/runs/43185039435),
-   job `experiments`, started 08:41 UTC, about 3 hours. Its report is `experiments.md` in the artifact
-   `decision-gate-experiments-43185039435`. It is the first run of that job on GitHub. A short local smoke of E12 (two
-   repetitions, 8 s windows, a lead at most) agreed with the original E12 and not with the one-batch probe: about 4%
-   less WAL at 256 B with fillfactor 50, heap 1.33x.
+1. **The stall rule** in `gates.py` needs a decision (see "Run #6"). Until then its verdict does not count.
 2. **The label `benchmark-experiments` was removed** once run #6 had started, so a push no longer cancels or
    restarts the three-hour job. Add it again for another run.
 3. **B1** meets its gate in two of four runs under the nine-of-ten rule. A quieter runner (repository variable
    `BENCHMARK_RUNNER`, with `BENCHMARK_HOST_CLASS`) would settle the other two. Its allocation when publishes complete
    later (1.5x the base's) is not covered by any check.
-4. **C1** is an option now (`BatchPublish`). Its stall clause is still unmeasured: E3 takes `--batch-publish`, and
-   run #6 below predates the option, so it measured the batch path as the default it then was.
+4. **C1** is an option now (`BatchPublish`). Run #6 measured its stall behaviour while it was the default path; how
+   often it charges retries against the per-message path of the same build is not measured (E3 takes
+   `--batch-publish`).
 5. **C2** is an option now (`ClaimWithSave`). A round trip of 1 ms or more, where it should pay, is not measured.
 6. **The 8 KB read cells** allocate by socket timing (above). Whether fewer payload reads can be made to wait (a
    larger Npgsql read buffer, for one) is not measured.

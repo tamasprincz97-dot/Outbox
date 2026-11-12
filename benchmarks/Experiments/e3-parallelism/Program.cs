@@ -4,6 +4,7 @@
 //   dotnet run -c Release --project benchmarks/Experiments/e3-parallelism
 //   options: --reps 5 --arms 4,16,32,64 --messages 20000 --payload 512 --stall-messages 5000
 //            --stall-seconds 10 --publish-timeout 5 --budget-minutes 14 --output <dir>
+//            --batch-publish: OutboxOptions.BatchPublish, the publisher's batch path (default: one publish call per message)
 //
 // PostgreSQL: the disposable server the other benchmarks use (OUTBOX_COMPARISON_CONNECTION, default 127.0.0.1:55432); outbox.outbox_messages is TRUNCATED.
 // RabbitMQ: a Testcontainers rabbitmq:4-alpine started by the orchestrator, because the stall phase runs `docker pause` on it.
