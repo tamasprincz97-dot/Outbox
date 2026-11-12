@@ -5,15 +5,13 @@ using MassTransit.Testing;
 using MemoryPack;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
-using Princz.Outbox.Serialization.Zstd;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using Xunit;
+using Princz.Outbox.Compression.Zstd;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.MassTransit;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Test.TestCases;
 

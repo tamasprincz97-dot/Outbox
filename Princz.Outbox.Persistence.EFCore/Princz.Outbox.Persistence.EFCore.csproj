@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox</RootNamespace>
+
+    <PackageId>Princz.Outbox.Persistence.EFCore</PackageId>
+    <Version>1.2.0-preview.1</Version>
+    <Authors>Tamás Princz</Authors>
+    <Description>EF Core integration for Princz.Outbox on PostgreSQL: OutboxDbContext, the entity mappings and migrations, the SaveChanges interceptor, the EF unit of work and the EF inbox repository.</Description>
+    <PackageTags>outbox;inbox;transactional;messaging;postgresql;efcore;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
+    <PackageReference Include="CommunityToolkit.Diagnostics" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+</Project>

@@ -6,11 +6,8 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Serialization;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace E12.SplitLayout;
 

@@ -5,21 +5,12 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.EFCore;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Cleanup;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.EFCore;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
-using Princz.Outbox.Utils;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 

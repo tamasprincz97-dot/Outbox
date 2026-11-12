@@ -12,17 +12,19 @@ The library retired its lease contract (claim token, lease duration, separate co
 
 - `PrinczAfterCommit`, `PrinczAfterCommitOneTrip`, `PrinczDispatcher-p64-aftercommit`: the publish-after-commit writer and its committed-batch queue were removed.
 - `Princz-single`, `PrinczDispatcher-p64-single`: `NpgsqlSingleDispatcherOutboxStore` was removed.
-- `Princz-delete`, `PrinczDispatcher-p64-delete`: the measurement-only `ExperimentalStores.cs` store wrapped the old complete call. Deleting inside the batch's transaction needs the library's internal batch, so it was dropped.
+- `Princz-delete`, `PrinczDispatcher-p64-delete`: the measurement-only `ExperimentalStores.cs` store wrapped the old complete call, so the rows were dropped. They are back under the same names on the library's own `OutboxCompletion.DeleteMessage`; lease-era results under those names are a different store.
 - `PrinczCommandPool`: `CommandPoolOutboxStore` no longer implements dispatch. The `CommandPool` producer row stays.
 - `--crash` no longer runs the two single-dispatcher rounds.
 
 Lease-era results remain in `results/` for history; they are not comparable with rows measured on the new contract, and the removed rows have no current counterpart.
 
-The CI report lists the former single-dispatcher and delete-on-complete rows under **Retired lease-based benchmark rows** when they appear only in the baseline. Other missing Princz cells still produce warnings, and matching cells still go through the allocation gate.
+The CI report lists the former single-dispatcher rows under **Retired lease-based benchmark rows** when they appear only in the baseline. Other missing Princz cells still produce warnings, and matching cells still go through the allocation gate.
 
 ## Run
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
+
+`docker compose -f benchmarks/compose.yml up -d` starts the two containers below with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time). Use it on a benchmark host; the plain commands start PostgreSQL with its defaults.
 
 ```powershell
 docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
@@ -33,15 +35,21 @@ dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "
 dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "$env:TEMP/outbox-comparison-agent-artifacts" -p:RunAnalyzers=false -- --broker --samples 5 --iterations 20 --output benchmarks/Outbox.Comparisons/results/broker
 ```
 
+If the broker rows fail with "Broker unreachable", check that the port was bound (`docker port outbox-comparisons-rabbit`). Windows can reserve a port range that includes 55672 (`netsh interface ipv4 show excludedportrange protocol=tcp`), and Docker then starts the container with no binding. Map a free port instead, for example `-p 127.0.0.1:45672:5672`, and set `OUTBOX_COMPARISON_RABBITMQ=rabbitmq://localhost:45672/` and `OUTBOX_COMPARISON_AMQP=amqp://compare:compare@localhost:45672/`.
+
 The default local connection is visible in the source. Override it with `OUTBOX_COMPARISON_CONNECTION`. `OUTBOX_COMPARISON_RABBITMQ` changes the broker address for MassTransit and `OUTBOX_COMPARISON_AMQP` (an `amqp://` URI) for the raw publisher, raw consumer and Wolverine host; the disposable broker uses the explicit benchmark-only `compare` user. The `Wolverine-native-*` rows of the producer lane hold a connection to that broker and send nothing, so a producer run that selects them needs it running.
 
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
-- Read and complete: `Princz`, `Princz-asynccommit`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-asynccommit`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-split`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
+
+The `PrinczDispatcher-p4`, `-p16` and `-p64` rows run the defaults: the dispatcher publishes message by message through its own in-flight window. The `-batch` rows turn on `OutboxOptions.BatchPublish`, so each batch goes to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. Compare a row with its `-batch` twin to price the batch path in one run.
+
+The publisher lane (`--publishers`) has no row filter. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (one `PublishAsync` per message, that many in flight) and `RabbitMQ.Client-confirmed-raw-batch-p16` (one `PublishBatchAsync` per operation, at most 16 unconfirmed).
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.
 
@@ -79,16 +87,16 @@ See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md)
 
 ## CI
 
-`.github/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main`, and weekly. `run-ci.sh` measures these lanes, each compared across libraries:
+The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main` that do, weekly and by hand. Latchkey CI does not filter on `paths:`, so its `decide` job (`ci/comparison-decide.sh`) skips the measurement for other changes. `ci/services.sh` starts the PostgreSQL and RabbitMQ containers. `run-ci.sh` measures these lanes, each compared across libraries:
 
 | Lane | Operation | Libraries |
 | --- | --- | --- |
 | `producer` | Saving messages in a transaction | Princz variants, Erickson, Slim, Wolverine, MassTransit, three `Wolverine-native-*` writes |
-| `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica, `Princz-asynccommit`, `Wolverine-asynccommit` |
-| `complete` | Marking read rows done | Same as `read` |
+| `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica, `Princz-asynccommit`, `Wolverine-asynccommit`, `Princz-delete` (`OutboxCompletion.DeleteMessage`), `Princz-split` (`OutboxStorageLayout.Split`) |
+| `complete` | Marking read rows done, or deleting them | Same as `read`. `Princz` marks rows processed, the most expensive of its modes; Erickson, Wolverine and MassTransit delete, so `Princz-delete` is the row that does the same work as they do |
 | `process` | Per-message work between reading and publishing, no I/O | Princz at its default parallelism, Erickson, Slim replica, Wolverine, MassTransit |
 | `publishers` | Confirmed publishing of stored bytes | Princz's direct and MassTransit publishers |
-| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64 and with async commit, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
+| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64, with async commit and with delete on complete, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
 | `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
 
 These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
@@ -145,11 +153,11 @@ Every wait is bounded. The counts have limits, also in `crash.json`: killing the
 On a pull request the base commit is measured first on the same runner, and `compare_results.py` compares the two runs:
 
 - **Invalid run:** a lane that did not finish fails the job.
-- **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when both commits are measured again. Each cell on either side uses its lowest sample.
-- **Broken base:** if the base commit cannot be measured, the job fails unless the pull request carries the `benchmark-base-broken` label.
+- **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when both commits are measured again. Each cell on either side uses its lowest sample. Where the base commit's two lowest samples are further apart than the limit, nothing confirms its lowest, and the rise is a warning: the 8 KB read cells allocate by how many payload reads wait for the socket.
+- **Broken base:** if the base commit cannot be measured, the job fails unless a commit message of the pull request carries the marker `[benchmark-base-broken]` (Latchkey CI cannot read labels).
 - **Throughput:** this is reported beside the base commit's value and never fails the job or warns. Four local runs of identical code moved it too far for any useful rule, so measure repeat runs on GitHub's runners before adding one.
 
-Pushes to `main` and the weekly run report without comparing. The job summary and the `comparison-results-*` artifact hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
+Pushes to `main` and the weekly run report without comparing. The job log and the `comparison-results` artifact on the run page (kept 7 days) hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
 
 To run the same steps locally against the containers above:
 

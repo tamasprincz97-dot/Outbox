@@ -1,18 +1,15 @@
-﻿using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.UnitOfWork.EFCore;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
+﻿using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers;
 using Princz.Outbox.Test.TestContainers;
-using Princz.Outbox.Utils;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestUtils
 {
@@ -132,6 +129,7 @@ namespace Princz.Outbox.Test.TestUtils
             // First microservice config
             serviceCollection.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);
             serviceCollection.AddOutboxServices<FirstMicroserviceDbContext>();
+            serviceCollection.AddMassTransitOutboxPublisher();
             serviceCollection.AddSystemTextJsonSerializer(OutboxJsonSerializerOptions);
             serviceCollection.AddSingleton(TimeProvider.System);
 

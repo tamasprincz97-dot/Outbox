@@ -1,7 +1,4 @@
-﻿using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.UnitOfWork.EFCore;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
+﻿using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers;
 using Princz.Outbox.Test.TestUtils;
@@ -10,6 +7,7 @@ using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
 
 namespace Princz.Outbox.Test.TestCases
 {

@@ -1,6 +1,3 @@
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Utils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;

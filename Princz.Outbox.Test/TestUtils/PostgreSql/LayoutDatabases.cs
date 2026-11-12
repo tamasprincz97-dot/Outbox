@@ -1,9 +1,10 @@
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
-using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestContainers;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestUtils.PostgreSql;
 
@@ -50,7 +51,7 @@ public sealed class LayoutDatabases : IAsyncLifetime
             await using (var context = factory.CreateDbContext())
             {
                 await context.Database.EnsureCreatedAsync();
-                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(OutboxLayoutSql.LayoutOf(context.Model)));
+                await context.Database.ExecuteSqlRawAsync(OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(context.Model)));
             }
             await TestDataFactory.SeedOutboxMessageTypesAsync(factory);
             _factories[layout] = factory;

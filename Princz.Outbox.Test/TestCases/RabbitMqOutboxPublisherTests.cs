@@ -1,16 +1,10 @@
-﻿using Princz.Outbox.Utils;
-using System.Reflection;
+﻿using System.Reflection;
 using System.Text.Json;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -19,6 +13,11 @@ using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Testcontainers.RabbitMq;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.MassTransit;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Test.TestCases;
 

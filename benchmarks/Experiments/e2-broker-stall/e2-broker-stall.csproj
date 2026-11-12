@@ -5,7 +5,8 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="../../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
+    <ProjectReference Include="../../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="RabbitMQ.Client" />
     <PackageReference Include="Testcontainers.RabbitMq" />

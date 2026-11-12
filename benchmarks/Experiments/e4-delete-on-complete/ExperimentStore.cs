@@ -1,8 +1,8 @@
-using Princz.Outbox.Serialization;
 using System.Data;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace E4;
 
@@ -92,7 +92,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
             SELECT min(id) FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
             """);
-        return await command.ExecuteScalarAsync(ct) is Guid oldest ? Princz.Outbox.Utils.OutboxMessageIds.GetTimestamp(oldest).UtcDateTime : null;
+        return await command.ExecuteScalarAsync(ct) is Guid oldest ? Princz.Outbox.OutboxMessageIds.GetTimestamp(oldest).UtcDateTime : null;
     }
 
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) =>

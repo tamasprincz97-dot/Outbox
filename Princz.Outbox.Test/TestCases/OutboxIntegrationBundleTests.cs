@@ -3,14 +3,7 @@ using System.Diagnostics.Metrics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Cleanup;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Telemetry;
 using Princz.Outbox.Test.TestUtils;
-using Princz.Outbox.Utils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;

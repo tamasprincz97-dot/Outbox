@@ -1,0 +1,63 @@
+name: Build and regression tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+latchkey:
+  schema: 1
+jobs:
+  # Latchkey CI does not skip a job for `paths:`, so this job decides (ci/tests-decide.sh). Pushes to main always run.
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the tests
+        run: bash ci/tests-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+  tests:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Tier 2: suites that are not parameterized over layouts run against OUTBOX_TEST_LAYOUT.
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+    steps:
+      - name: Build solution
+        run: |
+          dotnet build Princz.Outbox.sln -c Release
+          dotnet build benchmarks/Outbox.Tuning -c Release
+          dotnet build benchmarks/Outbox.Gates -c Release
+      # Testcontainers starts PostgreSQL and RabbitMQ on the runner's Docker.
+      - name: Test with disposable PostgreSQL and RabbitMQ
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts artifacts/tests
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: regression-results-${{ matrix.layout }}
+          from: ci-artifacts
+          path: .
+  # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged.
+  benchmarks-dry:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+    steps:
+      # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
+      - name: Run every benchmark once
+        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600

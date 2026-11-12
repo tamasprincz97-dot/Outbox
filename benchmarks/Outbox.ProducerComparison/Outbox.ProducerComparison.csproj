@@ -6,7 +6,7 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
     <PackageReference Include="Npgsql" />
     <Compile Include="../Outbox.Tuning/TuningDatabase.cs" Link="TuningDatabase.cs" />
   </ItemGroup>

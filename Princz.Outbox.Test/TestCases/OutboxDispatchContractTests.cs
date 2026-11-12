@@ -1,10 +1,4 @@
-﻿using Princz.Outbox.Utils;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Npgsql;
-using Princz.Outbox.Serialization;
+﻿using Npgsql;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -16,6 +10,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestCases
 {
@@ -255,7 +252,7 @@ namespace Princz.Outbox.Test.TestCases
 
         private NpgsqlPooledOutboxStore CreateStore()
         {
-            return new NpgsqlPooledOutboxStore(TestDbContextFactory.CreateDbContext) { Layout = Layout };
+            return new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext)) { Layout = Layout };
         }
 
         private sealed class RecordingPublisher : IOutboxPublisher

@@ -48,6 +48,28 @@ Each batch's read transaction stays open while it publishes, so it pins PostgreS
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * BatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 
+## Batch publish path
+
+`OutboxOptions.BatchPublish`, default off. With it on, a publisher that implements `IOutboxBatchPublisher` gets each batch of more than one message in one `PublishBatchAsync(messages, results, maxInFlight)` call, with `PublishParallelism` as `maxInFlight`, and writes one `OutboxPublishResult` per message. A batch of one, a republish alone and `PublishParallelism = 1` use the single calls. With it off, every publisher gets one call per message. `RabbitMqOutboxPublisher` sends a batch on one channel: as many messages as the limit allows go out back to back under one hold of the channel's send lock, and the oldest confirmation is awaited when the limit is reached. A publisher without a batch path is called once per message from the dispatching thread, at most `PublishParallelism` unfinished.
+
+What changes with the batch path: a batch's in-flight messages share one channel instead of four, so a message that closes the channel interrupts up to `PublishParallelism` messages of its batch. They are republished alone, and the rest of the batch goes on a replacement channel.
+
+Measured on 2026-11-12, and off by default since. The gate was the publisher lane at parallelism 16 reaching the per-message rate at 64 (plan 2026-11-11, item C1), and it was not met: 0.79x on a quiet host, below it in 10 of 10 rounds, and 18% to 26% behind in four CI runs. What the path gives: 10% less allocation per batch at parallelism 16 and 28% less at 64, about 1.1x its per-message twin at 64, level with it at 16 ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md), [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). Not measured: duplicates after a broker stall on this path (E3 with `--batch-publish`). The comparison rows `PrinczDispatcher-p16-batch` and `-p64-batch` run it next to their default twins.
+
+## Save and next claim in one round trip
+
+`OutboxOptions.ClaimWithSave`, default off. With it on, while a lane drains, a full batch that made progress saves through `IOutboxReadBatch.SaveAndReadNextAsync`: outcomes, `COMMIT`, `BEGIN`, a one-row marker and the lane's next claim travel as one command. The marker is what separates the two: a failure before it is a failed save, a failure after it is a failed claim, which is reported as a committed save with no next batch. A lane's first batch, a partial batch, the retry lane and custom stores (the interface default) save as before.
+
+The claimed rows are locked from the save until their own dispatch, which starts at once. If an outage, an error or a host stop comes first, the lane rolls the claimed batch back. When the claim finds no row, the empty transaction is ended with a rollback: one round trip, where the final empty read and its rollback cost two.
+
+Measured on 2026-11-12, and off by default since. The gate was a drain rate at least 10% higher at 512 B x 100 where a database round trip costs 0.5 ms or more (plan item C2), and it was not met: 1.09x with one lane and 1.03x with four at a 0.66 ms round trip on a quiet host, level on localhost, and 1% to 5% in four CI runs at 0.76 ms ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md), [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). It saves one round trip per batch, about 5% of a batch that takes 13 to 15 ms, so it is for a database about 1.5 ms or more away; 1 ms and 2 ms were not measured. `Outbox.Tuning --stage chain` has both arms.
+
+## Inbox duplicate
+
+No option. With the Npgsql inbox repository a duplicate delivery returns as soon as the insert reports the conflict; the rollback of its empty transaction runs in the background and then returns the connection. The caller saves a round trip of waiting. The server does the same work and the connection is busy as long, so a burst of duplicates needs the same pool as before. A rollback that fails closes its connection and reports nothing.
+
+Measured on 2026-11-12 and kept: with 0.5 ms added to the database's replies a duplicate takes 1.10 ms against 1.77 ms (ranges apart, 6 of 6 rounds); on localhost there is no gain, because a round trip costs 0.04 ms. In four CI runs it was 33% to 42% ahead of `Wolverine-store`. It costs about 350 B per duplicate ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md)).
+
 ## Default publish parallelism
 
 `PublishParallelism` defaults to 16 (was 4). In experiment E3 ([write-up](experiments-2026-11-08.md#e3-publish-parallelism)), 16 published 2.0x the messages per second of 4 (median 10,897 against 5,436; the ranges do not overlap), with confirm p99 0.85 -> 1.21 ms on localhost. The cost is the stall: a broker stall after a confirmed publish charges a retry to every message still in flight, so duplicates grow with parallelism (median 16 at 16, 8 at 4). Above 32 the gain is small and the p99.9 tail grows about 10x. E3 ran one host with a local broker and 4 channels in every arm; set 4 if a stall's duplicates matter more than throughput.
@@ -89,10 +111,10 @@ Which layout to pick per payload size and completion mode is E12's question (`be
 
 ## Direct RabbitMQ binary default and explicit codecs
 
-Reference `integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj` (package ID `Princz.Outbox.MessagePack`; not published by this change).
+Reference `Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj` (package ID `Princz.Outbox.Serialization.MessagePack`; not published by this change).
 
 ```csharp
-using Princz.Outbox.Serialization;
+using Princz.Outbox;
 using Princz.Outbox.Serialization.MessagePack;
 
 services.AddRabbitMqOutboxSerializer(

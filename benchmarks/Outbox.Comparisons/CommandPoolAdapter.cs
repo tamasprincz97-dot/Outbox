@@ -44,7 +44,7 @@ internal sealed class CommandPoolAdapter(NpgsqlDataSource db):Adapter(db)
             _idParameter.TypedValue=_ids;_timeParameter.TypedValue=_timestamps;_typeParameter.TypedValue=_types;_payloadParameter.TypedValue=_payloads;
             foreach(var m in messages)
             {
-                _ids.Add(Princz.Outbox.Utils.OutboxMessageIds.New());_timestamps.Add(DateTimeOffset.UtcNow);_types.Add(1);var offset=buffer.WrittenCount;
+                _ids.Add(Princz.Outbox.OutboxMessageIds.New());_timestamps.Add(DateTimeOffset.UtcNow);_types.Add(1);var offset=buffer.WrittenCount;
                 using(var writer=new Utf8JsonWriter(buffer))JsonSerializer.Serialize(writer,m,Program.Json);
                 _offsets.Add((offset,buffer.WrittenCount-offset));
             }

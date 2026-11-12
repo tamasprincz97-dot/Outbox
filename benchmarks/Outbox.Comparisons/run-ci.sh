@@ -17,7 +17,7 @@ mkdir -p "$results"
   git -C "$repository" rev-parse HEAD
   git -C "$repository" status --short
   dotnet --info
-  lscpu
+  lscpu || true # Git Bash on Windows has none
   docker ps --format '{{.Names}} {{.Image}}'
 } > "$results/environment.txt" 2>&1
 

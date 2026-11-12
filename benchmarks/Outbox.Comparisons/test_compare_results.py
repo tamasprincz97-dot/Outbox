@@ -18,6 +18,18 @@ def rows(library, rate=1000.0, allocated=10000.0, payload=512, batch=100, sample
              "P95Milliseconds": 2.0, "AllocatedBytesPerOperation": allocated} for _ in range(samples)]
 
 
+def sampled(library, *allocations):
+    """One cell whose samples allocated differently."""
+    return [row for allocated in allocations for row in rows(library, allocated=allocated, samples=1)]
+
+
+def read_at(allocated):
+    """A run whose Princz read cell alone allocates differently."""
+    lanes = run_rows()
+    lanes["read"] = rows("Princz", allocated=allocated)
+    return lanes
+
+
 def run_rows(**ours):
     """Princz and one other library in the producer and broker lanes, one publisher in the publisher lane."""
     lanes = {lane: rows("Princz", **ours) + rows("Wolverine") for lane in LANES}
@@ -140,6 +152,41 @@ class CompareResultsTests(unittest.TestCase):
         again = self.write("again", run_rows(allocated=13100.0))
         self.assertEqual(1, self.compare(now, self.write("base", run_rows()), "--recheck", again))
 
+    def test_rise_over_a_base_whose_lowest_sample_stands_alone_warns_and_passes(self):
+        # read/Princz-asynccommit/8192B/batch100 on unchanged code: the base read 23,781, 39,734, 29,797 and then
+        # 35,565, 34,690, 7,317 B/op. Npgsql allocates per payload read that waits for the socket.
+        base, now = run_rows(), run_rows()
+        base["read"] = sampled("Princz", 7317.0, 23781.0, 29797.0)
+        now["read"] = sampled("Princz", 20682.0, 27594.0, 33804.0)
+        self.assertEqual(0, self.compare(self.write("now", now), self.write("base", base)))
+        self.assertNotIn("::error::", self.output)
+        self.assertIn("::warning::read/Princz/512B/batch100: allocations 7,317 -> 20,682 B/op, not judged", self.output)
+        with open(self.report, encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("not judged", report)
+        self.assertNotIn("No regressions", report)
+
+    def test_base_spike_above_two_agreeing_low_samples_still_fails(self):
+        base = run_rows()
+        base["read"] = sampled("Princz", 10000.0, 10100.0, 90000.0)
+        self.assertEqual(1, self.compare(self.write("now", read_at(13000.0)), self.write("base", base)))
+        self.assertIn("::error::read/Princz/512B/batch100", self.output)
+
+    def test_base_low_that_the_recheck_reproduces_is_judged(self):
+        base, base_again = run_rows(), run_rows()
+        base["read"] = sampled("Princz", 7317.0, 23781.0, 29797.0)
+        base_again["read"] = sampled("Princz", 7400.0, 34690.0, 35565.0)
+        now = self.write("now", read_at(20000.0))
+        self.assertEqual(0, self.compare(now, self.write("base", base)))
+        self.assertEqual(1, self.compare(now, os.path.join(self.root, "base"), "--recheck", self.write("again", read_at(20000.0)),
+                                         "--baseline-recheck", self.write("base-again", base_again)))
+        self.assertIn("::error::read/Princz/512B/batch100: allocations 7,317 -> 20,000 B/op", self.output)
+
+    def test_single_base_sample_is_judged_as_before(self):
+        base = run_rows()
+        base["read"] = sampled("Princz", 10000.0)
+        self.assertEqual(1, self.compare(self.write("now", read_at(13000.0)), self.write("base", base)))
+
     def test_unfinished_lane_is_invalid(self):
         now = self.write("now", {k: v for k, v in run_rows().items() if k != "publishers"})
         os.makedirs(os.path.join(now, "publishers"))
@@ -172,8 +219,8 @@ class CompareResultsTests(unittest.TestCase):
     def test_retired_rows_are_reported_separately_from_missing_cells(self):
         base = run_rows()
         for lane in ("read", "complete"):
-            base[lane] += rows("Princz-delete") + rows("Princz-single")
-        base["endtoend"] += rows("PrinczDispatcher-p64-delete") + rows("PrinczDispatcher-p64-single")
+            base[lane] += rows("Princz-single")
+        base["endtoend"] += rows("PrinczDispatcher-p64-single")
         base["complete"] += rows("Princz-single", payload=8192)
         base["read"] += rows("Princz-asynccommit")
         self.assertEqual(0, self.compare(self.write("now", run_rows()), self.write("base", base)))
@@ -182,10 +229,15 @@ class CompareResultsTests(unittest.TestCase):
         with open(self.report, encoding="utf-8") as f:
             report = f.read()
         self.assertIn("Retired lease-based benchmark rows", report)
-        self.assertIn("`read/Princz-delete` (1 baseline cell)", report)
+        self.assertIn("`read/Princz-single` (1 baseline cell)", report)
         self.assertIn("`complete/Princz-single` (2 baseline cells)", report)
-        self.assertIn("`endtoend/PrinczDispatcher-p64-delete` (1 baseline cell)", report)
         self.assertIn("`endtoend/PrinczDispatcher-p64-single` (1 baseline cell)", report)
+
+    def test_delete_rows_are_measured_again_so_losing_one_warns(self):
+        base = run_rows()
+        base["complete"] += rows("Princz-delete")
+        self.assertEqual(0, self.compare(self.write("now", run_rows()), self.write("base", base)))
+        self.assertIn("::warning::complete/Princz-delete", self.output)
 
     def test_case_dropped_since_the_base_commit_warns(self):
         base = run_rows()

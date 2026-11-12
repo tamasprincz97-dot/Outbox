@@ -23,11 +23,12 @@ using MemoryPack;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
 using Experiments.Shared;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MemoryPack;
 
 namespace E9.IncludeSplitSize;
 
@@ -150,7 +151,7 @@ internal static class Program
     private static string LibraryConst(string name)
     {
         const BindingFlags Any = BindingFlags.NonPublic | BindingFlags.Public;
-        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Outbox.Storage.OutboxLayoutSql", throwOnError: true)!;
+        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Persistence.Npgsql.OutboxLayoutSql", throwOnError: true)!;
         var single = type.GetField("Single", Any | BindingFlags.Static)!.GetValue(null)!;
         return (string)type.GetProperty(name, Any | BindingFlags.Instance)!.GetValue(single)!;
     }

@@ -1,18 +1,14 @@
 ﻿using Princz.Outbox.Test.TestUtils;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 

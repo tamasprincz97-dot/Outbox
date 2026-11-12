@@ -34,11 +34,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Experiments.Shared;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 using RabbitMQ.Client;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace E8LargePayloadAlloc;
 

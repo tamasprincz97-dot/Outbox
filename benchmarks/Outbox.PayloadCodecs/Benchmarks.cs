@@ -1,7 +1,7 @@
 using System.Buffers;
 using BenchmarkDotNet.Attributes;
 using Outbox.Experiments.Shared;
-using Princz.Outbox.Outbox.Interface;
+using Princz.Outbox;
 
 namespace Outbox.PayloadCodecs;
 

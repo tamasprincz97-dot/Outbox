@@ -1,15 +1,10 @@
-﻿using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
-using MassTransit;
+﻿using MassTransit;
 using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
@@ -18,9 +13,10 @@ using Xunit;
 using System.Text.Json;
 using System.Threading.Channels;
 using Microsoft.Extensions.Hosting;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
 using Npgsql;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -67,6 +63,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         services.AddLogging(b => b.AddProvider(new DiagnosticLoggerProvider()));
         services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);
         services.AddOutboxServices<FirstMicroserviceDbContext>();
+        services.AddMassTransitOutboxPublisher();
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.Configure<OutboxOptions>(o =>
         {
@@ -116,6 +113,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxStore>(observed);
         services.AddNpgsqlOutboxServices(source);
+        services.AddMassTransitOutboxPublisher();
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         services.AddOutboxProcessorBackgroundService();

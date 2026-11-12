@@ -8,9 +8,9 @@ using MessagePack;
 using MessagePack.Formatters;
 using MessagePack.Resolvers;
 using Outbox.Experiments.Shared;
-using Princz.Outbox.Outbox.Interface;
 using SharpCompress.Compressors.BZip2;
 using SharpCompress.Compressors.LZMA;
+using Princz.Outbox;
 using ScMode = SharpCompress.Compressors.CompressionMode;
 
 namespace Outbox.PayloadCodecs;

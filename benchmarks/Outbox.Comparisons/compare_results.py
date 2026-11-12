@@ -11,6 +11,12 @@ in all three samples on identical code (Princz producer 8192B/batch100, +46 KB/o
 the caller measures both commits again and passes those runs as --recheck and --baseline-recheck, and each cell on
 either side keeps its lower reading, so a second chance helps neither side more than the other.
 
+The lowest sample is only a floor when another sample of the base commit confirms it. Where the base's two lowest
+samples are further apart than the limit, a rise is a warning and not a failure. The case: read/Princz/8192B/batch100
+and its asynccommit row read 7,317 to 30,237 B/op as the lowest of three samples on one base commit, because Npgsql
+allocates three state machines for every payload read that has to wait for the socket, and how many wait is timing.
+A spike above two agreeing low samples leaves the cell judged.
+
 Throughput is reported, not judged. Four runs of identical code moved a library's throughput relative to the others
 by a factor of 0.13 to 7.6, and a rule strict enough to stop false alarms missed a planted 3x slowdown.
 """
@@ -26,9 +32,7 @@ LANES = ("producer", "read", "complete", "process", "publishers", "endtoend", "i
 ALLOCATION_LIMIT_RATIO = 0.10
 ALLOCATION_LIMIT_BYTES = 2048.0
 RETIRED_LEASE_ROWS = {
-    ("read", "Princz-delete"), ("read", "Princz-single"),
-    ("complete", "Princz-delete"), ("complete", "Princz-single"),
-    ("endtoend", "PrinczDispatcher-p64-delete"), ("endtoend", "PrinczDispatcher-p64-single"),
+    ("read", "Princz-single"), ("complete", "Princz-single"), ("endtoend", "PrinczDispatcher-p64-single"),
 }
 
 
@@ -66,6 +70,7 @@ def load(root):
                     "p95": statistics.median(row["P95Milliseconds"] for row in group),
                     "allocated": min(allocated),
                     "allocated_max": max(allocated),
+                    "allocations": sorted(allocated),
                 }
         except (KeyError, TypeError, ValueError) as error:
             problems.append(f"lane {lane} has unreadable samples: {error!r}")
@@ -88,11 +93,22 @@ def read_complete(cells):
 
 
 def keep_lower(cells, recheck):
-    """Each cell keeps the lower allocation of its run and the recheck run."""
+    """Each cell keeps the lower allocation of its run and the recheck run, and the samples of both."""
     if recheck and os.path.isdir(recheck):
         for key, cell in load(recheck)[0].items():
             if key in cells:
                 cells[key]["allocated"] = min(cells[key]["allocated"], cell["allocated"])
+                cells[key]["allocations"] = sorted(cells[key]["allocations"] + cell["allocations"])
+
+
+def allocation_limit(allocated):
+    return max(ALLOCATION_LIMIT_BYTES, ALLOCATION_LIMIT_RATIO * allocated)
+
+
+def unconfirmed_floor(cell):
+    """The second-lowest sample when it is further above the lowest than the limit, so nothing confirms the lowest."""
+    samples = cell["allocations"]
+    return samples[1] if len(samples) > 1 and samples[1] - samples[0] > allocation_limit(samples[0]) else None
 
 
 def compare(current, baseline):
@@ -106,8 +122,13 @@ def compare(current, baseline):
             diff = cell["allocated"] - old["allocated"]
             change = f"{diff:+,.0f}"
             if is_ours(key[0], key[1]):
-                if diff > max(ALLOCATION_LIMIT_BYTES, ALLOCATION_LIMIT_RATIO * old["allocated"]):
-                    regressions.append(f"{name(key)}: allocations {old['allocated']:,.0f} -> {cell['allocated']:,.0f} B/op")
+                if diff > allocation_limit(old["allocated"]):
+                    rise = f"{name(key)}: allocations {old['allocated']:,.0f} -> {cell['allocated']:,.0f} B/op"
+                    second = unconfirmed_floor(old)
+                    if second is None:
+                        regressions.append(rise)
+                    else:
+                        warnings.append(f"{rise}, not judged: the base commit's next sample is {second:,.0f} B/op")
         rows.append((key, cell, change))
     for key in sorted(baseline.keys() - current.keys()):
         if key[:2] in RETIRED_LEASE_ROWS:

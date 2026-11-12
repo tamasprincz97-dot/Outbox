@@ -10,17 +10,13 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.Tuning;
 
@@ -33,7 +29,9 @@ public partial class Event : IOutboxEvent
 
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Batch,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
-    bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0);
+    bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0,
+    // Drain: dispatch through the worker's drain even with one lane. Chain: OutboxOptions.ClaimWithSave, so a save also claims the next batch.
+    bool Drain = false, bool Chain = false);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
     int Iterations, double MessagesPerSecond, double SaveMilliseconds, double DispatchMilliseconds, double P50Milliseconds,
@@ -46,7 +44,7 @@ internal static class Program
     private const int TypeId = 9102;
     private const int Warmups = 10;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
-    private static string ConnectionString => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
+    internal static string ConnectionString => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
         "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare";
     private static readonly ConcurrentDictionary<string, (double Total, int Count)> Stages = new();
     private static string QueueType = "classic";
@@ -74,6 +72,11 @@ internal static class Program
         };
         await using var admin = NpgsqlDataSource.Create(adminSettings.ConnectionString);
         var database = await TuningDatabase.Prepare(admin, TypeId);
+        if (args.Contains("--read-split"))
+        {
+            await ReadSplit.Run(admin, TypeId, int.Parse(Arg("--iterations", "2000")), output);
+            return;
+        }
         using var metrics = new MeterListener();
         metrics.InstrumentPublished = (instrument, listener) => { if (instrument.Meter.Name == "Princz.Outbox" && instrument.Name.EndsWith("duration")) listener.EnableMeasurementEvents(instrument); };
         metrics.SetMeasurementEventCallback<double>((instrument, measurement, _, _) =>
@@ -171,6 +174,14 @@ internal static class Program
             yield return new($"claim-{suffix}", Batch: batch, Parallelism: parallelism, WorkBatches: work);
             yield return new($"claim-{suffix}-overlap4", Batch: batch, Parallelism: parallelism, WorkBatches: work, ConcurrentBatches: 4);
         }
+        // Plan 2026-11-11 item C2. Eight producer transactions of one batch each, drained in one go: the chained arm pays
+        // one database round trip per batch after a lane's first, the unchained arm two. Not part of "all".
+        if (stage == "chain")
+        foreach (var lanes in new[] { 1, 4 })
+        {
+            yield return new($"drain-chained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true, Chain: true);
+            yield return new($"drain-unchained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true);
+        }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
         foreach (var writer in new[] { OutboxWriterMode.Batch, OutboxWriterMode.Array, OutboxWriterMode.Copy })
@@ -263,7 +274,7 @@ internal static class Program
         services.Configure<OutboxOptions>(o =>
         {
             o.BatchSize = config.Batch; o.PublishParallelism = config.Parallelism;
-            o.ConcurrentBatches = config.ConcurrentBatches;
+            o.ConcurrentBatches = config.ConcurrentBatches; o.ClaimWithSave = config.Chain;
         });
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();
@@ -283,7 +294,7 @@ internal static class Program
                 await using var unit = await producer.CreateUnitOfWorkAsync();
                 foreach (var message in input)
                 {
-                    message.OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
+                    message.OutboxMessageId = Princz.Outbox.OutboxMessageIds.New();
                     expected.Add(message.OutboxMessageId);
                     expectedPayloads.Add(message.OutboxMessageId, message.Text);
                     unit.AddOutboxMessage(message);
@@ -296,7 +307,7 @@ internal static class Program
             while (completed < config.Batch * config.WorkBatches)
             {
                 OutboxDispatchResult result;
-                if (config.ConcurrentBatches == 1) result = await dispatcher.DispatchAsync();
+                if (config.ConcurrentBatches == 1 && !config.Drain) result = await dispatcher.DispatchAsync();
                 else
                 {
                     // Measures the worker's real path, not the finite public wave.

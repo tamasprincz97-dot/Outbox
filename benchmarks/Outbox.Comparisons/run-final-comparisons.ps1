@@ -27,12 +27,13 @@ try {
     $env:OUTBOX_COMPARISON_LIBRARIES = $producerNames -join ','
     $producerOutput = Join-Path $outputRoot 'producer-final'
     New-Item -ItemType Directory -Force -Path $producerOutput | Out-Null
-    $sourceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox/Outbox/UnitOfWork/Npgsql') -File -Filter '*.cs' -Recurse)
+    $sourceFiles = @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql') -File -Filter '*.cs' -Recurse)
     $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox/Outbox/Storage') -File -Filter '*.cs' -Recurse)
+    $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox.Persistence.Npgsql/Outbox/Storage') -File -Filter '*.cs' -Recurse)
     $sourceFiles += @(Get-ChildItem -LiteralPath $PSScriptRoot -File -Filter '*.cs')
     $sourceFiles += @(Get-ChildItem -LiteralPath (Join-Path $repository 'Princz.Outbox/Outbox/BackgroundService') -File -Filter '*.cs')
     Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFiles.FullName | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'source-hashes.json') -Encoding utf8
-    Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/Outbox.Comparisons.dll'),(Join-Path $ArtifactsPath 'bin/Princz.Outbox/release/Princz.Outbox.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'assembly-hashes.json') -Encoding utf8
+    Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/Outbox.Comparisons.dll'),(Join-Path $ArtifactsPath 'bin/Princz.Outbox/release/Princz.Outbox.dll'),(Join-Path $ArtifactsPath 'bin/Princz.Outbox.Persistence.Npgsql/release/Princz.Outbox.Persistence.Npgsql.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'assembly-hashes.json') -Encoding utf8
     if ($CommandPoolFeed) {
         Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $ArtifactsPath 'bin/Outbox.Comparisons/release/NpgsqlCommandPool.dll') | Select-Object Path,Hash | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $producerOutput 'optional-assembly-hashes.json') -Encoding utf8
     }

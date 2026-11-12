@@ -1,10 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Logging;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// The retry lane: every <see cref="OutboxOptions.RetryPollInterval"/>, dispatches the retries whose time has come, one batch

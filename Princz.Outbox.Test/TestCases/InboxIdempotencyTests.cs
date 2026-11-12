@@ -1,18 +1,14 @@
-﻿using Princz.Outbox.Inbox;
-using Princz.Outbox.Inbox.Repository;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
+﻿using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
-using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
-using Princz.Outbox.Utils;
 using MassTransit;
 using MassTransit.Testing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Xunit;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestCases
 {

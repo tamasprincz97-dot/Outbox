@@ -1,0 +1,57 @@
+namespace Princz.Outbox;
+
+/// <summary>
+/// The time limit of one phase of a batch (read, publish or save): a token that fires when the limit passes or the host
+/// stops. Reused from phase to phase and batch to batch, so a warm batch allocates no source, timer or registration.
+/// </summary>
+/// <remarks>
+/// <para>
+/// One phase at a time: <see cref="Start"/>, the phase's calls, <see cref="Stop"/>. Stop is called after those calls have
+/// returned.
+/// </para>
+/// <para>
+/// A canceled token never goes back to live, so a source that fired is replaced, and its token stays canceled for whoever
+/// still holds it. A source that did not fire is reset. <see cref="CancellationTokenSource.TryReset"/> succeeds only when
+/// the timer has not fired and can no longer fire, and Stop removes the host-stop registration first (waiting for a
+/// callback that is running), so nothing of a stopped phase can cancel a later one.
+/// </para>
+/// <para>
+/// A reset source hands the next phase the same token. Whoever keeps a token after its call has returned therefore sees a
+/// later phase's limit; the publisher and store contracts say not to.
+/// </para>
+/// </remarks>
+internal sealed class OutboxPhaseDeadline
+{
+    private CancellationTokenSource _source = new();
+    private CancellationTokenRegistration _hostStop;
+    private TimeSpan _graceAfterStop;
+
+    /// <summary>
+    /// Starts a phase. The token fires after <paramref name="limit"/>, or when <paramref name="hostStop"/> fires: at once,
+    /// or <paramref name="graceAfterStop"/> later for a phase that has to finish after a host stop.
+    /// </summary>
+    internal CancellationToken Start(TimeSpan limit, CancellationToken hostStop, TimeSpan graceAfterStop = default)
+    {
+        _graceAfterStop = graceAfterStop;
+        _source.CancelAfter(limit);
+        // Runs here and now when the host has already stopped.
+        _hostStop = hostStop.UnsafeRegister(static state => ((OutboxPhaseDeadline)state!).OnHostStop(), this);
+        return _source.Token;
+    }
+
+    /// <summary>Ends the phase: its limit and a host stop no longer fire the token. Safe to call when no phase is running.</summary>
+    internal void Stop()
+    {
+        _hostStop.Dispose();
+        _hostStop = default;
+        if (_source.TryReset()) return;
+        _source.Dispose();
+        _source = new CancellationTokenSource();
+    }
+
+    private void OnHostStop()
+    {
+        if (_graceAfterStop > TimeSpan.Zero) _source.CancelAfter(_graceAfterStop);
+        else _source.Cancel();
+    }
+}

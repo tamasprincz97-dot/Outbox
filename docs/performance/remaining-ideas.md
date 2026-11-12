@@ -97,6 +97,11 @@ Compare the experimental synchronous `GetBytes` path with asynchronous streaming
 
 Profile cold and warm database reads separately: TOAST access/decompression, bytes sent, payload copying, JSON transcoding and broker transfer. Current small-table EXPLAIN runs hit shared buffers and do not demonstrate a disk-read bottleneck. Consider payload layout/storage changes only after isolating an expensive stage.
 
+Done on 2026-11-12 at the owner's request, not measured in the lanes (release notes; probe numbers in [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md), "Other measurements"):
+
+- A batch's three time-limit `CancellationTokenSource`s are one reused `OutboxPhaseDeadline`. Reuse is safe because `TryReset` succeeds only when the timer has not fired and can no longer fire, and a source that fired is replaced. What it costs: a token kept past its call sees a later limit, so the publisher and store contracts now forbid keeping one.
+- The AMQP type string is made once per type id in `RabbitMqOutboxPublisher`. It only ever cost an allocation for type ids outside 0 to 299, because the runtime keeps those strings.
+
 The old `PooledOutboxMessageStructDto` is used by benchmark experiments, not the asynchronous production dispatcher. Its span/ref-struct lifetime cannot simply replace the current owned memory descriptors across awaits. Further pooling or unmanaged storage needs a measured gain and explicit ownership/cleanup rules.
 
 ## 6. Re-evaluate CommandPool fairly

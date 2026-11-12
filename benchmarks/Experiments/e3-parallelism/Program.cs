@@ -4,6 +4,7 @@
 //   dotnet run -c Release --project benchmarks/Experiments/e3-parallelism
 //   options: --reps 5 --arms 4,16,32,64 --messages 20000 --payload 512 --stall-messages 5000
 //            --stall-seconds 10 --publish-timeout 5 --budget-minutes 14 --output <dir>
+//            --batch-publish: OutboxOptions.BatchPublish, the publisher's batch path (default: one publish call per message)
 //
 // PostgreSQL: the disposable server the other benchmarks use (OUTBOX_COMPARISON_CONNECTION, default 127.0.0.1:55432); outbox.outbox_messages is TRUNCATED.
 // RabbitMQ: a Testcontainers rabbitmq:4-alpine started by the orchestrator, because the stall phase runs `docker pause` on it.
@@ -19,19 +20,18 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Experiments.Shared;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Testcontainers.RabbitMq;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace E3Parallelism;
 
-internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds);
+internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds, bool BatchPublish);
 
 internal sealed record ChildResult(int Parallelism, double MessagesPerSecond, double ThroughputSeconds, double CpuMsPerMessage,
     int ThroughputRetries, int ThroughputDuplicates, int ConfirmSamples, double ConfirmP50, double ConfirmP90, double ConfirmP99,
@@ -51,7 +51,9 @@ internal static class Program
     {
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var i && i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback;
         var settings = new Settings(int.Parse(Arg("--messages", "20000")), int.Parse(Arg("--payload", "512")),
-            int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")));
+            int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")),
+            // The publisher's batch path (OutboxOptions.BatchPublish), for the stall clause of plan item C1. Off: the default path.
+            args.Contains("--batch-publish"));
         if (Arg("--child", "") is { Length: > 0 } arm)
         {
             var result = await Child(int.Parse(arm), settings, Arg("--amqp", ""), Arg("--container", ""), Arg("--child-output", ""), Arg("--run", ""));
@@ -212,6 +214,7 @@ internal static class Program
         services.Configure<OutboxOptions>(o =>
         {
             o.PublishParallelism = parallelism;
+            o.BatchPublish = s.BatchPublish;
             o.BatchSize = 100;
             o.ConcurrentBatches = 1;
             o.PollInterval = TimeSpan.FromSeconds(1);

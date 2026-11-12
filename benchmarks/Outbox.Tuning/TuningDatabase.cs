@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
-using Princz.Outbox.Outbox.Database;
+using Princz.Outbox.Persistence.EFCore;
 
 namespace Outbox.Tuning;
 

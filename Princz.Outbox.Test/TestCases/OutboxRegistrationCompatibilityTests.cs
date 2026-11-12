@@ -3,19 +3,14 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.Extensions.Logging;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
-using Princz.Outbox.Outbox.Cleanup;
 using Microsoft.Extensions.Hosting;
 using System.Reflection;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -26,10 +21,10 @@ public class OutboxRegistrationCompatibilityTests
     {
         Assert.NotNull(typeof(OutboxDispatcher).GetConstructor([
             typeof(IOutboxStore), typeof(IOutboxPublisher), typeof(IOptions<OutboxOptions>), typeof(ILogger<OutboxDispatcher>), typeof(TimeProvider)]));
-        Assert.NotNull(typeof(OutboxServiceCollectionExtensions).GetMethod(nameof(OutboxServiceCollectionExtensions.AddNpgsqlOutboxServices), [
+        Assert.NotNull(typeof(NpgsqlOutboxServiceCollectionExtensions).GetMethod(nameof(NpgsqlOutboxServiceCollectionExtensions.AddNpgsqlOutboxServices), [
             typeof(IServiceCollection), typeof(NpgsqlDataSource), typeof(OutboxWriterMode), typeof(NpgsqlDataSource),
             typeof(OutboxDispatchConnections)]));
-        Assert.Equal(typeof(IServiceCollection), typeof(OutboxServiceCollectionExtensions).GetMethod(nameof(OutboxServiceCollectionExtensions.AddNpgsqlOutboxServices))!.ReturnType);
+        Assert.Equal(typeof(IServiceCollection), typeof(NpgsqlOutboxServiceCollectionExtensions).GetMethod(nameof(NpgsqlOutboxServiceCollectionExtensions.AddNpgsqlOutboxServices))!.ReturnType);
         Assert.NotNull(typeof(NpgsqlPooledOutboxStore).GetConstructor([typeof(NpgsqlDataSource)]));
     }
 

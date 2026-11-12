@@ -1,6 +1,6 @@
 using System.Text;
 
-namespace Princz.Outbox.Outbox.Storage;
+namespace Princz.Outbox;
 
 internal static class OutboxErrorText
 {

@@ -1,9 +1,9 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
-using Princz.Outbox.Migrations;
-using Princz.Outbox.Migrations.Split;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore.Migrations;
+using Princz.Outbox.Persistence.EFCore.Migrations.Split;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -28,9 +28,9 @@ public class OutboxSchemaScriptTests
             // Generating a script opens no connection.
             var generated = context.GetService<IMigrator>().GenerateScript(options: MigrationsSqlGenerationOptions.Idempotent);
             var directory = AppContext.BaseDirectory;
-            while (!File.Exists(Path.Combine(directory, "Princz.Outbox", file)))
-                directory = Path.GetDirectoryName(directory) ?? throw new FileNotFoundException($"Princz.Outbox/{file} was not found above the test output.");
-            Assert.Equal(Normalize(generated), Normalize(File.ReadAllText(Path.Combine(directory, "Princz.Outbox", file))));
+            while (!File.Exists(Path.Combine(directory, "Princz.Outbox.Persistence.Npgsql", file)))
+                directory = Path.GetDirectoryName(directory) ?? throw new FileNotFoundException($"Princz.Outbox.Persistence.Npgsql/{file} was not found above the test output.");
+            Assert.Equal(Normalize(generated), Normalize(File.ReadAllText(Path.Combine(directory, "Princz.Outbox.Persistence.Npgsql", file))));
         }
 
         static string Normalize(string sql) => sql.Replace("\r\n", "\n", StringComparison.Ordinal).Trim('﻿', '\n', ' ');

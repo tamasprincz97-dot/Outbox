@@ -24,16 +24,9 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.EFCore;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace E12.SplitLayout;
 
@@ -85,7 +78,7 @@ internal static class Program
         var payloads = Arg("--payloads", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         foreach (var a in arms.Where(a => Arms.All.All(x => x.Name != a))) throw new ArgumentException($"Unknown arm {a}; arms: {string.Join(", ", Arms.All.Select(x => x.Name))}.");
         List<Cell> cells = smoke ? [new(Arms.L1U, "1k", 0, 1, "array"), new(Arms.SU, "1k", 0, 1, "array")]
-            : soak > 0 ? (arms.Length > 0 ? arms : ["L1-U", "L1-D", "S-U", "S-DS", "L1-U-IC", "S-U-IC"])
+            : soak > 0 ? (arms.Length > 0 ? arms : ["L1-U", "L1-D", "S-U", "L1-U-IC", "S-U-IC"])
                 .Select(a => new Cell(Arms.All.Single(x => x.Name == a), "M", 0, 1, "array")).ToList()
             : Arms.Matrix(s.Profile);
         if (!smoke && soak == 0)
@@ -626,8 +619,6 @@ internal static class Program
         });
         var provider = services.BuildServiceProvider();
         var store = ((TimedStore)provider.GetRequiredService<IOutboxStore>()).Inner;
-        // 4.12 -gen: the internal switch that leaves out SET LOCAL plan_cache_mode (read when the first save command is built).
-        if (arm.GenericPlans) store.GenericPlans = true;
         // L1-LP: the list-partitioned table would otherwise be taken for REVISION 4's range partitioning, and PurgeAsync would try
         // to create range partitions. Pin the store's cached mode to Plain so retention runs the library's row purge unchanged.
         if (arm.ListPartitioned)

@@ -6,11 +6,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Outbox.Tuning;
 
@@ -429,7 +426,7 @@ internal static class Program
         internal void Prepare(int operation)
         {
             for (var index = 0; index < messages.Length; index++)
-                messages[index].OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
+                messages[index].OutboxMessageId = Princz.Outbox.OutboxMessageIds.New();
         }
     }
 }

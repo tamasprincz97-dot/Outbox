@@ -1,0 +1,81 @@
+name: Library comparison benchmarks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+latchkey:
+  schema: 1
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  # Latchkey CI does not skip a job for `paths:`, so this job decides (ci/comparison-decide.sh).
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the comparison
+        run: bash ci/comparison-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+
+  compare:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 120
+    steps:
+      - name: Check the comparison script
+        run: python3 benchmarks/Outbox.Comparisons/test_compare_results.py
+
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      # Started in a step, not as services: reset-ci.sh needs the containers by name, and they keep their health checks.
+      - name: Start PostgreSQL and RabbitMQ
+        run: bash ci/services.sh
+
+      - name: Measure the base commit
+        if: env.LATCHKEY_CI_EVENT_CLASS == 'pr_update'
+        run: bash ci/comparison-base.sh
+
+      # Neither run may inherit the other's schema or broker topology.
+      - name: Reset the database and broker
+        if: env.LATCHKEY_CI_EVENT_CLASS == 'pr_update'
+        run: bash benchmarks/Outbox.Comparisons/reset-ci.sh outbox-postgres outbox-rabbitmq
+
+      - name: Measure this commit
+        run: bash benchmarks/Outbox.Comparisons/run-ci.sh results > current.log 2>&1 || { tail -100 current.log; exit 1; }
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+
+      - name: Report and compare
+        run: bash ci/comparison-report.sh
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results baseline baseline-recheck recheck base.log base-recheck.log current.log recheck.log
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: comparison-results
+          from: ci-artifacts
+          path: .

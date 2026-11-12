@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
-namespace Princz.Outbox.Telemetry
+namespace Princz.Outbox
 {
     /// <summary>
     /// <c>System.Diagnostics.Metrics</c> instrumentation for <c>Princz.Outbox</c>.

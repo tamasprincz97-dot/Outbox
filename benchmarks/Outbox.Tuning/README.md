@@ -11,7 +11,7 @@ dotnet run --project benchmarks/Outbox.Tuning -c Release -- --samples 3 --iterat
 Override the disposable endpoints with `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMPARISON_AMQP`. The harness applies the actual library EF migrations in a fresh disposable database and records its columns, constraints, indexes and migration IDs. It rejects a legacy hand-created outbox table without migration history. Initial producer commits require both `synchronous_commit=on` and `fsync=on`.
 
 Options:
-- `--stage writers|dispatch|database-dispatch|row-lock|codecs|finalists|all` (default all).
+- `--stage writers|dispatch|database-dispatch|row-lock|codecs|finalists|chain|all` (default all; `database-dispatch`, `finalists` and `chain` run only when named).
 - `--filter substring`, or `--only exact-name,another-name`.
 - `--payloads 512,8192`: text length, not exact serialized wire size.
 - `--queue-type classic|quorum`: durable queues with persistent messages and confirms. Quorum runs on this one-node broker do not model replica-network costs.
@@ -35,6 +35,10 @@ Compare latency only with matching Batch and WorkBatches. The grouped controls p
 Run builds/tests before measurement, never alongside it. Pin server images/digests, save source/binary/dependency hashes with the results, and avoid claiming that one local machine predicts production or sustained-load performance. Publisher confirms remain enabled for every case. The extremely repetitive payload intentionally provides an upper bound for compression; always check high-entropy payloads before recommending a codec.
 
 All generated output belongs in git-ignored `artifacts/`, not source control.
+
+`--stage chain` prices the save that also claims the next batch (`IOutboxReadBatch.SaveAndReadNextAsync`). Each operation commits eight producer transactions of one batch each and drains them through `OutboxPipeline.DrainAsync`, with one lane (`-cb1`) and four (`-cb4`). `drain-chained-*` turns on `OutboxOptions.ClaimWithSave`; `drain-unchained-*` is the default, which reads before every batch and so pays the extra round trip. The saving is one database round trip per batch after a lane's first, so it only shows where a round trip costs something: run it against a database that is not on the same host, or note the round-trip time (`--read-split` reports it) beside the result.
+
+`--read-split` is not a benchmark stage. It reads one waiting message 2,000 times (`--iterations`) through the pooled store and writes `read-split.md` and `read-split.json`: the read's median next to an empty round trip, the claim as the server times it, a pool rent, and the rollback of an unsaved batch, once with a plain data source and once with `UseOutboxDispatchSettings`. It needs only PostgreSQL. Run it on a quiet host.
 
 `--stage database-dispatch` compares the actual current store, paired benchmark explicit/native-auto preparation stores, and the optional actual CommandPool adapter. Build with `CommandPoolFeed` to include the fourth case. Every case uses the same actual array producer, JSON codec, confirmed RabbitMQ publisher, and either batch 1 or 100. Producer and dispatcher each have a maximum pool size of 16, plus a common one-connection observer (33 total configured connections); these limits do not imply equal actual session counts. Results include a point-in-time producer/dispatch server session count and CommandPool's retained prepared-connection count, not peak connections. The observer is excluded from that session count.
 

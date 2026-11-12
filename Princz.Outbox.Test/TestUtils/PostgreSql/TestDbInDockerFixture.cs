@@ -36,7 +36,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
                 await dbContext.Database.EnsureCreatedAsync();
                 // What EnsureCreated cannot make (functions, fillfactor; under Split the fresh index, no linking FK).
                 await dbContext.Database.ExecuteSqlRawAsync(
-                    Princz.Outbox.Outbox.Storage.OutboxSchema.PostCreateSql(Princz.Outbox.Outbox.Storage.OutboxLayoutSql.LayoutOf(dbContext.Model)));
+                    Princz.Outbox.Persistence.Npgsql.OutboxSchema.PostCreateSql(Princz.Outbox.Persistence.EFCore.OutboxModelLayout.Of(dbContext.Model)));
             }
             await TestDataFactory.SeedOutboxMessageTypesAsync(TestDbInDocker.TestDbContextFactory);
         }

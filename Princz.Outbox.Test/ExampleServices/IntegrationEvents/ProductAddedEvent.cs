@@ -1,5 +1,4 @@
-﻿using Princz.Outbox.Outbox.Interface;
-using MemoryPack;
+﻿using MemoryPack;
 
 namespace Princz.Outbox.Test.ExampleServices.IntegrationEvents
 {

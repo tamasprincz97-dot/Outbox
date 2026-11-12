@@ -1,20 +1,21 @@
 using CommunityToolkit.Diagnostics;
-using Princz.Outbox.Logging;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Telemetry;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// Dispatches one batch while its transaction holds the row locks: read, publish, save the outcomes, commit.
 /// The batch holds one connection across broker I/O, so every phase has a time limit.
+/// With <see cref="OutboxOptions.BatchPublish"/>, a publisher that is an <see cref="IOutboxBatchPublisher"/> gets each batch of
+/// more than one message in one call; otherwise a publisher gets one call per message, at most
+/// <see cref="OutboxOptions.PublishParallelism"/> unfinished.
 /// </summary>
 /// <remarks>
 /// With a listener on <see cref="OutboxInstrumentation.ActivitySourceName"/>, each batch is one <c>outbox.dispatch</c> span that
@@ -29,7 +30,13 @@ public sealed class OutboxDispatcher(
 {
     private readonly OutboxOptions _options = options.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    private readonly ParallelOptions _parallelOptions = new() { MaxDegreeOfParallelism = options.Value.PublishParallelism };
+    // Null unless OutboxOptions.BatchPublish is on and the publisher has a batch path of its own.
+    private readonly IOutboxBatchPublisher? _batchPublisher = options.Value.BatchPublish ? publisher as IOutboxBatchPublisher : null;
+    // One window per batch in flight, reused, so a batch allocates none.
+    private readonly ConcurrentQueue<PublishWindow> _windows = new();
+    // The time limit of the phase a batch is in, reused like the windows. Nothing disposes the idle ones: a source that
+    // was reset holds no armed timer and no wait handle.
+    private readonly ConcurrentQueue<OutboxPhaseDeadline> _deadlines = new();
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
     private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType }
@@ -38,15 +45,30 @@ public sealed class OutboxDispatcher(
     private readonly record struct PublishResult(PublishState State, string? Error, TimeSpan? RetryAfter = null);
 
     /// <summary>Dispatches one batch of fresh rows. Await the returned value exactly once.</summary>
-    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, ct);
+    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, null, ct);
 
     /// <summary>Dispatches one batch of the given lane's rows. Await the returned value exactly once.</summary>
+    public ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, CancellationToken ct = default) => DispatchAsync(lane, null, ct);
+
+    /// <summary>
+    /// Dispatches one batch of a draining lane. With a <paramref name="chain"/>, the batch its previous save already claimed is
+    /// dispatched without a read, and a full batch that made progress claims the next one in its save's round trip.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, CancellationToken ct = default)
+    internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain, CancellationToken ct)
     {
         var transactionStarted = Stopwatch.GetTimestamp();
-        var owned = await ReadAsync(lane, ct);
-        OutboxInstrumentation.OutboxReadDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
+        IOutboxReadBatch owned;
+        if (chain?.Next is { } claimed)
+        {
+            chain.Next = null;
+            owned = claimed;
+        }
+        else
+        {
+            owned = await ReadAsync(lane, ct);
+            OutboxInstrumentation.OutboxReadDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
+        }
         var batch = owned.Messages;
         var count = batch.Count;
         if (count == 0)
@@ -59,6 +81,8 @@ public sealed class OutboxDispatcher(
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(count);
         var successes = ArrayPool<Guid>.Shared.Rent(count);
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
+        // One limit for publishing and then for saving: the phases follow each other.
+        if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
         try
         {
             // The batch span becomes Activity.Current and the finally stops it. It is not kept in a local, so the untraced path
@@ -66,20 +90,20 @@ public sealed class OutboxDispatcher(
             if (OutboxInstrumentation.ActivitySource.HasListeners()) StartBatchActivity(batch, lane);
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
-            // ponytail: three fresh time-limit sources per batch (~450 B). Pooling them with TryReset races the
-            // CancelAfter timer, which could hand a later batch an already-canceled save token; revisit only if this shows up.
-            using var publishDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            publishDeadline.CancelAfter(_options.PublishBatchTimeout);
-            var publishToken = publishDeadline.Token;
+            var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
             var started = Stopwatch.GetTimestamp();
             if (count == 1 || _options.PublishParallelism == 1)
             {
                 for (var index = 0; index < count; index++)
                     await PublishAtAsync(index, batch, outcomes, publishToken, ct, alone: false);
             }
+            else if (_batchPublisher is not null)
+            {
+                await PublishBatchAsync(_batchPublisher, batch, outcomes, publishToken, ct);
+            }
             else
             {
-                await PublishInParallelAsync(batch, outcomes, publishToken, ct);
+                await PublishInWindowAsync(batch, outcomes, publishToken, ct);
             }
 
             // Republished through PublishAloneAsync, so a failure there is charged to the message; anything not reached
@@ -140,14 +164,28 @@ public sealed class OutboxDispatcher(
             if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
-            // Outcomes must survive a host stop, because an unrecorded publish is sent again.
-            using var saveDeadline = new CancellationTokenSource(SaveTimeout);
-            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), saveDeadline);
+            // Every publish has returned, so the publish limit ends here and the same source serves the save.
+            // Outcomes must survive a host stop, because an unrecorded publish is sent again: a stop gives the save a grace period.
+            deadline.Stop();
+            var saveToken = deadline.Start(SaveTimeout, ct, OutcomeGracePeriod);
             var saveStarted = Stopwatch.GetTimestamp();
             OutboxSavedOutcomes outcome;
             try
             {
-                outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveDeadline.Token);
+                // The drain reads again after a full batch that made progress (OutboxPipeline.MayHaveMore), so that read rides
+                // on this save's round trip. Its rows stay locked from here until the next dispatch publishes them.
+                if (chain is not null && count >= _options.BatchSize && successful + failedCount > 0 && !publisherUnavailable
+                    && !ct.IsCancellationRequested)
+                {
+                    var chained = await owned.SaveAndReadNextAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
+                        _options.BatchSize, saveToken);
+                    outcome = chained.Saved;
+                    chain.Next = chained.Next;
+                }
+                else
+                {
+                    outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
+                }
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
             saved = true;
@@ -176,6 +214,9 @@ public sealed class OutboxDispatcher(
                 // Only the written entries hold error text.
                 failures.AsSpan(0, failedCount).Clear();
                 ArrayPool<OutboxRetry>.Shared.Return(failures);
+                // Whatever phase the batch left in: its calls have returned, on the error paths too.
+                deadline.Stop();
+                _deadlines.Enqueue(deadline);
                 StopBatchActivity();
             }
         }
@@ -229,28 +270,235 @@ public sealed class OutboxDispatcher(
         if (!OutboxInstrumentation.MessageAgeAtPublish.Enabled || completed.IsEmpty) return;
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         foreach (var id in completed)
-            OutboxInstrumentation.MessageAgeAtPublish.Record((now - Utils.OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
+            OutboxInstrumentation.MessageAgeAtPublish.Record((now - OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
     }
 
     /// <summary>The publish deadline starts after this, so reading needs its own limit to keep the transaction's age finite.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<IOutboxReadBatch> ReadAsync(OutboxReadLane lane, CancellationToken ct)
     {
-        using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        readDeadline.CancelAfter(_options.BatchReadTimeout);
-        try { return await store.ReadBatchAsync(_options.BatchSize, lane, readDeadline.Token); }
+        if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
+        try { return await store.ReadBatchAsync(_options.BatchSize, lane, deadline.Start(_options.BatchReadTimeout, ct)); }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             return ThrowHelper.ThrowTimeoutException<IOutboxReadBatch>($"Reading an outbox batch took longer than {nameof(OutboxOptions.BatchReadTimeout)}.", ex);
         }
+        finally
+        {
+            deadline.Stop();
+            _deadlines.Enqueue(deadline);
+        }
     }
 
-    /// <summary>A separate method, so the closure that <see cref="Parallel.ForAsync{T}(T, T, ParallelOptions, Func{T, CancellationToken, ValueTask})"/> needs is allocated only on this path.</summary>
-    private Task PublishInParallelAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        CancellationToken publishToken, CancellationToken abandonToken) =>
-        Parallel.ForAsync(0, batch.Count,
-            _parallelOptions,
-            (index, _) => PublishAtAsync(index, batch, results, publishToken, abandonToken, alone: false));
+    /// <summary>
+    /// Publishes the batch with at most <see cref="OutboxOptions.PublishParallelism"/> publishes unfinished. Every publish starts
+    /// on this thread; one that finishes synchronously is done on the spot, and the loop waits only when the window is full
+    /// or everything has started. Any finished publish frees its place, so a slow message holds back only itself.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PublishInWindowAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
+        CancellationToken publishToken, CancellationToken abandonToken)
+    {
+        var limit = Math.Min(_options.PublishParallelism, batch.Count);
+        if (!_windows.TryDequeue(out var window)) window = new PublishWindow();
+        window.Start(limit);
+        // After an error nothing new starts, but publishers still read the batch's payloads, so every publish in flight
+        // finishes before the error leaves.
+        for (var index = 0; index < batch.Count && window.Error is null; index++)
+        {
+            while (window.Unfinished == limit)
+            {
+                await window.WaitAsync();
+                window.Reap();
+            }
+            window.Add(PublishAtAsync(index, batch, results, publishToken, abandonToken, alone: false));
+        }
+        while (window.Unfinished > 0)
+        {
+            await window.WaitAsync();
+            window.Reap();
+        }
+        var error = window.Error;
+        _windows.Enqueue(window);
+        error?.Throw();
+    }
+
+    /// <summary>
+    /// The publisher's own batch path: it keeps the in-flight limit and reports a result per message, which is classified
+    /// like a single publish's.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PublishBatchAsync(IOutboxBatchPublisher batchPublisher, IReadOnlyList<OutboxStoredMessage> batch,
+        PublishResult[] results, CancellationToken publishToken, CancellationToken abandonToken)
+    {
+        var count = batch.Count;
+        var reported = ArrayPool<OutboxPublishResult>.Shared.Rent(count);
+        try
+        {
+            // Whatever the publisher leaves unwritten was never sent.
+            reported.AsSpan(0, count).Fill(OutboxPublishResult.NotSent);
+            try
+            {
+                await batchPublisher.PublishBatchAsync(batch, reported.AsMemory(0, count), _options.PublishParallelism, publishToken);
+            }
+            // The deadline or a host stop ended the call; the results written before it stand.
+            catch (OperationCanceledException) when (publishToken.IsCancellationRequested) { }
+            var abandoned = abandonToken.IsCancellationRequested;
+            for (var i = 0; i < count; i++)
+            {
+                // A host stop: a send it cut short is discarded and stays Unfinished, as in PublishAtAsync.
+                if (abandoned && reported[i].Status == OutboxPublishStatus.Unavailable) continue;
+                results[i] = Classify(reported[i], batch[i], alone: false, abandonToken);
+            }
+        }
+        finally
+        {
+            // The results hold error text.
+            reported.AsSpan(0, count).Clear();
+            ArrayPool<OutboxPublishResult>.Shared.Return(reported);
+        }
+    }
+
+    /// <summary>
+    /// The publishes of one batch that have not finished. A publish that suspended has an entry, whose callback marks it
+    /// done and signals here when the publish completes; the dispatch loop is the only waiter and takes out only entries
+    /// marked done. A signal with nothing left to reap only costs the loop one more look.
+    /// </summary>
+    private sealed class PublishWindow : IValueTaskSource
+    {
+        /// <summary>One place in the window, reused with it. Only its own callback marks it done.</summary>
+        private sealed class Entry
+        {
+            private readonly PublishWindow _window;
+            private bool _done;
+            internal readonly Action Finished;
+            internal ValueTask Publish;
+
+            internal Entry(PublishWindow window)
+            {
+                _window = window;
+                Finished = OnFinished;
+            }
+
+            internal bool Done => Volatile.Read(ref _done);
+
+            internal void Clear()
+            {
+                Publish = default;
+                Volatile.Write(ref _done, false);
+            }
+
+            // Done before the signal, so the reap that follows the signal finds it.
+            private void OnFinished()
+            {
+                Volatile.Write(ref _done, true);
+                _window.OnPublishFinished();
+            }
+        }
+
+        private readonly Lock _gate = new();
+        // The loop resumes on the thread pool, not inside the publisher's completion callback.
+        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
+        // The first Unfinished entries are in flight; the others are free.
+        private Entry[] _entries = [];
+        private bool _signaled;
+        private bool _waiting;
+
+        internal int Unfinished { get; private set; }
+
+        /// <summary>The first exception a publish task threw. PublishAtAsync reports publisher failures as results, so this is a bug.</summary>
+        internal ExceptionDispatchInfo? Error { get; private set; }
+
+        internal void Start(int limit)
+        {
+            if (_entries.Length < limit)
+            {
+                var entries = new Entry[limit];
+                _entries.CopyTo(entries, 0);
+                for (var i = _entries.Length; i < limit; i++) entries[i] = new Entry(this);
+                _entries = entries;
+            }
+            Error = null;
+        }
+
+        internal void Add(ValueTask publish)
+        {
+            // Nothing is registered on it yet, so a publish that reads as completed has finished completing.
+            if (publish.IsCompleted)
+            {
+                Observe(publish);
+                return;
+            }
+            var entry = _entries[Unfinished++];
+            entry.Publish = publish;
+            publish.GetAwaiter().UnsafeOnCompleted(entry.Finished);
+        }
+
+        /// <summary>
+        /// Takes out every publish whose callback has run. Backwards, so the entry moved into a freed place was already looked at.
+        /// </summary>
+        /// <remarks>
+        /// Not on IsCompleted: once a callback is registered, a pooled publish reads as completed a moment before the
+        /// completing thread has invoked that callback. Reading its result then gives its state back to the pool under
+        /// that thread, which throws there and ends the process.
+        /// </remarks>
+        internal void Reap()
+        {
+            for (var i = Unfinished - 1; i >= 0; i--)
+            {
+                var entry = _entries[i];
+                if (!entry.Done) continue;
+                // The entries change places, never their contents: a callback still to run keeps pointing at its own entry.
+                _entries[i] = _entries[--Unfinished];
+                _entries[Unfinished] = entry;
+                var finished = entry.Publish;
+                entry.Clear();
+                Observe(finished);
+            }
+        }
+
+        /// <summary>Reading the result also gives the publish's pooled state machine back.</summary>
+        private void Observe(ValueTask finished)
+        {
+            try { finished.GetAwaiter().GetResult(); }
+            catch (Exception ex) { Error ??= ExceptionDispatchInfo.Capture(ex); }
+        }
+
+        /// <summary>Completes once a publish has finished since the last wait.</summary>
+        internal ValueTask WaitAsync()
+        {
+            lock (_gate)
+            {
+                if (_signaled)
+                {
+                    _signaled = false;
+                    return default;
+                }
+                _core.Reset();
+                _waiting = true;
+                return new ValueTask(this, _core.Version);
+            }
+        }
+
+        private void OnPublishFinished()
+        {
+            lock (_gate)
+            {
+                if (!_waiting)
+                {
+                    _signaled = true;
+                    return;
+                }
+                _waiting = false;
+            }
+            _core.SetResult(true);
+        }
+
+        void IValueTaskSource.GetResult(short token) => _core.GetResult(token);
+        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _core.GetStatus(token);
+        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            _core.OnCompleted(continuation, state, token, flags);
+    }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishAtAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,

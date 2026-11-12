@@ -1,4 +1,3 @@
-using Princz.Outbox.Serialization;
 using System.Diagnostics;
 using System.Text.Json;
 using EricksonLopez.Outbox;
@@ -19,14 +18,13 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Inbox;
-using Princz.Outbox.Inbox.Repository;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Storage;
 using SlimMessageBus.Host;
 using Wolverine;
 using Wolverine.Persistence.Durability;
 using Wolverine.Runtime.Serialization;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.MassTransit;
 using EricksonMessage = EricksonLopez.Outbox.OutboxMessage;
 using MassTransitOutboxMessage = MassTransit.EntityFrameworkCoreIntegration.OutboxMessage;
 
@@ -63,7 +61,8 @@ internal static class StorageComparison
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "Princz-asynccommit"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
+        Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db), new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "Princz-asynccommit"),
+            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(db) { Completion = OutboxCompletion.DeleteMessage }, name: "Princz-delete"), new PrinczAdapter(db, name: "Princz-split", layout: OutboxStorageLayout.Split), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new WolverineAdapter(db, true, "Wolverine-asynccommit", asyncDb), new MassTransitAdapter(db)]);
         foreach (var adapter in adapters)
         {
             await adapter.Initialize();
@@ -92,7 +91,7 @@ internal static class StorageComparison
             }
             finally { await adapter.DisposeAsync(); }
         }
-        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz's read opens a transaction and locks the rows with FOR UPDATE SKIP LOCKED, committing nothing until its complete (which saves and commits), Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. Neither read commits, so only the complete lane can gain. A PostgreSQL crash can forget those writes: see --crash in README.md.";
+        const string Limitations = "Libraries run in a fixed order with Princz first after 20 warm-up cycles per cell. Claims differ: Princz's read opens a transaction and locks the rows with FOR UPDATE SKIP LOCKED, committing nothing until its complete (which saves and commits), Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update, Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. Princz-delete is the same store with OutboxCompletion.DeleteMessage, so it is the row that does what the deleting libraries do, and it keeps no processed history. Princz-split is OutboxStorageLayout.Split: the payload is written once to outbox_message_records and the update touches only the narrow outbox_message_state row; its saving, outside the clock, writes two rows per message. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. Neither read commits, so only the complete lane can gain. A PostgreSQL crash can forget those writes: see --crash in README.md.";
         await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
         await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
     }
@@ -153,14 +152,14 @@ internal static class ProcessComparison
         await recorder.Finish(new
         {
             completedAtUtc = DateTimeOffset.UtcNow, samples, iterations,
-            limitations = "The work differs by design. Princz: the real OutboxDispatcher at its default parallelism with a memory store and a no-op publisher, which includes batch copying, parallel fan-out and outcome bookkeeping; a direct publish does not deserialize. Erickson: the public ManualOutboxDispatcher with a memory repository and a no-op publisher, not its internal hosted dispatcher. Slim: a replica of its internal send loop through public types (type resolve, payload deserialize, envelope), without grouping or batching. Wolverine: EnvelopeSerializer.Deserialize and IsExpired, which its LoadOutgoingAsync also pays in the read lane, and no payload deserialize. MassTransit: header and body deserialize plus OutboxMessageSendPipe, without the endpoint send pipeline."
+            limitations = "The work differs by design. Princz: the real OutboxDispatcher at its default parallelism with a memory store and a no-op publisher, which includes batch copying, its in-flight publish window and outcome bookkeeping; a direct publish does not deserialize. Erickson: the public ManualOutboxDispatcher with a memory repository and a no-op publisher, not its internal hosted dispatcher. Slim: a replica of its internal send loop through public types (type resolve, payload deserialize, envelope), without grouping or batching. Wolverine: EnvelopeSerializer.Deserialize and IsExpired, which its LoadOutgoingAsync also pays in the read lane, and no payload deserialize. MassTransit: header and body deserialize plus OutboxMessageSendPipe, without the endpoint send pipeline."
         });
     }
 
     private static Func<Task> Princz(byte[][] bodies)
     {
         var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }
 

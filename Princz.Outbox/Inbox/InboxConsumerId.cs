@@ -1,6 +1,7 @@
-namespace Princz.Outbox.Inbox;
 
-/// <summary>The default <see cref="InboxConsumer{T}.ConsumerId"/>: 32-bit FNV-1a over the UTF-16 code units of the type's stable name.</summary>
+namespace Princz.Outbox;
+
+/// <summary>The default <c>InboxConsumer&lt;T&gt;.ConsumerId</c>: 32-bit FNV-1a over the UTF-16 code units of the type's stable name.</summary>
 internal static class InboxConsumerId
 {
     internal static int Of(Type consumerType) => Of(StableName(consumerType));

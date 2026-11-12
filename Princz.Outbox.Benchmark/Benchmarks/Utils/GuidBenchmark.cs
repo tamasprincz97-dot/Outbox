@@ -1,6 +1,5 @@
 ﻿using BenchmarkDotNet.Attributes;
 using MassTransit;
-using Princz.Outbox.Utils;
 
 namespace Princz.Outbox.Benchmark.Utils
 {

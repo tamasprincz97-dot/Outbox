@@ -1,0 +1,61 @@
+# Princz.Outbox
+
+A transactional outbox and inbox library for .NET 10 on PostgreSQL (Npgsql, EF Core) that publishes through RabbitMQ or MassTransit. The repository holds the library, its tests, benchmark harnesses and the write-ups of every measurement. One owner works on it and decides performance questions from measurements.
+
+## How it works
+
+A producer writes its messages as rows inside its own business transaction (`IOutboxUnitOfWork`, or the EF interceptor). `OutboxBackgroundService` drains them through `OutboxPipeline` (one lane per concurrent batch) and `OutboxDispatcher`. One batch is one transaction: it claims rows with `FOR NO KEY UPDATE SKIP LOCKED`, publishes them while it holds the locks, then saves the outcomes and commits in one round trip. Failed messages wait in a separate retry lane (`OutboxRetryService`). The inbox deduplicates with `INSERT ... ON CONFLICT DO NOTHING` inside the handler's transaction. Delivery is at least once.
+
+## Packages
+
+The library is nine projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
+
+- `Princz.Outbox.Abstractions`: the event interfaces, the ids and the seam interfaces (store, publisher, serializer, unit of work, notifier, retention, inbox repository). It references only the ULID package and grants no internals.
+- `Princz.Outbox`: the dispatcher, hosted services, options, telemetry, type registry and JSON serializer. It references no database and no broker client.
+- `Princz.Outbox.Persistence.Npgsql`: the Npgsql stores, writers, layout SQL, schema, partitioning, notifiers and inbox repository.
+- `Princz.Outbox.Persistence.EFCore`: `OutboxDbContext`, mappings, migrations, the interceptor, the EF unit of work and inbox repository. It references the Npgsql persistence project.
+- `Princz.Outbox.Transport.RabbitMq` and `Princz.Outbox.Transport.MassTransit`: the two publishers; MassTransit also holds `InboxConsumer<T>`.
+- `Princz.Outbox.Serialization.MemoryPack`, `Princz.Outbox.Serialization.MessagePack`, `Princz.Outbox.Compression.Zstd`: the codecs.
+
+Put new code in the project whose dependency it needs, and a new contract in the Abstractions. `PackageBoundaryTests` holds the dependency rules and the namespace rule.
+
+## Commands
+
+- Build: `dotnet build Princz.Outbox.sln -c Release -nologo -v q`. Hundreds of analyzer warnings are normal; an error is not.
+- Test: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`. It needs Docker, because Testcontainers starts PostgreSQL and RabbitMQ. The suite takes about 7 minutes.
+- One class: add `--filter "FullyQualifiedName~OutboxDispatcherContractTests"`.
+- The second table layout: set `OUTBOX_TEST_LAYOUT=Split`. CI runs both.
+- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates` and `benchmarks/Experiments/e12-split-layout`. Build them after you change a member they use.
+
+## Scope of a change
+
+The owner owns this code. Make the smallest change that completes the task, and finish it: callers, tests, harnesses and docs that the change touches. When you notice a problem next to your task, report it and leave it, unless the task covers it. Breaking API changes are allowed; record each in the release notes.
+
+## What needs the owner's go-ahead
+
+- **Commit:** commit when the owner asks. Make one commit unless they ask for a split. Stage explicit paths, and create a branch first when you are on `main`. The owner wants no AI attribution lines in commits or pull requests.
+- **Push, pull request, history rewrite:** do each when the owner asks for it.
+- **Benchmark and experiment runs longer than about a minute:** the owner starts these on a quiet machine, because this is where the decisions come from.
+- **Docker:** work only with containers whose name starts with `outbox-`. The others belong to other projects.
+
+These need no go-ahead: builds, the tests, harness builds, a smoke run of under a minute against a disposable database, a retry of a command that failed, and reading anything in the repository.
+
+## Done means
+
+- The build has no error and the affected tests pass. For a library change, run the whole suite, or say which part you ran.
+- Every new public member and every behaviour change is in `docs/performance/release-notes.md`, and in `docs/performance/options.md` or `README.md` where users would look for it.
+- A performance change comes with a way to measure it (a comparison row, an experiment arm or a probe) and is described as not measured until the owner has measured it.
+- The final report says what was not run and what was not checked.
+
+## Where to look
+
+- `README.md`: the guarantees as a user sees them. Read it before you change dispatch, retry, publisher or inbox behaviour.
+- `docs/performance/release-notes.md`: what changed, and the entries that still wait for a measurement.
+- `docs/performance/options.md`: each option and behaviour with the measurement behind it.
+- `docs/storage-layouts.md`: the two table layouts, the schema and partitioning.
+- `docs/superpowers/plans/`: the newest file is the current plan with its gates.
+- `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
+- `docs/handover-2026-11-12.md`: where PR #10 stands after its measurements and decisions, and the next task.
+- `docs/handover-2026-11-09.md`: history only. Its paths, commits and counts are stale.
+- `docs/superpowers/plans/2026-11-12-package-split.md`: why the library is nine packages, and which internals cross between them.
+- `.claude/rules/`: rules for the library, the tests and the benchmarks. Each loads when you open a matching file.

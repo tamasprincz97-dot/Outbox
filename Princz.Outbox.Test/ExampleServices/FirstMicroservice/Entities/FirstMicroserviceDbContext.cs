@@ -1,5 +1,6 @@
-﻿using Princz.Outbox.Outbox.Database;
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities
 {
@@ -17,7 +18,7 @@ namespace Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities
             : base(options) { }
 
         // Tier 2: OUTBOX_TEST_LAYOUT picks the layout every suite that is not parameterized over layouts runs against.
-        protected override Princz.Outbox.Outbox.Storage.OutboxStorageLayout StorageLayout => Princz.Outbox.Test.TestUtils.TestLayout.Current;
+        protected override Princz.Outbox.Persistence.Npgsql.OutboxStorageLayout StorageLayout => Princz.Outbox.Test.TestUtils.TestLayout.Current;
 
         public virtual DbSet<Product> Products { get; set; }
     }

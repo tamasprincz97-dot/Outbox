@@ -1,0 +1,452 @@
+﻿using CommunityToolkit.Diagnostics;
+using System.Buffers;
+using System.Data;
+using System.Runtime.CompilerServices;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.ObjectPool;
+using Npgsql;
+using NpgsqlTypes;
+
+namespace Princz.Outbox.Persistence.Npgsql;
+
+/// <summary>
+/// What both PostgreSQL outbox stores share: the SQL, the administrative calls and the dispatch read. The two differ only in
+/// where a batch's connection and commands come from: <see cref="NpgsqlPooledOutboxStore"/> rents a pooled connection per
+/// batch, <see cref="NpgsqlLaneOutboxStore"/> keeps a few open ones. The caller owns the data source.
+/// </summary>
+public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDisposable, IAsyncDisposable
+{
+    private readonly NpgsqlDataSource? _dataSource;
+    private readonly Func<NpgsqlConnection>? _createTemplate;
+    // A connection that is never opened: each batch opens a clone of it.
+    private NpgsqlConnection? _template;
+    private int _disposed;
+
+    private protected NpgsqlOutboxStore(NpgsqlDataSource dataSource) =>
+        _dataSource = dataSource ?? ThrowHelper.ThrowArgumentNullException<NpgsqlDataSource>(nameof(dataSource));
+
+    /// <summary>
+    /// For a caller without a data source, such as the EF Core package: <paramref name="createTemplate"/> returns an
+    /// unopened connection, asked for once, and every batch opens a clone of it. One store so serves concurrent batches.
+    /// </summary>
+    private protected NpgsqlOutboxStore(Func<NpgsqlConnection> createTemplate) => _createTemplate = createTemplate;
+
+    /// <summary>An open connection the caller disposes, which gives it back to its pool.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private protected async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
+    {
+        if (_dataSource is not null) return await _dataSource.OpenConnectionAsync(ct);
+        // A clone keeps the template's data source and credentials. The template is taken once and never opened, so its
+        // connection string still carries its password.
+        // ponytail: a race builds two templates and keeps one; both are unopened, so the extra one needs no dispose.
+        var connection = (NpgsqlConnection)((ICloneable)(_template ??= _createTemplate!())).Clone();
+        try
+        {
+            await connection.OpenAsync(ct);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    // Locks and integrity. SingleTable: one claim per lane, each over its own partial index (IX_outbox_messages_fresh,
+    // IX_outbox_messages_due), locking FOR NO KEY UPDATE, which is enough for the UPDATE outcomes (they never change the key).
+    // DeleteMessage's DELETE upgrades the lock to FOR UPDATE, which conflicts only with FOR KEY SHARE; the outbox tables have
+    // no foreign keys. Split: the claim locks only state rows, inside a MATERIALIZED CTE over the state lane indexes, and
+    // reads the immutable records unlocked. There is no foreign key between the tables: the writers insert a record and its
+    // state row in one statement or transaction. Record rows are deleted only after their state row in the same statement
+    // (DeleteMessage, retention), so every multi-table statement goes state,
+    // then records, and there is no new deadlock edge. The statements live in OutboxLayoutSql.
+
+    // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
+    private readonly ObjectPool<OutboxMessageBatch> _batches = NpgsqlCommandPool.Create(static () => new OutboxMessageBatch(capacity: 1, reusable: true));
+
+    /// <summary>
+    /// What a published message's save does (<see cref="OutboxCompletion"/>); retention follows it. Retries and dead letters
+    /// are the same in every mode. Set once, when the store is built. Default MarkProcessed.
+    /// </summary>
+    public OutboxCompletion Completion { get => _completion; init => _completion = value; }
+
+    /// <summary>
+    /// The table layout this store reads, saves and purges; it must match the schema. Set once, when the store is built.
+    /// Default <see cref="OutboxStorageLayout.SingleTable"/>.
+    /// </summary>
+    public OutboxStorageLayout Layout { get => _layout; init => _layout = value; }
+
+    /// <summary>
+    /// Partition maintenance for tables made partitioned by <see cref="OutboxPartitioning.EnableSql"/>; null (the default) for
+    /// plain tables. When set, the save batch asks for custom plans (so the outcome statements prune partitions) and
+    /// <see cref="PurgeAsync(DateTime, DateTime, DateTime, int, CancellationToken)"/> creates and drops partitions. Set once,
+    /// when the store is built; it must match the schema, or PurgeAsync throws.
+    /// </summary>
+    public OutboxPartitioning? Partitioning { get => _partitioning; init => _partitioning = value; }
+
+    /// <summary>The clock partition maintenance creates partitions by. Default <see cref="TimeProvider.System"/>.</summary>
+    public TimeProvider TimeProvider { get => _timeProvider; init => _timeProvider = value; }
+
+    /// <summary>Partition maintenance logs here. Default: nothing is logged.</summary>
+    public ILogger? Logger { get => _logger; init => _logger = value; }
+
+    private OutboxCompletion _completion;
+    private OutboxStorageLayout _layout;
+    private OutboxPartitioning? _partitioning;
+    private TimeProvider _timeProvider = TimeProvider.System;
+    private ILogger? _logger;
+
+    /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
+    internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
+        TimeProvider timeProvider, ILogger? logger)
+    {
+        _completion = completion;
+        _layout = layout;
+        _partitioning = partitioning;
+        _timeProvider = timeProvider;
+        _logger = logger;
+        return this;
+    }
+
+    // Whether the tables are partitioned, detected once (OutboxPartitioning.Mode).
+    private int _mode;
+    private int _defaultsLogged;
+
+    // A static instance per layout, so this allocates nothing.
+    private protected OutboxLayoutSql Sql => OutboxLayoutSql.For(Layout);
+
+    /// <summary>A save command in this store's layout and completion mode.</summary>
+    private protected NpgsqlOutboxSaveCommand NewSave()
+    {
+        OutboxLayoutSql.Validate(Completion);
+        return new(Sql, Completion, customPlans: Partitioning is not null);
+    }
+
+    /// <summary>An open connection for one batch and the session that lends its commands and takes it back.</summary>
+    private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        if (lane is not (OutboxReadLane.Fresh or OutboxReadLane.Due)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(lane));
+        var (connection, session) = await AcquireAsync(ct);
+        NpgsqlTransaction? transaction = null;
+        OutboxMessageBatch? messages = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+            var read = session.RentRead();
+            try
+            {
+                var command = read.Bind(connection, transaction, Sql, lane, batchSize);
+                await command.EnsurePreparedAsync(ct);
+                await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+                if (await reader.ReadAsync(ct))
+                {
+                    // Buffers are rented only once a row arrives, so an empty read rents none.
+                    messages = _batches.Get();
+                    messages.Lease(batchSize);
+                    await ReadMessagesAsync(reader, messages, ct, onRow: true);
+                }
+            }
+            finally { session.ReturnRead(read); }
+        }
+        catch
+        {
+            // The read may have stopped mid-statement, so the connection is not reused.
+            try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
+            finally { if (messages is not null) _batches.Return(messages); }
+            throw;
+        }
+        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, session, _batches, lane);
+        // Nothing to publish: the connection goes straight back for the next read, and every empty read shares one batch.
+        await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
+        return EmptyOutboxReadBatch.Instance;
+    }
+
+    /// <summary>
+    /// Reads id, type id, retry count, content length, content, content format, content encoding, traceparent and correlation
+    /// id, in that order. <paramref name="onRow"/> says the reader is already on the first row. A traced row allocates its
+    /// traceparent string; an untraced, uncorrelated row allocates nothing.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false)
+    {
+        for (var more = onRow || await reader.ReadAsync(ct); more; more = await reader.ReadAsync(ct))
+        {
+            var id = reader.GetGuid(0);
+            var typeId = reader.GetInt32(1);
+            var retryCount = reader.GetInt32(2);
+            var size = reader.GetInt32(3);
+            // Straight into the batch's payload slab: no per-message buffer.
+            await using (var stream = reader.GetStream(4))
+                await stream.ReadExactlyAsync(batch.ReservePayload(size), ct);
+            var format = (OutboxContentFormat)reader.GetInt16(5);
+            var encoding = (OutboxContentEncoding)reader.GetInt16(6);
+            var traceParent = await reader.IsDBNullAsync(7, ct) ? null : reader.GetString(7);
+            Guid? correlationId = await reader.IsDBNullAsync(8, ct) ? null : reader.GetGuid(8);
+            batch.Add(id, typeId, size, retryCount, format, encoding, traceParent, correlationId);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit);
+        await using var connection = await OpenAsync(ct);
+        await using var command = connection.CreateCommand();
+        command.CommandText = Sql.DeadLetters;
+        command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit });
+        var items = new List<OutboxDeadLetter>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            items.Add(new OutboxDeadLetter(reader.GetGuid(0), reader.GetInt32(1), reader.GetInt32(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetDateTime(4)));
+        return items;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        await using var connection = await OpenAsync(ct);
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        // Unlike a forgotten completion, which only publishes again, a forgotten replay silently dead-letters the message again.
+        await using (var durable = connection.CreateCommand())
+        {
+            durable.CommandText = "SET LOCAL synchronous_commit = on";
+            await durable.ExecuteNonQueryAsync(ct);
+        }
+        await using var command = connection.CreateCommand();
+        command.CommandText = Sql.Replay;
+        command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = id });
+        var replayed = await command.ExecuteNonQueryAsync(ct);
+        await transaction.CommitAsync(ct);
+        return replayed;
+    }
+
+    /// <summary>The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        await using var connection = await OpenAsync(ct);
+        await using var command = connection.CreateCommand();
+        // The fresh lane's oldest row, or the retry due longest; retries still waiting do not count.
+        command.CommandText = Sql.OldestPending;
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        return new OutboxBacklog(await reader.IsDBNullAsync(0, ct) ? null : reader.GetDateTime(0), reader.GetInt64(1));
+    }
+
+    /// <inheritdoc/>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore,
+        int batchSize, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        OutboxLayoutSql.Validate(Completion);
+        await using var connection = await OpenAsync(ct);
+        var sql = Sql;
+        // Plain tables: the row purge has no upper id bound.
+        var bound = AllOnes;
+        int created = 0, dropped = 0;
+        if (await ModeAsync(connection, ct) == OutboxPartitioning.Mode.Partitioned)
+        {
+            var maintained = await OutboxPartitioning.MaintainAsync(connection, sql, Maintenance(), TimeProvider.GetUtcNow().UtcDateTime,
+                processedBefore, failedBefore, Log, ct);
+            (created, dropped, bound) = (maintained.Created, maintained.Dropped, maintained.PurgeBound);
+        }
+        var processed = await PurgeAsync(connection, sql.PurgeProcessed, processedBefore, batchSize, bound, ct);
+        var failed = await PurgeAsync(connection, sql.PurgeFailed, failedBefore, batchSize, bound, ct);
+        var inbox = await PurgeAsync(connection, OutboxLayoutSql.InboxPurgeSql, inboxBefore, batchSize, null, ct);
+        return new OutboxPurged(processed, failed, inbox, created, dropped);
+    }
+
+    private static readonly Guid AllOnes = new("ffffffff-ffff-ffff-ffff-ffffffffffff");
+
+    private ILogger Log => Logger ?? NullLogger.Instance;
+
+    // A partitioned schema with no Partitioning configured keeps working (producers would otherwise run out of partitions),
+    // with the defaults and a warning.
+    private OutboxPartitioning Maintenance()
+    {
+        if (Partitioning is { } configured) return configured;
+        if (Interlocked.Exchange(ref _defaultsLogged, 1) == 0)
+            OutboxLogger.LogPartitioningDefaultsUsed(Log, OutboxPartitioning.Default.Interval, OutboxPartitioning.Default.Ahead);
+        return OutboxPartitioning.Default;
+    }
+
+    /// <summary>Detects once whether the tables are partitioned, and fails on a schema that does not match the configuration.</summary>
+    internal async ValueTask<OutboxPartitioning.Mode> ModeAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        var mode = (OutboxPartitioning.Mode)Volatile.Read(ref _mode);
+        if (mode != OutboxPartitioning.Mode.Unknown) return mode;
+        var found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
+        if (found.Half)
+            ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
+        if (!found.Partitioned && Partitioning is not null)
+            ThrowHelper.ThrowInvalidOperationException(
+                "The store is configured for partitioned tables but the outbox tables are not partitioned; run OutboxPartitioning.EnableSql on a new database.");
+        mode = found.Partitioned ? OutboxPartitioning.Mode.Partitioned : OutboxPartitioning.Mode.Plain;
+        Volatile.Write(ref _mode, (int)mode);
+        return mode;
+    }
+
+    /// <summary>
+    /// The startup check (<see cref="OutboxSchemaCheck"/>): throws on a half-partitioned Split schema, a DEFAULT partition,
+    /// a Split schema without its fresh index or with EF's linking foreign key, or partitioning configured on plain tables; logs Critical when partitioned tables are maintained by nobody, or when the
+    /// newest partition is less than one Interval ahead.
+    /// </summary>
+    internal async Task CheckSchemaAsync(bool maintainedOrDeclared, ILogger logger, CancellationToken ct)
+    {
+        NpgsqlConnection connection;
+        OutboxPartitioning.Detection found;
+        try
+        {
+            connection = await OpenAsync(ct);
+        }
+        catch (Exception e) when (e is NpgsqlException or TimeoutException or System.Net.Sockets.SocketException)
+        {
+            OutboxLogger.LogSchemaCheckSkipped(logger, e);
+            return;
+        }
+        await using (connection)
+        {
+            found = await OutboxPartitioning.DetectAsync(connection, Sql, ct);
+            if (found.Half)
+                ThrowHelper.ThrowInvalidOperationException($"Only some of the outbox tables ({string.Join(", ", Sql.Tables)}) are partitioned.");
+            if (found.HasDefault)
+                ThrowHelper.ThrowInvalidOperationException("An outbox table has a DEFAULT partition, which partition maintenance does not support; drop it.");
+            if (Layout == OutboxStorageLayout.Split) await CheckSplitSchemaAsync(connection, ct);
+            if (!found.Partitioned)
+            {
+                if (Partitioning is not null)
+                    ThrowHelper.ThrowInvalidOperationException(
+                        "AddOutboxPartitioning is configured but the outbox tables are not partitioned; run OutboxPartitioning.EnableSql on a new database.");
+                return;
+            }
+            var newest = await OutboxPartitioning.NewestBoundAsync(connection, Sql, ct);
+            if (!maintainedOrDeclared) OutboxLogger.LogPartitionsNotMaintained(logger, newest);
+            var interval = (Partitioning ?? OutboxPartitioning.Default).Interval;
+            var headroom = (newest ?? DateTime.MinValue) - TimeProvider.GetUtcNow().UtcDateTime;
+            if (newest is null || headroom < interval) OutboxLogger.LogPartitionHeadroomCritical(logger, newest is null ? TimeSpan.Zero : headroom, interval, newest);
+        }
+    }
+
+    /// <summary>
+    /// Split needs <see cref="OutboxSchema.PostCreateSql"/>: without it the fresh claim walks the state primary key through all
+    /// history (no fresh index), and EF's linking foreign key stays. Both fail startup instead of degrading silently.
+    /// </summary>
+    private static async ValueTask CheckSplitSchemaAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT to_regclass('outbox."IX_outbox_message_state_fresh"') IS NULL,
+                   EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'FK_outbox_message_state_outbox_message_records_id')
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        bool missingIndex = reader.GetBoolean(0), foreignKey = reader.GetBoolean(1);
+        if (missingIndex || foreignKey)
+            ThrowHelper.ThrowInvalidOperationException(
+                $"The Split outbox schema is incomplete ({(missingIndex ? "IX_outbox_message_state_fresh is missing" : "")}{(missingIndex && foreignKey ? ", " : "")}" +
+                $"{(foreignKey ? "FK_outbox_message_state_outbox_message_records_id is present" : "")}). Run OutboxSchema.PostCreateSql(OutboxStorageLayout.Split) " +
+                "after EnsureCreated or your own migrations; the shipped migrations run it.");
+    }
+
+    /// <summary>
+    /// Repeats one LIMIT-bounded DELETE until a batch comes back short, so a large backlog goes in small, lock-friendly chunks.
+    /// <paramref name="bound"/> is the exclusive upper id bound ($3) of the outbox purges, which are keyset walks: each returns
+    /// the deleted ids, and the largest is the next batch's resume-after id ($4). The inbox purge has neither.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<int> PurgeAsync(NpgsqlConnection connection, string sql, DateTime cutoff, int batchSize, Guid? bound,
+        CancellationToken ct)
+    {
+        await using var command = new NpgsqlCommand(sql, connection)
+        {
+            Parameters =
+            {
+                new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = cutoff },
+                new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize },
+            },
+        };
+        NpgsqlParameter<Guid>? after = null;
+        if (bound is { } upper)
+        {
+            command.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = upper });
+            command.Parameters.Add(after = new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = Guid.Empty });
+        }
+        // One DELETE re-executed per batch: prepare once per call.
+        await command.PrepareAsync(ct);
+        int total = 0, deleted;
+        do
+        {
+            if (after is null) deleted = await command.ExecuteNonQueryAsync(ct);
+            else
+            {
+                deleted = 0;
+                var last = after.TypedValue;
+                await using (var reader = await command.ExecuteReaderAsync(ct))
+                    while (await reader.ReadAsync(ct))
+                    {
+                        deleted++;
+                        // Guid's CompareTo is not PostgreSQL's uuid order (byte order), so compare as the database does.
+                        var id = reader.GetGuid(0);
+                        if (UuidOrder(id, last) > 0) last = id;
+                    }
+                after.TypedValue = last;
+            }
+            total += deleted;
+        }
+        while (deleted == batchSize && !ct.IsCancellationRequested);
+        return total;
+    }
+
+    /// <summary>PostgreSQL's uuid order: the 16 bytes in RFC 4122 (big-endian) order, compared unsigned.</summary>
+    internal static int UuidOrder(Guid a, Guid b)
+    {
+        Span<byte> x = stackalloc byte[16], y = stackalloc byte[16];
+        a.TryWriteBytes(x, bigEndian: true, out _);
+        b.TryWriteBytes(y, bigEndian: true, out _);
+        return x.SequenceCompareTo(y);
+    }
+
+    /// <summary>Disposes the retained message batches and whatever the mode retains. Ones rented by running batches are disposed when they come back.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        DisposeRetained();
+        (_batches as IDisposable)?.Dispose();
+        _template?.Dispose();
+    }
+
+    /// <summary>Disposes the commands or connections this mode keeps between batches.</summary>
+    private protected abstract void DisposeRetained();
+
+    private protected bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(IsDisposed, this);
+}
+
+/// <summary>Where one batch's commands come from and where its connection goes when the batch ends.</summary>
+internal interface IOutboxDispatchSession
+{
+    NpgsqlOutboxReadCommand RentRead();
+    void ReturnRead(NpgsqlOutboxReadCommand read);
+    NpgsqlOutboxSaveCommand RentSave();
+    void ReturnSave(NpgsqlOutboxSaveCommand save);
+    /// <summary>Takes the connection back after the transaction ended. <paramref name="reusable"/> is false after a failed read or save.</summary>
+    ValueTask ReleaseAsync(NpgsqlConnection connection, bool reusable);
+}

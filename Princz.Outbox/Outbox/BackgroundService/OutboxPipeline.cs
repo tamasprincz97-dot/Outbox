@@ -2,10 +2,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.
@@ -55,7 +53,9 @@ public sealed class OutboxPipeline
     /// <summary>
     /// Keeps up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes reading fresh rows while batches come back full, so a slow
     /// message delays only its own lane and sparse traffic costs one read. An outage or an error stops new reads; batches
-    /// already running still save their outcomes.
+    /// already running still save their outcomes. With <see cref="OutboxOptions.ClaimWithSave"/>, a full batch's save inside a
+    /// lane also claims the lane's next batch (<see cref="IOutboxReadBatch.SaveAndReadNextAsync"/>), so a draining lane pays
+    /// one database round trip per batch.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
@@ -66,7 +66,7 @@ public sealed class OutboxPipeline
         Exception? error = null;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        async ValueTask<bool> TryDispatchNextBatchAsync()
+        async ValueTask<bool> TryDispatchNextBatchAsync(OutboxChainedRead? chain)
         {
             // The only stop for an outage or an error: a lane asks here before every read, so it never reads past one.
             lock (drainLock)
@@ -75,7 +75,7 @@ public sealed class OutboxPipeline
             }
             try
             {
-                var result = await RunBatchAsync(OutboxReadLane.Fresh, ct);
+                var result = await _dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, ct);
                 lock (drainLock) total = Add(total, result);
                 return MayHaveMore(result, settings.BatchSize);
             }
@@ -93,12 +93,28 @@ public sealed class OutboxPipeline
 
         async Task RunLaneAsync()
         {
-            while (await TryDispatchNextBatchAsync()) { }
+            var chain = settings.ClaimWithSave ? new OutboxChainedRead() : null;
+            try
+            {
+                while (await TryDispatchNextBatchAsync(chain)) { }
+            }
+            finally
+            {
+                // Claimed by the last save and never dispatched, because an outage, an error or a stop came first.
+                if (chain?.Next is { } claimed)
+                {
+                    try { await claimed.DisposeAsync(); }
+                    catch (Exception ex)
+                    {
+                        lock (drainLock) error ??= ex;
+                    }
+                }
+            }
         }
 
         // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
         // start but stop at the gate before reading.
-        if (await TryDispatchNextBatchAsync())
+        if (await TryDispatchNextBatchAsync(chain: null))
         {
             var lanes = new Task[settings.ConcurrentBatches];
             for (var i = 0; i < lanes.Length; i++)

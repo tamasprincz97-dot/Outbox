@@ -1,5 +1,11 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 
+// The packages of this repository are built, versioned and released together, so they may use each other's internals.
+[assembly: InternalsVisibleTo("Princz.Outbox.Persistence.Npgsql")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Persistence.EFCore")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Transport.RabbitMq")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Transport.MassTransit")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Test")]
 [assembly: InternalsVisibleTo("Outbox.Tuning")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Benchmark")]
+[assembly: InternalsVisibleTo("E12.SplitLayout")]

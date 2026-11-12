@@ -1,12 +1,8 @@
 using System.Runtime.CompilerServices;
-using Princz.Outbox.Logging;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Telemetry;
 
-namespace Princz.Outbox.Outbox.Cleanup
+namespace Princz.Outbox
 {
     /// <summary>
     /// Background service that periodically purges old outbox and inbox records through the registered
@@ -56,4 +52,7 @@ namespace Princz.Outbox.Outbox.Cleanup
             OutboxLogger.LogCleanupCompleted(logger, purged.Processed, purged.Failed, purged.Inbox, purged.PartitionsCreated, purged.PartitionsDropped);
         }
     }
+
+    /// <summary>Registered by AddOutboxCleanupService: this process runs retention, and with it partition maintenance.</summary>
+    internal sealed class OutboxCleanupMarker;
 }

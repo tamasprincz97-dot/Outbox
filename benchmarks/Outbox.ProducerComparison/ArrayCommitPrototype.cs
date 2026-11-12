@@ -2,12 +2,8 @@ using System.Buffers;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Outbox.Tuning;
 
@@ -53,7 +49,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
         public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
         {
             _lifetime.EnsureActive();
-            var id = OutboxEventId.ForEnqueue(message, TimeProvider.System.GetUtcNow(), Princz.Outbox.Outbox.Options.OutboxOptions.DefaultMaxIdClockSkew);
+            var id = OutboxEventId.ForEnqueue(message, TimeProvider.System.GetUtcNow(), Princz.Outbox.OutboxOptions.DefaultMaxIdClockSkew);
             var offset = writer.WrittenCount;
             var encoding = serializer.Serialize(message, writer);
             _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset, encoding);

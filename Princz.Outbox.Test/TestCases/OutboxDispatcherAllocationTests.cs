@@ -1,10 +1,6 @@
-﻿using Princz.Outbox.Serialization;
-using System.Runtime.ExceptionServices;
+﻿using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
 
@@ -107,21 +103,25 @@ public sealed class OutboxDispatcherAllocationTests
     }
 
     /// <summary>
-    /// With an allocation-free store and publisher, a warm sequential dispatch allocates only its three time-limit
-    /// sources: outcome arrays and state machines are pooled, so nothing grows with the message count.
+    /// With an allocation-free store and publisher, a warm sequential dispatch allocates nothing: outcome arrays, state
+    /// machines and the time-limit source are reused, with or without a host token to stop on.
     /// Everything runs synchronously on this thread.
     /// </summary>
     // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
 #if DEBUG
-    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+    [Theory(Skip = "Allocation bound is measured on Release builds only.")]
 #else
-    [Fact]
+    [Theory]
 #endif
-    public async Task WarmSequentialDispatch_AllocatesOnlyItsTimeLimits()
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WarmSequentialDispatch_AllocatesNothing(bool withHostToken)
     {
+        using var host = new CancellationTokenSource();
+        var ct = withHostToken ? host.Token : CancellationToken.None;
         var store = new ReusableStore(100);
         var dispatcher = Dispatcher(store, new CompletedPublisher(), parallelism: 1);
-        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync(ct);
 
         // Asserting inside the window would measure xUnit's comparers, so only sums are taken there.
         var synchronous = 0;
@@ -129,7 +129,7 @@ public sealed class OutboxDispatcherAllocationTests
         var before = GC.GetAllocatedBytesForCurrentThread();
         for (var i = 0; i < 200; i++)
         {
-            var pending = dispatcher.DispatchAsync();
+            var pending = dispatcher.DispatchAsync(ct);
             if (pending.IsCompletedSuccessfully) synchronous++;
             acknowledged += pending.Result.Acknowledged;
         }
@@ -137,8 +137,8 @@ public sealed class OutboxDispatcherAllocationTests
 
         Assert.Equal(200, synchronous);
         Assert.Equal(200 * 100, acknowledged);
-        // Three sources with their timers measure ~448 B. One extra object per message would add at least 2 400 B.
-        Assert.True(perBatch <= 512, $"A warm dispatch of 100 messages allocated {perBatch:F1} bytes.");
+        // The smallest object is 24 B, so this allows none per batch. Fresh time-limit sources measured 448 B.
+        Assert.True(perBatch < 24, $"A warm dispatch of 100 messages allocated {perBatch:F1} bytes.");
     }
 
     [Fact]

@@ -1,11 +1,9 @@
-﻿using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Npgsql;
-using Princz.Outbox.Outbox.Database;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
 
 namespace Princz.Outbox.Test.TestCases;
 
