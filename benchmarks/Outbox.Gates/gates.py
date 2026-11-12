@@ -48,7 +48,14 @@ DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username
 # step through delay_proxy.py.
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
-STEPS = []
+STEPS = [
+    # T1 needs the base input set to the commit before the change (d7bc78e).
+    Step("process", "comparisons", ["--process", "--iterations", "40"], "process", [Arm("base", None), Arm("head", None)]),
+    # Through delay_proxy.py: C2's saved round trip has to cost 1 ms or more, so run it with delay_ms 0.5 or 1.0.
+    Step("chain", "tuning", ["--stage", "chain", "--payloads", "512", "--iterations", "20"], "chain",
+         [Arm("head", "drain-unchained-cb1"), Arm("head", "drain-chained-cb1"), Arm("head", "drain-unchained-cb4"), Arm("head", "drain-chained-cb4")],
+         delayed=True),
+]
 
 # ---- What decides an item. A cell is (step, build, lane, row, payload bytes, batch); payload None takes the lane's only one.
 # A BenchmarkDotNet cell is ("bdn", job, method).
@@ -58,11 +65,32 @@ STEPS = []
 # ahead_share: the share of rounds a faster check needs B ahead in; 1.0 is every round.
 Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share", defaults=(True, 0.0, 1.0))
 
-# Nothing waits for a decision. The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12:
-# docs/performance/decision-gates-2026-11-12.md has the runs and the decisions, and this file's history has their
-# steps and checks. An undecided change adds its item here, its arms to STEPS and its checks to CHECKS.
-ITEMS = {}
-CHECKS = []
+# The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12: docs/performance/decision-gates-2026-11-12.md
+# has the runs and the decisions. What waits is from docs/performance/not-measured-2026-11-12.md.
+ITEMS = {
+    "T1": "A batch reuses its time limits (OutboxPhaseDeadline) instead of three new sources; base input = d7bc78e",
+    "C2": "Save and next claim in one round trip (OutboxOptions.ClaimWithSave) at a database round trip of 1 ms or more",
+}
+
+
+def _process(build, row):
+    return ("process", build, "process", row, 512, 100)
+
+
+def _chain(row):
+    return ("chain", "head", "chain", row, 512, 100)
+
+
+CHECKS = [
+    Check("T1", "Process lane, 512 B: allocation per batch not above the commit before the change", "alloc", "alloc_not_above",
+          _process("base", "Princz"), _process("head", "Princz")),
+    Check("T1", "Process lane, 512 B: not slower than the commit before the change", "rate", "not_slower",
+          _process("base", "Princz"), _process("head", "Princz")),
+    Check("C2", "Drain, 512 B x 100, one lane, delayed database: chained at least 10% above unchained", "rate", "faster",
+          _chain("drain-unchained-cb1"), _chain("drain-chained-cb1"), min_gain=0.10),
+    Check("C2", "Drain, 512 B x 100, four lanes, delayed database: chained against unchained", "rate", "faster",
+          _chain("drain-unchained-cb4"), _chain("drain-chained-cb4"), required=False, min_gain=0.10),
+]
 
 MET, NOT_SHOWN, WORSE, UNCLEAR, MISSING = "met", "not shown", "worse", "unclear", "not measured"
 HIGHER_IS_BETTER = {"rate": True, "time": False, "alloc": False, "ns": False}

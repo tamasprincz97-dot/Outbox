@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Prints gates=, bdn= and experiments= for the Decision gates workflow.
-# By hand: gates always, experiments from the input. On a pull request: the markers [benchmark-gates] and
+# By hand: gates and experiments from the inputs. On a pull request: the markers [benchmark-gates] and
 # [benchmark-experiments] in a commit message of the pull request (Latchkey CI cannot read labels), or a change to
 # the gates themselves. A marker counts only on a line of its own, so a message that mentions one starts nothing. Either way the gates job is skipped while gates.py holds no step and no check.
 set -euo pipefail
 
 gates=false; experiments=false
 if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = workflow_dispatch ]; then
-  gates=true; experiments="${LATCHKEY_INPUT_EXPERIMENTS:-false}"
+  gates="${LATCHKEY_INPUT_GATES:-true}"; experiments="${LATCHKEY_INPUT_EXPERIMENTS:-false}"
 else
   base=$(bash ci/base-commit.sh)
   messages=$(git log --format=%B "$(git merge-base "$base" HEAD)..HEAD")

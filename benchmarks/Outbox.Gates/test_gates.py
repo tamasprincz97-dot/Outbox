@@ -358,8 +358,9 @@ class PendingTests(unittest.TestCase):
             gates.pending(None)
         return out.getvalue().split()
 
-    def test_nothing_is_pending_today(self):
-        self.assertEqual(["lanes=false", "bdn=false"], self.pending())
+    def test_nothing_is_pending_without_steps_or_checks(self):
+        with mock.patch.object(gates, "STEPS", []), mock.patch.object(gates, "CHECKS", []):
+            self.assertEqual(["lanes=false", "bdn=false"], self.pending())
 
     def test_steps_and_benchmark_checks_are_reported(self):
         with mock.patch.object(gates, "STEPS", [object()]), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):

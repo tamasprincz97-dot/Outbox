@@ -15,6 +15,13 @@ on:
       delay_ms:
         description: Delay added in front of PostgreSQL for the chain step, in ms each way (a round trip costs twice this more)
         default: '0.25'
+      base:
+        description: The commit to compare against (full id, tag or branch). Empty takes the merge base with main, which on main is the build itself
+        default: ''
+      gates:
+        description: Run the interleaved lanes of gates.py
+        type: boolean
+        default: true
       experiments:
         description: Also run the E3 stall comparison against the base commit (about 15 minutes)
         type: boolean

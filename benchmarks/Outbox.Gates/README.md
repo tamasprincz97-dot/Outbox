@@ -7,7 +7,12 @@ job log and to the `decision-gates` artifact on the run page, kept 7 days.
 
 ## What waits for a decision
 
-Nothing. `STEPS`, `ITEMS` and `CHECKS` in `gates.py` are empty, so the gates job is skipped.
+Two items from `docs/performance/not-measured-2026-11-12.md`, both started by hand because their base is not the merge base:
+
+- **T1**, the reused time limits (`OutboxPhaseDeadline`, `f7613c2`): the process lane against the commit before the change. Run with the input `base` = `d7bc78e`.
+- **C2** at a slower database (`OutboxOptions.ClaimWithSave`, off by default): the chain stage through `delay_proxy.py`. Run with `delay_ms` = `0.5` (a round trip about 1.8 ms with the proxy's own cost); it reads no base arm.
+
+The stall comparison of `main` against the commit before PR #10 is a separate run: `gates` = `false`, `experiments` = `true`, `base` = `07a1aab`.
 
 The items of `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md` (B1, C1, C2, E1, A1, A2) were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
