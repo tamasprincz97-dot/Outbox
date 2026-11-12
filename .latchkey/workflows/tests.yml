@@ -1,17 +1,23 @@
 name: Build and regression tests
 on:
   pull_request:
-    paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', '.github/workflows/tests.yml', 'nuget.config']
   push:
     branches: [main]
-permissions:
-  contents: read
-concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+latchkey:
+  schema: 1
 jobs:
+  # Latchkey CI does not skip a job for `paths:`, so this job decides (ci/tests-decide.sh). Pushes to main always run.
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the tests
+        run: bash ci/tests-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
   tests:
-    runs-on: ubuntu-24.04
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -21,25 +27,29 @@ jobs:
     env:
       OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
       - name: Build solution
         run: |
           dotnet build Princz.Outbox.sln -c Release
           dotnet build benchmarks/Outbox.Tuning -c Release
           dotnet build benchmarks/Outbox.Gates -c Release
+      # Testcontainers starts PostgreSQL and RabbitMQ on the runner's Docker.
       - name: Test with disposable PostgreSQL and RabbitMQ
         run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
-      - uses: actions/upload-artifact@v4
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts artifacts/tests
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
         if: always()
         with:
           name: regression-results-${{ matrix.layout }}
-          path: artifacts/tests/${{ matrix.layout }}/
+          from: ci-artifacts
+          path: .
   # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged.
   benchmarks-dry:
-    runs-on: ubuntu-24.04
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
     timeout-minutes: 30
     services:
       postgres:
@@ -47,14 +57,7 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
+      # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
       - name: Run every benchmark once
-        # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
         run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600

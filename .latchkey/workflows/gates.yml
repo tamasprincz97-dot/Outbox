@@ -1,0 +1,143 @@
+name: Decision gates
+
+# Measures the changes that wait for a decision (benchmarks/Outbox.Gates/README.md) and reports, per plan item, whether
+# its gate was met. It runs on a pull request whose commits carry the marker [benchmark-gates], or that changes the gates
+# themselves, and only while gates.py holds steps or checks. The stall comparison (E3, this build against the base
+# commit) needs the marker [benchmark-experiments]. Latchkey CI cannot read labels, so the markers go in a commit
+# message of the pull request; or start the workflow by hand.
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds of the interleaved lanes (at least 5; 10 gives the noise floor)
+        default: '10'
+      delay_ms:
+        description: Delay added in front of PostgreSQL for the chain step, in ms each way (a round trip costs twice this more)
+        default: '0.25'
+      experiments:
+        description: Also run the E3 stall comparison against the base commit (about 15 minutes)
+        type: boolean
+        default: false
+
+latchkey:
+  schema: 1
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  # shared (5%), dedicated (3%) or bare-metal (1%): the least difference the report trusts. Latchkey runners are VMs.
+  HOST_CLASS: shared
+  # On a machine with reserved cores, for example 2-7. Empty: no pinning.
+  GATES_HARNESS_CPUS: ''
+  # One lock for everything that builds or measures, so the two never overlap.
+  BENCHMARK_LOCK: /tmp/outbox-benchmarks.lock
+
+jobs:
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [gates, bdn, experiments]
+    steps:
+      - name: Decide what to measure
+        run: bash ci/gates-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+
+  gates:
+    needs: decide
+    if: needs.decide.outputs.gates == 'true'
+    runs-on: small
+    timeout-minutes: 150
+    steps:
+      - name: Check the gate script
+        run: python3 benchmarks/Outbox.Gates/test_gates.py
+
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      - name: Start PostgreSQL and RabbitMQ
+        run: bash ci/services.sh
+
+      # Outside the repository folder: BenchmarkDotNet must not find two projects with one name.
+      - name: Check out the base commit
+        run: git worktree add "$HOME/outbox-base" "$(bash ci/base-commit.sh)"
+
+      - name: Build both commits and measure them in turns
+        run: bash ci/gates-measure.sh
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+
+      - name: Old and new library in one BenchmarkDotNet session
+        if: needs.decide.outputs.bdn == 'true'
+        run: bash ci/gates-bdn.sh
+
+      # The report goes to the job log (Latchkey CI has no step summary) and into the artifact.
+      - name: Report
+        run: |
+          status=0
+          python3 benchmarks/Outbox.Gates/gates.py report results results/report.md --host-class "$HOST_CLASS" --bdn results/bdn || status=$?
+          cat results/report.md
+          exit "$status"
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: decision-gates
+          from: ci-artifacts
+          path: .
+
+  experiments:
+    needs: decide
+    if: needs.decide.outputs.experiments == 'true'
+    runs-on: small
+    timeout-minutes: 90
+    steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      # E3 starts and pauses its own RabbitMQ through Testcontainers.
+      - name: Start PostgreSQL
+        run: bash ci/services.sh postgres
+
+      - name: Check out the base commit
+        run: git worktree add "$HOME/outbox-base" "$(bash ci/base-commit.sh)"
+
+      - name: Broker stall (E3), base commit and pull request
+        run: bash ci/gates-e3.sh
+
+      - name: Report
+        if: always()
+        run: |
+          status=0
+          python3 benchmarks/Outbox.Gates/gates.py experiments results/experiments.md --e3-base results/e3-base --e3 results/e3 --e3-batch results/e3-batch || status=$?
+          cat results/experiments.md
+          exit "$status"
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: decision-gate-experiments
+          from: ci-artifacts
+          path: .

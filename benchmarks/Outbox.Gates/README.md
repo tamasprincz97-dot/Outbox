@@ -2,8 +2,8 @@
 
 Measures the changes that are implemented but not yet decided, and says per plan item whether its gate was met.
 
-CI runs it as the workflow **Decision gates** (`.github/workflows/gates.yml`) and writes the report to the run's
-summary and to the `decision-gates-<run>` artifact.
+CI runs it as the Latchkey CI workflow **Decision gates** (`.latchkey/workflows/gates.yml`) and writes the report to the
+job log and to the `decision-gates` artifact on the run page, kept 7 days.
 
 ## What waits for a decision
 
@@ -14,7 +14,7 @@ in five runs and decided by the owner on 2026-11-12. The runs, the numbers and t
 `docs/performance/decision-gates-2026-11-12.md`; what stayed unmeasured is in
 `docs/performance/not-measured-2026-11-12.md`. Their steps and checks are in this file's history before that date.
 
-One comparison still runs, on the label `benchmark-experiments`: duplicates after a broker stall (E3), this build and
+One comparison still runs, on the marker `[benchmark-experiments]`: duplicates after a broker stall (E3), this build and
 its batch path (`OutboxOptions.BatchPublish`) against the base commit. See "The stall comparison".
 
 ## Adding an undecided change
@@ -34,11 +34,14 @@ gate's own figure; `ahead_share=0.9` allows one round in ten behind.
 
 ## When it runs
 
-- On a pull request that carries the label `benchmark-gates`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
-- On a pull request that changes this folder or the workflow, without a label, under the same condition.
-- The stall comparison on the label `benchmark-experiments`. About 15 minutes.
-- A label keeps its runs going on every later push. Remove it once the report is in.
-- By hand from the Actions tab (`workflow_dispatch`), once the workflow is on the default branch.
+Latchkey CI cannot read pull request labels and does not run on `labeled`, so the opt-ins are markers in a commit
+message of the pull request, read by `ci/gates-decide.sh`:
+
+- On a pull request with a commit whose message carries `[benchmark-gates]`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
+- On a pull request that changes this folder or the workflow, without a marker, under the same condition.
+- The stall comparison on the marker `[benchmark-experiments]`. About 15 minutes.
+- A marker keeps its runs going on every later push of the pull request. To stop them, start the workflow by hand instead (an empty commit `git commit --allow-empty -m "[benchmark-gates]"` adds one).
+- By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run gates.yml --ref <branch>` (`workflow_dispatch`, inputs `rounds`, `delay_ms`, `experiments`).
 
 ## How a difference is judged
 
@@ -73,7 +76,7 @@ The report lists every run's count and in how many runs retries were charged, so
 
 | Step | What the workflow does | What it needs from you |
 | --- | --- | --- |
-| Hardware | Runs on `vars.BENCHMARK_RUNNER`, default the hosted `ubuntu-24.04`. Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | A self-hosted runner label in the repository variable `BENCHMARK_RUNNER`, and `BENCHMARK_HOST_CLASS` = `dedicated` or `bare-metal`. Wrap other jobs on that machine in the same lock |
+| Hardware | Runs on a Latchkey `small` runner (2 vCPU VM, host class `shared`). Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | A larger or custom Latchkey runner in `runs-on:` and `HOST_CLASS` = `dedicated` or `bare-metal` in `.latchkey/workflows/gates.yml`. Latchkey CI has no repository variables |
 | Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
 | Bare-metal tuning | `gates.py` pins the harness with `taskset` when `BENCHMARK_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
 | Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, five launches, `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |

@@ -87,7 +87,7 @@ See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md)
 
 ## CI
 
-`.github/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main`, and weekly. `run-ci.sh` measures these lanes, each compared across libraries:
+The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main` that do, weekly and by hand. Latchkey CI does not filter on `paths:`, so its `decide` job (`ci/comparison-decide.sh`) skips the measurement for other changes. `ci/services.sh` starts the PostgreSQL and RabbitMQ containers. `run-ci.sh` measures these lanes, each compared across libraries:
 
 | Lane | Operation | Libraries |
 | --- | --- | --- |
@@ -154,10 +154,10 @@ On a pull request the base commit is measured first on the same runner, and `com
 
 - **Invalid run:** a lane that did not finish fails the job.
 - **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when both commits are measured again. Each cell on either side uses its lowest sample. Where the base commit's two lowest samples are further apart than the limit, nothing confirms its lowest, and the rise is a warning: the 8 KB read cells allocate by how many payload reads wait for the socket.
-- **Broken base:** if the base commit cannot be measured, the job fails unless the pull request carries the `benchmark-base-broken` label.
+- **Broken base:** if the base commit cannot be measured, the job fails unless a commit message of the pull request carries the marker `[benchmark-base-broken]` (Latchkey CI cannot read labels).
 - **Throughput:** this is reported beside the base commit's value and never fails the job or warns. Four local runs of identical code moved it too far for any useful rule, so measure repeat runs on GitHub's runners before adding one.
 
-Pushes to `main` and the weekly run report without comparing. The job summary and the `comparison-results-*` artifact hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
+Pushes to `main` and the weekly run report without comparing. The job log and the `comparison-results` artifact on the run page (kept 7 days) hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.
 
 To run the same steps locally against the containers above:
 
