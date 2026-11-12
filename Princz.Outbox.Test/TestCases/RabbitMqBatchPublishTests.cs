@@ -1,3 +1,4 @@
+using System.Globalization;
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Serialization;
@@ -44,6 +45,42 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
             Assert.True(delivered.BasicProperties.Persistent);
         }
         Assert.Null(await reader.BasicGetAsync(queue.QueueName, autoAck: true));
+    }
+
+    [Fact]
+    public async Task TheTypeId_IsSentAsTheAmqpType_OnTheSingleAndTheBatchPath()
+    {
+        await using var connection = await ConnectAsync();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName });
+        var batch = new[] { Message(typeId: 1234), Message(typeId: -7) };
+        var results = Unset(batch.Length);
+
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message(typeId: 1234))).Status);
+        await publisher.PublishBatchAsync(batch, results, maxInFlight: 2);
+
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+        var types = new List<string?>();
+        for (var i = 0; i < 3; i++) types.Add((await reader.BasicGetAsync(queue.QueueName, autoAck: true))!.BasicProperties.Type);
+        Assert.Equal(["1234", "1234", "-7"], types);
+    }
+
+    /// <summary>The type string is made once per type id, so a publish allocates none, and it does not follow the thread's culture.</summary>
+    [Fact]
+    public void TypeName_IsOneInvariantStringPerTypeId()
+    {
+        var previous = CultureInfo.CurrentCulture;
+        var culture = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        culture.NumberFormat.NegativeSign = "~";
+        CultureInfo.CurrentCulture = culture;
+        try
+        {
+            Assert.Equal("4321", RabbitMqOutboxPublisher.TypeName(4321));
+            Assert.Same(RabbitMqOutboxPublisher.TypeName(4321), RabbitMqOutboxPublisher.TypeName(4321));
+            Assert.Equal("-8", RabbitMqOutboxPublisher.TypeName(-8));
+        }
+        finally { CultureInfo.CurrentCulture = previous; }
     }
 
     [Fact]

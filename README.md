@@ -1,4 +1,4 @@
-﻿# Princz.Outbox
+﻿﻿# Princz.Outbox
 
 New performance work: [selectable writers, optional versioned MessagePack (LZ4 opt-in) and bounded overlapping batches](docs/performance/options.md).
 
@@ -165,7 +165,9 @@ therefore reserved for messages that fail while the broker is working.
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
 create an owned batch with `OutboxMessageBatch.CopyFrom(...)`. Payload memory remains
-valid until batch disposal, after every publisher finishes. Await pooled `ValueTask`
+valid until batch disposal, after every publisher finishes. The `CancellationToken` of a
+publisher or store call is valid until that call returns: the dispatcher reuses it for later
+phases and batches, so do not keep it for work that outlives the call. Await pooled `ValueTask`
 results exactly once. `GetDeadLettersAsync` and `ReplayAsync` support terminal failures;
 replay preserves identity/content while resetting retry state.
 

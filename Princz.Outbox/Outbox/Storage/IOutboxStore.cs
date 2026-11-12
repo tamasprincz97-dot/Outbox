@@ -9,6 +9,10 @@ public interface IOutboxStore
     /// of the returned batch. A concurrent reader skips them until that batch is saved or disposed. Dispose the batch exactly
     /// when publishing has finished.
     /// </summary>
+    /// <remarks>
+    /// <paramref name="ct"/> is valid for this call only, like the token of every call on the returned batch. The dispatcher
+    /// reuses it for later phases and batches, so a batch that keeps it can see a later time limit.
+    /// </remarks>
     ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default);
     ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default);
     /// <summary>Puts a dead letter back with no retries spent. It rejoins the <see cref="OutboxReadLane.Fresh"/> lane.</summary>

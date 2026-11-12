@@ -55,6 +55,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly Func<int, string?>? _routingKeyForType;
     // Resolved once per type id; a hit allocates nothing.
     private readonly ConcurrentDictionary<int, CachedString> _routingKeys = new();
+    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
+    private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
     private readonly Lock _gate = new();
@@ -291,7 +293,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     var message = messages[next];
                     sending = true;
                     var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        message.TypeId.ToString(CultureInfo.InvariantCulture));
+                        TypeName(message.TypeId));
                     try
                     {
                         await channel.Channel.BasicPublishAsync(_exchange, RoutingKeyFor(message.TypeId), mandatory: true, waiter.Properties,
@@ -417,7 +419,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             }
             // Faults on broker nacks and mandatory returns, both classified below. Memory stays owned by the dispatch batch until this await completes.
             await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                message.TypeId.ToString(CultureInfo.InvariantCulture), message, ct);
+                TypeName(message.TypeId), message, ct);
             return OutboxPublishResult.Published;
         }
         catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
@@ -459,6 +461,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 return false;
         }
     }
+
+    /// <summary>
+    /// The AMQP <c>type</c> property of a message: its type id as invariant text, made once per type id, so a publish
+    /// allocates none. The same string goes out with every message of the type, which is safe to share because it never changes.
+    /// </summary>
+    internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
     private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey
         : _routingKeys.GetOrAdd(typeId, static (id, self) => self._routingKeyForType!(id) is { } key ? new CachedString(key) : self._routingKey, this);

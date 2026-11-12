@@ -67,7 +67,15 @@ published.
 - **The stall comparison job has not run on GitHub.** Its script has unit tests, and E3 ran locally on `main` and on this branch's default path (two repetitions each); `--batch-publish` and the workflow step itself are untested, because GitHub stopped starting jobs for this repository on 2026-11-12 at about 12:34 UTC (every job failed within seconds, before a runner was assigned).
 - **The layout allocation test** (`OutboxLayoutCrossTests.SteadyStateReadAndSave_AllocatesTheSameInBothLayouts`) failed once in CI on timing (13% where 3% is allowed) and passed on the re-run. How often it fails, and whether more paired rounds steady it, is not measured.
 
+## After the decisions: two allocations removed
+
+| Not measured | Why it matters | How to measure |
+|---|---|---|
+| The process lane with the reused time limit (`OutboxPhaseDeadline`) against the commit before it. Tests show 0 B per warm batch in the dispatcher alone, where three fresh sources cost 432 to 464 B; the probe put their time at 0.25 to 0.35 µs per batch | The lane's allocation per batch should fall from about 688 B by that amount; the time is about 2% of a batch, below what a shared runner shows | `BatchTimeLimitBenchmark` in `Princz.Outbox.Benchmark` for the limits alone; `Outbox.Comparisons --process` on this build and on a worktree of the commit before the change, ten interleaved rounds, allocation per batch of the `Princz` row |
+| The dispatcher's two pool operations per batch that the reuse adds (one limit for the read, one for publish and save, from a `ConcurrentQueue`) under several concurrent batches | Lanes share the queue; with one lane it is uncontended | `Outbox.Tuning` with `ConcurrentBatches` 4 and more, against the commit before the change |
+| The cached AMQP type string in the publishers lane. The lane sends type id 1, which never allocated (the runtime keeps the strings of 0 to 299) | The saving exists only for type ids of 300 and more, or negative ones: 32 B per message for a four-digit id | `AmqpTypeNameBenchmark` in `Princz.Outbox.Benchmark` (ids 1 and 9102); in the lane only with a type id of 300 or more in `PublisherComparison` |
+
 ## Not measurements, still open
 
 - The plan's own questions: whether `DeleteMessage` may be the headline completion row, and an in-process figure for the README.
-- To do, not started: removing the three time-limit sources a batch creates and the type-id string per message ([handover-2026-11-12.md](../handover-2026-11-12.md)). Both will need their measurement: allocation per batch in the process lane and per message in the publisher lane, against the base commit.
+- The plan's items are not the only changes on the branch. Two allocations were removed on 2026-11-12 after the runs above, and neither removal is measured in a lane; see "After the decisions".

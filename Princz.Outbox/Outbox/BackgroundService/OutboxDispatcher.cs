@@ -38,6 +38,9 @@ public sealed class OutboxDispatcher(
     private readonly IOutboxBatchPublisher? _batchPublisher = options.Value.BatchPublish ? publisher as IOutboxBatchPublisher : null;
     // One window per batch in flight, reused, so a batch allocates none.
     private readonly ConcurrentQueue<PublishWindow> _windows = new();
+    // The time limit of the phase a batch is in, reused like the windows. Nothing disposes the idle ones: a source that
+    // was reset holds no armed timer and no wait handle.
+    private readonly ConcurrentQueue<OutboxPhaseDeadline> _deadlines = new();
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
     private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType }
@@ -82,6 +85,8 @@ public sealed class OutboxDispatcher(
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(count);
         var successes = ArrayPool<Guid>.Shared.Rent(count);
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
+        // One limit for publishing and then for saving: the phases follow each other.
+        if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
         try
         {
             // The batch span becomes Activity.Current and the finally stops it. It is not kept in a local, so the untraced path
@@ -89,11 +94,7 @@ public sealed class OutboxDispatcher(
             if (OutboxInstrumentation.ActivitySource.HasListeners()) StartBatchActivity(batch, lane);
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
-            // ponytail: three fresh time-limit sources per batch (~450 B). Pooling them with TryReset races the
-            // CancelAfter timer, which could hand a later batch an already-canceled save token; revisit only if this shows up.
-            using var publishDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            publishDeadline.CancelAfter(_options.PublishBatchTimeout);
-            var publishToken = publishDeadline.Token;
+            var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
             var started = Stopwatch.GetTimestamp();
             if (count == 1 || _options.PublishParallelism == 1)
             {
@@ -167,9 +168,10 @@ public sealed class OutboxDispatcher(
             if (publisherUnavailable) OutboxInstrumentation.PublisherOutages.Add(1);
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
-            // Outcomes must survive a host stop, because an unrecorded publish is sent again.
-            using var saveDeadline = new CancellationTokenSource(SaveTimeout);
-            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), saveDeadline);
+            // Every publish has returned, so the publish limit ends here and the same source serves the save.
+            // Outcomes must survive a host stop, because an unrecorded publish is sent again: a stop gives the save a grace period.
+            deadline.Stop();
+            var saveToken = deadline.Start(SaveTimeout, ct, OutcomeGracePeriod);
             var saveStarted = Stopwatch.GetTimestamp();
             OutboxSavedOutcomes outcome;
             try
@@ -180,13 +182,13 @@ public sealed class OutboxDispatcher(
                     && !ct.IsCancellationRequested)
                 {
                     var chained = await owned.SaveAndReadNextAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
-                        _options.BatchSize, saveDeadline.Token);
+                        _options.BatchSize, saveToken);
                     outcome = chained.Saved;
                     chain.Next = chained.Next;
                 }
                 else
                 {
-                    outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveDeadline.Token);
+                    outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
                 }
             }
             finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
@@ -216,6 +218,9 @@ public sealed class OutboxDispatcher(
                 // Only the written entries hold error text.
                 failures.AsSpan(0, failedCount).Clear();
                 ArrayPool<OutboxRetry>.Shared.Return(failures);
+                // Whatever phase the batch left in: its calls have returned, on the error paths too.
+                deadline.Stop();
+                _deadlines.Enqueue(deadline);
                 StopBatchActivity();
             }
         }
@@ -276,12 +281,16 @@ public sealed class OutboxDispatcher(
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<IOutboxReadBatch> ReadAsync(OutboxReadLane lane, CancellationToken ct)
     {
-        using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        readDeadline.CancelAfter(_options.BatchReadTimeout);
-        try { return await store.ReadBatchAsync(_options.BatchSize, lane, readDeadline.Token); }
+        if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
+        try { return await store.ReadBatchAsync(_options.BatchSize, lane, deadline.Start(_options.BatchReadTimeout, ct)); }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             return ThrowHelper.ThrowTimeoutException<IOutboxReadBatch>($"Reading an outbox batch took longer than {nameof(OutboxOptions.BatchReadTimeout)}.", ex);
+        }
+        finally
+        {
+            deadline.Stop();
+            _deadlines.Enqueue(deadline);
         }
     }
 

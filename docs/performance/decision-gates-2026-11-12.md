@@ -29,7 +29,7 @@ Further decisions of the same day:
 - The checks of these items left `gates.py`: its `STEPS`, `ITEMS` and `CHECKS` are empty, and the gates job is skipped
   until an undecided change adds to them. The E12 sweep left the experiments job with A2.
 - The stall test stays, judged against the base commit in the same job (see "Run #6").
-- Two allocations found by the scan are to be removed (see "Other measurements"); not started.
+- Two allocations found by the scan were removed after these runs, at the owner's request (see "Other measurements"); neither removal is measured in a lane.
 - What stayed unmeasured is in [not-measured-2026-11-12.md](not-measured-2026-11-12.md).
 
 Commit names: the branch was rewritten after these runs. Run #9's head `46fa161` was the commit that added
@@ -305,11 +305,24 @@ times as ratios). Not committed.
 | The three time-limit sources a batch creates (`OutboxDispatcher`, read, publish, save) | 432 to 464 B, 0.25 to 0.35 µs | Reused with `TryReset`: 0 B, 0.15 to 0.23 µs |
 | The AMQP type property, `TypeId.ToString` per message (`RabbitMqOutboxPublisher`, two sites) | Type id 9102: 32 B, 9.5 ns. Type id 1: 0 B | Cached per type id: 0 B, 2 ns |
 
-The time-limit sources are about 63% of the 688 B a warm batch still allocates and about 2% of its time. The comment in
-`OutboxDispatcher` rejects reuse because of a `TryReset` race; `TryReset` returns false once cancellation was requested,
-but a publisher that keeps the token past its publish would see a later batch's cancellation. Neither change was made
-in these runs. The owner asked on 2026-11-12 for both allocations to be removed; that work has not started
-([handover-2026-11-12.md](../handover-2026-11-12.md)).
+The time-limit sources are about 63% of the 688 B a warm batch still allocates and about 2% of its time. Neither change
+was made in these runs.
+
+Both were removed afterwards, on 2026-11-12, at the owner's request (release notes). What that work found:
+
+- The comment in `OutboxDispatcher` had rejected reuse because of a race between `TryReset` and the `CancelAfter` timer.
+  The runtime closes that race: `TryReset` (.NET 10.0.0 source) stops the timer and succeeds only when the timer was never
+  queued to fire, so a source it reset cannot be canceled by the old limit. A source that fired is replaced. A naive reset
+  (stop the timer, then look at the token) does lose the race: `OutboxPhaseDeadlineTests` failed against it at round 1,122
+  of 1,500, and passes with `TryReset`.
+- What reuse does cost: the next phase or batch gets the same token, so a publisher or store that keeps a token after its
+  call returned sees a later limit. The contracts now say not to keep one; the built-in publishers and stores keep none.
+- Test-verified on the cloud VM: a warm dispatch of 100 messages with an allocation-free store and publisher allocates
+  nothing (432 B before, 464 B with a host token).
+- The type string never allocated for type ids 0 to 299: the runtime keeps those strings. The cache saves 32 B per
+  message only for larger or negative ids, and the comparison harness sends type id 1.
+- Not measured: either change in a lane. `BatchTimeLimitBenchmark` and `AmqpTypeNameBenchmark` in `Princz.Outbox.Benchmark`
+  are the committed form of the probe above.
 
 A scan of the thirteen library files the pull request touches for known .NET performance patterns found nothing else:
 all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per-batch buffers rented and returned.

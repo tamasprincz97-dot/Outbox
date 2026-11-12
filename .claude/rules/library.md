@@ -34,6 +34,7 @@ paths:
 - A publisher reports each outcome as an `OutboxPublishResult` and throws only for bugs and cancellation.
 - A batch in which nothing was confirmed is an outage and spends no retries. Retries are for messages that fail while the broker works.
 - Each phase of a batch has a time limit, because the batch holds a connection and row locks across broker I/O.
+- The limit is a reused source (`OutboxPhaseDeadline`): reset with `TryReset` when it did not fire, replaced when it did. A token is valid until its call returns, so nothing keeps one.
 
 ## Schema
 

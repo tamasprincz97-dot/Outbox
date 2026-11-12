@@ -97,10 +97,10 @@ Compare the experimental synchronous `GetBytes` path with asynchronous streaming
 
 Profile cold and warm database reads separately: TOAST access/decompression, bytes sent, payload copying, JSON transcoding and broker transfer. Current small-table EXPLAIN runs hit shared buffers and do not demonstrate a disk-read bottleneck. Consider payload layout/storage changes only after isolating an expensive stage.
 
-To do, asked for by the owner on 2026-11-12 and not started (see [handover-2026-11-12.md](../handover-2026-11-12.md); probe numbers in [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md), "Other measurements"):
+Done on 2026-11-12 at the owner's request, not measured in the lanes (release notes; probe numbers in [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md), "Other measurements"):
 
-- Remove the three time-limit `CancellationTokenSource`s a batch creates in `OutboxDispatcher` (432 to 464 B and 0.25 to 0.35 µs per batch; reused with `TryReset`: 0 B). The risk to design around: `TryReset` races the `CancelAfter` timer, and a publisher that keeps a token past its publish would see a later batch's cancellation.
-- Remove the AMQP type string per message in `RabbitMqOutboxPublisher` (`TypeId.ToString` is 32 B and 9.5 ns per message for a four-digit id, 0 B for a one-digit id; cached per type id: 0 B, 2 ns).
+- A batch's three time-limit `CancellationTokenSource`s are one reused `OutboxPhaseDeadline`. Reuse is safe because `TryReset` succeeds only when the timer has not fired and can no longer fire, and a source that fired is replaced. What it costs: a token kept past its call sees a later limit, so the publisher and store contracts now forbid keeping one.
+- The AMQP type string is made once per type id in `RabbitMqOutboxPublisher`. It only ever cost an allocation for type ids outside 0 to 299, because the runtime keeps those strings.
 
 The old `PooledOutboxMessageStructDto` is used by benchmark experiments, not the asynchronous production dispatcher. Its span/ref-struct lifetime cannot simply replace the current owned memory descriptors across awaits. Further pooling or unmanaged storage needs a measured gain and explicit ownership/cleanup rules.
 

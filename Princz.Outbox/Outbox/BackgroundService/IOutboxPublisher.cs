@@ -10,6 +10,11 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// A publisher whose messages share a transport resource, so one message can fail others, reports those others as
 /// <see cref="OutboxPublishStatus.Interrupted"/>. The dispatcher republishes each of them through
 /// <see cref="PublishAloneAsync"/> and charges a retry when that fails too.
+/// <para>
+/// The <see cref="CancellationToken"/> of a call is valid until the returned task completes. The dispatcher reuses it for
+/// later phases and batches, so a publisher that keeps it longer (in a background task, say) can see a later batch's
+/// deadline. A token that has fired is never reused.
+/// </para>
 /// </remarks>
 public interface IOutboxPublisher
 {
