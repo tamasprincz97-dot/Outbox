@@ -3,7 +3,6 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Princz.Outbox.Serialization;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;

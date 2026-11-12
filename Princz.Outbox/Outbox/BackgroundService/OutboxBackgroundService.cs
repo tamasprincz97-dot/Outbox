@@ -1,11 +1,7 @@
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Logging;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Telemetry;
-using Princz.Outbox.Outbox.Options;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// The fresh lane: waits for a signal (a commit, the poll timer or startup), then drains fresh rows until nothing is left.

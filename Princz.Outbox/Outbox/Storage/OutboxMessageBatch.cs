@@ -1,10 +1,8 @@
 using System.Buffers;
 using System.Collections;
 using DotNext.Buffers;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
 
-namespace Princz.Outbox.Outbox.Storage;
+namespace Princz.Outbox;
 
 /// <summary>
 /// Owns the message descriptors and one contiguous payload buffer until every asynchronous publisher has finished.

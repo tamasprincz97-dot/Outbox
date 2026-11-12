@@ -1,6 +1,6 @@
 ﻿using BenchmarkDotNet.Attributes;
 using Npgsql;
-using Princz.Outbox.Utils;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 
@@ -23,12 +23,12 @@ public class InsertOutboxMessagesInBusinessTransactionBenchmark : OutboxDatabase
 
     private protected override async Task UnitAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare)
     {
-        var insert = Rent(commands, Inserts, static () => new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlArrayWriteBuffer(Princz.Outbox.Outbox.Storage.OutboxLayoutSql.Single), lane.Insert);
+        var insert = Rent(commands, Inserts, static () => new Princz.Outbox.Persistence.Npgsql.NpgsqlArrayWriteBuffer(Princz.Outbox.Persistence.Npgsql.OutboxLayoutSql.Single), lane.Insert);
         try
         {
             for (var i = 0; i < BatchSize; i++)
-                insert.Add(OutboxMessageIds.New(), InsertedTypeId, i * PayloadBytes, PayloadBytes, Princz.Outbox.Serialization.OutboxContentEncoding.None);
-            var command = insert.Bind(connection, transaction, lane.Payload, Princz.Outbox.Serialization.OutboxContentFormat.Raw, end: true);
+                insert.Add(OutboxMessageIds.New(), InsertedTypeId, i * PayloadBytes, PayloadBytes, Princz.Outbox.OutboxContentEncoding.None);
+            var command = insert.Bind(connection, transaction, lane.Payload, Princz.Outbox.OutboxContentFormat.Raw, end: true);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             await command.ExecuteNonQueryAsync();
         }

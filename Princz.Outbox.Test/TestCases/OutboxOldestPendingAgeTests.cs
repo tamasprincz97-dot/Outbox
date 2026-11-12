@@ -1,10 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Telemetry;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;

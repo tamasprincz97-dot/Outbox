@@ -1,5 +1,4 @@
 using CommunityToolkit.Diagnostics;
-using Princz.Outbox.Logging;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -8,11 +7,8 @@ using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Telemetry;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// Dispatches one batch while its transaction holds the row locks: read, publish, save the outcomes, commit.
@@ -274,7 +270,7 @@ public sealed class OutboxDispatcher(
         if (!OutboxInstrumentation.MessageAgeAtPublish.Enabled || completed.IsEmpty) return;
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         foreach (var id in completed)
-            OutboxInstrumentation.MessageAgeAtPublish.Record((now - Utils.OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
+            OutboxInstrumentation.MessageAgeAtPublish.Record((now - OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
     }
 
     /// <summary>The publish deadline starts after this, so reading needs its own limit to keep the transaction's age finite.</summary>

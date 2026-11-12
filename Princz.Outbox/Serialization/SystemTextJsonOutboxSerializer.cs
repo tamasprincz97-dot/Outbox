@@ -3,7 +3,7 @@ using CommunityToolkit.Diagnostics;
 using System.Text.Json;
 using Microsoft.Extensions.ObjectPool;
 
-namespace Princz.Outbox.Serialization
+namespace Princz.Outbox
 {
     public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
     {

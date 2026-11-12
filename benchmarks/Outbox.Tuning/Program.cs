@@ -10,17 +10,13 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.Tuning;
 
@@ -298,7 +294,7 @@ internal static class Program
                 await using var unit = await producer.CreateUnitOfWorkAsync();
                 foreach (var message in input)
                 {
-                    message.OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New();
+                    message.OutboxMessageId = Princz.Outbox.OutboxMessageIds.New();
                     expected.Add(message.OutboxMessageId);
                     expectedPayloads.Add(message.OutboxMessageId, message.Text);
                     unit.AddOutboxMessage(message);

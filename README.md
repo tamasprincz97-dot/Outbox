@@ -10,9 +10,29 @@ Status and breaking changes: [release notes](docs/performance/release-notes.md).
 
 Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).
 
+## Packages
+
+The library is nine packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+
+| Package | Holds | Brings |
+|---|---|---|
+| `Princz.Outbox.Abstractions` | The event interfaces and ids (`IOutboxEvent`, `OutboxEvent`, `OutboxMessageIds`) and the contracts a storage, publisher, serializer or inbox repository implements (`IOutboxStore`, `IOutboxPublisher`, `IOutboxSerializer`, `IOutboxUnitOfWorkProvider`, `IInboxRepository`) | the ULID package only |
+| `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry and the System.Text.Json serializer | no database and no broker client |
+| `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
+| `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
+| `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` | RabbitMQ.Client |
+| `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
+| `Princz.Outbox.Serialization.MemoryPack` | `AddMemoryPackSerializer` | MemoryPack |
+| `Princz.Outbox.Serialization.MessagePack` | `AddRabbitMqOutboxSerializer`, `AddMessagePackOutboxSerializer` | MessagePack |
+| `Princz.Outbox.Compression.Zstd` | `AddZstdDictionaryOutboxSerializer` | ZstdSharp |
+
+A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
+
+Register a publisher yourself: the dispatcher has no default one. Call `AddMassTransitOutboxPublisher()`, or register a `RabbitMqOutboxPublisher` or your own `IOutboxPublisher` as a singleton. A host without a publisher fails at startup with an error that names `IOutboxPublisher`.
+
 ## Projects
 
-- `Princz.Outbox` — the library
+- The nine package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 
@@ -72,7 +92,7 @@ Register an `IDbContextFactory<TContext>` for a PostgreSQL context implementing
 and publisher, and call `AddOutboxProcessorBackgroundService()`. Alternatively,
 `AddNpgsqlOutboxServices(dataSource)` registers the direct Npgsql writer and store.
 The caller owns a supplied data source. Apply the EF migrations before processing;
-`Princz.Outbox/outbox.sql` (SingleTable) and `Princz.Outbox/outbox-split.sql` (Split) are the
+`Princz.Outbox.Persistence.Npgsql/outbox.sql` (SingleTable) and `Princz.Outbox.Persistence.Npgsql/outbox-split.sql` (Split) are the
 idempotent deployment scripts; a test compares them with the migrations. PostgreSQL 14 or later
 is required, and the tests run against 17. Bring-your-own contexts call `modelBuilder.AddOutboxEntities(layout)`
 (the entity no longer carries `[EntityTypeConfiguration]`), need the corresponding model migration in
@@ -195,7 +215,8 @@ producer and consumer are different services, set the consumer's inbox retention
 producer's failed retention yourself; validation only sees one service's options.
 
 Override `ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct)`
-for atomic business writes. EF handlers use `session.DbContext`; direct Npgsql handlers
+for atomic business writes. EF handlers use `session.DbContext` (an extension property in the namespace
+`Princz.Outbox.Persistence.EFCore`; null for a session that is not an EF one); direct Npgsql handlers
 enlist commands in `session.Transaction` on its connection. The consumer saves and
 commits the marker and enlisted business writes together. Handlers must not commit or
 dispose that transaction/context themselves. Unrelated connections and external effects
@@ -302,7 +323,7 @@ alert when it keeps rising, because then no running version knows that type.
 ## Direct RabbitMQ publishing
 
 For new direct RabbitMQ setups, reference the optional
-[MessagePack integration](integrations/Princz.Outbox.MessagePack/README.md) and call
+[MessagePack integration](Princz.Outbox.Serialization.MessagePack/README.md) and call
 `services.AddRabbitMqOutboxSerializer()`. It defaults to versioned plain MessagePack
 (pass `useLz4: true` for LZ4), supports public event classes without attributes, and can decode existing JSON
 rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
@@ -310,7 +331,7 @@ so each stored row gets the matching content type. Explicit JSON and MemoryPack
 registrations remain supported; the first serializer registration wins. MemoryPack
 requires generated event contracts. Payload formats: MemoryPack, MessagePack (Standard or the .NET-only Native
 resolver), and either of them with Zstandard level 3 and a trained dictionary through the optional
-[Zstd integration](integrations/Princz.Outbox.Zstd/README.md). See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
+[Zstd integration](Princz.Outbox.Compression.Zstd/README.md). See the [codec and incremental-reader measurements](docs/performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
 
 Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-owned
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
@@ -346,7 +367,7 @@ Every message carries `message-id`, `type` (the type id), `timestamp` (the id's 
 when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` routes by type id,
 resolved once per type. This adapter uses raw bytes rather than
 MassTransit's envelope: configure compatible consumers, including raw JSON options
-when using MassTransit receivers. Keep the default `MassTransitOutboxPublisher` for
+when using MassTransit receivers. Keep `MassTransitOutboxPublisher` (`AddMassTransitOutboxPublisher()`) for
 existing normal MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
@@ -378,7 +399,7 @@ decode times were not measured:
 The trained dictionary is what makes compression pay off on small messages (without one, Zstd does not shrink them), and
 with it no message in the sets crossed PostgreSQL's 2 KB TOAST threshold. Every reader of a compressed row needs the
 dictionary it was written with. Select MessagePack's resolver with `MessagePackOutboxResolver` and the dictionary
-formats with the [Zstd integration](integrations/Princz.Outbox.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
+formats with the [Zstd integration](Princz.Outbox.Compression.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
 
 
 Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed

@@ -16,8 +16,8 @@ using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
 using Experiments.Shared;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace E1.RetryIndex;
 
@@ -105,7 +105,7 @@ internal static class Program
     private static string LibraryConst(string name)
     {
         const BindingFlags Any = BindingFlags.NonPublic | BindingFlags.Public;
-        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Outbox.Storage.OutboxLayoutSql", throwOnError: true)!;
+        var type = typeof(NpgsqlOutboxStore).Assembly.GetType("Princz.Outbox.Persistence.Npgsql.OutboxLayoutSql", throwOnError: true)!;
         var single = type.GetField("Single", Any | BindingFlags.Static)!.GetValue(null)!;
         return (string)type.GetProperty(name, Any | BindingFlags.Instance)!.GetValue(single)!;
     }

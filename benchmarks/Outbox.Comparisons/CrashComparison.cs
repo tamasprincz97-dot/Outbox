@@ -4,11 +4,8 @@ using System.Text.Json;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Outbox.Comparisons;
 

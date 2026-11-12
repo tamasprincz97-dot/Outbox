@@ -2,10 +2,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.

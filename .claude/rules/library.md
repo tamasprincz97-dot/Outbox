@@ -1,7 +1,11 @@
 ---
 paths:
   - "Princz.Outbox/**"
-  - "integrations/**"
+  - "Princz.Outbox.Abstractions/**"
+  - "Princz.Outbox.Persistence.*/**"
+  - "Princz.Outbox.Transport.*/**"
+  - "Princz.Outbox.Serialization.*/**"
+  - "Princz.Outbox.Compression.*/**"
 ---
 
 # Library code
@@ -38,8 +42,12 @@ paths:
 
 ## Schema
 
-A schema change touches all of these: both migration sets (`Migrations/` and `Migrations/Split/`), `outbox.sql`, `outbox-split.sql`, and `OutboxSchema.PostCreateSql` for what EF cannot express. A database made by `EnsureCreated` runs `PostCreateSql` afterwards.
+A schema change touches all of these: both migration sets (`Migrations/` and `Migrations/Split/` in `Princz.Outbox.Persistence.EFCore`), `outbox.sql` and `outbox-split.sql` in `Princz.Outbox.Persistence.Npgsql`, and `OutboxSchema.PostCreateSql` for what EF cannot express. A database made by `EnsureCreated` runs `PostCreateSql` afterwards.
 
-## Internals for other projects
+## Packages and internals
 
-`Princz.Outbox/Global.cs` lists the projects that see internals: the tests, `Outbox.Tuning`, `Princz.Outbox.Benchmark` and `E12.SplitLayout`. `Outbox.Comparisons` uses the public API only, which keeps its rows honest.
+- `Princz.Outbox.Abstractions` holds the contracts and references only the ULID package. The core (`Princz.Outbox`) references the Abstractions and no database, broker client or codec. `PackageBoundaryTests` fails when either rule breaks, or when a satellite references more than its own dependency.
+- A namespace is its package's name. The Abstractions and the core share `Princz.Outbox`; the EF migrations keep `.Migrations` and `.Migrations.Split`. Folders inside a project group files and do not add namespace segments.
+- Inside `Princz.Outbox.Persistence.*` and `Princz.Outbox.Transport.*`, the names `Npgsql` and `MassTransit` mean the library's own namespaces. Import the driver with a `using` at the top of the file, or write `global::Npgsql` and `global::MassTransit`.
+- Each project except the Abstractions has a `Global.cs` that lists who sees its internals. The core lists the four persistence and transport projects, and the Npgsql persistence project lists the EF Core one; that is why the packages are released together. Each also lists the tests, `Outbox.Tuning`, `Princz.Outbox.Benchmark` and `E12.SplitLayout`. `Outbox.Comparisons` uses the public API only, which keeps its rows honest.
+- A registration method lives in its package's own extension class, in the package's namespace.

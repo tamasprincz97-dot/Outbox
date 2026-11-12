@@ -1,6 +1,8 @@
 using BenchmarkDotNet.Attributes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using Princz.Outbox;
+// The namespaces of a base commit from before the package split; see BaseCommitNamespaces.cs.
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.Options;
 using Princz.Outbox.Outbox.Storage;

@@ -1,14 +1,11 @@
-﻿using Princz.Outbox.Utils;
-using System.Buffers;
+﻿using System.Buffers;
 using System.Text.Json;
 using MessagePack;
 using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
 using Xunit;
+using Princz.Outbox.Serialization.MemoryPack;
 
 namespace Princz.Outbox.Test.TestCases;
 

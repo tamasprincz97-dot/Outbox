@@ -1,4 +1,3 @@
-using Princz.Outbox.Outbox.Storage;
 
 namespace Princz.Outbox.Test.TestUtils;
 

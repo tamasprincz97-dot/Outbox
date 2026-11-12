@@ -1,13 +1,13 @@
 using Microsoft.Extensions.Options;
 
-namespace Princz.Outbox.Outbox.Options
+namespace Princz.Outbox
 {
     public sealed class OutboxOptions
     {
         /// <summary>
         /// How often the fresh-lane worker polls for new messages when no signal woke it. Default: 5 seconds; sub-second values
         /// are allowed (an empty poll is one index probe). A commit in the same process, or through
-        /// <see cref="BackgroundService.NpgsqlOutboxNotifier"/> in another one, wakes the worker without waiting for the poll.
+        /// <c>NpgsqlOutboxNotifier</c> (Princz.Outbox.Persistence.Npgsql) in another one, wakes the worker without waiting for the poll.
         /// </summary>
         public TimeSpan PollInterval { get; set; } = TimeSpan.FromSeconds(5);
 
@@ -59,8 +59,8 @@ namespace Princz.Outbox.Outbox.Options
         /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
         /// A broker stall is classified per batch: a batch with nothing confirmed spends no retries, and a batch that had a confirmed
         /// publish charges a retry to its own messages still in flight.
-        /// An interrupted message is republished through <see cref="BackgroundService.IOutboxPublisher.PublishAloneAsync"/>;
-        /// <see cref="BackgroundService.RabbitMqOutboxPublisher"/> holds back every other send, from all batches, while it runs.
+        /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
+        /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
         /// </summary>
         public int ConcurrentBatches { get; set; } = 1;
 
@@ -145,7 +145,7 @@ namespace Princz.Outbox.Outbox.Options
         /// <summary>
         /// How far into the future (by this process's <see cref="TimeProvider"/>) a message id's time may lie at enqueue.
         /// Default: 1 minute. Every writer rejects ids outside [2020-01-01, now + this]; see
-        /// <see cref="Interface.IOutboxEvent.OutboxMessageId"/>. It bounds how far a producer whose clock runs ahead can push
+        /// <see cref="IOutboxEvent.OutboxMessageId"/>. It bounds how far a producer whose clock runs ahead can push
         /// its rows behind (in claim order) or in front of others.
         /// </summary>
         public TimeSpan MaxIdClockSkew { get; set; } = DefaultMaxIdClockSkew;

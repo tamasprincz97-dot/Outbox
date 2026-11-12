@@ -1,7 +1,3 @@
-using Princz.Outbox.Inbox;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Telemetry;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestContainers;
 using Princz.Outbox.Test.TestUtils;
@@ -11,6 +7,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using System.Diagnostics.Metrics;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestUtils.PostgreSql
 {
@@ -41,6 +39,7 @@ namespace Princz.Outbox.Test.TestUtils.PostgreSql
             // Postgres — outbox + inbox need a real DbContext
             services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(_fixture.TestDbInDocker.TestDbContextFactory);
             services.AddOutboxServices<FirstMicroserviceDbContext>();
+            services.AddMassTransitOutboxPublisher();
 
             // Inbox — generic overload wires IInboxRepository via factory
             services.AddInboxServices<FirstMicroserviceDbContext>();

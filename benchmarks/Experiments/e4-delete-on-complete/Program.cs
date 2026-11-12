@@ -20,17 +20,12 @@ using Microsoft.Extensions.Logging;
 using Npgsql;
 using NpgsqlTypes;
 using Experiments.Shared;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace E4;
 

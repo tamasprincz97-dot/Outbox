@@ -1,21 +1,16 @@
-﻿using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
-using System.Buffers;
+﻿using System.Buffers;
 using System.Data.Common;
 using DotNext.Buffers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Npgsql;
-using Princz.Outbox.Outbox.UnitOfWork;
-using Princz.Outbox.Outbox.UnitOfWork.EFCore;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -209,7 +204,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using var producers = new NpgsqlOutboxNotifier(source, channel);
         using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await listener.WaitAsync(patience.Token);
-        var interceptor = new EFCore.OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: producers);
+        var interceptor = new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: producers);
         await using var context = TestDbContextFactory.CreateDbContext(o => o.AddInterceptors(interceptor));
         var woken = listener.WaitAsync(patience.Token).AsTask();
 
@@ -218,7 +213,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         if (explicitTransaction)
         {
             await using var rolledBack = await context.Database.BeginTransactionAsync();
-            EFCore.OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(0));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(0));
             await context.SaveChangesAsync();
             context.ChangeTracker.Clear();
         }
@@ -227,7 +222,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
 
         await using (var transaction = explicitTransaction ? await context.Database.BeginTransactionAsync() : null)
         {
-            EFCore.OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message(1));
             await context.SaveChangesAsync();
             if (transaction is not null)
             {

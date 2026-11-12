@@ -1,9 +1,9 @@
 using System.Data;
 using Npgsql;
-using Princz.Outbox.Inbox.Repository.Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 

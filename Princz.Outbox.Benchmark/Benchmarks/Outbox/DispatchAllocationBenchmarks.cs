@@ -1,6 +1,6 @@
 using System.Globalization;
 using BenchmarkDotNet.Attributes;
-using Princz.Outbox.Outbox.BackgroundService;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Benchmark.Outbox;
 

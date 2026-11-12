@@ -8,15 +8,12 @@ using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Interface;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.UnitOfWork.Npgsql;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.Comparisons;
 
@@ -186,7 +183,7 @@ internal static class SerializationComparison
     private static OrderPlaced CreateOrder(int payloadBytes)
     {
         var random = new Random(17893 + payloadBytes);
-        var order = new OrderPlaced { OutboxMessageId = Princz.Outbox.Utils.OutboxMessageIds.New(), CustomerId = new Guid(random.NextInt64().ToString("x32")), PlacedAtUtc = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc), Status = "PaymentAuthorized", Currency = "EUR", Total = 1234.56m, ShippingAddress = "Example Street 12, 1051 Budapest, Hungary" };
+        var order = new OrderPlaced { OutboxMessageId = Princz.Outbox.OutboxMessageIds.New(), CustomerId = new Guid(random.NextInt64().ToString("x32")), PlacedAtUtc = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc), Status = "PaymentAuthorized", Currency = "EUR", Total = 1234.56m, ShippingAddress = "Example Street 12, 1051 Budapest, Hungary" };
         var lines = new List<OrderLine>();
         // Lines are added until the JSON form reaches the requested size, so every format encodes the same event.
         while (JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length < payloadBytes)

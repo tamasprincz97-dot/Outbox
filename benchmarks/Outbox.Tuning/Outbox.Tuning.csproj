@@ -4,8 +4,10 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
-    <ProjectReference Include="../../integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
     <PackageReference Include="MemoryPack" />
     <PackageReference Include="Npgsql" />
   </ItemGroup>

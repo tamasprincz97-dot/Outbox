@@ -1,4 +1,3 @@
-using Princz.Outbox.Utils;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;

@@ -7,16 +7,12 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Options;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
-using Princz.Outbox.Utils;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -435,14 +431,14 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
         private readonly OutboxTestTables _tables = OutboxTestTables.For(layout);
         private readonly Guid[] _ids = new Guid[Size];
         private NpgsqlPooledOutboxStore? _store;
-        private Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider? _provider;
+        private Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWorkProvider? _provider;
 
         /// <summary>Bytes allocated per batch in this round.</summary>
         public async Task<double> RoundAsync()
         {
             _store ??= new NpgsqlPooledOutboxStore(_source) { Layout = layout };
-            _provider ??= new Princz.Outbox.Outbox.UnitOfWork.Npgsql.NpgsqlOutboxUnitOfWorkProvider(_source,
-                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Outbox.UnitOfWork.Npgsql.OutboxWriterMode.Array, layout: layout);
+            _provider ??= new Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWorkProvider(_source,
+                TestDataFactory.JsonOutboxSerializer, TimeProvider.System, writerMode: Princz.Outbox.Persistence.Npgsql.OutboxWriterMode.Array, layout: layout);
             await using (var connection = await _source.OpenConnectionAsync())
             await using (var truncate = new NpgsqlCommand(_tables.Truncate, connection))
                 await truncate.ExecuteNonQueryAsync();

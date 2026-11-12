@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox</RootNamespace>
+
+    <PackageId>Princz.Outbox.Persistence.Npgsql</PackageId>
+    <Version>1.2.0-preview.1</Version>
+    <Authors>Tamás Princz</Authors>
+    <Description>PostgreSQL storage for Princz.Outbox over Npgsql: the dispatch stores, the transaction-bound writers, retention, partitioning, the notifiers and the inbox repository.</Description>
+    <PackageTags>outbox;inbox;transactional;messaging;postgresql;npgsql;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
+    <PackageReference Include="CommunityToolkit.Diagnostics" />
+    <PackageReference Include="DotNext" />
+    <PackageReference Include="Microsoft.Extensions.ObjectPool" />
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+</Project>

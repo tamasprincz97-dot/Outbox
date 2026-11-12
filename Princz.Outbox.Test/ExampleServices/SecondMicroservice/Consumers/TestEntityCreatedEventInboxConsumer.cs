@@ -1,9 +1,8 @@
-﻿using Princz.Outbox.Inbox;
-using Princz.Outbox.Inbox.Repository;
-using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+﻿using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.ExampleServices.SecondMicroservice.Entities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers
 {

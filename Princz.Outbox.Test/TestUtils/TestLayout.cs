@@ -1,4 +1,4 @@
-using Princz.Outbox.Outbox.Storage;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestUtils;
 

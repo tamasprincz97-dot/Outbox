@@ -1,7 +1,7 @@
 using Microsoft.EntityFrameworkCore;
-using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 

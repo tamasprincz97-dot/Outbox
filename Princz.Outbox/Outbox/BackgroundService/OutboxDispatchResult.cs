@@ -1,4 +1,4 @@
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>What one batch achieved. Acknowledged, Retried and Released are durable because their commit succeeded.</summary>
 /// <remarks>

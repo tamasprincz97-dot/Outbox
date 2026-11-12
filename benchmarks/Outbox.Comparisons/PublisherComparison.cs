@@ -2,12 +2,11 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Threading.Channels;
 using MassTransit;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Transport.MassTransit;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.Comparisons;
 

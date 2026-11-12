@@ -1,6 +1,6 @@
 using MemoryPack;
 using MessagePack;
-using Princz.Outbox.Outbox.Interface;
+using Princz.Outbox;
 
 namespace Outbox.Experiments.Shared;
 

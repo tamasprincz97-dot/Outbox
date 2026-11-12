@@ -1,8 +1,7 @@
-﻿using Princz.Outbox.Utils;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+﻿using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
+using Princz.Outbox.Serialization.MemoryPack;
 
 namespace Princz.Outbox.Test.TestCases
 {

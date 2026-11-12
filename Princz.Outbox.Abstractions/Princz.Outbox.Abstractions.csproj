@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox</RootNamespace>
+
+    <PackageId>Princz.Outbox.Abstractions</PackageId>
+    <Version>1.2.0-preview.1</Version>
+    <Authors>Tamás Princz</Authors>
+    <Description>Contracts of Princz.Outbox: the event interfaces and ids, and the interfaces a storage, publisher, serializer or inbox repository implements. No hosting, database or broker dependency.</Description>
+    <PackageTags>outbox;inbox;transactional;messaging;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ByteAether.Ulid" />
+  </ItemGroup>
+</Project>

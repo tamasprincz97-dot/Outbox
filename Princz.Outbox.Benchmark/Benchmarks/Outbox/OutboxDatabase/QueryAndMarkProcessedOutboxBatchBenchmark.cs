@@ -16,6 +16,6 @@ public class QueryAndMarkProcessedOutboxBatchBenchmark : OutboxProcessingStrateg
     private protected override async Task UnitAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare)
     {
         var read = await ReadAsync(lane, connection, transaction, commands, prepare);
-        await SaveAsync(lane, connection, transaction, commands, prepare, lane.ReadIds.AsMemory(0, read), ReadOnlyMemory<Princz.Outbox.Outbox.Storage.OutboxRetry>.Empty);
+        await SaveAsync(lane, connection, transaction, commands, prepare, lane.ReadIds.AsMemory(0, read), ReadOnlyMemory<Princz.Outbox.OutboxRetry>.Empty);
     }
 }

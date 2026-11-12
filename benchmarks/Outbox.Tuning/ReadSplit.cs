@@ -4,9 +4,8 @@ using System.Text;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Outbox.Tuning;
 

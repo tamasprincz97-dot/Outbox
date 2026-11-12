@@ -1,6 +1,5 @@
-using Princz.Outbox.Outbox.Storage;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// What one draining lane carries from a dispatch to its next one: the batch the last save claimed in its own round trip.

@@ -1,13 +1,10 @@
-﻿using Princz.Outbox.Serialization;
-using Princz.Outbox.Utils;
-using Microsoft.EntityFrameworkCore;
+﻿using Microsoft.EntityFrameworkCore;
 using Npgsql;
-using Princz.Outbox.Outbox.Database;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -402,7 +399,7 @@ public abstract class LaneFromDbContextOutboxStoreContractTests(LayoutDatabases 
     : OutboxStoreContractTests(databases, layout)
 {
     private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
-        new NpgsqlLaneOutboxStore(TestDbContextFactory.CreateDbContext, lanes: 2) { Completion = completion, Layout = Layout };
+        new NpgsqlLaneOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext), lanes: 2) { Completion = completion, Layout = Layout };
 }
 
 [Collection(Name)]

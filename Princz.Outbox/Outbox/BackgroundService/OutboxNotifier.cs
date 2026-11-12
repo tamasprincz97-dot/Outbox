@@ -1,7 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>A bounded in-process notification channel shared by producers and the local worker. The default notifier.</summary>
 public sealed class OutboxNotifier : IOutboxNotifier

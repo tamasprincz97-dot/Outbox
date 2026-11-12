@@ -1,4 +1,3 @@
-using Princz.Outbox.Serialization;
 using System.Diagnostics;
 using System.Text.Json;
 using EricksonLopez.Outbox;
@@ -19,14 +18,13 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Inbox;
-using Princz.Outbox.Inbox.Repository;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Storage;
 using SlimMessageBus.Host;
 using Wolverine;
 using Wolverine.Persistence.Durability;
 using Wolverine.Runtime.Serialization;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Transport.MassTransit;
 using EricksonMessage = EricksonLopez.Outbox.OutboxMessage;
 using MassTransitOutboxMessage = MassTransit.EntityFrameworkCoreIntegration.OutboxMessage;
 
@@ -161,7 +159,7 @@ internal static class ProcessComparison
     private static Func<Task> Princz(byte[][] bodies)
     {
         var stored = bodies.Select(b => new OutboxStoredMessage(Guid.NewGuid(), 1, b, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
-        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.Outbox.Options.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
+        var dispatcher = new OutboxDispatcher(new MemoryStore(stored), new NoopPublisher(), Options.Create(new Princz.Outbox.OutboxOptions { BatchSize = BatchSize }), NullLogger<OutboxDispatcher>.Instance);
         return async () => Program.Assert((await dispatcher.DispatchAsync()).Acknowledged == BatchSize, "Princz: published count");
     }
 

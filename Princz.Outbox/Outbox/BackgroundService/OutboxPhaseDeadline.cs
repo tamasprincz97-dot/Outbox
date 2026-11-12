@@ -1,4 +1,4 @@
-namespace Princz.Outbox.Outbox.BackgroundService;
+namespace Princz.Outbox;
 
 /// <summary>
 /// The time limit of one phase of a batch (read, publish or save): a token that fires when the limit passes or the host

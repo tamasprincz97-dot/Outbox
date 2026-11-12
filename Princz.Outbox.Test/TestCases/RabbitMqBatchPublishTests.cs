@@ -1,10 +1,8 @@
 using System.Globalization;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Xunit;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Test.TestCases;
 

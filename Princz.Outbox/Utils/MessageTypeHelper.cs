@@ -3,7 +3,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 
-namespace Princz.Outbox.Utils
+namespace Princz.Outbox
 {
     public static class MessageTypeHelper
     {

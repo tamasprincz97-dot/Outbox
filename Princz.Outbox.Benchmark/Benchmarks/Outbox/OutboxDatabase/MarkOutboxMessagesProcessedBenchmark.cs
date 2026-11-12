@@ -10,5 +10,5 @@ public class MarkOutboxMessagesProcessedBenchmark : OutboxProcessingStrategyBenc
     [IterationSetup] public void Reset() => ResetRows();
 
     private protected override Task UnitAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare) =>
-        SaveAsync(lane, connection, transaction, commands, prepare, lane.Ids.AsMemory(Offset, BatchSize), ReadOnlyMemory<Princz.Outbox.Outbox.Storage.OutboxRetry>.Empty);
+        SaveAsync(lane, connection, transaction, commands, prepare, lane.Ids.AsMemory(Offset, BatchSize), ReadOnlyMemory<Princz.Outbox.OutboxRetry>.Empty);
 }

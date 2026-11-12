@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - 'Princz.Outbox/**'
+      - 'Princz.Outbox.Persistence.Npgsql/**'
+      - 'Princz.Outbox.Persistence.EFCore/**'
+      - 'Princz.Outbox.Transport.RabbitMq/**'
+      - 'Princz.Outbox.Transport.MassTransit/**'
+      - 'Princz.Outbox.Serialization.MemoryPack/**'
       - 'benchmarks/Outbox.Comparisons/**'
       - '!benchmarks/Outbox.Comparisons/results/**'
       - 'Directory.Packages.props'
@@ -12,6 +17,11 @@ on:
     branches: [main]
     paths:
       - 'Princz.Outbox/**'
+      - 'Princz.Outbox.Persistence.Npgsql/**'
+      - 'Princz.Outbox.Persistence.EFCore/**'
+      - 'Princz.Outbox.Transport.RabbitMq/**'
+      - 'Princz.Outbox.Transport.MassTransit/**'
+      - 'Princz.Outbox.Serialization.MemoryPack/**'
       - 'benchmarks/Outbox.Comparisons/**'
       - '!benchmarks/Outbox.Comparisons/results/**'
       - 'Directory.Packages.props'

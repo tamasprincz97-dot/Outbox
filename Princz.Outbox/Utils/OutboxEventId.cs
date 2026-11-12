@@ -1,8 +1,7 @@
 using System.Diagnostics;
 using CommunityToolkit.Diagnostics;
-using Princz.Outbox.Outbox.Interface;
 
-namespace Princz.Outbox.Utils;
+namespace Princz.Outbox;
 
 /// <summary>
 /// A message keeps one id end to end: its <see cref="IOutboxEvent.OutboxMessageId"/> is the outbox row id, the transport

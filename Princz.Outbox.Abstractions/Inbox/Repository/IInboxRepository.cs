@@ -1,0 +1,24 @@
+
+namespace Princz.Outbox
+{
+    public interface IInboxRepository
+    {
+        /// <summary>
+        /// Claims a delivery in an uncommitted database transaction. Returns null only when a
+        /// completed delivery is already durable. Concurrent attempts wait for the transaction
+        /// owning the same key; cancellation or a database timeout must fail the delivery.
+        /// Dispose the returned session to roll back, or commit it after the handler succeeds.
+        /// </summary>
+        /// <param name="messageId">The message's outbox id; never <see cref="Guid.Empty"/>.</param>
+        /// <param name="consumerId">The consumer half of the dedup key, stable for one consumer (<c>InboxConsumer&lt;T&gt;.ConsumerId</c>).</param>
+        /// <param name="ct">Cancels the claim; the delivery then fails.</param>
+        Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default);
+
+        /// <summary>
+        /// Runs one whole processing attempt: begin, handler and commit. A repository whose
+        /// database connection retries may run it again, so each attempt must begin its own session.
+        /// </summary>
+        Task ExecuteProcessingAsync(Func<CancellationToken, Task> attempt, CancellationToken ct = default)
+            => attempt(ct);
+    }
+}

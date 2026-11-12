@@ -9,12 +9,12 @@ using MemoryPack;
 using MessagePack;
 using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
-using Princz.Outbox.Outbox.BackgroundService;
-using Princz.Outbox.Outbox.Storage;
-using Princz.Outbox.Serialization;
 using Princz.Outbox.Serialization.MessagePack;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Princz.Outbox;
+using Princz.Outbox.Serialization.MemoryPack;
+using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.CodecComparison;
 

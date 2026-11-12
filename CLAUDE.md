@@ -6,6 +6,19 @@ A transactional outbox and inbox library for .NET 10 on PostgreSQL (Npgsql, EF C
 
 A producer writes its messages as rows inside its own business transaction (`IOutboxUnitOfWork`, or the EF interceptor). `OutboxBackgroundService` drains them through `OutboxPipeline` (one lane per concurrent batch) and `OutboxDispatcher`. One batch is one transaction: it claims rows with `FOR NO KEY UPDATE SKIP LOCKED`, publishes them while it holds the locks, then saves the outcomes and commits in one round trip. Failed messages wait in a separate retry lane (`OutboxRetryService`). The inbox deduplicates with `INSERT ... ON CONFLICT DO NOTHING` inside the handler's transaction. Delivery is at least once.
 
+## Packages
+
+The library is nine projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
+
+- `Princz.Outbox.Abstractions`: the event interfaces, the ids and the seam interfaces (store, publisher, serializer, unit of work, notifier, retention, inbox repository). It references only the ULID package and grants no internals.
+- `Princz.Outbox`: the dispatcher, hosted services, options, telemetry, type registry and JSON serializer. It references no database and no broker client.
+- `Princz.Outbox.Persistence.Npgsql`: the Npgsql stores, writers, layout SQL, schema, partitioning, notifiers and inbox repository.
+- `Princz.Outbox.Persistence.EFCore`: `OutboxDbContext`, mappings, migrations, the interceptor, the EF unit of work and inbox repository. It references the Npgsql persistence project.
+- `Princz.Outbox.Transport.RabbitMq` and `Princz.Outbox.Transport.MassTransit`: the two publishers; MassTransit also holds `InboxConsumer<T>`.
+- `Princz.Outbox.Serialization.MemoryPack`, `Princz.Outbox.Serialization.MessagePack`, `Princz.Outbox.Compression.Zstd`: the codecs.
+
+Put new code in the project whose dependency it needs, and a new contract in the Abstractions. `PackageBoundaryTests` holds the dependency rules and the namespace rule.
+
 ## Commands
 
 - Build: `dotnet build Princz.Outbox.sln -c Release -nologo -v q`. Hundreds of analyzer warnings are normal; an error is not.
@@ -44,4 +57,5 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
 - `docs/handover-2026-11-12.md`: where PR #10 stands after its measurements and decisions, and the next task.
 - `docs/handover-2026-11-09.md`: history only. Its paths, commits and counts are stale.
+- `docs/superpowers/plans/2026-11-12-package-split.md`: why the library is nine packages, and which internals cross between them.
 - `.claude/rules/`: rules for the library, the tests and the benchmarks. Each loads when you open a matching file.

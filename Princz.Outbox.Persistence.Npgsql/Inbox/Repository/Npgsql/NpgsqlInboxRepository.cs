@@ -1,0 +1,95 @@
+using CommunityToolkit.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Data.Common;
+using Npgsql;
+
+namespace Princz.Outbox.Persistence.Npgsql;
+
+/// <summary>
+/// Direct Npgsql processing sessions. Each operation or session opens a connection from the data source and returns it to
+/// Npgsql's pool on disposal. A duplicate returns as soon as the insert reports the conflict; its rollback and the return
+/// of its connection finish in the background, so the connection stays busy for as long as before.
+/// </summary>
+internal sealed class NpgsqlInboxRepository : IInboxRepository
+{
+    private readonly NpgsqlDataSource _dataSource;
+
+    public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
+
+    public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
+    {
+        var connection = await _dataSource.OpenConnectionAsync(ct);
+        NpgsqlTransaction? transaction = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(ct);
+            if (await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, ct))
+                return new ProcessingSession(connection, transaction);
+
+            // A duplicate wrote nothing, so the caller does not wait for the rollback. The connection goes back to its pool
+            // when the rollback has finished.
+            _ = EndDuplicateAsync(connection, transaction);
+            return null;
+        }
+        catch
+        {
+            try
+            {
+                if (transaction is not null)
+                    await transaction.DisposeAsync();
+            }
+            finally
+            {
+                await connection.DisposeAsync();
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends a duplicate's empty transaction after the caller has its answer. Nothing awaits this, so it never throws. A
+    /// rollback that fails leaves a broken connection, which Npgsql closes instead of pooling when it is disposed.
+    /// </summary>
+    internal static async Task EndDuplicateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction)
+    {
+        try
+        {
+            try { await transaction.DisposeAsync(); }
+            finally { await connection.DisposeAsync(); }
+        }
+        // ponytail: not logged, since the repository has no logger; the next use of the database reports the same fault.
+        catch (Exception) { }
+    }
+
+    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession
+    {
+        private bool _disposed;
+        private bool _committed;
+        public DbTransaction Transaction => transaction;
+
+        public async Task CommitAsync(CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_committed)
+                ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
+            await transaction.CommitAsync(ct);
+            _committed = true;
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        public async ValueTask DisposeAsync()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            try
+            {
+                await transaction.DisposeAsync();
+            }
+            finally
+            {
+                await connection.DisposeAsync();
+            }
+        }
+    }
+}

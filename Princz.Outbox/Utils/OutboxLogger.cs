@@ -1,6 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 
-namespace Princz.Outbox.Logging
+namespace Princz.Outbox
 {
     internal static partial class OutboxLogger
     {
@@ -35,7 +35,7 @@ namespace Princz.Outbox.Logging
         internal static partial void LogPublishFailed(ILogger logger, Exception exception, Guid messageId);
 
         [LoggerMessage(Level = LogLevel.Error, Message = "Failed to publish outbox message {MessageId}: the publisher reported {Status}: {Error}")]
-        internal static partial void LogPublishReported(ILogger logger, Guid messageId, Outbox.BackgroundService.OutboxPublishStatus status, string error);
+        internal static partial void LogPublishReported(ILogger logger, Guid messageId, OutboxPublishStatus status, string error);
 
         [LoggerMessage(Level = LogLevel.Warning, Message = "Outbox rows with type id {TypeId} have no registered type in this process; they are released without spending a retry (logged once per type id, counted in outbox.unknown_type)")]
         internal static partial void LogUnknownMessageType(ILogger logger, int typeId);

@@ -111,10 +111,10 @@ Which layout to pick per payload size and completion mode is E12's question (`be
 
 ## Direct RabbitMQ binary default and explicit codecs
 
-Reference `integrations/Princz.Outbox.MessagePack/Princz.Outbox.MessagePack.csproj` (package ID `Princz.Outbox.MessagePack`; not published by this change).
+Reference `Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj` (package ID `Princz.Outbox.Serialization.MessagePack`; not published by this change).
 
 ```csharp
-using Princz.Outbox.Serialization;
+using Princz.Outbox;
 using Princz.Outbox.Serialization.MessagePack;
 
 services.AddRabbitMqOutboxSerializer(
