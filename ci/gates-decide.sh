@@ -2,7 +2,7 @@
 # Prints gates=, bdn= and experiments= for the Decision gates workflow.
 # By hand: gates always, experiments from the input. On a pull request: the markers [benchmark-gates] and
 # [benchmark-experiments] in a commit message of the pull request (Latchkey CI cannot read labels), or a change to
-# the gates themselves. Either way the gates job is skipped while gates.py holds no step and no check.
+# the gates themselves. A marker counts only on a line of its own, so a message that mentions one starts nothing. Either way the gates job is skipped while gates.py holds no step and no check.
 set -euo pipefail
 
 gates=false; experiments=false
@@ -11,8 +11,8 @@ if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = workflow_dispatch ]; then
 else
   base=$(bash ci/base-commit.sh)
   messages=$(git log --format=%B "$(git merge-base "$base" HEAD)..HEAD")
-  if grep -qF '[benchmark-gates]' <<< "$messages"; then gates=true; fi
-  if grep -qF '[benchmark-experiments]' <<< "$messages"; then experiments=true; fi
+  if grep -qxE '[[:space:]]*\[benchmark-gates\][[:space:]]*' <<< "$messages"; then gates=true; fi
+  if grep -qxE '[[:space:]]*\[benchmark-experiments\][[:space:]]*' <<< "$messages"; then experiments=true; fi
   if [ "$gates" = false ] && bash ci/changed-files.sh | grep -qE '^(benchmarks/Outbox\.Gates/|\.latchkey/workflows/gates\.yml$)'; then
     gates=true
   fi

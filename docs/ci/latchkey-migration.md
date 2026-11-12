@@ -12,7 +12,7 @@ Each step below says how to check it before going to the next.
 | `.github/workflows/gates.yml` | `.latchkey/workflows/gates.yml` | `ci/gates-*.sh`, `ci/services.sh`, `ci/base-commit.sh` |
 
 The differences from GitHub Actions are listed in `docs/performance/release-notes.md` (Breaking (CI)). In short:
-labels are commit-message markers (`[benchmark-base-broken]`, `[benchmark-gates]`, `[benchmark-experiments]`), a
+labels are commit-message markers, each on a line of its own (`[benchmark-base-broken]`, `[benchmark-gates]`, `[benchmark-experiments]`), a
 `decide` job does what `paths:` did, reports are in the job log, artifacts last 7 days, and a new push no longer
 cancels a running measurement.
 

@@ -35,7 +35,7 @@ gate's own figure; `ahead_share=0.9` allows one round in ten behind.
 ## When it runs
 
 Latchkey CI cannot read pull request labels and does not run on `labeled`, so the opt-ins are markers in a commit
-message of the pull request, read by `ci/gates-decide.sh`:
+message of the pull request, each on a line of its own, read by `ci/gates-decide.sh`:
 
 - On a pull request with a commit whose message carries `[benchmark-gates]`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
 - On a pull request that changes this folder or the workflow, without a marker, under the same condition.
