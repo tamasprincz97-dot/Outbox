@@ -22,6 +22,22 @@ on:
         description: Run the interleaved lanes of gates.py
         type: boolean
         default: true
+      items:
+        description: Items of gates.py to measure and report, comma separated (T1, B1, C1, C2, D1, A1H, P1). Empty measures them all; one run per item is meant
+        default: ''
+      broker_delay_ms:
+        description: Delay added in front of RabbitMQ for C1's remote-broker step, in ms each way
+        default: '0.25'
+      runner:
+        description: Runner for the lanes. large (8 vCPU) and xlarge (16 vCPU) pin PostgreSQL and RabbitMQ to their own cores and the harness to the rest
+        type: choice
+        options: [small, large, xlarge]
+        default: small
+      host_class:
+        description: The least difference the report trusts, shared (5%) or dedicated (3%). dedicated holds only on xlarge with the harness pinned and mean steal under 1%; otherwise the report uses shared
+        type: choice
+        options: [shared, dedicated]
+        default: shared
       experiments:
         description: Also run the E3 stall comparison against the base commit (about 15 minutes)
         type: boolean
@@ -44,17 +60,24 @@ jobs:
   decide:
     runs-on: small
     timeout-minutes: 5
-    outputs: [gates, bdn, experiments]
+    outputs: [gates, bdn, experiments, runner]
     steps:
       - name: Decide what to measure
-        run: bash ci/gates-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+        run: |
+          set -o pipefail
+          bash ci/gates-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
 
+  # One job per runner size, because runs-on takes no expression; the input runner picks one and the others are skipped.
+  # They share their steps (the YAML anchor gates-steps). On large and xlarge, GATES_PIN puts PostgreSQL, RabbitMQ and the
+  # delay proxies on the lower half of the cores and the harness on the other half (ci/gates-cpus.sh).
   gates:
     needs: decide
-    if: needs.decide.outputs.gates == 'true'
+    if: needs.decide.outputs.gates == 'true' && needs.decide.outputs.runner == 'small'
     runs-on: small
     timeout-minutes: 150
-    steps:
+    env:
+      GATES_RUNNER: small
+    steps: &gates-steps
       - name: Check the gate script
         run: python3 benchmarks/Outbox.Gates/test_gates.py
 
@@ -91,7 +114,8 @@ jobs:
       - name: Report
         run: |
           status=0
-          python3 benchmarks/Outbox.Gates/gates.py report results results/report.md --host-class "$HOST_CLASS" --bdn results/bdn || status=$?
+          python3 benchmarks/Outbox.Gates/gates.py report results results/report.md --host-class "${LATCHKEY_INPUT_HOST_CLASS:-$HOST_CLASS}" \
+            --items "${LATCHKEY_INPUT_ITEMS:-}" --bdn results/bdn || status=$?
           cat results/report.md
           exit "$status"
 
@@ -106,6 +130,26 @@ jobs:
           name: decision-gates
           from: ci-artifacts
           path: .
+
+  gates-large:
+    needs: decide
+    if: needs.decide.outputs.gates == 'true' && needs.decide.outputs.runner == 'large'
+    runs-on: large
+    timeout-minutes: 150
+    env:
+      GATES_RUNNER: large
+      GATES_PIN: 'true'
+    steps: *gates-steps
+
+  gates-xlarge:
+    needs: decide
+    if: needs.decide.outputs.gates == 'true' && needs.decide.outputs.runner == 'xlarge'
+    runs-on: xlarge
+    timeout-minutes: 150
+    env:
+      GATES_RUNNER: xlarge
+      GATES_PIN: 'true'
+    steps: *gates-steps
 
   experiments:
     needs: decide

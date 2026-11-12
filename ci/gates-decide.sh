@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints gates=, bdn= and experiments= for the Decision gates workflow.
+# Prints gates=, bdn=, experiments= and runner= for the Decision gates workflow.
 # By hand: gates and experiments from the inputs. On a pull request: the markers [benchmark-gates] and
 # [benchmark-experiments] in a commit message of the pull request (Latchkey CI cannot read labels), or a change to
 # the gates themselves. A marker counts only on a line of its own, so a message that mentions one starts nothing. Either way the gates job is skipped while gates.py holds no step and no check.
@@ -17,11 +17,20 @@ else
     gates=true
   fi
 fi
-pending=$(python3 benchmarks/Outbox.Gates/gates.py pending)
+# A manual run picks its items (empty: all) and its runner; an unknown item fails here, before a runner is paid for.
+pending=$(python3 benchmarks/Outbox.Gates/gates.py pending --items "${LATCHKEY_INPUT_ITEMS:-}")
 bdn=false
 if grep -qx 'bdn=true' <<< "$pending"; then bdn=true; fi
-if [ "$gates" = true ] && ! grep -q '=true' <<< "$pending"; then
+if [ "$gates" = true ] && ! grep -qxE '(lanes|bdn)=true' <<< "$pending"; then
   gates=false
   echo "Nothing waits for a decision in gates.py, so the gates job is skipped." >&2
 fi
-printf 'gates=%s\nbdn=%s\nexperiments=%s\n' "$gates" "$bdn" "$experiments"
+runner="${LATCHKEY_INPUT_RUNNER:-small}"
+case "$runner" in
+  small | large | xlarge) ;;
+  *) echo "runner must be small, large or xlarge, not $runner" >&2; exit 1 ;;
+esac
+if [ "${LATCHKEY_INPUT_HOST_CLASS:-shared}" = dedicated ] && [ "$runner" != xlarge ]; then
+  echo "host_class dedicated needs the xlarge runner; the report will use shared." >&2
+fi
+printf 'gates=%s\nbdn=%s\nexperiments=%s\nrunner=%s\n' "$gates" "$bdn" "$experiments" "$runner"

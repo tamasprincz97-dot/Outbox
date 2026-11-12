@@ -176,7 +176,9 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual("not measured", gates.item_verdict(verdicts((gates.WORSE, True), (gates.MISSING, True))))
 
 
-class ReportTests(unittest.TestCase):
+class ReportFixture(unittest.TestCase):
+    """Writes harness results the way run does, under the sample items and checks."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -243,6 +245,8 @@ class ReportTests(unittest.TestCase):
         code = gates.report(Args)
         return code, (self.root / "report.md").read_text(encoding="utf-8")
 
+
+class ReportTests(ReportFixture):
     def test_every_gate_met(self):
         self.write_every_step()
         self.write_bdn()
@@ -349,22 +353,214 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(2, code)
 
 
+SAMPLE_STEPS = [
+    gates.Step("process", "comparisons", ["--process"], "process", [gates.Arm("base", None), gates.Arm("head", None)]),
+    gates.Step("chain", "tuning", ["--stage", "chain"], "chain", [gates.Arm("head", "drain-unchained-cb1"), gates.Arm("head", "drain-chained-cb1"),
+                                                                 gates.Arm("head", "drain-unchained-cb4"), gates.Arm("head", "drain-chained-cb4")],
+               delay="database"),
+]
+
+
 class PendingTests(unittest.TestCase):
-    def pending(self):
+    def pending(self, items=""):
         import contextlib
         import io
+
+        class Args:
+            pass
+
+        Args.items = items
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            gates.pending(None)
+            gates.pending(Args)
         return out.getvalue().split()
 
     def test_nothing_is_pending_without_steps_or_checks(self):
-        with mock.patch.object(gates, "STEPS", []), mock.patch.object(gates, "CHECKS", []):
-            self.assertEqual(["lanes=false", "bdn=false"], self.pending())
+        with mock.patch.object(gates, "ITEMS", {}), mock.patch.object(gates, "STEPS", []), mock.patch.object(gates, "CHECKS", []):
+            self.assertEqual(["lanes=false", "bdn=false", "base=false"], self.pending())
 
     def test_steps_and_benchmark_checks_are_reported(self):
-        with mock.patch.object(gates, "STEPS", [object()]), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):
-            self.assertEqual(["lanes=true", "bdn=true"], self.pending())
+        with mock.patch.object(gates, "ITEMS", SAMPLE_ITEMS), mock.patch.object(gates, "STEPS", SAMPLE_STEPS), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):
+            self.assertEqual(["lanes=true", "bdn=true", "base=true"], self.pending())
+            # C2 reads only the chain stage of this build: no BenchmarkDotNet session, no base commit to build.
+            self.assertEqual(["lanes=true", "bdn=false", "base=false"], self.pending("C2"))
+
+    def test_the_real_items_each_select_something(self):
+        for item in gates.ITEMS:
+            self.assertEqual("lanes=true", self.pending(item)[0], item)
+
+
+class SelectionTests(unittest.TestCase):
+    def plan(self, items):
+        return {s.name: [gates.arm_name(a) for a in s.arms] for s in gates.plan_steps(gates.checks_of(gates.select_items(items)))}
+
+    def test_empty_selects_every_item(self):
+        self.assertEqual(list(gates.ITEMS), gates.select_items(""))
+        self.assertEqual(list(gates.ITEMS), gates.select_items(None))
+
+    def test_a_list_selects_in_items_order_and_ignores_spaces(self):
+        self.assertEqual(["T1", "C2"], gates.select_items(" C2 ,T1,"))
+
+    def test_an_unknown_item_is_an_error(self):
+        with self.assertRaises(SystemExit) as raised:
+            gates.select_items("T1,Z9")
+        self.assertIn("Z9", str(raised.exception))
+
+    def test_an_item_runs_only_the_arms_its_checks_read(self):
+        self.assertEqual({"process": ["base", "head"]}, self.plan("T1"))
+        # P1 reads the head arm's rows only, so no base commit is measured.
+        self.assertEqual({"process": ["head"]}, self.plan("P1"))
+        self.assertEqual({"process": ["base", "head"], "endtoend": ["base-PrinczDispatcher-p64", "head-PrinczDispatcher-p64"]}, self.plan("B1"))
+        self.assertEqual({"endtoend-remote": ["head-PrinczDispatcher-p16", "head-PrinczDispatcher-p16-batch", "head-PrinczDispatcher-p64",
+                                              "head-PrinczDispatcher-p64-batch"]}, self.plan("C1"))
+        self.assertEqual({"readbuffer": ["head-Princz", "head+rb64k-Princz"]}, self.plan("D1"))
+        self.assertEqual({"storage": ["head-Princz-delete", "head-EricksonLopez", "head-Wolverine", "head-Princz"]}, self.plan("A1H"))
+
+    def test_items_share_a_step_without_running_it_twice(self):
+        self.assertEqual({"process": ["base", "head"]}, self.plan("T1,P1"))
+
+    def test_every_arm_of_every_step_is_read_by_some_check(self):
+        planned = gates.plan_steps(gates.CHECKS)
+        self.assertEqual([(s.name, len(s.arms)) for s in gates.STEPS], [(s.name, len(s.arms)) for s in planned])
+
+    def test_steps_narrow_the_plan(self):
+        self.assertEqual(["endtoend"], [s.name for s in gates.plan_steps(gates.checks_of(["B1"]), "endtoend")])
+
+    def test_the_remote_broker_keeps_user_and_path(self):
+        self.assertEqual("amqp://compare:compare@127.0.0.1:55441/", gates.delayed_amqp("amqp://compare:compare@localhost:55672/", 55441))
+        self.assertEqual("rabbitmq://127.0.0.1:55441/", gates.delayed_amqp("rabbitmq://localhost:55672/", 55441))
+
+
+class RunTests(unittest.TestCase):
+    """What run hands each harness process, without starting one."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.calls = []
+
+        def fake_arm(command, env, arm_dir, meta, perf, cpus):
+            self.calls.append((command, env, meta))
+            return 0
+
+        patches = [mock.patch.object(gates, "_run_arm", fake_arm), mock.patch.object(gates, "_perf_available", lambda: False),
+                   mock.patch.object(gates, "_start_proxy", lambda *a: mock.Mock()), mock.patch.object(gates.time, "sleep", lambda s: None)]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_items(self, items, **extra):
+        class Args:
+            output, rounds, steps, delay_ms, broker_delay_ms, proxy_port, broker_proxy_port, read_split = str(self.root), 2, "", 0.25, 0.25, 55440, 55441, 0
+            head_comparisons, base_comparisons, head_tuning = "head.dll", "base.dll", "tuning.dll"
+
+        Args.items = items
+        for name, value in extra.items():
+            setattr(Args, name, value)
+        with mock.patch.dict(os.environ, {"OUTBOX_COMPARISON_CONNECTION": "Host=127.0.0.1;Port=55432;Database=x"}, clear=False):
+            gates.run(Args)
+        return self.calls
+
+    def test_the_read_buffer_arm_adds_to_the_connection_string(self):
+        calls = self.run_items("D1")
+        self.assertEqual(4, len(calls))
+        by_build = {meta["build"]: env["OUTBOX_COMPARISON_CONNECTION"] for _, env, meta in calls}
+        self.assertEqual("Host=127.0.0.1;Port=55432;Database=x", by_build["head"])
+        self.assertEqual("Host=127.0.0.1;Port=55432;Database=x;Read Buffer Size=65536", by_build["head+rb64k"])
+        self.assertTrue(all(env["OUTBOX_COMPARISON_LIBRARIES"] == "Princz" for _, env, _ in calls))
+
+    def test_the_remote_broker_step_goes_through_the_proxy(self):
+        for _, env, meta in self.run_items("C1"):
+            self.assertEqual("endtoend-remote", meta["step"])
+            self.assertEqual("amqp://compare:compare@127.0.0.1:55441/", env["OUTBOX_COMPARISON_AMQP"])
+            self.assertEqual("rabbitmq://127.0.0.1:55441/", env["OUTBOX_COMPARISON_RABBITMQ"])
+            self.assertEqual("Host=127.0.0.1;Port=55432;Database=x", env["OUTBOX_COMPARISON_CONNECTION"])
+
+    def test_a_run_without_the_base_harness_refuses_items_that_need_it(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.run_items("B1", base_comparisons=None)
+        self.assertIn("--base-comparisons", str(raised.exception))
+        self.assertEqual(2, len(self.run_items("P1", base_comparisons=None)))
+
+    def test_host_json_records_the_selection(self):
+        self.run_items("P1")
+        host = json.loads((self.root / "host.json").read_text(encoding="utf-8"))
+        self.assertEqual(["P1"], host["items"])
+        self.assertEqual(["process"], host["steps"])
+
+
+class NewRuleTests(unittest.TestCase):
+    def test_steadier_allocation(self):
+        unsteady = rounds(7317, 30237, 12000, 9000, 25000)
+        steady = rounds(7000, 7100, 7050, 7020, 7300)
+        self.assertEqual(gates.MET, gates.judge(check("alloc_steadier", "alloc"), unsteady, steady, SHARED).state)
+        self.assertEqual(gates.WORSE, gates.judge(check("alloc_steadier", "alloc"), steady, unsteady, SHARED).state)
+        # Steadier than the default but still beyond what the comparison gate can judge.
+        verdict = gates.judge(check("alloc_steadier", "alloc"), unsteady, rounds(7000, 9000, 8000, 7500, 8500), SHARED)
+        self.assertEqual(gates.NOT_SHOWN, verdict.state)
+        self.assertIn("not steady enough", verdict.text)
+        # Both steady, B a little less so: no gain shown, no harm.
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("alloc_steadier", "alloc"), rounds(7000, 7010, 7020, 7005, 7015), steady, SHARED).state)
+        self.assertEqual(gates.MISSING, gates.judge(check("alloc_steadier", "alloc"), unsteady, rounds(1, 2, 3, 4), SHARED).state)
+
+    def test_an_item_without_required_checks_is_measured_not_gated(self):
+        def verdicts(*states):
+            return [(check("faster", required=False), gates.Verdict(state, "", {}, {})) for state in states]
+
+        self.assertEqual("measured", gates.item_verdict(verdicts(gates.NOT_SHOWN, gates.WORSE, gates.MET)))
+        self.assertEqual("not measured", gates.item_verdict(verdicts(gates.MET, gates.MISSING)))
+        self.assertEqual("not measured", gates.item_verdict([]))
+
+    def test_dedicated_holds_only_on_the_pinned_xlarge_runner_with_little_steal(self):
+        quiet = [{"steal_percent": 0.1}, {"steal_percent": 0.3}]
+        pinned = {"runner": "xlarge", "harness_cpus": "4-7,12-15"}
+        self.assertEqual("dedicated", gates.host_class("dedicated", pinned, quiet)[0])
+        for host, runs, reason in ((dict(pinned, runner="large"), quiet, "large"), (dict(pinned, harness_cpus=""), quiet, "not pinned"),
+                                   (pinned, [{"steal_percent": 2.0}, {"steal_percent": 1.0}], "1.50%"), (pinned, [], "no steal")):
+            kept, note = gates.host_class("dedicated", host, runs)
+            self.assertEqual("shared", kept)
+            self.assertIn(reason, note)
+        # Off CI (no runner recorded) the owner's word stands, and shared is never questioned.
+        self.assertEqual(("dedicated", ""), gates.host_class("dedicated", {}, []))
+        self.assertEqual(("shared", ""), gates.host_class("shared", {"runner": "small"}, quiet))
+
+
+class SelectedReportTests(ReportFixture):
+    """report --items judges and lists only the selected items, so a run for one item does not fail on the others."""
+
+    def report_items(self, items, host=None):
+        if host:
+            (self.root / "host.json").write_text(json.dumps(host), encoding="utf-8")
+
+        class Args:
+            results, output, host_class, bdn = str(self.root), str(self.root / "report.md"), "dedicated", None
+
+        Args.items = items
+        code = gates.report(Args)
+        return code, (self.root / "report.md").read_text(encoding="utf-8")
+
+    def test_only_the_selected_item_is_judged(self):
+        self.write_every_step()
+        # No BenchmarkDotNet session: B1 would be "not measured" and fail the run, but only C2 is asked for.
+        code, text = self.report_items("C2", {"runner": "large", "harness_cpus": "2-3,6-7"})
+        self.assertEqual(0, code)
+        self.assertIn("| C2 |", text)
+        self.assertNotIn("| B1 |", text)
+        self.assertNotIn("## A1", text)
+        self.assertIn("`dedicated` was asked for and `shared` is used, because the runner is large", text)
+        # The absolute numbers of the cells the item reads, every payload the lane measured.
+        self.assertIn("| drain-chained-cb1 (head) | chain | 512 B x 100 |", text)
+
+    def test_an_item_of_supporting_checks_reports_measured(self):
+        self.write_every_step()
+        with mock.patch.object(gates, "ITEMS", dict(SAMPLE_ITEMS, P1="numbers")), \
+                mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS + [Check("P1", "Princz against Wolverine", "rate", "faster", _process("head", "Wolverine-envelope"),
+                                                                          _process("head", "Princz"), required=False)]):
+            code, text = self.report_items("P1")
+        self.assertEqual(0, code)
+        self.assertIn("| P1 | numbers | **measured** | no gate: 1 supporting comparisons", text)
+        self.assertIn("| Princz (head) | process | 512 B x 100 | 2,006 msg/s (2,002 to 2,010, n=5)", text)
 
 
 if __name__ == "__main__":

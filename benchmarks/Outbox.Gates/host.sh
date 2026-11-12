@@ -25,8 +25,16 @@ check() {
   show "SMT (want off)" "$cpufreq/smt/control"
   show "isolated cores" "$cpufreq/isolated"
   show "nohz_full cores" "$cpufreq/nohz_full"
+  # Latchkey runners are KVM guests without a virtual PMU: no "cpu" event source, so this says "not available" there.
   echo "== Instruction counter (perf stat -e instructions:u)"
-  if command -v perf > /dev/null && perf stat -e instructions:u -- true 2>&1 | grep -q 'instructions'; then echo "available"; else echo "not available"; fi
+  if [ -d /sys/bus/event_source/devices/cpu ]; then echo "hardware PMU: exposed"; else echo "hardware PMU: not exposed"; fi
+  echo "perf_event_paranoid: $(cat /proc/sys/kernel/perf_event_paranoid 2> /dev/null || echo 'not exposed')"
+  counted=""
+  if command -v perf > /dev/null; then counted=$(perf stat -e instructions:u -- true 2>&1 || true); fi
+  # Without a PMU perf still prints the event, as "<not supported>" or "<not counted>".
+  if grep -q 'instructions' <<< "$counted" && ! grep -q '<not' <<< "$counted"; then echo "available"; else echo "not available"; fi
+  echo "== Pinning"
+  echo "harness CPUs: ${GATES_HARNESS_CPUS:-any}; services CPUs: ${GATES_SERVICES_CPUS:-any}"
 }
 
 set_all() { for file in $1; do [ -w "$file" ] && echo "$2" > "$file"; done; return 0; }

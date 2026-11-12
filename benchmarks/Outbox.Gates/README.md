@@ -7,10 +7,31 @@ job log and to the `decision-gates` artifact on the run page, kept 7 days.
 
 ## What waits for a decision
 
-Two items from `docs/performance/not-measured-2026-11-12.md`, both started by hand because their base is not the merge base:
+The items of `docs/performance/not-measured-2026-11-12.md` that a lane can measure. Each is one manual run of the
+workflow, because the base commit, the delays and the runner differ between them. The input `items` picks what a run
+measures: `gates.py` runs only the arms the item's checks read (so an item that reads no base arm builds no base commit)
+and the report judges only that item, so the others do not show up as "not measured".
 
-- **T1**, the reused time limits (`OutboxPhaseDeadline`, `f7613c2`): the process lane against the commit before the change. Run with the input `base` = `d7bc78e`.
-- **C2** at a slower database (`OutboxOptions.ClaimWithSave`, off by default): the chain stage through `delay_proxy.py`. Run with `delay_ms` = `0.5` (a round trip about 1.8 ms with the proxy's own cost); it reads no base arm.
+| Item | What it measures | Inputs of the manual run | Runner, about |
+| --- | --- | --- | --- |
+| **T1** | The reused time limits (`OutboxPhaseDeadline`, `f7613c2`): the process lane, allocation per batch and rate, against the commit before the change | `items` = `T1`, `base` = `d7bc78e` | `small`, 20 min |
+| **B1** | The fixed in-flight window (`ea2feda`) on a quiet host: process lane faster than the commit before PR #10 (nine rounds of ten), allocation per batch not above it, end to end at parallelism 64 not slower, and allocation per batch of `PrinczDispatcher-p64` end to end not above it | `items` = `B1`, `base` = `07a1aab`, `runner` = `xlarge`, `host_class` = `dedicated` | `xlarge`, 25 min |
+| **C1** | Batch publish with the broker on another machine: `PrinczDispatcher-p16`, `-p16-batch`, `-p64`, `-p64-batch` end to end with RabbitMQ behind `delay_proxy.py`. Required: the batch path not slower than its per-message twin at 16 and at 64; supporting: batch at 16 faster than per message at 16 | `items` = `C1`, `runner` = `large`; `broker_delay_ms` = `0.25` (default) or `0.5` | `large`, 15 min |
+| **C2** | Save and next claim in one round trip at a slower database: the chain stage through `delay_proxy.py` | `items` = `C2`, `delay_ms` = `0.5` (a round trip about 1.8 ms with the proxy's own cost), then `1.0` | `small` or `large`, 20 min |
+| **D1** | Whether `Read Buffer Size=65536` steadies the 8 KB read cells: the storage lane's `Princz` row with the default buffer (8192 bytes in Npgsql 10) and the larger one, 20 samples. Required: allocation spread `(max - min) / median` of the read cells at 8 KB x 1 and x 100 within 10% (the comparison workflow's allocation limit) and not above the default's; allocation not above the default's. Supporting: read time | `items` = `D1`, `rounds` = `20`, `runner` = `large` | `large`, 15 min |
+| **A1H** | Owner question: may `DeleteMessage` be the headline completion row? The complete lane's `Princz-delete`, `Princz`, `Wolverine` and `EricksonLopez` rows, as A1 had them. Supporting comparisons only, verdict "measured", and every cell's absolute numbers | `items` = `A1H`, `runner` = `xlarge` | `xlarge`, 20 min |
+| **P1** | Owner question: a single-process figure for the README. The process lane's `Princz` row and the other libraries' rows (`Wolverine-envelope`, `MassTransit-send-pipe`, `SlimMessageBus-replica`, `EricksonLopez-manual-dispatcher`) at 512 B and 8 KB, this build only. Supporting comparisons only, verdict "measured", with the absolute numbers | `items` = `P1`, `runner` = `xlarge` | `xlarge`, 15 min |
+
+The minutes are estimates (builds of about five minutes included); none of these runs has happened yet. Read the
+"Host noise" section of each report before trusting it. A1H and P1 give numbers, not verdicts: the owner decides those
+questions. The 512 B cells carry the supporting comparisons; the absolute-number table lists every payload and batch
+the lane measured.
+
+How the delays work: `delay_proxy.py` is a TCP proxy that holds every chunk for the delay in each direction. For a step
+with `delay="database"` it stands in front of PostgreSQL (`OUTBOX_COMPARISON_CONNECTION`, port 55440); for
+`delay="broker"` in front of RabbitMQ, for both the RabbitMQ.Client connection (`OUTBOX_COMPARISON_AMQP`, which the
+`PrinczDispatcher-*` rows and the raw consumer use) and MassTransit's bus (`OUTBOX_COMPARISON_RABBITMQ`), port 55441. The
+proxy's own cost comes on top: an empty PostgreSQL round trip through it measured 0.76 ms at 0.25 ms each way.
 
 The stall comparison of `main` against the commit before PR #10 is a separate run: `gates` = `false`, `experiments` = `true`, `base` = `07a1aab`.
 
@@ -29,13 +50,19 @@ Give the change a control in the same build (`.claude/rules/benchmarks.md`), the
 - its item in `ITEMS`: `"B1": "The dispatcher's own in-flight window instead of Parallel.ForAsync"`;
 - one `Step` per harness run in `STEPS`, with an arm per process:
   `Step("process", "comparisons", ["--process", "--iterations", "40"], "process", [Arm("base", None), Arm("head", None)])`.
-  `Arm("head", "PrinczDispatcher-p64")` filters a lane to one row; `delayed=True` runs the step through `delay_proxy.py`;
+  `Arm("head", "PrinczDispatcher-p64")` filters a lane to one row; `Arm("head", "Princz", "rb64k", "Read Buffer Size=65536")`
+  is a variant of the same build whose connection string gets that text, and whose cells carry the build `head+rb64k`;
+  `delay="database"` or `delay="broker"` runs the step through `delay_proxy.py`. A step's arms run only when a selected
+  item's check reads them;
 - its checks in `CHECKS`, each naming cell A (the control) and cell B (the candidate):
   `Check("B1", "Process lane, 512 B: this build against the base commit", "rate", "faster", ("process", "base", "process", "Princz", 512, 100), ("process", "head", "process", "Princz", 512, 100))`.
   A cell is (step, build, lane, row, payload bytes, batch); a BenchmarkDotNet cell is `("bdn", job, method)`.
 
-Rules are `faster`, `not_slower` and `alloc_not_above`. `required=False` makes a check supporting; `min_gain` is the
-gate's own figure; `ahead_share=0.9` allows one round in ten behind.
+Rules are `faster`, `not_slower`, `alloc_not_above` and `alloc_steadier` (B's allocation spread, `(max - min) / median`
+over its samples, at most 10% and not above A's; worse when it is above both). `required=False` makes a check
+supporting; `min_gain` is the gate's own figure; `ahead_share=0.9` allows one round in ten behind. An item whose checks
+are all supporting is a measurement for the owner: its verdict is **measured** (or **not measured**), never a gate.
+Every item's section in the report ends with the absolute numbers of the rows it reads, at every payload and batch.
 
 ## When it runs
 
@@ -46,7 +73,29 @@ message of the pull request, each on a line of its own, read by `ci/gates-decide
 - On a pull request that changes this folder or the workflow, without a marker, under the same condition.
 - The stall comparison on the marker `[benchmark-experiments]`. About 15 minutes.
 - A marker keeps its runs going on every later push of the pull request. To stop them, start the workflow by hand instead (an empty commit `git commit --allow-empty -m "[benchmark-gates]"` adds one).
-- By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run gates.yml --ref <branch>` (`workflow_dispatch`, inputs `rounds`, `delay_ms`, `experiments`).
+- By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run gates.yml --ref <branch>` (`workflow_dispatch`, inputs `items`, `base`, `rounds`, `delay_ms`, `broker_delay_ms`, `runner`, `host_class`, `gates`, `experiments`). The table under "What waits for a decision" has the inputs per item. An unknown item fails the `decide` job before a runner is paid for.
+- A pull request run has no inputs: it measures every item, against the merge base, on `small`. That mixes T1's and B1's base commits and takes long; use it to prove the plumbing, and the manual runs for the numbers.
+
+## Runner and host class
+
+`runs-on` cannot take an input, so the workflow has one job per size (`gates`, `gates-large`, `gates-xlarge`) with the
+same steps, and the input `runner` lets one of them run. Latchkey's sizes, probed on 2026-11-13: `small` 2 vCPU (shared
+class), `large` 8 vCPU (4 cores with SMT) and 30 GB, `xlarge` 16 vCPU (8 cores with SMT, AMD EPYC 7R13) and 61 GB. All
+are KVM virtual machines with no steal at idle and no hardware PMU.
+
+- On `large` and `xlarge` the job sets `GATES_PIN=true`. `ci/gates-cpus.sh` splits the physical cores in two halves,
+  keeping both SMT siblings of a core together: `ci/services.sh` starts PostgreSQL and RabbitMQ with `--cpuset-cpus` on
+  the lower half, `gates.py` runs every harness process under `taskset` on the upper half (`GATES_HARNESS_CPUS`), and
+  the delay proxies run beside the services (`GATES_PROXY_CPUS`), since they stand in for the network. The report
+  prints both CPU lists. On `xlarge` that is 4 cores (8 vCPU) each side.
+- `host_class` = `shared` (5%) is the default. **`dedicated` (3%) only on `xlarge`, with the pinning above and a mean
+  steal under 1% over the harness processes.** `gates.py report` checks the three from `host.json` and the per-run steal
+  and falls back to `shared` with the reason at the top of the report when one fails; `host.sh check` at the start of the
+  job shows the steal before measuring.
+- **`bare-metal` (1%) is not available on Latchkey**: every runner is a VM, so no CI run can use it. It stays in
+  `gates.py` for a run on the owner's own tuned machine (`host.sh tune`).
+- Instruction counts (`perf stat`) cannot work on these runners: there is no `cpu` event source and
+  `perf_event_paranoid` is 4. `host.sh check` says so and carries on; the report then notes that no counts exist.
 
 ## How a difference is judged
 
@@ -81,12 +130,13 @@ The report lists every run's count and in how many runs retries were charged, so
 
 | Step | What the workflow does | What it needs from you |
 | --- | --- | --- |
-| Hardware | Runs on a Latchkey `small` runner (2 vCPU VM, host class `shared`). Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | A larger or custom Latchkey runner in `runs-on:` and `HOST_CLASS` = `dedicated` or `bare-metal` in `.latchkey/workflows/gates.yml`. Latchkey CI has no repository variables |
-| Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
-| Bare-metal tuning | `gates.py` pins the harness with `taskset` when `BENCHMARK_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
+| Hardware | Runs on the Latchkey runner the input `runner` names (`small` by default, host class `shared`). Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | `runner` = `large` or `xlarge`, and `host_class` = `dedicated` on `xlarge`; see "Runner and host class". No bare metal on Latchkey |
+| Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`, whether a PMU exists, the pinning); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
+| Pinning | On `large` and `xlarge`: the services on half the cores, the harness on the other half (`ci/gates-cpus.sh`, `GATES_HARNESS_CPUS`, `taskset`) | Nothing. On your own machine: `GATES_HARNESS_CPUS=4-7` and `docker update --cpuset-cpus 0-3 <container>` |
+| Bare-metal tuning | Nothing on Latchkey | On your own machine: `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line |
 | Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, five launches, `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |
 | CI gate | Base and pull request measured in turns on one machine; `gates.py report` compares their per-round ratios at the threshold of the host class | Nothing. `gates.py` does here what ResultsComparer does for BenchmarkDotNet files: the lane harnesses do not write that format |
-| Instruction counts | Every harness process runs under `perf stat -e instructions:u` when the host exposes the counter, and the report lists the counts | Bare metal or a VM with a virtual PMU; `perf` installed |
+| Instruction counts | Every harness process runs under `perf stat -e instructions:u` when the host exposes the counter, and the report lists the counts. Never on Latchkey (no PMU) | Bare metal or a VM with a virtual PMU; `perf` installed |
 
 ## Run it locally
 
@@ -109,7 +159,7 @@ cd ../..
 python3 benchmarks/Outbox.Gates/gates.py report artifacts/gates/results artifacts/gates/results/report.md --host-class shared --bdn artifacts/gates/results/bdn
 ```
 
-With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. One round takes about two minutes; `--steps process,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
+`--items D1` (or `T1,P1`) measures and reports only those items, the same as the workflow's `items` input; `--base-comparisons` and `--head-tuning` are needed only when a selected item reads them. With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. `--steps endtoend` runs a part of what the items need. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
 
 `OUTBOX_GATES_JOB=dry` (or `short`) makes the BenchmarkDotNet session a dry run; `--job Dry` on the command line would add a third job instead of changing the two.
 
@@ -129,9 +179,10 @@ python3 benchmarks/Outbox.Gates/gates.py experiments artifacts/gates/results/exp
 ## Files
 
 - `gates.py`: `run` (the rounds), `report` (the verdicts), `experiments` (the stall comparison from E3's `runs.csv`), `pending` (whether there is anything to measure). The steps and checks are the two tables at its top.
-- `test_gates.py`: `python3 benchmarks/Outbox.Gates/test_gates.py`. Its report tests carry their own sample checks, so they do not depend on what is pending.
-- `delay_proxy.py`: adds a fixed delay per direction in front of PostgreSQL for a delayed step (0.25 ms each way by default, `--delay-ms`). The proxy costs time of its own: an empty round trip through it measured 0.76 ms at the default.
+- `test_gates.py`: `python3 benchmarks/Outbox.Gates/test_gates.py`. Its report tests carry their own sample checks, so they do not depend on what is pending; the selection tests read the real `ITEMS`, `STEPS` and `CHECKS`.
+- `delay_proxy.py`: adds a fixed delay per direction in front of PostgreSQL (`--delay-ms`) or RabbitMQ (`--broker-delay-ms`) for a delayed step, 0.25 ms each way by default. The proxy costs time of its own: an empty PostgreSQL round trip through it measured 0.76 ms at the default; through RabbitMQ it was not measured.
 - `host.sh`: `check`, `tune`, `restore`.
+- `../../ci/gates-cpus.sh`: the split of the cores between the services and the harness on `large` and `xlarge`.
 - `Outbox.Gates.csproj`, `Program.cs`, `DispatchBenchmarks.cs`: the BenchmarkDotNet session. `OutboxLibraryRoot` selects the checkout whose library a job builds against, so the benchmark source must compile against both commits. The workflow runs it only while a check reads a `bdn` cell.
 
 ## When an item is decided
