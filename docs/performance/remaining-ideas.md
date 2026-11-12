@@ -97,10 +97,10 @@ Compare the experimental synchronous `GetBytes` path with asynchronous streaming
 
 Profile cold and warm database reads separately: TOAST access/decompression, bytes sent, payload copying, JSON transcoding and broker transfer. Current small-table EXPLAIN runs hit shared buffers and do not demonstrate a disk-read bottleneck. Consider payload layout/storage changes only after isolating an expensive stage.
 
-Rejected by the owner on 2026-11-12, after a BenchmarkDotNet probe ([decision-gates-2026-11-12.md](decision-gates-2026-11-12.md), "Other measurements"):
+To do, asked for by the owner on 2026-11-12 and not started (see [handover-2026-11-12.md](../handover-2026-11-12.md); probe numbers in [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md), "Other measurements"):
 
-- Reusing the three time-limit `CancellationTokenSource`s a batch creates in `OutboxDispatcher` (432 to 464 B and 0.25 to 0.35 µs per batch; reused with `TryReset`: 0 B). `TryReset` races the `CancelAfter` timer, and a publisher that keeps a token past its publish would see a later batch's cancellation. It is about 2% of a batch's time.
-- Caching the AMQP type property per message type in `RabbitMqOutboxPublisher` (`TypeId.ToString` is 32 B and 9.5 ns per message for a four-digit id, 0 B for a one-digit id). Too small to carry a cache.
+- Remove the three time-limit `CancellationTokenSource`s a batch creates in `OutboxDispatcher` (432 to 464 B and 0.25 to 0.35 µs per batch; reused with `TryReset`: 0 B). The risk to design around: `TryReset` races the `CancelAfter` timer, and a publisher that keeps a token past its publish would see a later batch's cancellation.
+- Remove the AMQP type string per message in `RabbitMqOutboxPublisher` (`TypeId.ToString` is 32 B and 9.5 ns per message for a four-digit id, 0 B for a one-digit id; cached per type id: 0 B, 2 ns).
 
 The old `PooledOutboxMessageStructDto` is used by benchmark experiments, not the asynchronous production dispatcher. Its span/ref-struct lifetime cannot simply replace the current owned memory descriptors across awaits. Further pooling or unmanaged storage needs a measured gain and explicit ownership/cleanup rules.
 

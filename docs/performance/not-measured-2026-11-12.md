@@ -70,4 +70,4 @@ published.
 ## Not measurements, still open
 
 - The plan's own questions: whether `DeleteMessage` may be the headline completion row, and an in-process figure for the README.
-- Rejected on 2026-11-12, so not on this list: reusing the three time-limit sources a batch creates, and caching the type-id string per message type ([remaining-ideas.md](remaining-ideas.md), section 5).
+- To do, not started: removing the three time-limit sources a batch creates and the type-id string per message ([handover-2026-11-12.md](../handover-2026-11-12.md)). Both will need their measurement: allocation per batch in the process lane and per message in the publisher lane, against the base commit.

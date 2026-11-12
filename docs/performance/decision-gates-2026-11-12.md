@@ -29,7 +29,7 @@ Further decisions of the same day:
 - The checks of these items left `gates.py`: its `STEPS`, `ITEMS` and `CHECKS` are empty, and the gates job is skipped
   until an undecided change adds to them. The E12 sweep left the experiments job with A2.
 - The stall test stays, judged against the base commit in the same job (see "Run #6").
-- Two allocation ideas are rejected (see "Other measurements").
+- Two allocations found by the scan are to be removed (see "Other measurements"); not started.
 - What stayed unmeasured is in [not-measured-2026-11-12.md](not-measured-2026-11-12.md).
 
 Commit names: the branch was rewritten after these runs. Run #9's head `46fa161` was the commit that added
@@ -307,8 +307,9 @@ times as ratios). Not committed.
 
 The time-limit sources are about 63% of the 688 B a warm batch still allocates and about 2% of its time. The comment in
 `OutboxDispatcher` rejects reuse because of a `TryReset` race; `TryReset` returns false once cancellation was requested,
-but a publisher that keeps the token past its publish would see a later batch's cancellation. Neither change was made,
-and the owner rejected both on 2026-11-12 ([remaining-ideas.md](remaining-ideas.md), section 5).
+but a publisher that keeps the token past its publish would see a later batch's cancellation. Neither change was made
+in these runs. The owner asked on 2026-11-12 for both allocations to be removed; that work has not started
+([handover-2026-11-12.md](../handover-2026-11-12.md)).
 
 A scan of the thirteen library files the pull request touches for known .NET performance patterns found nothing else:
 all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per-batch buffers rented and returned.
