@@ -354,20 +354,49 @@ public sealed class OutboxDispatcher(
     }
 
     /// <summary>
-    /// The publishes of one batch that have not finished. A publish that suspended signals here when it completes; the
-    /// dispatch loop is the only waiter. A signal with nothing left to reap only costs the loop one more look.
+    /// The publishes of one batch that have not finished. A publish that suspended has an entry, whose callback marks it
+    /// done and signals here when the publish completes; the dispatch loop is the only waiter and takes out only entries
+    /// marked done. A signal with nothing left to reap only costs the loop one more look.
     /// </summary>
     private sealed class PublishWindow : IValueTaskSource
     {
+        /// <summary>One place in the window, reused with it. Only its own callback marks it done.</summary>
+        private sealed class Entry
+        {
+            private readonly PublishWindow _window;
+            private bool _done;
+            internal readonly Action Finished;
+            internal ValueTask Publish;
+
+            internal Entry(PublishWindow window)
+            {
+                _window = window;
+                Finished = OnFinished;
+            }
+
+            internal bool Done => Volatile.Read(ref _done);
+
+            internal void Clear()
+            {
+                Publish = default;
+                Volatile.Write(ref _done, false);
+            }
+
+            // Done before the signal, so the reap that follows the signal finds it.
+            private void OnFinished()
+            {
+                Volatile.Write(ref _done, true);
+                _window.OnPublishFinished();
+            }
+        }
+
         private readonly Lock _gate = new();
-        private readonly Action _publishFinished;
         // The loop resumes on the thread pool, not inside the publisher's completion callback.
         private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
-        private ValueTask[] _unfinished = [];
+        // The first Unfinished entries are in flight; the others are free.
+        private Entry[] _entries = [];
         private bool _signaled;
         private bool _waiting;
-
-        internal PublishWindow() => _publishFinished = OnPublishFinished;
 
         internal int Unfinished { get; private set; }
 
@@ -376,31 +405,48 @@ public sealed class OutboxDispatcher(
 
         internal void Start(int limit)
         {
-            if (_unfinished.Length < limit) _unfinished = new ValueTask[limit];
+            if (_entries.Length < limit)
+            {
+                var entries = new Entry[limit];
+                _entries.CopyTo(entries, 0);
+                for (var i = _entries.Length; i < limit; i++) entries[i] = new Entry(this);
+                _entries = entries;
+            }
             Error = null;
         }
 
         internal void Add(ValueTask publish)
         {
+            // Nothing is registered on it yet, so a publish that reads as completed has finished completing.
             if (publish.IsCompleted)
             {
                 Observe(publish);
                 return;
             }
-            _unfinished[Unfinished++] = publish;
-            // The continuation runs once the task has completed, so the reap that follows the signal always finds it.
-            publish.GetAwaiter().UnsafeOnCompleted(_publishFinished);
+            var entry = _entries[Unfinished++];
+            entry.Publish = publish;
+            publish.GetAwaiter().UnsafeOnCompleted(entry.Finished);
         }
 
-        /// <summary>Takes out every publish that has finished. Backwards, so the entry moved into a freed place was already looked at.</summary>
+        /// <summary>
+        /// Takes out every publish whose callback has run. Backwards, so the entry moved into a freed place was already looked at.
+        /// </summary>
+        /// <remarks>
+        /// Not on IsCompleted: once a callback is registered, a pooled publish reads as completed a moment before the
+        /// completing thread has invoked that callback. Reading its result then gives its state back to the pool under
+        /// that thread, which throws there and ends the process.
+        /// </remarks>
         internal void Reap()
         {
             for (var i = Unfinished - 1; i >= 0; i--)
             {
-                if (!_unfinished[i].IsCompleted) continue;
-                var finished = _unfinished[i];
-                _unfinished[i] = _unfinished[--Unfinished];
-                _unfinished[Unfinished] = default;
+                var entry = _entries[i];
+                if (!entry.Done) continue;
+                // The entries change places, never their contents: a callback still to run keeps pointing at its own entry.
+                _entries[i] = _entries[--Unfinished];
+                _entries[Unfinished] = entry;
+                var finished = entry.Publish;
+                entry.Clear();
                 Observe(finished);
             }
         }

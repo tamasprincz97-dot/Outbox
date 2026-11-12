@@ -104,6 +104,28 @@ public sealed class OutboxDispatcherWindowTests
     }
 
     /// <summary>
+    /// Publishes finish on thread-pool threads, as broker confirmations do, while the dispatch loop takes finished ones out.
+    /// A publish may be taken only once its own completion callback has run: taken on IsCompleted alone, its pooled state
+    /// went back to the pool while the completing thread still used it, which threw there and ended the process.
+    /// </summary>
+    // ponytail: a race, so the test is a number of tries. The window that polled IsCompleted failed within a few thousand.
+    [Fact]
+    public async Task PublishesFinishingOnOtherThreads_AreTakenOnlyAfterTheirCallbackRan()
+    {
+        var store = new ReusableStore(100);
+        var publisher = new DelegatePublisher(static async (_, _) =>
+        {
+            // The thread pool, whatever context the test runs in.
+            await Task.CompletedTask.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+            return OutboxPublishResult.Published;
+        });
+        var dispatcher = Dispatcher(store, publisher, parallelism: 16);
+
+        for (var round = 0; round < 20_000; round++)
+            Assert.Equal(100, (await dispatcher.DispatchAsync()).Acknowledged);
+    }
+
+    /// <summary>
     /// Publishes that finish synchronously never suspend the window: the dispatch completes on the calling thread and
     /// allocates only its three time-limit sources, as the sequential path does.
     /// </summary>
