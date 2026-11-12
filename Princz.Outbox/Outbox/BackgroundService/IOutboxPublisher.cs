@@ -31,8 +31,9 @@ public interface IOutboxPublisher
 
 /// <summary>
 /// A publisher with its own path for a whole batch, for a transport that can send several messages back to back and wait
-/// for their confirmations together. The dispatcher hands it every batch of more than one message in one call. A batch of
-/// one, <see cref="IOutboxPublisher.PublishAloneAsync"/> and <c>PublishParallelism</c> 1 still use the single calls.
+/// for their confirmations together. With <c>OutboxOptions.BatchPublish</c>, the dispatcher hands it every batch of more
+/// than one message in one call; without it, the single calls are used. A batch of one,
+/// <see cref="IOutboxPublisher.PublishAloneAsync"/> and <c>PublishParallelism</c> 1 always use the single calls.
 /// </summary>
 public interface IOutboxBatchPublisher : IOutboxPublisher
 {

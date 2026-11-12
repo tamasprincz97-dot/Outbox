@@ -22,8 +22,8 @@ Each round runs every arm once, each in its own process, and the order of the ar
 | Item | A (control) | B (candidate) | Harness | Gate |
 | --- | --- | --- | --- | --- |
 | B1 window | base commit | pull request | `Outbox.Comparisons --process`, `--broker`; BenchmarkDotNet `DispatchBenchmarks` | Process lane at 512 B ahead of the base commit and past the Wolverine and Slim rows; allocation per batch not above; end to end not below; a publisher that completes later not slower |
-| C1 batch publish | `RabbitMQ.Client-confirmed-raw-p64`, `-p16`, the `-permessage` dispatcher rows | `RabbitMQ.Client-confirmed-raw-batch-p16`, `PrinczDispatcher-p16`, `-p64` | `--publishers`, `--broker` | The batch path at 16 reaches the per-message rate at 64 with no more allocation than per message at 16; end to end not below its twin. E3: duplicates after a stall within `PublishParallelism` |
-| C2 chained claim | `drain-unchained-cb1` | `drain-chained-cb1` | `Outbox.Tuning --stage chain` through `delay_proxy.py` | Drain rate at least 10% higher where a database round trip costs 0.5 ms or more |
+| C1 batch publish (`OutboxOptions.BatchPublish`) | `RabbitMQ.Client-confirmed-raw-p64`, `-p16`, `PrinczDispatcher-p16`, `-p64` | `RabbitMQ.Client-confirmed-raw-batch-p16`, `PrinczDispatcher-p16-batch`, `-p64-batch` | `--publishers`, `--broker` | The batch path at 16 reaches the per-message rate at 64 with no more allocation than per message at 16; end to end not below its twin. E3 with `--batch-publish`: duplicates after a stall within `PublishParallelism` |
+| C2 chained claim (`OutboxOptions.ClaimWithSave`) | `drain-unchained-cb1` | `drain-chained-cb1` | `Outbox.Tuning --stage chain` through `delay_proxy.py` | Drain rate at least 10% higher where a database round trip costs 0.5 ms or more |
 | E1 inbox duplicate | `Wolverine-store`; base commit | `Princz-repository` | `--inbox` | Duplicate at or below Wolverine-store in the same round |
 | A1 delete on complete | `Wolverine`, `EricksonLopez` | `Princz-delete` | `--storage` | Complete at 512 B x 100 at or below both |
 | A2 fillfactor | `L1-U` | `L1-UF`, `L1-UF60`, `L1-UF70` | E12 | WAL per message at least 25% below at 256 B and 1 KiB, claim p99 at most 1.1x, size at the end at most 1.25x |
@@ -32,7 +32,7 @@ Each round runs every arm once, each in its own process, and the order of the ar
 Two gates differ from the plan's wording, both because the plan's numbers were read on another machine:
 
 - B1's "at or above 1.1M msg/s" is judged as what it stood for, past the Wolverine and Slim rows of the same round.
-- B1's end-to-end check uses parallelism 64, because the base commit has no parallelism-16 row. The pull request's `-permessage` row is the window without the batch path, so base `PrinczDispatcher-p64` against `PrinczDispatcher-p64-permessage` prices the window alone.
+- B1's end-to-end check uses parallelism 64, because the base commit has no parallelism-16 row. `PrinczDispatcher-p64` publishes message by message in both builds, so the pair prices the window alone. Until `BatchPublish` became an option on 2026-11-12, the pull request's per-message rows were named `-permessage` and its `-p16` and `-p64` rows ran the batch path; the write-ups of that day use those names.
 
 The gates' other clauses are tests, not measurements (`OutboxChainedReadTests`, `InboxDuplicateRollbackTests`, `RabbitMqBatchPublishTests`), and run in the test workflow.
 

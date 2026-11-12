@@ -55,8 +55,9 @@ public sealed class OutboxPipeline
     /// <summary>
     /// Keeps up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes reading fresh rows while batches come back full, so a slow
     /// message delays only its own lane and sparse traffic costs one read. An outage or an error stops new reads; batches
-    /// already running still save their outcomes. Inside a lane, a full batch's save also claims the lane's next batch
-    /// (<see cref="IOutboxReadBatch.SaveAndReadNextAsync"/>), so a draining lane pays one database round trip per batch.
+    /// already running still save their outcomes. With <see cref="OutboxOptions.ClaimWithSave"/>, a full batch's save inside a
+    /// lane also claims the lane's next batch (<see cref="IOutboxReadBatch.SaveAndReadNextAsync"/>), so a draining lane pays
+    /// one database round trip per batch.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
@@ -94,7 +95,7 @@ public sealed class OutboxPipeline
 
         async Task RunLaneAsync()
         {
-            var chain = new OutboxChainedRead();
+            var chain = settings.ClaimWithSave ? new OutboxChainedRead() : null;
             try
             {
                 while (await TryDispatchNextBatchAsync(chain)) { }
@@ -102,7 +103,7 @@ public sealed class OutboxPipeline
             finally
             {
                 // Claimed by the last save and never dispatched, because an outage, an error or a stop came first.
-                if (chain.Next is { } claimed)
+                if (chain?.Next is { } claimed)
                 {
                     try { await claimed.DisposeAsync(); }
                     catch (Exception ex)

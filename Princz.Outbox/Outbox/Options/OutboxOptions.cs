@@ -31,6 +31,18 @@ namespace Princz.Outbox.Outbox.Options
         public int PublishParallelism { get; set; } = 16;
 
         /// <summary>
+        /// Hands each batch of more than one message to a publisher that implements <c>IOutboxBatchPublisher</c> in one call.
+        /// Default: false, one publish call per message. <c>RabbitMqOutboxPublisher</c> has such a path: the batch goes out on one
+        /// channel, back to back, and its confirmations are read in sending order.
+        /// Measured on 2026-11-12 (docs/performance/experiments-2026-11-12-pr10.md): 10% less allocation per batch at
+        /// <see cref="PublishParallelism"/> 16 and 28% less at 64, about 1.1x the per-message rate at 64, and level with it at 16.
+        /// The cost: a batch's in-flight messages share one channel, so a message that closes it interrupts up to
+        /// <see cref="PublishParallelism"/> messages of its batch, where per-message publishing interrupts those on one of the
+        /// publisher's channels. Interrupted messages are sent again. Duplicates after a broker stall were not measured on this path.
+        /// </summary>
+        public bool BatchPublish { get; set; }
+
+        /// <summary>
         /// Number of messages read per processor cycle. Default: 100. Allowed: 1 to <see cref="MaxBatchSize"/>; 100 to 1000 is
         /// the useful range. A batch holds its row locks and connection until every message in it is published.
         /// </summary>
@@ -67,6 +79,18 @@ namespace Princz.Outbox.Outbox.Options
         /// caller stopped waiting. A caller that retries can repeat its business writes and message, so use this only where retries are idempotent.
         /// </summary>
         public bool CommitWithInsert { get; set; }
+
+        /// <summary>
+        /// While a lane drains, a full batch's save also claims the lane's next batch in the same round trip, so each further
+        /// batch costs one database round trip instead of two. Default: false. It needs a store whose batches implement
+        /// <c>IOutboxReadBatch.SaveAndReadNextAsync</c>; the Npgsql stores do.
+        /// Measured on 2026-11-12 (docs/performance/experiments-2026-11-12-pr10.md): level on localhost, and 1.09x the drain rate
+        /// with one lane where a round trip costs 0.66 ms (1.03x with four lanes). The gain is one round trip per batch, so it
+        /// grows with the distance to the database; 1 ms and more were not measured.
+        /// The cost: the claimed rows stay locked until the next dispatch publishes them, and a claimed batch that is not
+        /// dispatched (an outage, an error or a stop came first) is rolled back.
+        /// </summary>
+        public bool ClaimWithSave { get; set; }
 
         /// <summary>Maximum duration of opening a connection and reading one batch, including waiting for a pooled connection. Default: 30 seconds.</summary>
         public TimeSpan BatchReadTimeout { get; set; } = TimeSpan.FromSeconds(30);

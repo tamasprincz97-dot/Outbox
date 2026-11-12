@@ -31,7 +31,7 @@ using Testcontainers.RabbitMq;
 
 namespace E3Parallelism;
 
-internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds);
+internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds, bool BatchPublish);
 
 internal sealed record ChildResult(int Parallelism, double MessagesPerSecond, double ThroughputSeconds, double CpuMsPerMessage,
     int ThroughputRetries, int ThroughputDuplicates, int ConfirmSamples, double ConfirmP50, double ConfirmP90, double ConfirmP99,
@@ -51,7 +51,9 @@ internal static class Program
     {
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var i && i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback;
         var settings = new Settings(int.Parse(Arg("--messages", "20000")), int.Parse(Arg("--payload", "512")),
-            int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")));
+            int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")),
+            // The publisher's batch path (OutboxOptions.BatchPublish), for the stall clause of plan item C1. Off: the default path.
+            args.Contains("--batch-publish"));
         if (Arg("--child", "") is { Length: > 0 } arm)
         {
             var result = await Child(int.Parse(arm), settings, Arg("--amqp", ""), Arg("--container", ""), Arg("--child-output", ""), Arg("--run", ""));
@@ -212,6 +214,7 @@ internal static class Program
         services.Configure<OutboxOptions>(o =>
         {
             o.PublishParallelism = parallelism;
+            o.BatchPublish = s.BatchPublish;
             o.BatchSize = 100;
             o.ConcurrentBatches = 1;
             o.PollInterval = TimeSpan.FromSeconds(1);

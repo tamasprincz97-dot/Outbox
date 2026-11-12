@@ -17,8 +17,9 @@ namespace Princz.Outbox.Outbox.BackgroundService;
 /// <summary>
 /// Dispatches one batch while its transaction holds the row locks: read, publish, save the outcomes, commit.
 /// The batch holds one connection across broker I/O, so every phase has a time limit.
-/// A publisher that is an <see cref="IOutboxBatchPublisher"/> gets each batch of more than one message in one call;
-/// any other publisher gets one call per message, at most <see cref="OutboxOptions.PublishParallelism"/> unfinished.
+/// With <see cref="OutboxOptions.BatchPublish"/>, a publisher that is an <see cref="IOutboxBatchPublisher"/> gets each batch of
+/// more than one message in one call; otherwise a publisher gets one call per message, at most
+/// <see cref="OutboxOptions.PublishParallelism"/> unfinished.
 /// </summary>
 /// <remarks>
 /// With a listener on <see cref="OutboxInstrumentation.ActivitySourceName"/>, each batch is one <c>outbox.dispatch</c> span that
@@ -33,8 +34,8 @@ public sealed class OutboxDispatcher(
 {
     private readonly OutboxOptions _options = options.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
-    // Null for a publisher without a batch path of its own.
-    private readonly IOutboxBatchPublisher? _batchPublisher = publisher as IOutboxBatchPublisher;
+    // Null unless OutboxOptions.BatchPublish is on and the publisher has a batch path of its own.
+    private readonly IOutboxBatchPublisher? _batchPublisher = options.Value.BatchPublish ? publisher as IOutboxBatchPublisher : null;
     // One window per batch in flight, reused, so a batch allocates none.
     private readonly ConcurrentQueue<PublishWindow> _windows = new();
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);

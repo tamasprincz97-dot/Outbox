@@ -45,8 +45,8 @@ public interface IOutboxReadBatch : IAsyncDisposable
 
     /// <summary>
     /// Saves like <see cref="SaveAsync"/> and, where the store can do both in one round trip, claims the next batch of the
-    /// same lane (up to <paramref name="batchSize"/> messages) in a new transaction. The dispatcher calls it instead of
-    /// <see cref="SaveAsync"/> while a lane drains. The same rules apply: call one of the two, once.
+    /// same lane (up to <paramref name="batchSize"/> messages) in a new transaction. With <c>OutboxOptions.ClaimWithSave</c>,
+    /// the dispatcher calls it instead of <see cref="SaveAsync"/> while a lane drains. The same rules apply: call one of the two, once.
     /// </summary>
     /// <remarks>
     /// The save never depends on the claim: when the claim fails after the commit, the result still carries the saved

@@ -34,8 +34,8 @@ public partial class Event : IOutboxEvent
 internal sealed record Configuration(string Name, OutboxWriterMode Writer = OutboxWriterMode.Batch,
     int Batch = 100, int Parallelism = 4, int Channels = 4, string Codec = "json",
     bool AsyncCommit = false, int ConcurrentBatches = 1, int WorkBatches = 1, int ConnectionLimit = 0,
-    // Drain: dispatch through the worker's drain even with one lane. Chain false: the control whose saves do not claim the next batch.
-    bool Drain = false, bool Chain = true);
+    // Drain: dispatch through the worker's drain even with one lane. Chain: OutboxOptions.ClaimWithSave, so a save also claims the next batch.
+    bool Drain = false, bool Chain = false);
 
 internal sealed record Result(string Name, int PayloadBytes, bool RandomPayload, int Batch, int WorkBatches, int Sample,
     int Iterations, double MessagesPerSecond, double SaveMilliseconds, double DispatchMilliseconds, double P50Milliseconds,
@@ -183,8 +183,8 @@ internal static class Program
         if (stage == "chain")
         foreach (var lanes in new[] { 1, 4 })
         {
-            yield return new($"drain-chained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true);
-            yield return new($"drain-unchained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true, Chain: false);
+            yield return new($"drain-chained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true, Chain: true);
+            yield return new($"drain-unchained-cb{lanes}", Parallelism: 32, WorkBatches: 8, ConcurrentBatches: lanes, Drain: true);
         }
         if (stage is "all" or "writers")
         foreach (var batch in new[] { 1, 100 })
@@ -275,16 +275,10 @@ internal static class Program
         services.AddSingleton(serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source, dispatchDataSource: dispatchSource, writerMode: config.Writer);
-        if (!config.Chain)
-        {
-            var registered = services.Single(service => service.ServiceType == typeof(IOutboxStore));
-            services.Remove(registered);
-            services.AddSingleton<IOutboxStore>(sp => new UnchainedStore((IOutboxStore)registered.ImplementationFactory!(sp)));
-        }
         services.Configure<OutboxOptions>(o =>
         {
             o.BatchSize = config.Batch; o.PublishParallelism = config.Parallelism;
-            o.ConcurrentBatches = config.ConcurrentBatches;
+            o.ConcurrentBatches = config.ConcurrentBatches; o.ClaimWithSave = config.Chain;
         });
         await using var provider = services.BuildServiceProvider();
         await using var scope = provider.CreateAsyncScope();

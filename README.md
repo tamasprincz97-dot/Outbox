@@ -87,9 +87,10 @@ large object heap) belong on the Npgsql writers, which serialize into a pooled b
 Both normal registrations use `OutboxDispatcher`. Each batch is one PostgreSQL transaction:
 `SELECT … FOR NO KEY UPDATE SKIP LOCKED` takes up to `BatchSize` rows, the batch
 publishes them with bounded concurrency while holding that transaction, then saves the
-confirmed successes and the failures and commits, in one round trip. While a lane drains a
-backlog, that round trip also claims the lane's next batch, so every further batch costs one
-database round trip instead of two. No claim is written:
+confirmed successes and the failures and commits, in one round trip. With
+`OutboxOptions.ClaimWithSave` (off by default), while a lane drains a backlog that round trip
+also claims the lane's next batch, so every further batch costs one database round trip instead
+of two. No claim is written:
 other workers simply skip the locked rows, and rows left unfinished are readable again the
 moment the transaction ends. A count check inside the transaction rolls the batch back if any
 outcome fails to update its row, so a reported acknowledgement is always durable.
@@ -317,10 +318,12 @@ dispose the publisher before the connection.
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
-tracking. A publisher that implements `IOutboxBatchPublisher` gets each batch of more than one
-message in a single `PublishBatchAsync` call and reports one result per message; any other
-publisher is called once per message. `RabbitMqOutboxPublisher` has that batch path: it sends a
-batch on one channel, back to back, and reads the confirmations together. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
+tracking. A publisher is called once per message by default. With `OutboxOptions.BatchPublish`
+(off by default), a publisher that implements `IOutboxBatchPublisher` gets each batch of more than
+one message in a single `PublishBatchAsync` call and reports one result per message.
+`RabbitMqOutboxPublisher` has that batch path: it sends a batch on one channel, back to back, and
+reads the confirmations together; a message that closes that channel then interrupts up to
+`PublishParallelism` messages of its batch, which are sent again. `PublishParallelism` (default 16), not `ChannelCount`, sets how many
 publishes each batch has in flight on either path; with `ConcurrentBatches` above one, the batches add up. 16 is about 2x faster than 4 (confirm p99 0.85 -> 1.21 ms on localhost), but a broker
 stall charges a retry only to the messages still in flight in a batch that had a confirmed publish,
 so up to 16 messages per stalled batch rather than 4. See [the measurements](docs/performance/experiments-2026-11-08.md#e3-publish-parallelism). Mandatory returns and nacks fail only

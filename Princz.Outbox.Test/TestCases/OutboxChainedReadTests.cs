@@ -178,6 +178,26 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         Assert.Equal(ids, IdsOf(all));
     }
 
+    [Fact]
+    public async Task Drain_WithoutClaimWithSave_ReadsBeforeEveryBatch()
+    {
+        await SeedAsync(35);
+        await using var source = Source(out var pool);
+        using var inner = PooledStore(source);
+        var store = new CountingStore(inner);
+        var publisher = new CountingPublisher();
+        await using var provider = Pipeline(store, publisher, claimWithSave: false);
+
+        var drained = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(default);
+
+        Assert.Null(drained.Error);
+        Assert.Equal(35, publisher.Published);
+        Assert.Equal(35, await ProcessedAsync());
+        // The drain's first read, then the lane reads three times: two full batches and the partial one that ends it.
+        Assert.Equal(4, store.Reads);
+        Assert.Equal(0, await BusyAsync(pool));
+    }
+
     [Theory]
     [InlineData(35)]
     [InlineData(30)]
@@ -220,13 +240,16 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         Assert.Equal(10, released.Messages.Count);
     }
 
-    private static ServiceProvider Pipeline(IOutboxStore store, IOutboxPublisher publisher)
+    private static ServiceProvider Pipeline(IOutboxStore store, IOutboxPublisher publisher, bool claimWithSave = true)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(store);
         services.AddSingleton(publisher);
-        services.AddSingleton(Options.Create(new OutboxOptions { BatchSize = 10, ConcurrentBatches = 1, PublishParallelism = 4 }));
+        // ClaimWithSave is off unless it is set, so the control leaves it alone.
+        var options = new OutboxOptions { BatchSize = 10, ConcurrentBatches = 1, PublishParallelism = 4 };
+        if (claimWithSave) options.ClaimWithSave = true;
+        services.AddSingleton(Options.Create(options));
         services.AddSingleton<OutboxDispatcher>();
         services.AddSingleton<OutboxPipeline>();
         return services.BuildServiceProvider();

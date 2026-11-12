@@ -162,7 +162,7 @@ class ReportTests(unittest.TestCase):
                     self.write_run("inbox", r, f"{build}-{lane}", build, lane, [self.row("Princz-repository", rate * wobble, payload=441, batch=1),
                                                                                  self.row("Wolverine-store", 900.0 * wobble, payload=441, batch=1)])
             self.write_run("endtoend", r, "base-PrinczDispatcher-p64", "base", "endtoend", [self.row("PrinczDispatcher-p64", 1000.0 * wobble)])
-            for name, rate in (("PrinczDispatcher-p64-permessage", 1000.0), ("PrinczDispatcher-p64", 1500.0), ("PrinczDispatcher-p16-permessage", 700.0), ("PrinczDispatcher-p16", 1400.0)):
+            for name, rate in (("PrinczDispatcher-p64", 1000.0), ("PrinczDispatcher-p64-batch", 1500.0), ("PrinczDispatcher-p16", 700.0), ("PrinczDispatcher-p16-batch", 1400.0)):
                 self.write_run("endtoend", r, f"head-{name}", "head", "endtoend", [self.row(name, rate * wobble)])
             self.write_run("publishers", r, "head", "head", "publishers", [self.row("RabbitMQ.Client-confirmed-raw-p16", 3000.0 * wobble, 200000),
                                                                            self.row("RabbitMQ.Client-confirmed-raw-p64", 4500.0 * wobble, 210000),

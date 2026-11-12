@@ -4,10 +4,28 @@ What the "Decision gates" workflow measured for the items of plan `docs/superpow
 that wait for a decision, what else the work turned up, and what is still open. How the workflow works is in
 `benchmarks/Outbox.Gates/README.md`.
 
-Status: C1 and C2 missed their gates in all four runs. E1 and A1 met theirs in all four. B1 met its gate in runs #4
+Status: decided, see "Decisions". C1 and C2 missed their gates in all four runs. E1 and A1 met theirs in all four. B1 met its gate in runs #4
 and #9 and missed it in #5 and #7, under the rule that now allows its process lane one round in ten behind (see "Runs
 #7 and #9, and B1's rule"). A2 and C1's stall clause were running on GitHub when this was written (see "Open"); the
 owner's quiet-host measurement of A2 is in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md).
+
+## Decisions (owner, 2026-11-12)
+
+| Item | Decision |
+|---|---|
+| B1 in-flight window | Keep |
+| C1 batch publish | Keep as an option, off by default: `OutboxOptions.BatchPublish` |
+| C2 save and next claim | Keep as an option, off by default: `OutboxOptions.ClaimWithSave` |
+| E1 inbox duplicate | Keep |
+| A1 delete and split rows | Keep |
+| A2 fillfactor | Keep as it was, an opt-in statement |
+
+With C1 off by default, the end-to-end rows changed names. In everything below, `PrinczDispatcher-p16` and `-p64` ran
+the batch path and the `-permessage` rows were the per-message control. Now the plain rows are per message and the batch
+path is `-p16-batch` and `-p64-batch`.
+
+The checks of these items are still in `CHECKS` of `gates.py`. `benchmarks/Outbox.Gates/README.md` says a decided item
+leaves it; that removal has not been made.
 
 ## Runs
 
@@ -245,9 +263,9 @@ all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per
 3. **B1** meets its gate in two of four runs under the nine-of-ten rule. A quieter runner (repository variable
    `BENCHMARK_RUNNER`, with `BENCHMARK_HOST_CLASS`) would settle the other two. Its allocation when publishes complete
    later (1.5x the base's) is not covered by any check.
-4. **C1** does not reach the per-message rate at 64, twice. Either the gate is the wrong question (the batch path is
-   ahead of its per-message twin at the same parallelism and allocates less) or the change does not earn its place.
-5. **C2** is far from 10% at a 0.76 ms round trip. Decide whether to test it at a longer round trip or drop it.
+4. **C1** is an option now (`BatchPublish`). Its stall clause is still unmeasured: E3 takes `--batch-publish`, and
+   run #6 below predates the option, so it measured the batch path as the default it then was.
+5. **C2** is an option now (`ClaimWithSave`). A round trip of 1 ms or more, where it should pay, is not measured.
 6. **The 8 KB read cells** allocate by socket timing (above). Whether fewer payload reads can be made to wait (a
    larger Npgsql read buffer, for one) is not measured.
 7. The plan's own open questions are unchanged: whether `DeleteMessage` may be the headline completion row (A1 says it

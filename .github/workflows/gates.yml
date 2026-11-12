@@ -234,7 +234,7 @@ jobs:
         run: |
           set -euo pipefail
           flock "$BENCHMARK_LOCK" dotnet artifacts/gates/e3/bin/e3-parallelism/release/e3-parallelism.dll \
-            --arms 16,64 --reps 5 --budget-minutes 40 --output "$PWD/results/e3" > results/e3.log 2>&1 \
+            --batch-publish --arms 16,64 --reps 5 --budget-minutes 40 --output "$PWD/results/e3" > results/e3.log 2>&1 \
             || { tail -100 results/e3.log; exit 1; }
 
       - name: Report

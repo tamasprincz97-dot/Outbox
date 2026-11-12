@@ -43,11 +43,11 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
 - Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-split`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-permessage`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-permessage`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
-The `PrinczDispatcher-p4`, `-p16` and `-p64` rows hand each batch to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. The `-permessage` rows hide that path behind a plain `IOutboxPublisher`, so the dispatcher publishes message by message through its own in-flight window, as every row did before the batch path existed. Compare a row with its `-permessage` twin to price the batch path in one run.
+The `PrinczDispatcher-p4`, `-p16` and `-p64` rows run the defaults: the dispatcher publishes message by message through its own in-flight window. The `-batch` rows turn on `OutboxOptions.BatchPublish`, so each batch goes to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. Compare a row with its `-batch` twin to price the batch path in one run.
 
 The publisher lane (`--publishers`) has no row filter. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (one `PublishAsync` per message, that many in flight) and `RabbitMQ.Client-confirmed-raw-batch-p16` (one `PublishBatchAsync` per operation, at most 16 unconfirmed).
 

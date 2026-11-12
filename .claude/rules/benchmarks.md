@@ -22,7 +22,7 @@ A developer workstation is too noisy to decide a gate: identical configurations 
 
 ## Making a change measurable
 
-- Give every performance change a control in the same build. Prefer a wrapper in the harness that hides the new path (`PerMessagePublisher`, `UnchainedStore`) to a switch in the library.
+- Give every performance change a control in the same build. Prefer a wrapper in the harness that hides the new path to a switch in the library. Where the owner made the new path an option (`OutboxOptions.BatchPublish`, `ClaimWithSave`), the row with the option off is the control.
 - `Outbox.Comparisons` keeps one dispatcher per row and batch size, as a worker does.
 - A new comparison row needs four things: the row in its lane file, the lane's `Limitations` text, the row list in `benchmarks/Outbox.Comparisons/README.md`, and a passing `python benchmarks/Outbox.Comparisons/test_compare_results.py`.
 - A removed or renamed row goes into `RETIRED_LEASE_ROWS` in `compare_results.py`, or the report warns that a row was lost.

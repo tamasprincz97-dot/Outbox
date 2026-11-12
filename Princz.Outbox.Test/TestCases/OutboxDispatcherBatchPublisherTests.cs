@@ -28,6 +28,21 @@ public sealed class OutboxDispatcherBatchPublisherTests
         Assert.Equal((5, 3), (publisher.LastCount, publisher.LastLimit));
     }
 
+    [Fact]
+    public async Task WithoutBatchPublish_ABatchPublisherGetsOneCallPerMessage()
+    {
+        var store = new MemoryOutboxStore(5);
+        var publisher = new BatchPublisher((_, _, _, _) => throw new InvalidOperationException("The batch path must not be used."));
+        // The options as a host gets them: BatchPublish is off unless it is set.
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = 3 }),
+            NullLogger<OutboxDispatcher>.Instance);
+
+        var result = await dispatcher.DispatchAsync();
+
+        Assert.Equal(5, result.Acknowledged);
+        Assert.Equal((0, 5), (publisher.BatchCalls, publisher.SingleCalls));
+    }
+
     [Theory]
     [InlineData(1, 4)]
     [InlineData(3, 1)]
@@ -149,7 +164,7 @@ public sealed class OutboxDispatcherBatchPublisherTests
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism, TimeSpan? timeout = null) =>
         new(store, publisher, Options.Create(new OutboxOptions
         {
-            PublishParallelism = parallelism, PublishBatchTimeout = timeout ?? TimeSpan.FromSeconds(30),
+            PublishParallelism = parallelism, PublishBatchTimeout = timeout ?? TimeSpan.FromSeconds(30), BatchPublish = true,
         }), NullLogger<OutboxDispatcher>.Instance);
 
     private sealed class BatchPublisher(
