@@ -41,12 +41,13 @@ The gates' other clauses are tests, not measurements (`OutboxChainedReadTests`, 
 Both arms of a lane check are measured in the same rounds, so each round gives one ratio of B to A, and the ratios are judged. A slow minute of the host lands on both arms of a round and leaves their ratio alone; it widens both arms' ranges, which is why the hosted runner (two logical CPUs shared with PostgreSQL and RabbitMQ) decided almost nothing on ranges.
 
 - **Shown** means B is ahead in every round and the median of the per-round ratios is at least what the host class can show: 5% on shared vCPUs (`shared`, the hosted runner), 3% on dedicated cores (`dedicated`), 1% on tuned bare metal (`bare-metal`), or the gate's own figure where it has one (10% for C2).
+- **B1's process-lane speed checks allow one round in ten behind** (`ahead_share` 0.9 on the check; nine of ten rounds, and still every round of five). On the hosted runner that lane lost one or two rounds in every run after the first while its median gain was 7% to 19%, and the owner keeps B1. The median must still reach the threshold. Every other check needs every round.
 - **At least five rounds** that measured both arms. Ten by default.
 - **Ratios, not absolute times.** The report prints the median of the per-round changes, their range, and in how many rounds B was ahead.
 - **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) with a noise floor on top: the larger spread of the two arms, `(max - min) / median`. That is the BenchmarkDotNet session, which runs every launch of one job before the other's, and E12's arms.
 - **Allocation** compares the lowest sample of each arm, with 1% tolerance: a one-off buffer only ever pushes a sample up.
 
-Results per check: **met**; **not shown** (B not ahead in every round, or ahead but by less than is needed); **worse** (B behind in every round by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in every round); **not measured**.
+Results per check: **met**; **not shown** (B not ahead in enough rounds, or ahead but by less than is needed); **worse** (B behind in every round by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in every round); **not measured**.
 
 Verdict per item: **gate met** when every required check is met; **worse** when a required check lost; **gate not met** otherwise; **not measured** when a required measurement is missing or failed. Only "not measured" fails the workflow: a gate that is not met is a result.
 

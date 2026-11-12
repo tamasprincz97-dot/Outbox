@@ -13,8 +13,8 @@ import gates  # noqa: E402
 SHARED = gates.HOST_CLASSES["shared"]
 
 
-def check(rule, metric="rate", required=True, min_gain=0.0):
-    return gates.Check("X", "a check", metric, rule, None, None, required, min_gain)
+def check(rule, metric="rate", required=True, min_gain=0.0, ahead_share=1.0):
+    return gates.Check("X", "a check", metric, rule, None, None, required, min_gain, ahead_share)
 
 
 def rounds(*values):
@@ -29,6 +29,30 @@ class JudgeTests(unittest.TestCase):
         verdict = gates.judge(check("faster"), a, rounds(120, 121, 98, 122, 120), SHARED)
         self.assertEqual(gates.NOT_SHOWN, verdict.state)
         self.assertIn("ahead in 4 of 5 rounds", verdict.text)
+
+    def test_a_check_can_allow_one_round_in_ten_behind(self):
+        # B1 on the hosted runner: the process lane was ahead in 9 of 10 rounds with a median gain of 19%.
+        a = rounds(*[100] * 10)
+        nine = rounds(120, 121, 119, 122, 120, 118, 86, 121, 120, 119)
+        eight = rounds(120, 121, 119, 122, 120, 118, 86, 90, 120, 119)
+        relaxed = check("faster", ahead_share=0.9)
+        verdict = gates.judge(relaxed, a, nine, SHARED)
+        self.assertEqual(gates.MET, verdict.state)
+        self.assertIn("ahead in 9 of 10 rounds", verdict.text)
+        self.assertIn("9 are needed", verdict.text)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(relaxed, a, eight, SHARED).state)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, nine, SHARED).state)
+
+    def test_nine_in_ten_still_means_every_round_of_five(self):
+        a = rounds(100, 101, 99, 100, 102)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster", ahead_share=0.9), a, rounds(120, 121, 98, 122, 120), SHARED).state)
+
+    def test_only_b1_speed_checks_allow_a_round_behind(self):
+        relaxed = [c for c in gates.CHECKS if c.ahead_share < 1.0]
+        self.assertEqual({"B1"}, {c.item for c in relaxed})
+        self.assertEqual({"faster"}, {c.rule for c in relaxed})
+        self.assertEqual(3, len(relaxed))
+        self.assertTrue(all(c.a[0] != "bdn" for c in relaxed))
 
     def test_a_drifting_host_does_not_hide_a_gain_every_round_shows(self):
         # The host slowed down between rounds, so the two ranges overlap widely, but B is 20% ahead in every round.

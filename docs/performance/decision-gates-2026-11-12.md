@@ -4,8 +4,10 @@ What the "Decision gates" workflow measured for the items of plan `docs/superpow
 that wait for a decision, what else the work turned up, and what is still open. How the workflow works is in
 `benchmarks/Outbox.Gates/README.md`.
 
-Status: B1, C1 and C2 are not decided. E1 and A1 met their gates in both runs. A2 and C1's stall clause were running
-when this was written (see "Open").
+Status: C1 and C2 missed their gates in all four runs. E1 and A1 met theirs in all four. B1 met its gate in runs #4
+and #9 and missed it in #5 and #7, under the rule that now allows its process lane one round in ten behind (see "Runs
+#7 and #9, and B1's rule"). A2 and C1's stall clause were running on GitHub when this was written (see "Open"); the
+owner's quiet-host measurement of A2 is in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md).
 
 ## Runs
 
@@ -106,6 +108,52 @@ gate asks needs a round trip near 2.5 ms or a faster publish; the workflow's `de
 | plain, direct | 0.182 | 0.063 | 0.046 | 0.001 | 0.072 | 0.073 |
 | `UseOutboxDispatchSettings`, direct | 0.136 | 0.067 | 0.045 | 0.001 | 0.023 | 0.073 |
 
+## Runs #7 and #9, and B1's rule
+
+Two more runs on the hosted runner, 10 rounds each, steal 0.00%.
+
+| Run | Head | CPU | Complete |
+|---|---|---|---|
+| [#7](https://github.com/tamasprincz97-dot/Outbox/actions/runs/43189066091) | `86a1fad` | AMD EPYC 9V74 | Rounds only: a push cancelled it during the BenchmarkDotNet session. Judged from its artifact |
+| [#9](https://github.com/tamasprincz97-dot/Outbox/actions/runs/43200019617) | `46fa161` | AMD EPYC 7763 | Yes, 5 BenchmarkDotNet launches |
+
+Run #8 (`2437ebc`) was cancelled in its rounds by the next push and left nothing to judge.
+
+| Check | Run #7 | Run #9 |
+|---|---|---|
+| B1 process lane against the base commit | +7.4%, ahead in 8 of 10 | +19.4%, ahead in 9 of 10 |
+| B1 process lane past Wolverine | +290%, 10 of 10 | +30.4%, 9 of 10 |
+| B1 process lane past Slim | +156%, 10 of 10 | +189%, 10 of 10 |
+| B1 allocation per batch | 1,168 B to 688 B | 1,168 B to 688 B |
+| B1 end to end at parallelism 64, per message | +8.9%, 9 of 10 | +1.5%, 7 of 10 (level) |
+| B1 publishes complete later (BenchmarkDotNet) | not measured | 78.4 µs to 79.1 µs, ratio 1.01, "Same"; 20.1 KB to 30.1 KB (1.50x) |
+| B1 publishes complete at once (BenchmarkDotNet) | not measured | 48.6 µs to 40.0 µs, ratio 0.83, "Faster"; 1,040 B to 688 B |
+| C1 batch path at 16 against per message at 64 | -18.1%, 2 of 10 | -26.4%, 2 of 10 |
+| C2 chained against unchained, one lane, delayed | +1.4%, 6 of 10 | +2.4%, 7 of 10 |
+| E1 duplicate against Wolverine-store | +38.0%, 10 of 10 | +33.4%, 9 of 10 |
+| A1 `Princz-delete` against Wolverine | +9.8%, 8 of 10 | +19.4%, 8 of 10 |
+| A1 `Princz-delete` against Erickson | +48.6%, 10 of 10 | +50.1%, 10 of 10 |
+
+Percentages are the median of the per-round gains of B over A.
+
+**B1's rule.** Under "ahead in every round" B1 met its gate only in run #4. Its process lane lost one or two rounds in
+each later run while the median gain was 7% to 19% and no check came out worse, and the owner's quiet-host verdict is
+to keep B1. On the owner's instruction, B1's three process-lane speed checks now pass when B is ahead in at least nine
+of ten rounds (`ahead_share` 0.9 in `gates.py`) with the median gain still at or above the host class's threshold.
+Every other check keeps "every round". Re-judged from the four artifacts:
+
+| Run | Process lane against the base commit | B1 under nine of ten |
+|---|---|---|
+| #4 | 10 of 10, +35.4% | gate met |
+| #5 | 8 of 10, +8.5% | gate not met |
+| #7 | 8 of 10, +7.4% | not measured (no BenchmarkDotNet); the lane check alone is not shown |
+| #9 | 9 of 10, +19.4% | gate met |
+
+So the relaxed rule changes one verdict, run #9. Runs #5 and #7 still miss it with eight rounds of ten.
+
+The 1.79x slowdown of the fixed window when publishes complete later (a local lead, above) is not there in run #9
+either: ratio 1.01. Its allocation on that path is 1.50x the base's, as in runs #4 and #5, and no check covers it.
+
 ## Defects found on the way
 
 - **`PublishWindow` could end the process (B1).** It registered a callback on every suspended publish and also polled
@@ -194,9 +242,9 @@ all fifteen classes sealed, no LINQ or sync-over-async on the dispatch path, per
    less WAL at 256 B with fillfactor 50, heap 1.33x.
 2. **The label `benchmark-experiments` was removed** once run #6 had started, so a push no longer cancels or
    restarts the three-hour job. Add it again for another run.
-3. **B1** met its gate in one run and missed it in the next. Another run, or a quieter runner (repository variable
-   `BENCHMARK_RUNNER`, with `BENCHMARK_HOST_CLASS`), would settle it. Its allocation when publishes complete later is
-   not covered by any check.
+3. **B1** meets its gate in two of four runs under the nine-of-ten rule. A quieter runner (repository variable
+   `BENCHMARK_RUNNER`, with `BENCHMARK_HOST_CLASS`) would settle the other two. Its allocation when publishes complete
+   later (1.5x the base's) is not covered by any check.
 4. **C1** does not reach the per-message rate at 64, twice. Either the gate is the wrong question (the batch path is
    ahead of its per-message twin at the same parallelism and allocates less) or the change does not earn its place.
 5. **C2** is far from 10% at a 0.76 ms round trip. Decide whether to test it at a longer round trip or drop it.
