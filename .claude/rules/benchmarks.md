@@ -29,6 +29,7 @@ A developer workstation is too noisy to decide a gate: identical configurations 
 
 ## What runs where
 
+- `benchmarks/compose.yml`: the benchmark database and broker, with the settings of `benchmarks/postgresql.conf`. `PG_CHECKPOINT_TIMEOUT=30s` (or `5min`) gives E12 its checkpoint interval on the same database.
 - `benchmarks/Outbox.Comparisons`: this library against others, in lanes (producer, read, complete, process, publishers, endtoend, inbox). `run-ci.sh` runs them all. The CI workflow measures the base commit and the pull request and applies an allocation gate through `compare_results.py`.
 - `benchmarks/Outbox.Gates`: the changes that wait for a decision. The CI workflow `gates.yml` measures the base commit and the pull request in turns (label `benchmark-gates`; `benchmark-experiments` for E12 and E3) and reports per plan item whether its gate was met. It judges the per-round ratio of B to A (ahead in every round, median above what the host can show), because the hosted runner's ranges are too wide to decide on. An undecided change needs an arm in `STEPS` and its checks in `CHECKS` of `gates.py`; a decided one leaves both.
 - `benchmarks/Outbox.Tuning`: this library against itself, in stages (`--stage`), plus `--read-split`.
@@ -38,7 +39,7 @@ A developer workstation is too noisy to decide a gate: identical configurations 
 
 ## E12 (table layouts and WAL)
 
-Its PostgreSQL container needs `wal_keep_size=4GB`. Without it a checkpoint removes the measured window's WAL before `pg_get_wal_stats` reads it, and `wal_records.csv` stays empty (SQLSTATE 58P01).
+Its PostgreSQL container needs `wal_keep_size=4GB` or more (`benchmarks/postgresql.conf` has 8GB). Without it a checkpoint removes the measured window's WAL before `pg_get_wal_stats` reads it, and `wal_records.csv` stays empty (SQLSTATE 58P01).
 
 ## Write-ups
 

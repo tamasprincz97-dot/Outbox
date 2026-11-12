@@ -24,6 +24,8 @@ The CI report lists the former single-dispatcher rows under **Retired lease-base
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
 
+`docker compose -f benchmarks/compose.yml up -d` starts the two containers below with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time). Use it on a benchmark host; the plain commands start PostgreSQL with its defaults.
+
 ```powershell
 docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
 docker run -d --name outbox-comparisons-rabbit -e RABBITMQ_DEFAULT_USER=compare -e RABBITMQ_DEFAULT_PASS=compare -p 127.0.0.1:55672:5672 rabbitmq:4-alpine

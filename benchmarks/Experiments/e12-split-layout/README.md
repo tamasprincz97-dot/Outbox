@@ -88,7 +88,9 @@ set OUTBOX_COMPARISON_CONNECTION=Host=127.0.0.1;Port=55434;Database=outbox_compa
 dotnet run -c Release --project benchmarks/Experiments/e12-split-layout -- --pg-container outbox-e12-pg
 ```
 
-The shared benchmark server (`outbox-comparisons-pg`, 127.0.0.1:55432, the default connection) also works, but it runs with `checkpoint_timeout=300s`, `max_wal_size=1GB` and `track_io_timing=off`.
+`PG_CHECKPOINT_TIMEOUT=30s docker compose -f benchmarks/compose.yml up -d pg` gives the shared benchmark server (`outbox-comparisons-pg`, 127.0.0.1:55432, the default connection) the design's 30-second checkpoints, so E12 needs no container of its own and no connection variable. `benchmarks/postgresql.conf` supplies `wal_keep_size=8GB`; its `max_wal_size=8GB` is listed as a mismatch and is never reached at 30 seconds. With `PG_CHECKPOINT_TIMEOUT=5min` and a window of 11 minutes or more (`--window 660`) the run shows the steady state; the 30-second pin is the worst case for full-page images. Start it again without the variable before a comparison run.
+
+Started with `docker run` and no settings, the shared server runs with `checkpoint_timeout=300s`, `max_wal_size=1GB` and no `wal_keep_size`, which leaves `wal_records.csv` empty.
 
 - **Mismatches are flagged.** `results.md` then lists them under "Server settings differ from design §7". `track_io_timing` is set per cell database either way.
 - **Fixing them on a dedicated container.** `--apply-server-settings` sets them with `ALTER SYSTEM` and `pg_reload_conf()`. Never pass it against a shared server.

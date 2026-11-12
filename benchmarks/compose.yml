@@ -1,0 +1,34 @@
+# Disposable PostgreSQL and RabbitMQ for the benchmark harnesses. The harnesses truncate the outbox schemas.
+#
+#   docker compose -f benchmarks/compose.yml up -d              comparisons, tuning, gates: checkpoints every 30 min
+#   PG_CHECKPOINT_TIMEOUT=30s  docker compose -f benchmarks/compose.yml up -d pg     E12, worst case for full-page images
+#   PG_CHECKPOINT_TIMEOUT=5min docker compose -f benchmarks/compose.yml up -d pg     E12, steady state: windows of 11 min or more
+#   docker compose -f benchmarks/compose.yml down -v            remove both, data included
+#
+# The other settings are in postgresql.conf beside this file. After editing it: docker compose -f benchmarks/compose.yml restart pg
+name: outbox-benchmarks
+
+services:
+  pg:
+    image: postgres:17.11-alpine
+    container_name: outbox-comparisons-pg
+    ports: ["127.0.0.1:55432:5432"]
+    environment:
+      POSTGRES_PASSWORD: outbox_compare
+      POSTGRES_DB: outbox_compare
+    volumes:
+      - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
+    # The command line wins over the file, so the interval a database runs with is the one it was started with.
+    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}"]
+    # A guard on a host without swap. No CPU limit: a quota throttles in bursts, and the harness needs both cores.
+    mem_limit: 2560m
+    memswap_limit: 2560m
+
+  rabbit:
+    image: rabbitmq:4.4-alpine
+    container_name: outbox-comparisons-rabbit
+    ports: ["127.0.0.1:55672:5672"]
+    environment:
+      RABBITMQ_DEFAULT_USER: compare
+      RABBITMQ_DEFAULT_PASS: compare
