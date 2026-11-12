@@ -45,6 +45,7 @@ message of the pull request, each on a line of its own, read by `ci/gates-decide
 - On a pull request with a commit whose message carries `[benchmark-gates]`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
 - On a pull request that changes this folder or the workflow, without a marker, under the same condition.
 - The stall comparison on the marker `[benchmark-experiments]`. About 15 minutes.
+- E12's `partitioning` preset on the marker `[benchmark-e12]`. About 2.5 hours on a `large` runner; see "The E12 job".
 - A marker keeps its runs going on every later push of the pull request. To stop them, start the workflow by hand instead (an empty commit `git commit --allow-empty -m "[benchmark-gates]"` adds one).
 - By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run gates.yml --ref <branch>` (`workflow_dispatch`, inputs `rounds`, `delay_ms`, `experiments`).
 
@@ -76,6 +77,28 @@ E3 (`benchmarks/Experiments/e3-parallelism`) pauses its own RabbitMQ during a ba
 - **not measured**: a build has fewer than five runs at a parallelism. This fails the job.
 
 The report lists every run's count and in how many runs retries were charged, so a build that reaches the charged case more often shows, although no rule judges how often.
+
+## The E12 job
+
+The job `e12` runs E12 (`benchmarks/Experiments/e12-split-layout`) through `ci/gates-e12.sh` on a `large` runner
+(8 vCPU, 30 GB): its own PostgreSQL, `outbox-e12-pg`, on two cores, the harness on the other two. It answers two open
+questions, and its README's rules (applied in `results.md`) give the verdicts; the job measures, the owner decides.
+Each run is at most 180 minutes (Latchkey's limit), so the questions are cut into presets that fit. Start it by hand
+with these inputs; leave the other `e12_*` inputs empty.
+
+| question | inputs | E12's estimate |
+|---|---|---|
+| Partitioning (`docs/storage-layouts.md`, "Partitioning by id"), the partition cap, dead letters and L1-LP | `gates` = `false`, `e12` = `true`, `e12_preset` = `partitioning` | 29 cells, 87 runs, 2 h 09 min |
+| A2: repeat the 660 s, five-minute-checkpoint row at 1 KiB, with fillfactor 50, 60 and 70 | `gates` = `false`, `e12` = `true`, `e12_preset` = `fillfactor` | 4 cells, 12 runs, 2 h 17 min |
+| A2 at 4 KiB, profile M and 64 KiB | as above, plus `e12_payloads` = `4kj`, then `M`, then `64k` (one run each) | 2 h 17 min each |
+| A2 on the Split layout (`S-UF` against `S-U`) | `e12_preset` = `fillfactor-split` (1k and M) | 4 cells, 12 runs, 2 h 17 min |
+| A2 on PostgreSQL 18 (data checksums on) | any of the A2 rows plus `e12_postgres` = `postgres:18.6-alpine` | the same |
+| Plumbing check | `e12_preset` = `smoke` | about a minute |
+
+- **Results.** The artifact `decision-gate-e12` (7 days) holds `results/e12/<preset>-pg<major>/`; `results.md` is also in the job log.
+- **One host per run.** Arms are interleaved within a run, so compare arms inside one `results.md`. Rows of separate runs (PostgreSQL 17 against 18, one payload against another) come from different VMs.
+- **Cost.** About $1.40 to $1.55 per preset run at the `large` list rate ($0.01 a minute), up to $1.80 at the 180-minute limit.
+- **`custom`** narrows the standard profile with `e12_arms` and `e12_payloads`; a selection whose estimate does not fit 180 minutes is refused before anything starts.
 
 ## Keeping the noise down
 

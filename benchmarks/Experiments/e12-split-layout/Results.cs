@@ -419,18 +419,21 @@ internal static class Results
             md.AppendLine("L1-LP did not run.").AppendLine();
             return;
         }
-        md.AppendLine("| payload | retry | cb | moved-row failures | batches' messages republished | duplicates | WAL B/msg | claim p99 ms | L1-U WAL | S-DS WAL | S-DS claim p99 |");
+        // REVISION 7 named Split's DeleteState mode (S-DS), which the library no longer has; Split is S-U, as docs/storage-layouts.md reads the rule.
+        const string Split = "S-U";
+        md.AppendLine("Split's control is S-U: the rule named S-DS, whose DeleteState mode the library no longer has.").AppendLine();
+        md.AppendLine("| payload | retry | cb | moved-row failures | batches' messages republished | duplicates | WAL B/msg | claim p99 ms | L1-U WAL | S-U WAL | S-U claim p99 |");
         md.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|");
         foreach (var r in d.Of("L1-LP").Select(r => (r.Payload, r.Retry, r.Cb)).Distinct().OrderBy(x => x.Payload).ThenBy(x => x.Retry).ThenBy(x => x.Cb))
             md.AppendLine($"| {r.Payload} | {r.Retry:P0} | {r.Cb} | {Cell(d.V("L1-LP", r.Payload, "moved_row_failures", r.Retry, r.Cb))} | " +
                 $"{Cell(d.V("L1-LP", r.Payload, "moved_row_messages", r.Retry, r.Cb))} | {Cell(d.V("L1-LP", r.Payload, "duplicates", r.Retry, r.Cb))} | " +
                 $"{Cell(d.V("L1-LP", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V("L1-LP", r.Payload, "claim_p99_ms", r.Retry, r.Cb))} | " +
-                $"{Cell(d.V("L1-U", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V("S-DS", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | " +
-                $"{Cell(d.V("S-DS", r.Payload, "claim_p99_ms", r.Retry, r.Cb))} |");
+                $"{Cell(d.V("L1-U", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V(Split, r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | " +
+                $"{Cell(d.V(Split, r.Payload, "claim_p99_ms", r.Retry, r.Cb))} |");
         md.AppendLine();
 
         // Fixed rule: zero moved-row failures at ConcurrentBatches 8 (every L1-LP cell at cb 8), and at the same cell (profile M,
-        // cb 8, 0% retries) WAL/msg >= 15% lower than both L1-U and S-DS with non-overlapping ranges and claim p99 <= 1.1x S-DS.
+        // cb 8, 0% retries) WAL/msg >= 15% lower than both L1-U and Split with non-overlapping ranges and claim p99 <= 1.1x Split.
         var cb8 = d.Of("L1-LP").Where(r => r.Cb == 8 && r.Error is null).ToArray();
         var moved = cb8.Sum(r => r.M.GetValueOrDefault("moved_row_failures"));
         var clauses = new List<(string, Verdict)>
@@ -438,8 +441,8 @@ internal static class Results
             ("zero moved-row failures at ConcurrentBatches 8", cb8.Length == 0 ? Verdict.Missing("L1-LP at cb 8")
                 : new Verdict(moved == 0 ? "PASS" : "FAIL", $"{moved} over {cb8.Length} run(s)")),
             ("WAL/msg >= 15% lower than L1-U, non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V("L1-U", M, "wal_bytes_per_msg", 0, 8), .15, "vs L1-U")),
-            ("WAL/msg >= 15% lower than S-DS, non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V("S-DS", M, "wal_bytes_per_msg", 0, 8), .15, "vs S-DS")),
-            ("claim p99 <= 1.1x S-DS", Ratio(d.V("L1-LP", M, "claim_p99_ms", 0, 8), d.V("S-DS", M, "claim_p99_ms", 0, 8), 1.1, "claim p99")),
+            ("WAL/msg >= 15% lower than Split (S-U), non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V(Split, M, "wal_bytes_per_msg", 0, 8), .15, "vs S-U")),
+            ("claim p99 <= 1.1x Split (S-U)", Ratio(d.V("L1-LP", M, "claim_p99_ms", 0, 8), d.V(Split, M, "claim_p99_ms", 0, 8), 1.1, "claim p99")),
             ("no loss or unexplained duplicate", Disqualified(d, "L1-LP") is { Length: > 0 } bad ? new Verdict("FAIL", bad) : new Verdict("PASS", "")),
         };
         var all = Verdict.All(clauses.Select(c => c.Item2).ToArray());
