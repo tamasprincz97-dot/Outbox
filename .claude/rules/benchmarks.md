@@ -30,6 +30,7 @@ A developer workstation is too noisy to decide a gate: identical configurations 
 ## What runs where
 
 - `benchmarks/Outbox.Comparisons`: this library against others, in lanes (producer, read, complete, process, publishers, endtoend, inbox). `run-ci.sh` runs them all. The CI workflow measures the base commit and the pull request and applies an allocation gate through `compare_results.py`.
+- `benchmarks/Outbox.Gates`: the changes that wait for a decision. The CI workflow `gates.yml` measures the base commit and the pull request in turns (label `benchmark-gates`; `benchmark-experiments` for E12 and E3) and reports per plan item whether its gate was met. An undecided change needs an arm in `STEPS` and its checks in `CHECKS` of `gates.py`; a decided one leaves both.
 - `benchmarks/Outbox.Tuning`: this library against itself, in stages (`--stage`), plus `--read-split`.
 - `benchmarks/Experiments/eN-*`: one harness per experiment. Results folders are git-ignored; the write-ups are `docs/performance/experiments-*.md`.
 - `Princz.Outbox.Benchmark`: BenchmarkDotNet micro-benchmarks. CI runs each once as a dry job.

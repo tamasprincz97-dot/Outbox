@@ -12,7 +12,7 @@ A producer writes its messages as rows inside its own business transaction (`IOu
 - Test: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`. It needs Docker, because Testcontainers starts PostgreSQL and RabbitMQ. The suite takes about 7 minutes.
 - One class: add `--filter "FullyQualifiedName~OutboxDispatcherContractTests"`.
 - The second table layout: set `OUTBOX_TEST_LAYOUT=Split`. CI runs both.
-- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning` and `benchmarks/Experiments/e12-split-layout`. Build them after you change a member they use.
+- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates` and `benchmarks/Experiments/e12-split-layout`. Build them after you change a member they use.
 
 ## Scope of a change
 
