@@ -11,7 +11,8 @@ namespace Outbox.Gates;
 /// <summary>
 /// One batch of 100 through the real <see cref="OutboxDispatcher"/> with a memory store and a publisher that does no I/O:
 /// the dispatcher's own work per batch (plan 2026-11-11 item B1). Only members that the base commit also has are used, so
-/// the same source builds against both.
+/// the same source builds against both. The benchmarks return the dispatcher's own ValueTask: an async wrapper here would
+/// add a state machine that costs the commit whose dispatch completes later more than the other.
 /// </summary>
 public class DispatchBenchmarks
 {
@@ -39,11 +40,11 @@ public class DispatchBenchmarks
 
     /// <summary>Every publish completes before it returns, as the comparison's process lane measures it.</summary>
     [Benchmark]
-    public async Task<int> SynchronousPublish() => (await _synchronous.DispatchAsync()).Acknowledged;
+    public ValueTask<OutboxDispatchResult> SynchronousPublish() => _synchronous.DispatchAsync();
 
     /// <summary>Every publish completes later on the thread pool, so the in-flight limit and its bookkeeping are in the clock.</summary>
     [Benchmark]
-    public async Task<int> AsynchronousPublish() => (await _asynchronous.DispatchAsync()).Acknowledged;
+    public ValueTask<OutboxDispatchResult> AsynchronousPublish() => _asynchronous.DispatchAsync();
 
     private sealed class CompletedPublisher : IOutboxPublisher
     {
