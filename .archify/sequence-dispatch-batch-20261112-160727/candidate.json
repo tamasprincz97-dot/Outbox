@@ -1,0 +1,399 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Princz.Outbox: one message from producer transaction to consumer inbox",
+    "locale": "en",
+    "output": ".archify/sequence-dispatch-batch-20261112-160727/dispatch-batch.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:tamasprincz97-dot/outbox.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "b1ad152a7beefc78ecf632640fb215622ff522aa"
+    }
+  },
+  "participants": [
+    {
+      "id": "producer",
+      "type": "external",
+      "label": "Producer",
+      "sublabel": "IOutboxUnitOfWork",
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/NpgsqlOutboxUnitOfWork.cs",
+          "line": 86,
+          "end_line": 121,
+          "label": "CommitAsync"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/OutboxWriterLifetime.cs",
+          "line": 23,
+          "end_line": 31,
+          "label": "signal after commit"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs",
+          "line": 111,
+          "end_line": 157,
+          "label": "EF interceptor"
+        }
+      ]
+    },
+    {
+      "id": "worker",
+      "type": "backend",
+      "label": "Fresh lane",
+      "sublabel": "hosted service",
+      "sources": [
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxBackgroundService.cs",
+          "line": 25,
+          "end_line": 101
+        },
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxNotifier.cs",
+          "line": 7,
+          "end_line": 19
+        }
+      ]
+    },
+    {
+      "id": "retry",
+      "type": "backend",
+      "label": "Retry lane",
+      "sublabel": "OutboxRetryService",
+      "sources": [
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxRetryService.cs",
+          "line": 13,
+          "end_line": 59
+        }
+      ]
+    },
+    {
+      "id": "pipeline",
+      "type": "backend",
+      "label": "Pipeline",
+      "sublabel": "OutboxPipeline",
+      "sources": [
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxPipeline.cs",
+          "line": 53,
+          "end_line": 147
+        }
+      ]
+    },
+    {
+      "id": "dispatcher",
+      "type": "backend",
+      "label": "Dispatcher",
+      "sublabel": "OutboxDispatcher",
+      "sources": [
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs",
+          "line": 58,
+          "end_line": 223,
+          "label": "DispatchAsync"
+        },
+        {
+          "path": "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs",
+          "line": 504,
+          "end_line": 566,
+          "label": "publish + classify"
+        }
+      ]
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "NpgsqlOutboxStore",
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxStorageLayout.cs",
+          "line": 87,
+          "end_line": 128,
+          "label": "claim + outcome SQL"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxCommands.cs",
+          "line": 77,
+          "end_line": 109,
+          "label": "save + COMMIT command"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs",
+          "line": 13,
+          "end_line": 17,
+          "label": "inbox insert"
+        }
+      ]
+    },
+    {
+      "id": "mt",
+      "type": "messagebus",
+      "label": "MassTransit",
+      "sublabel": "publisher + bus",
+      "sources": [
+        {
+          "path": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs",
+          "line": 8,
+          "end_line": 29
+        },
+        {
+          "path": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxServiceCollectionExtensions.cs",
+          "line": 14,
+          "end_line": 19
+        }
+      ]
+    },
+    {
+      "id": "consumer",
+      "type": "backend",
+      "label": "Consumer",
+      "sublabel": "InboxConsumer<T>",
+      "sources": [
+        {
+          "path": "Princz.Outbox.Transport.MassTransit/Inbox/InboxConsumer.cs",
+          "line": 20,
+          "end_line": 61
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxRepository.cs",
+          "line": 19,
+          "end_line": 47
+        }
+      ]
+    }
+  ],
+  "segments": [
+    {
+      "from": 158,
+      "to": 300,
+      "label": "Producer commit and signal"
+    },
+    {
+      "from": 308,
+      "to": 784,
+      "label": "One batch = one transaction"
+    },
+    {
+      "from": 808,
+      "to": 980,
+      "label": "Failure path: retry lane"
+    },
+    {
+      "from": 1010,
+      "to": 1224,
+      "label": "Consumer inbox"
+    }
+  ],
+  "messages": [
+    {
+      "id": "insert-commit",
+      "from": "producer",
+      "to": "postgres",
+      "y": 170,
+      "label": "INSERT rows + COMMIT",
+      "variant": "emphasis",
+      "note": "same transaction as the business writes"
+    },
+    {
+      "id": "signal",
+      "from": "producer",
+      "to": "worker",
+      "y": 246,
+      "label": "signal (IOutboxNotifier)",
+      "variant": "dashed",
+      "note": "after the commit; also poll timer, NOTIFY or WAL watcher"
+    },
+    {
+      "id": "drain",
+      "from": "worker",
+      "to": "pipeline",
+      "y": 322,
+      "label": "DrainAsync()",
+      "note": "up to ConcurrentBatches lanes"
+    },
+    {
+      "id": "dispatch-fresh",
+      "from": "pipeline",
+      "to": "dispatcher",
+      "y": 398,
+      "label": "DispatchAsync(Fresh)"
+    },
+    {
+      "id": "claim",
+      "from": "dispatcher",
+      "to": "postgres",
+      "y": 432,
+      "label": "BEGIN; claim batch",
+      "variant": "emphasis",
+      "note": "FOR NO KEY UPDATE SKIP LOCKED, ORDER BY id"
+    },
+    {
+      "id": "rows",
+      "from": "postgres",
+      "to": "dispatcher",
+      "y": 508,
+      "label": "locked rows",
+      "variant": "return"
+    },
+    {
+      "id": "publish",
+      "from": "dispatcher",
+      "to": "mt",
+      "y": 542,
+      "label": "PublishAsync per row",
+      "note": "row locks still held; MessageId = row id"
+    },
+    {
+      "id": "publish-result",
+      "from": "mt",
+      "to": "dispatcher",
+      "y": 618,
+      "label": "Published / Failed",
+      "variant": "return",
+      "note": "an exception counts as Failed"
+    },
+    {
+      "id": "save",
+      "from": "dispatcher",
+      "to": "postgres",
+      "y": 694,
+      "label": "outcomes + COMMIT",
+      "variant": "emphasis",
+      "note": "one round trip; failures get next_retry_at"
+    },
+    {
+      "id": "result",
+      "from": "dispatcher",
+      "to": "pipeline",
+      "y": 770,
+      "label": "OutboxDispatchResult",
+      "variant": "return"
+    },
+    {
+      "id": "retry-tick",
+      "from": "retry",
+      "to": "pipeline",
+      "y": 820,
+      "label": "RunBatchAsync(Due)",
+      "variant": "dashed",
+      "note": "every RetryPollInterval"
+    },
+    {
+      "id": "dispatch-due",
+      "from": "pipeline",
+      "to": "dispatcher",
+      "y": 896,
+      "label": "DispatchAsync(Due)"
+    },
+    {
+      "id": "claim-due",
+      "from": "dispatcher",
+      "to": "postgres",
+      "y": 930,
+      "label": "claim due retries",
+      "variant": "emphasis",
+      "note": "next_retry_at <= now; same publish and save"
+    },
+    {
+      "id": "deliver",
+      "from": "mt",
+      "to": "consumer",
+      "y": 1022,
+      "label": "deliver (MessageId)",
+      "variant": "dashed",
+      "note": "at least once"
+    },
+    {
+      "id": "inbox-insert",
+      "from": "consumer",
+      "to": "postgres",
+      "y": 1098,
+      "label": "INSERT … ON CONFLICT DO NOTHING",
+      "variant": "security",
+      "note": "no row inserted: duplicate, skipped"
+    },
+    {
+      "id": "handler-commit",
+      "from": "consumer",
+      "to": "postgres",
+      "y": 1174,
+      "label": "handler writes + COMMIT",
+      "variant": "emphasis",
+      "note": "a failure rolls back the marker too"
+    }
+  ],
+  "activations": [
+    {
+      "participant": "worker",
+      "from": 241,
+      "to": 328,
+      "type": "backend"
+    },
+    {
+      "participant": "pipeline",
+      "from": 317,
+      "to": 776,
+      "type": "backend"
+    },
+    {
+      "participant": "dispatcher",
+      "from": 393,
+      "to": 776,
+      "type": "backend"
+    },
+    {
+      "participant": "mt",
+      "from": 537,
+      "to": 624,
+      "type": "messagebus"
+    },
+    {
+      "participant": "dispatcher",
+      "from": 891,
+      "to": 950,
+      "type": "backend"
+    },
+    {
+      "participant": "consumer",
+      "from": 1017,
+      "to": 1194,
+      "type": "backend"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Guarantees",
+      "items": [
+        "The outbox row commits with the business transaction, so nothing is published for a rolled-back write",
+        "Rows are published while their locks are held; an outcome that is not saved is published again: at least once",
+        "The inbox marker commits with the handler's writes, so a duplicate delivery is skipped"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Failure and retry",
+      "items": [
+        "Failed rows get next_retry_at = now + RetryIntervals[k]; the last attempt dead-letters (failed_permanently_on_utc)",
+        "Rejected dead-letters at once; Outage and NotSent release the row without spending a retry",
+        "An outage pauses both lanes 1, 2, 4, 8, 16, then 30 s; a worker error waits 2 to 30 s"
+      ]
+    },
+    {
+      "dot": "slate",
+      "title": "Scope",
+      "items": [
+        "Fresh lane is OutboxBackgroundService; Retry lane is OutboxRetryService. Both are hosted services that share one dispatcher",
+        "Shown with the Npgsql writer and store and the MassTransit transport; the EF interceptor, the EF repositories and RabbitMqOutboxPublisher make the same calls",
+        "The producer box includes the unit of work; the signal goes through IOutboxNotifier (in-process channel by default)",
+        "Each pipeline lane runs the batch section concurrently; one lane is drawn",
+        "The save holds both outcome statements and COMMIT in one command; with ClaimWithSave a full batch also claims the next one"
+      ]
+    }
+  ]
+}

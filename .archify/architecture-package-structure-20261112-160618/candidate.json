@@ -1,0 +1,235 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Princz.Outbox: nine packages and their references",
+    "locale": "en",
+    "output": ".archify/architecture-package-structure-20261112-160618/package-structure.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:tamasprincz97-dot/outbox.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "b1ad152a7beefc78ecf632640fb215622ff522aa"
+    }
+  },
+  "components": [
+    {
+      "id": "host",
+      "type": "external",
+      "label": "Host application",
+      "sublabel": "references the packages it uses",
+      "pos": [520, 40],
+      "size": [180, 64],
+      "sources": [
+        { "path": "README.md", "line": 13, "end_line": 31, "label": "packages a host references" },
+        { "path": "README.md", "line": 88, "end_line": 93, "label": "registration" }
+      ]
+    },
+    {
+      "id": "msgpack",
+      "type": "backend",
+      "label": "Serialization.MessagePack",
+      "sublabel": "MessagePackOutboxSerializer",
+      "tag": "MessagePack",
+      "pos": [780, 40],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj", "line": 3, "label": "references runtime" },
+        { "path": "Princz.Outbox.Serialization.MessagePack/MessagePackOutboxSerializer.cs", "line": 29, "label": "IOutboxSerializer" }
+      ]
+    },
+    {
+      "id": "postgres",
+      "type": "database",
+      "label": "PostgreSQL",
+      "sublabel": "outbox + inbox tables",
+      "pos": [40, 180],
+      "size": [140, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql", "line": 21, "end_line": 61, "label": "schema outbox" }
+      ]
+    },
+    {
+      "id": "npgsql",
+      "type": "backend",
+      "label": "Persistence.Npgsql",
+      "sublabel": "stores · writers · notifiers",
+      "tag": "Npgsql",
+      "pos": [260, 180],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj", "line": 20, "end_line": 24, "label": "references" },
+        { "path": "Princz.Outbox.Persistence.Npgsql/Global.cs", "line": 3, "label": "grants EFCore" },
+        { "path": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxStore.cs", "line": 18, "label": "store + retention" }
+      ]
+    },
+    {
+      "id": "runtime",
+      "type": "backend",
+      "label": "Princz.Outbox",
+      "sublabel": "dispatcher · hosted services",
+      "tag": "no DB, no broker client",
+      "pos": [520, 180],
+      "size": [180, 204],
+      "sources": [
+        { "path": "Princz.Outbox/Princz.Outbox.csproj", "line": 23, "end_line": 28, "label": "references" },
+        { "path": "Princz.Outbox/Global.cs", "line": 3, "end_line": 7, "label": "friend assemblies" },
+        { "path": "Princz.Outbox/Outbox/BackgroundService/OutboxServiceCollectionExtensions.cs", "line": 15, "end_line": 38 }
+      ]
+    },
+    {
+      "id": "rabbitmq",
+      "type": "backend",
+      "label": "Transport.RabbitMq",
+      "sublabel": "RabbitMqOutboxPublisher",
+      "tag": "RabbitMQ.Client",
+      "pos": [780, 180],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj", "line": 20, "end_line": 23, "label": "references" },
+        { "path": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs", "line": 27, "end_line": 41, "label": "batch publisher" }
+      ]
+    },
+    {
+      "id": "broker",
+      "type": "messagebus",
+      "label": "RabbitMQ",
+      "sublabel": "broker, confirms",
+      "pos": [1040, 180],
+      "size": [140, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs", "line": 67, "label": "BasicPublishAsync" }
+      ]
+    },
+    {
+      "id": "efcore",
+      "type": "backend",
+      "label": "Persistence.EFCore",
+      "sublabel": "DbContext · interceptor · UoW",
+      "tag": "EF Core, Npgsql provider",
+      "pos": [260, 320],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj", "line": 20, "end_line": 24, "label": "references" },
+        { "path": "Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs", "line": 13, "label": "interceptor" }
+      ]
+    },
+    {
+      "id": "masstransit",
+      "type": "backend",
+      "label": "Transport.MassTransit",
+      "sublabel": "publisher · InboxConsumer<T>",
+      "tag": "MassTransit",
+      "pos": [780, 320],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Transport.MassTransit/Princz.Outbox.Transport.MassTransit.csproj", "line": 20, "end_line": 22, "label": "references" },
+        { "path": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs", "line": 8, "end_line": 18, "label": "publisher" },
+        { "path": "Princz.Outbox.Transport.MassTransit/Inbox/InboxConsumer.cs", "line": 7, "end_line": 55, "label": "InboxConsumer<T>" }
+      ]
+    },
+    {
+      "id": "mtbus",
+      "type": "messagebus",
+      "label": "MassTransit bus",
+      "sublabel": "IBus / IPublishEndpoint",
+      "pos": [1040, 320],
+      "size": [140, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxServiceCollectionExtensions.cs", "line": 14, "end_line": 19 }
+      ]
+    },
+    {
+      "id": "memorypack",
+      "type": "backend",
+      "label": "Serialization.MemoryPack",
+      "sublabel": "MemoryPackOutboxSerializer",
+      "tag": "MemoryPack",
+      "pos": [260, 460],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj", "line": 3, "label": "references Abstractions" },
+        { "path": "Princz.Outbox.Serialization.MemoryPack/MemoryPackOutboxSerializer.cs", "line": 7, "label": "IOutboxSerializer" }
+      ]
+    },
+    {
+      "id": "abstractions",
+      "type": "backend",
+      "label": "Abstractions",
+      "sublabel": "7 seam interfaces + event ids",
+      "tag": "ByteAether.Ulid only",
+      "pos": [520, 460],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj", "line": 20, "label": "only reference" },
+        { "path": "Princz.Outbox.Abstractions/Outbox/Storage/IOutboxStore.cs", "line": 4, "end_line": 62, "label": "store + read batch" },
+        { "path": "Princz.Outbox.Abstractions/Outbox/BackgroundService/IOutboxPublisher.cs", "line": 18, "end_line": 58, "label": "publisher" }
+      ]
+    },
+    {
+      "id": "zstd",
+      "type": "backend",
+      "label": "Compression.Zstd",
+      "sublabel": "ZstdDictionaryOutboxSerializer",
+      "tag": "ZstdSharp.Port",
+      "pos": [780, 460],
+      "size": [180, 64],
+      "sources": [
+        { "path": "Princz.Outbox.Compression.Zstd/Princz.Outbox.Compression.Zstd.csproj", "line": 3, "label": "references Abstractions" },
+        { "path": "Princz.Outbox.Compression.Zstd/ZstdDictionaryOutboxSerializer.cs", "line": 20, "label": "IOutboxSerializer" }
+      ]
+    }
+  ],
+  "connections": [
+    { "id": "host-runtime", "from": "host", "to": "runtime", "label": "registers", "variant": "emphasis" },
+    { "id": "msgpack-runtime", "from": "msgpack", "to": "runtime", "label": "ref", "fromSide": "bottom", "toSide": "top" },
+    { "id": "npgsql-runtime", "from": "npgsql", "to": "runtime", "label": "ref+IVT" },
+    { "id": "npgsql-postgres", "from": "npgsql", "to": "postgres", "label": "SQL", "variant": "emphasis" },
+    { "id": "efcore-npgsql", "from": "efcore", "to": "npgsql", "label": "ref+IVT" },
+    { "id": "efcore-postgres", "from": "efcore", "to": "postgres", "label": "EF Core", "fromSide": "left", "toSide": "bottom" },
+    { "id": "rabbitmq-runtime", "from": "rabbitmq", "to": "runtime", "label": "ref+IVT" },
+    { "id": "rabbitmq-broker", "from": "rabbitmq", "to": "broker", "label": "AMQP", "variant": "emphasis" },
+    { "id": "masstransit-runtime", "from": "masstransit", "to": "runtime", "label": "ref+IVT" },
+    { "id": "masstransit-bus", "from": "masstransit", "to": "mtbus", "label": "Publish", "variant": "emphasis" },
+    { "id": "bus-consumer", "from": "mtbus", "to": "masstransit", "label": "deliver", "variant": "dashed" },
+    { "id": "runtime-abstractions", "from": "runtime", "to": "abstractions", "label": "ref" },
+    { "id": "memorypack-abstractions", "from": "memorypack", "to": "abstractions", "label": "ref" },
+    { "id": "zstd-abstractions", "from": "zstd", "to": "abstractions", "label": "ref" }
+  ],
+  "cards": [
+    {
+      "dot": "violet",
+      "title": "Seams held by Abstractions",
+      "items": [
+        "IOutboxStore + IOutboxReadBatch: claim, save, save-and-claim-next. NpgsqlOutboxStore; the EF path reuses it",
+        "IOutboxRetention: purge. NpgsqlOutboxStore",
+        "IOutboxPublisher / IOutboxBatchPublisher: MassTransit and RabbitMq publishers",
+        "IOutboxSerializer: System.Text.Json (runtime), MemoryPack, MessagePack, Zstd",
+        "IOutboxUnitOfWork + IOutboxUnitOfWorkProvider: Npgsql and EF Core writers",
+        "IOutboxNotifier: OutboxNotifier (runtime); LISTEN/NOTIFY and WAL notifiers (Npgsql)",
+        "IInboxRepository + IInboxProcessingSession: Npgsql and EF Core repositories"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Friend assemblies (InternalsVisibleTo)",
+      "items": [
+        "Princz.Outbox grants Persistence.Npgsql, Persistence.EFCore, Transport.RabbitMq, Transport.MassTransit",
+        "Persistence.Npgsql grants Persistence.EFCore",
+        "EFCore has no direct reference to the runtime: it reaches it through Persistence.Npgsql",
+        "Abstractions and the three codecs grant no package; the five Global.cs files also grant the test and benchmark assemblies"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "Reading the diagram",
+      "items": [
+        "Arrows between packages are ProjectReferences, from the referencing project; ref+IVT means the target also grants its internals",
+        "Labels drop the Princz.Outbox. prefix; the tag is the package's third-party dependency",
+        "Abstractions and Princz.Outbox share the namespace Princz.Outbox",
+        "No default publisher: a host registers AddMassTransitOutboxPublisher or a RabbitMqOutboxPublisher"
+      ]
+    }
+  ]
+}

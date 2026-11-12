@@ -1,0 +1,357 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "Princz.Outbox storage schema: SingleTable and Split layouts",
+    "locale": "en",
+    "output": ".archify/erd-storage-schema-20261112-160932/storage-schema.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "git@github.com:tamasprincz97-dot/outbox.git",
+      "provider": "github",
+      "link_mode": "local-only",
+      "revision": "b1ad152a7beefc78ecf632640fb215622ff522aa"
+    },
+    "views": [
+      {
+        "id": "single",
+        "label": "SingleTable layout",
+        "focus": [
+          "outbox_messages",
+          "outbox_message_types",
+          "inbox_messages"
+        ],
+        "note": "Default: state and payload in one row of outbox.outbox_messages."
+      },
+      {
+        "id": "split",
+        "label": "Split layout",
+        "focus": [
+          "outbox_message_records",
+          "outbox_message_state",
+          "outbox_message_types",
+          "inbox_messages"
+        ],
+        "note": "Immutable record plus the narrow state row that dispatch updates."
+      }
+    ]
+  },
+  "layout": {
+    "mode": "grid",
+    "gapX": 80,
+    "gapY": 40
+  },
+  "entities": [
+    {
+      "id": "outbox_messages",
+      "label": "outbox.outbox_messages",
+      "sublabel": "state + payload, one row",
+      "tag": "SingleTable",
+      "row": 0,
+      "col": 0,
+      "width": 330,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "processed_on_utc",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "next_retry_at",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "failed_permanently_on_utc",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "type_id",
+          "type": "integer"
+        },
+        {
+          "name": "content_format",
+          "type": "smallint"
+        },
+        {
+          "name": "content_encoding",
+          "type": "smallint"
+        },
+        {
+          "name": "retry_count",
+          "type": "integer DEFAULT 0"
+        },
+        {
+          "name": "error",
+          "type": "text NULL"
+        },
+        {
+          "name": "correlation_id",
+          "type": "uuid NULL"
+        },
+        {
+          "name": "traceparent",
+          "type": "text NULL"
+        },
+        {
+          "name": "content",
+          "type": "bytea"
+        }
+      ],
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 45,
+          "end_line": 62,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 76,
+          "end_line": 90,
+          "label": "partial indexes"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 109,
+          "end_line": 111,
+          "label": "post-create"
+        }
+      ]
+    },
+    {
+      "id": "outbox_message_records",
+      "label": "outbox.outbox_message_records",
+      "sublabel": "written once",
+      "tag": "Split",
+      "row": 0,
+      "col": 1,
+      "width": 330,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "type_id",
+          "type": "integer"
+        },
+        {
+          "name": "content_format",
+          "type": "smallint"
+        },
+        {
+          "name": "content_encoding",
+          "type": "smallint"
+        },
+        {
+          "name": "correlation_id",
+          "type": "uuid NULL"
+        },
+        {
+          "name": "traceparent",
+          "type": "text NULL"
+        },
+        {
+          "name": "content",
+          "type": "bytea"
+        }
+      ],
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 34,
+          "end_line": 46,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 119,
+          "label": "PK fillfactor"
+        }
+      ]
+    },
+    {
+      "id": "outbox_message_state",
+      "label": "outbox.outbox_message_state",
+      "sublabel": "what dispatch updates",
+      "tag": "Split",
+      "row": 1,
+      "col": 1,
+      "width": 330,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "processed_on_utc",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "next_retry_at",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "failed_permanently_on_utc",
+          "type": "timestamptz NULL"
+        },
+        {
+          "name": "retry_count",
+          "type": "integer DEFAULT 0"
+        },
+        {
+          "name": "error",
+          "type": "text NULL"
+        }
+      ],
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 64,
+          "end_line": 74,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 88,
+          "end_line": 95,
+          "label": "partial indexes"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 116,
+          "end_line": 120,
+          "label": "post-create: FK dropped"
+        }
+      ]
+    },
+    {
+      "id": "outbox_message_types",
+      "label": "outbox.outbox_message_types",
+      "sublabel": "type registry",
+      "tag": "both layouts",
+      "row": 0,
+      "col": 2,
+      "width": 330,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "integer",
+          "key": "pk"
+        },
+        {
+          "name": "assembly_qualified_type_name",
+          "type": "text"
+        }
+      ],
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 34,
+          "end_line": 38,
+          "label": "SingleTable"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox-split.sql",
+          "line": 53,
+          "end_line": 57,
+          "label": "Split"
+        }
+      ]
+    },
+    {
+      "id": "inbox_messages",
+      "label": "outbox.inbox_messages",
+      "sublabel": "dedup markers",
+      "tag": "both layouts",
+      "row": 1,
+      "col": 2,
+      "width": 330,
+      "attributes": [
+        {
+          "name": "processed_on_utc",
+          "type": "timestamptz DEFAULT"
+        },
+        {
+          "name": "message_id",
+          "type": "uuid",
+          "key": "pk"
+        },
+        {
+          "name": "consumer_id",
+          "type": "integer",
+          "key": "pk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 21,
+          "end_line": 27,
+          "label": "CREATE TABLE"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/outbox.sql",
+          "line": 69,
+          "label": "IX_inbox_messages_processed"
+        },
+        {
+          "path": "Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs",
+          "line": 13,
+          "end_line": 17,
+          "label": "ON CONFLICT DO NOTHING"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "state_record",
+      "from": "outbox_message_state",
+      "to": "outbox_message_records",
+      "label": "same id, no FK",
+      "fromCardinality": "one",
+      "toCardinality": "one",
+      "identifying": false,
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Keys and constraints",
+      "items": [
+        "No foreign keys in either layout: type_id is checked by MessageTypeHelper, not by the database",
+        "Split: EF's state.id -> records.id link is dropped by the post-create step; writers insert both rows in one statement or transaction",
+        "id is a ULID or UUIDv7 and never the zero uuid (CHECK); traceparent is NULL or 55 bytes (CHECK)",
+        "inbox_messages: primary key (message_id, consumer_id), so ON CONFLICT DO NOTHING detects a duplicate",
+        "Types without NULL are NOT NULL. Defaults: retry_count 0; inbox processed_on_utc clock_timestamp()"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Partial indexes the lanes claim from",
+      "items": [
+        "fresh (id) WHERE processed, failed and next_retry_at are NULL",
+        "due (next_retry_at, id) WHERE not processed, not failed, next_retry_at set",
+        "dead letters (failed_permanently_on_utc, id); inbox (processed_on_utc)",
+        "Under Split all three sit on outbox_message_state"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Reading the bands",
+      "items": [
+        "SingleTable (default, outbox.sql) and Split (outbox-split.sql) are alternative layouts chosen when the database is created",
+        "outbox_message_types and inbox_messages are identical in both scripts",
+        "Not drawn: __EFMigrationsHistory, the outbox.message_time and id_upper_bound functions, and the optional id-range partitions"
+      ]
+    }
+  ]
+}
