@@ -22,24 +22,28 @@ def rounds(*values):
 
 
 class JudgeTests(unittest.TestCase):
-    def test_faster_needs_ranges_apart(self):
+    def test_faster_needs_every_round_ahead(self):
         a = rounds(100, 101, 99, 100, 102)
         self.assertEqual(gates.MET, gates.judge(check("faster"), a, rounds(120, 121, 119, 122, 120), SHARED).state)
-        # One slow round of B reaches into A: nothing is shown, however large the median gain.
-        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, rounds(120, 121, 101, 122, 120), SHARED).state)
+        # One round where B lost: nothing is shown, however large the median gain.
+        verdict = gates.judge(check("faster"), a, rounds(120, 121, 98, 122, 120), SHARED)
+        self.assertEqual(gates.NOT_SHOWN, verdict.state)
+        self.assertIn("ahead in 4 of 5 rounds", verdict.text)
+
+    def test_a_drifting_host_does_not_hide_a_gain_every_round_shows(self):
+        # The host slowed down between rounds, so the two ranges overlap widely, but B is 20% ahead in every round.
+        a = rounds(100, 80, 60, 90, 70)
+        b = rounds(120, 96, 72, 108, 84)
+        self.assertEqual(gates.MET, gates.judge(check("faster"), a, b, SHARED).state)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, b, SHARED, paired=False).state)
 
     def test_faster_needs_more_than_the_host_class_can_show(self):
         a = rounds(100, 100.5, 99.5, 100, 100.2)
-        b = rounds(103, 103.2, 102.9, 103.1, 103)  # 3% ahead, ranges apart
-        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, b, SHARED).state)
-        self.assertEqual(gates.MET, gates.judge(check("faster"), a, b, gates.HOST_CLASSES["bare-metal"]).state)
-
-    def test_faster_needs_more_than_the_noise_floor(self):
-        a = rounds(100, 92, 96, 98, 94)  # its runs lie 8% apart
-        b = rounds(101, 107, 103, 105, 102)  # ranges apart, but only 7% ahead
+        b = rounds(103, 103.5, 102.5, 103, 103.2)  # 3% ahead in every round
         verdict = gates.judge(check("faster"), a, b, SHARED)
         self.assertEqual(gates.NOT_SHOWN, verdict.state)
         self.assertIn("below what is needed", verdict.text)
+        self.assertEqual(gates.MET, gates.judge(check("faster"), a, b, gates.HOST_CLASSES["bare-metal"]).state)
 
     def test_faster_with_a_required_gain(self):
         a = rounds(100, 101, 99, 100, 100)
@@ -47,32 +51,40 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(gates.MET, gates.judge(check("faster"), a, b, SHARED).state)
         self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster", min_gain=0.10), a, b, SHARED).state)
 
-    def test_a_drifting_host_gives_a_lead_not_a_decision(self):
-        # Every round has B 20% ahead, but the host slowed down between rounds, so the ranges overlap.
-        a = rounds(100, 80, 60, 90, 70)
-        b = rounds(120, 96, 72, 108, 84)
-        verdict = gates.judge(check("faster"), a, b, SHARED)
-        self.assertEqual(gates.NOT_SHOWN, verdict.state)
-        self.assertIn("a lead only", verdict.text)
-
     def test_lower_is_better_for_times(self):
         a = rounds(10.0, 10.1, 9.9, 10.0, 10.2)
         self.assertEqual(gates.MET, gates.judge(check("faster", "time"), a, rounds(8.0, 8.1, 7.9, 8.0, 8.2), SHARED).state)
         self.assertEqual(gates.WORSE, gates.judge(check("faster", "time"), a, rounds(12.0, 12.1, 11.9, 12.0, 12.2), SHARED).state)
 
-    def test_not_slower_passes_when_level_and_fails_only_with_ranges_apart(self):
+    def test_not_slower_passes_when_level_and_fails_only_when_every_round_is_behind(self):
         a = rounds(100, 101, 99, 100, 102)
         self.assertEqual(gates.MET, gates.judge(check("not_slower"), a, rounds(99, 100, 98, 101, 100), SHARED).state)
         self.assertEqual(gates.MET, gates.judge(check("not_slower"), a, rounds(130, 131, 129, 132, 130), SHARED).state)
         self.assertEqual(gates.WORSE, gates.judge(check("not_slower"), a, rounds(80, 81, 79, 82, 80), SHARED).state)
 
-    def test_not_slower_is_unclear_when_behind_inside_overlapping_ranges(self):
+    def test_not_slower_is_unclear_when_behind_in_most_rounds_but_not_all(self):
         a = rounds(100, 80, 60, 90, 70)
-        self.assertEqual(gates.UNCLEAR, gates.judge(check("not_slower"), a, rounds(85, 68, 51, 76, 60), SHARED).state)
-        # Behind in most rounds counts the same: a noisy host must not turn a 20% loss into "level".
+        # Behind by 20% in four rounds and ahead in one: a noisy host must not turn that into "level", nor into "worse".
         self.assertEqual(gates.UNCLEAR, gates.judge(check("not_slower"), a, rounds(80, 64, 61, 72, 56), SHARED).state)
-        # Within the host's 5% it is level, whatever the ranges do.
+        # Within the host's 5% it is level, whichever side each round fell on.
         self.assertEqual(gates.MET, gates.judge(check("not_slower"), a, rounds(97, 78, 59, 88, 68), SHARED).state)
+
+    def test_only_rounds_that_measured_both_arms_count(self):
+        a = {1: 100, 2: 100, 3: 100, 4: 100, 5: 100, 6: 100}
+        b = {2: 120, 3: 120, 4: 120, 5: 120, 7: 120}
+        verdict = gates.judge(check("faster"), a, b, SHARED)
+        self.assertEqual(gates.MISSING, verdict.state)
+        self.assertIn("4 rounds measured both arms", verdict.text)
+
+    def test_unpaired_arms_need_ranges_apart_and_more_than_the_noise_floor(self):
+        a = rounds(100, 101, 99, 100, 102)
+        self.assertEqual(gates.MET, gates.judge(check("faster"), a, rounds(120, 121, 119, 122, 120), SHARED, paired=False).state)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, rounds(120, 121, 101, 122, 120), SHARED, paired=False).state)
+        noisy = rounds(100, 92, 96, 98, 94)  # its runs lie 8% apart
+        verdict = gates.judge(check("faster"), noisy, rounds(101, 107, 103, 105, 102), SHARED, paired=False)  # ranges apart, 7% ahead
+        self.assertEqual(gates.NOT_SHOWN, verdict.state)
+        self.assertIn("below what is needed", verdict.text)
+        self.assertEqual(gates.UNCLEAR, gates.judge(check("not_slower"), rounds(100, 80, 60, 90, 70), rounds(85, 68, 51, 76, 60), SHARED, paired=False).state)
 
     def test_allocation_compares_the_lowest_samples(self):
         a = rounds(1168, 1168, 1168, 5000, 1168)
@@ -191,7 +203,7 @@ class ReportTests(unittest.TestCase):
         code, text = self.report()
         self.assertEqual(2, code)
         self.assertIn("process round 3 head: exit 1. boom", text)
-        self.assertIn("5 and 4 samples", text)
+        self.assertIn("4 rounds measured both arms", text)
 
     def test_four_rounds_decide_nothing(self):
         self.write_every_step(rounds_count=4)

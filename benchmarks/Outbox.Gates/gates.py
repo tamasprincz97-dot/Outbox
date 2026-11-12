@@ -9,10 +9,12 @@ run: every round measures each arm of each step once, in its own process, and th
 round, so A and B are interleaved and a slow minute of the host lands on both. Builds happen before, never during.
 report: exit 0 when every gate could be judged (met or not), 2 when a measurement is missing or failed.
 
-The rule (.claude/rules/benchmarks.md): A and B interleaved, at least five samples each, ranges that do not overlap.
-On top of it a difference must exceed the noise floor, which is the larger spread ((max - min) / median) of the two arms
-over their repeated runs, and the least difference the host class can show: 5% on shared vCPUs, 3% on dedicated cores,
-1% on tuned bare metal. Ratios between arms of one run are judged, never absolute times: the plan's absolute targets
+The rule: A and B interleaved, at least five rounds, and the ratio of B to A judged round by round. A difference is
+shown when B is ahead in every round and the median of the per-round ratios is at least what the host class can show:
+5% on shared vCPUs, 3% on dedicated cores, 1% on tuned bare metal. A slow minute of the host lands on both arms of a
+round and leaves their ratio alone. Arms that are not measured in pairs (BenchmarkDotNet launches, E12 repetitions)
+keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a difference above the noise floor, the
+larger spread ((max - min) / median) of the two arms. Absolute times are never judged: the plan's absolute targets
 were read on another machine. Standard library only.
 """
 import argparse
@@ -142,33 +144,65 @@ def spread(values):
     return (max(values) - min(values)) / middle if middle else 0.0
 
 
-def judge(check, a, b, threshold):
-    """a and b map a round (or launch) to one value. Returns a Verdict."""
+def judge(check, a, b, threshold, paired=True):
+    """a and b map a round (or launch) to one value. Returns a Verdict.
+
+    paired: both arms were measured in the same rounds, so each round gives one ratio of B to A and the ratios are judged.
+    A slow minute of the host lands on both arms of a round and leaves their ratio alone, where it widens both ranges.
+    Not paired (BenchmarkDotNet launches, E12 repetitions): the arms' ranges are judged.
+    """
+    if check.rule == "alloc_not_above":
+        if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
+            return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
+        low_a, low_b = min(a.values()), min(b.values())
+        ok = low_b <= low_a * (1 + ALLOCATION_TOLERANCE)
+        return Verdict(MET if ok else WORSE, f"lowest sample {low_b:,.0f} B against {low_a:,.0f} B ({low_b / low_a - 1:+.1%})" if low_a else f"lowest sample {low_b:,.0f} B", a, b)
+    return (_judge_rounds if paired else _judge_ranges)(check, a, b, threshold)
+
+
+def _judge_rounds(check, a, b, threshold):
+    """The rule for arms measured in the same rounds: every round's ratio on one side, and their median large enough."""
+    rounds = sorted(a.keys() & b.keys())
+    if len(rounds) < MIN_SAMPLES:
+        return Verdict(MISSING, f"{len(rounds)} rounds measured both arms, {MIN_SAMPLES} are needed", a, b)
+    sign = 1 if HIGHER_IS_BETTER[check.metric] else -1
+    # Per round, how much better B was than A: more messages per second, or less time.
+    gains = [(b[r] / a[r] - 1) * sign for r in rounds]
+    middle, ahead, behind = statistics.median(gains), sum(1 for g in gains if g > 0), sum(1 for g in gains if g < 0)
+    need = max(threshold, check.min_gain)
+    facts = (f"B {'better' if middle >= 0 else 'worse'} by {abs(middle):.1%} (median of the rounds, {min(gains):+.1%} to {max(gains):+.1%}), "
+             f"ahead in {ahead} of {len(gains)} rounds, needs {need:.1%}")
+    if behind == len(gains) and -middle >= threshold:
+        return Verdict(WORSE, f"B is behind in every round: {facts}", a, b)
+    if check.rule == "not_slower":
+        # Level means within what the host can tell apart. A larger loss that not every round shows is neither level nor lost.
+        if -middle >= threshold:
+            return Verdict(UNCLEAR, f"B is behind by more than this host calls level, but not in every round: {facts}", a, b)
+        return Verdict(MET, f"{'ahead in every round' if ahead == len(gains) and middle >= threshold else 'ahead' if middle >= threshold else 'level'}: {facts}", a, b)
+    if ahead == len(gains) and middle >= need:
+        return Verdict(MET, f"ahead in every round: {facts}", a, b)
+    if ahead == len(gains):
+        return Verdict(NOT_SHOWN, f"ahead in every round, but the gain is below what is needed: {facts}", a, b)
+    return Verdict(NOT_SHOWN, f"not ahead in every round: {facts}", a, b)
+
+
+def _judge_ranges(check, a, b, threshold):
+    """The rule for arms not measured in pairs: ranges that do not overlap, and a difference above the noise floor."""
     if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
         return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
     av, bv = list(a.values()), list(b.values())
-    if check.rule == "alloc_not_above":
-        low_a, low_b = min(av), min(bv)
-        ok = low_b <= low_a * (1 + ALLOCATION_TOLERANCE)
-        return Verdict(MET if ok else WORSE, f"lowest sample {low_b:,.0f} B against {low_a:,.0f} B ({low_b / low_a - 1:+.1%})" if low_a else f"lowest sample {low_b:,.0f} B", a, b)
-
     higher = HIGHER_IS_BETTER[check.metric]
-    med_a, med_b = statistics.median(av), statistics.median(bv)
-    change = med_b / med_a - 1
+    change = statistics.median(bv) / statistics.median(av) - 1
     gain = change if higher else -change
     ahead = min(bv) > max(av) if higher else max(bv) < min(av)
     behind = max(bv) < min(av) if higher else min(bv) > max(av)
     noise = max(spread(av), spread(bv))
     floor = max(threshold, noise)
     need = max(floor, check.min_gain)
-    paired = [(b[r] / a[r] - 1) * (1 if higher else -1) for r in sorted(a.keys() & b.keys())]
-    wins = sum(1 for p in paired if p > 0)
-    rounds = f"; B ahead in {wins} of {len(paired)} rounds, {min(paired):+.1%} to {max(paired):+.1%}" if paired else ""
-    facts = f"{change:+.1%} ({'better' if gain > 0 else 'worse'}), noise floor {noise:.1%}, needs {need:.1%}{rounds}"
+    facts = f"B {'better' if gain >= 0 else 'worse'} by {abs(gain):.1%} (medians), noise floor {noise:.1%}, needs {need:.1%}"
     if behind and -gain >= floor:
         return Verdict(WORSE, f"B is behind, ranges apart: {facts}", a, b)
     if check.rule == "not_slower":
-        # Level means within what the host can tell apart. A larger loss inside overlapping ranges is neither level nor lost.
         if -gain >= threshold:
             return Verdict(UNCLEAR, f"B is behind by more than this host calls level, but the ranges overlap: {facts}", a, b)
         return Verdict(MET, f"{'ahead, ranges apart' if ahead and gain >= floor else 'ahead' if gain >= threshold else 'level'}: {facts}", a, b)
@@ -176,9 +210,6 @@ def judge(check, a, b, threshold):
         return Verdict(MET, f"ahead, ranges apart: {facts}", a, b)
     if ahead:
         return Verdict(NOT_SHOWN, f"ahead, ranges apart, but the gain is below what is needed: {facts}", a, b)
-    # The host drifted between rounds: the per-round ratios agree, the ranges do not. Worth a rerun, not a decision.
-    if paired and wins == len(paired) and min(paired) >= max(threshold, check.min_gain):
-        return Verdict(NOT_SHOWN, f"a lead only (ahead in every round, but the ranges overlap): {facts}", a, b)
     return Verdict(NOT_SHOWN, f"ranges overlap: {facts}", a, b)
 
 
@@ -271,8 +302,8 @@ def render(results, failures, host, bdn_table, read_split, noise):
     lines = ["# Decision gates", "",
              f"Plan: `{PLAN}`. Host class `{host['class']}`: a difference below {threshold:.0%} is not trusted here. "
              f"Rounds: {host.get('rounds', '?')}, base and pull request measured in turns. {host.get('cpu', '')}".strip(), "",
-             "Read the change of B against A, not the absolute numbers. **gate met**: every required check passed, the change earned its place. "
-             "**worse**: a required check lost with the ranges apart. **gate not met**: no harm shown and no gain shown, on this host. "
+             "Read B against A round by round, not the absolute numbers. **gate met**: every required check passed, the change earned its place. "
+             "**worse**: a required check lost in every round. **gate not met**: no harm shown and no gain shown, on this host. "
              "**not measured**: a measurement is missing or failed.", ""]
     lines += ["| Item | Change | Verdict | Why |", "| --- | --- | --- | --- |"]
     for item, title in ITEMS.items():
@@ -339,7 +370,9 @@ def report(args):
     failures += bdn_failures
     host = json.loads((root / "host.json").read_text(encoding="utf-8")) if (root / "host.json").is_file() else {}
     host["class"] = args.host_class
-    results = [(c, judge(c, samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric), HOST_CLASSES[args.host_class])) for c in CHECKS]
+    # BenchmarkDotNet runs every launch of one job before the other's, so its launches are not pairs.
+    results = [(c, judge(c, samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric), HOST_CLASSES[args.host_class], paired=c.a[0] != "bdn"))
+               for c in CHECKS]
     tables = sorted(Path(args.bdn).glob("**/*-report-github.md")) if args.bdn else []
     read_split = [(p.parent.name, p.read_text(encoding="utf-8")) for p in sorted(root.glob("read-split/*/read-split.md"))]
     text = render(results, failures, host, tables[0].read_text(encoding="utf-8") if tables else "", read_split, noise_section(root))
@@ -393,7 +426,7 @@ def experiments(args):
                     lines.append(f"| {arm} | {payload} | {describe(wal, 'alloc')} | | {median(claim):.2f} | | {median(size):,.0f} | | {record_size} | {lock_share} | control |")
                     continue
                 check = Check("A2", "", "alloc", "faster", None, None, min_gain=0.25)
-                verdict = judge(check, _floats(control, "wal_bytes_per_msg"), wal, 0.0)
+                verdict = judge(check, _floats(control, "wal_bytes_per_msg"), wal, 0.0, paired=False)
                 claim_ratio = median(claim) / median(_floats(control, "claim_p99_ms"))
                 size_ratio = median(size) / median(_floats(control, "size_end_bytes"))
                 passed = verdict.state == MET and claim_ratio <= 1.1 and size_ratio <= 1.25

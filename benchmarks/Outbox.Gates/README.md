@@ -38,14 +38,15 @@ The gates' other clauses are tests, not measurements (`OutboxChainedReadTests`, 
 
 ## How a difference is judged
 
-The repository rule: A and B interleaved, at least five samples each, ranges that do not overlap. On top of it:
+Both arms of a lane check are measured in the same rounds, so each round gives one ratio of B to A, and the ratios are judged. A slow minute of the host lands on both arms of a round and leaves their ratio alone; it widens both arms' ranges, which is why the hosted runner (two logical CPUs shared with PostgreSQL and RabbitMQ) decided almost nothing on ranges.
 
-- **Ratios, not absolute times.** Every check compares two arms of the same rounds. The report prints the change of B against A and the range of the per-round changes.
-- **Noise floor.** The spread of an arm over its repeated runs, `(max - min) / median`, the larger of the two arms. A difference has to exceed it. Ten rounds give ten repeat runs of every arm.
-- **Host class.** The least difference the host can show: 5% on shared vCPUs (`shared`, the hosted runner), 3% on dedicated cores (`dedicated`), 1% on tuned bare metal (`bare-metal`).
+- **Shown** means B is ahead in every round and the median of the per-round ratios is at least what the host class can show: 5% on shared vCPUs (`shared`, the hosted runner), 3% on dedicated cores (`dedicated`), 1% on tuned bare metal (`bare-metal`), or the gate's own figure where it has one (10% for C2).
+- **At least five rounds** that measured both arms. Ten by default.
+- **Ratios, not absolute times.** The report prints the median of the per-round changes, their range, and in how many rounds B was ahead.
+- **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) with a noise floor on top: the larger spread of the two arms, `(max - min) / median`. That is the BenchmarkDotNet session, which runs every launch of one job before the other's, and E12's arms.
 - **Allocation** compares the lowest sample of each arm, with 1% tolerance: a one-off buffer only ever pushes a sample up.
 
-Results per check: **met**; **not shown** (ranges overlap, or the gain is below what is needed; "a lead only" when B led in every round but the host drifted); **worse** (B behind with ranges apart); **unclear** (a "not slower" check where B is behind by more than the host class calls level, but the ranges overlap); **not measured**.
+Results per check: **met**; **not shown** (B not ahead in every round, or ahead but by less than is needed); **worse** (B behind in every round by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in every round); **not measured**.
 
 Verdict per item: **gate met** when every required check is met; **worse** when a required check lost; **gate not met** otherwise; **not measured** when a required measurement is missing or failed. Only "not measured" fails the workflow: a gate that is not met is a result.
 
@@ -59,7 +60,7 @@ The workflow measures; the owner decides. A verdict from a shared runner with st
 | Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
 | Bare-metal tuning | `gates.py` pins the harness with `taskset` when `BENCHMARK_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
 | Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, five launches, `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |
-| CI gate | Base and pull request measured in turns on one machine; `gates.py report` compares at a threshold above the noise floor | Nothing. `gates.py` does here what ResultsComparer does for BenchmarkDotNet files: the lane harnesses do not write that format |
+| CI gate | Base and pull request measured in turns on one machine; `gates.py report` compares their per-round ratios at the threshold of the host class | Nothing. `gates.py` does here what ResultsComparer does for BenchmarkDotNet files: the lane harnesses do not write that format |
 | Instruction counts | Every harness process runs under `perf stat -e instructions:u` when the host exposes the counter, and the report lists the counts | Bare metal or a VM with a virtual PMU; `perf` installed |
 
 ## Run it locally

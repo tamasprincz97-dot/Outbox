@@ -154,7 +154,11 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
         Assert.Equal(OutboxPublishStatus.Published, results[^1].Status);
         Assert.Equal(2, CountingConnection.Created(counting));
         var delivered = results.Count(result => result.Status == OutboxPublishStatus.Published);
-        Assert.Equal((uint)delivered, (await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount);
+        // A message sent before the one that closed the channel may have reached the queue although its confirmation was
+        // never read. It is then interrupted and delivered, and the dispatcher republishes it alone: the duplicate that
+        // at-least-once allows. Only the oversized message is certain not to arrive.
+        var interrupted = results.Length - delivered;
+        Assert.InRange((await reader.QueueDeclarePassiveAsync(queue.QueueName)).MessageCount, (uint)delivered, (uint)(delivered + interrupted - 1));
     }
 
     /// <summary>A batch held back behind an isolated retry until its deadline sent nothing, so every result stays as it was set.</summary>
