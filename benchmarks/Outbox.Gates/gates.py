@@ -94,9 +94,10 @@ STEPS = [
 # rule: faster (B must beat A), not_slower (B must not lose to A), alloc_not_above (lowest samples), alloc_steadier
 # (B's allocation spread, (max - min) / median over its samples, within STEADY_SPREAD and not above A's).
 # ahead_share: the share of rounds a faster check needs B ahead in; 1.0 is every round.
+# min_samples: the samples (rounds) each arm needs before the check decides anything; MIN_SAMPLES unless the item asks more.
 # An item whose checks are all supporting (required=False) is a measurement for the owner, not a gate: its verdict is
 # "measured", and the report prints the absolute numbers of every cell it reads.
-Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share", defaults=(True, 0.0, 1.0))
+Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share min_samples", defaults=(True, 0.0, 1.0, MIN_SAMPLES))
 
 # The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12: docs/performance/decision-gates-2026-11-12.md
 # has the runs and the decisions. What waits is from docs/performance/not-measured-2026-11-12.md, one run per item
@@ -111,6 +112,12 @@ ITEMS = {
     "P1": "Owner question: a single-process figure for the README (process lane); numbers, no gate",
 }
 B1_AHEAD_SHARE = 0.9
+# What an item's question is asked against. A run against another base commit, or C2 at a shorter delay, answers a
+# different question with believable numbers, so `inputs` stops such a manual run in the decide job, and `report` gives
+# the item's checks "not measured" when host.json shows the run did not meet them. D1 asks for 20 samples per arm.
+ITEM_BASES = {"T1": "d7bc78e", "B1": "07a1aab"}
+ITEM_MIN_DELAY_MS = {"C2": 0.5}
+D1_SAMPLES = 20
 
 
 def _process(build, row):
@@ -168,11 +175,11 @@ CHECKS = [
     Check("C2", "Drain, 512 B x 100, four lanes, delayed database: chained against unchained", "rate", "faster",
           _chain("drain-unchained-cb4"), _chain("drain-chained-cb4"), required=False, min_gain=0.10),
 
-    Check("D1", "Read, 8 KB x 100: allocation steadier with the larger buffer", "alloc", "alloc_steadier", _read("head", 100), _read(_LARGE_BUFFER, 100)),
-    Check("D1", "Read, 8 KB x 1: allocation steadier with the larger buffer", "alloc", "alloc_steadier", _read("head", 1), _read(_LARGE_BUFFER, 1)),
-    Check("D1", "Read, 8 KB x 100: allocation not above the default buffer's", "alloc", "alloc_not_above", _read("head", 100), _read(_LARGE_BUFFER, 100)),
-    Check("D1", "Read, 8 KB x 1: allocation not above the default buffer's", "alloc", "alloc_not_above", _read("head", 1), _read(_LARGE_BUFFER, 1)),
-    Check("D1", "Read, 8 KB x 100: time against the default buffer", "time", "not_slower", _read("head", 100), _read(_LARGE_BUFFER, 100), required=False),
+    Check("D1", "Read, 8 KB x 100: allocation steadier with the larger buffer", "alloc", "alloc_steadier", _read("head", 100), _read(_LARGE_BUFFER, 100), min_samples=D1_SAMPLES),
+    Check("D1", "Read, 8 KB x 1: allocation steadier with the larger buffer", "alloc", "alloc_steadier", _read("head", 1), _read(_LARGE_BUFFER, 1), min_samples=D1_SAMPLES),
+    Check("D1", "Read, 8 KB x 100: allocation not above the default buffer's", "alloc", "alloc_not_above", _read("head", 100), _read(_LARGE_BUFFER, 100), min_samples=D1_SAMPLES),
+    Check("D1", "Read, 8 KB x 1: allocation not above the default buffer's", "alloc", "alloc_not_above", _read("head", 1), _read(_LARGE_BUFFER, 1), min_samples=D1_SAMPLES),
+    Check("D1", "Read, 8 KB x 100: time against the default buffer", "time", "not_slower", _read("head", 100), _read(_LARGE_BUFFER, 100), required=False, min_samples=D1_SAMPLES),
 
     Check("A1H", "Complete, 512 B x 100: Princz-delete against Wolverine", "time", "not_slower", _complete("Wolverine"), _complete("Princz-delete"), required=False),
     Check("A1H", "Complete, 512 B x 100: Princz-delete against EricksonLopez", "time", "not_slower", _complete("EricksonLopez"), _complete("Princz-delete"),
@@ -253,21 +260,21 @@ def judge(check, a, b, threshold, paired=True):
     Not paired (BenchmarkDotNet launches, E12 repetitions): the arms' ranges are judged.
     """
     if check.rule == "alloc_not_above":
-        if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
-            return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
+        if len(a) < check.min_samples or len(b) < check.min_samples:
+            return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {check.min_samples} each are needed", a, b)
         low_a, low_b = min(a.values()), min(b.values())
         ok = low_b <= low_a * (1 + ALLOCATION_TOLERANCE)
         return Verdict(MET if ok else WORSE, f"lowest sample {low_b:,.0f} B against {low_a:,.0f} B ({low_b / low_a - 1:+.1%})" if low_a else f"lowest sample {low_b:,.0f} B", a, b)
     if check.rule == "alloc_steadier":
-        return _judge_steadiness(a, b)
+        return _judge_steadiness(a, b, check.min_samples)
     return (_judge_rounds if paired else _judge_ranges)(check, a, b, threshold)
 
 
 def _judge_rounds(check, a, b, threshold):
     """The rule for arms measured in the same rounds: every round's ratio on one side, and their median large enough."""
     rounds = sorted(a.keys() & b.keys())
-    if len(rounds) < MIN_SAMPLES:
-        return Verdict(MISSING, f"{len(rounds)} rounds measured both arms, {MIN_SAMPLES} are needed", a, b)
+    if len(rounds) < check.min_samples:
+        return Verdict(MISSING, f"{len(rounds)} rounds measured both arms, {check.min_samples} are needed", a, b)
     sign = 1 if HIGHER_IS_BETTER[check.metric] else -1
     # Per round, how much better B was than A: more messages per second, or less time.
     gains = [(b[r] / a[r] - 1) * sign for r in rounds]
@@ -296,8 +303,8 @@ def _judge_rounds(check, a, b, threshold):
 
 def _judge_ranges(check, a, b, threshold):
     """The rule for arms not measured in pairs: ranges that do not overlap, and a difference above the noise floor."""
-    if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
-        return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
+    if len(a) < check.min_samples or len(b) < check.min_samples:
+        return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {check.min_samples} each are needed", a, b)
     av, bv = list(a.values()), list(b.values())
     higher = HIGHER_IS_BETTER[check.metric]
     change = statistics.median(bv) / statistics.median(av) - 1
@@ -321,12 +328,12 @@ def _judge_ranges(check, a, b, threshold):
     return Verdict(NOT_SHOWN, f"ranges overlap: {facts}", a, b)
 
 
-def _judge_steadiness(a, b):
+def _judge_steadiness(a, b, need=MIN_SAMPLES):
     """Whether B's allocation is steadier than A's: its spread over the samples ((max - min) / median) is within
     STEADY_SPREAD, so the comparison workflow could judge the cell, and not above A's. Worse: B spreads more than A
     and more than STEADY_SPREAD. Rounds need not pair: the spread of each arm is its own."""
-    if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
-        return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
+    if len(a) < need or len(b) < need:
+        return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {need} each are needed", a, b)
     spread_a, spread_b = spread(list(a.values())), spread(list(b.values()))
     facts = f"spread {spread_b:.1%} against {spread_a:.1%} over {len(b)} and {len(a)} samples, steady means at most {STEADY_SPREAD:.0%}"
     if spread_b <= STEADY_SPREAD and spread_b <= spread_a:
@@ -334,6 +341,45 @@ def _judge_steadiness(a, b):
     if spread_b > spread_a and spread_b > STEADY_SPREAD:
         return Verdict(WORSE, f"less steady: {facts}", a, b)
     return Verdict(NOT_SHOWN, f"not steady enough: {facts}" if spread_b > STEADY_SPREAD else f"steady, but not steadier: {facts}", a, b)
+
+
+def _reads_base(check):
+    return any(cell and cell[1] == "base" for cell in (check.a, check.b))
+
+
+def unmet_condition(check, host):
+    """Why this run cannot answer the check's item, from host.json; "" when it can. The base commit counts only when
+    host.json records it (a run by hand without --base-commit is taken at the owner's word)."""
+    expected, measured = ITEM_BASES.get(check.item), host.get("base_commit") or ""
+    if expected and _reads_base(check) and measured and not measured.startswith(expected):
+        return f"measured against base commit {measured[:12]}, {check.item} compares against {expected}"
+    least = ITEM_MIN_DELAY_MS.get(check.item)
+    delay = host.get("delay_ms")
+    if least is not None and delay is not None and delay < least:
+        return f"delay {delay:g} ms each way, {check.item} needs at least {least:g} ms"
+    return ""
+
+
+def input_problems(items, base, delay_ms, rounds):
+    """What keeps a manual run of these items from answering them: a base commit (a full id, resolved) or delay that is
+    not the item's, two items that need different bases, or fewer rounds than a check needs."""
+    problems = []
+    bases = {item: ITEM_BASES[item] for item in items if item in ITEM_BASES and any(_reads_base(c) for c in checks_of([item]))}
+    if len(set(bases.values())) > 1:
+        problems.append(f"{' and '.join(bases)} compare against different base commits ({', '.join(f'{i} {b}' for i, b in bases.items())}): "
+                        "start one run per item with the input items")
+    else:
+        for item, expected in bases.items():
+            if not base.startswith(expected):
+                problems.append(f"{item} compares against {expected}, but the base commit is {base[:12] or 'empty'}: set the input base to {expected}")
+    for item, least in ITEM_MIN_DELAY_MS.items():
+        if item in items and delay_ms < least:
+            problems.append(f"{item} needs delay_ms of at least {least:g}, not {delay_ms:g}")
+    for item in items:
+        need = max((c.min_samples for c in checks_of([item])), default=MIN_SAMPLES)
+        if rounds < need:
+            problems.append(f"{item} needs rounds of at least {need}, not {rounds}")
+    return problems
 
 
 def item_verdict(verdicts):
@@ -445,6 +491,8 @@ def render(results, failures, host, bdn_table, read_split, noise, items=None, ce
     lines = ["# Decision gates", "",
              f"Plan: `{PLAN}`. Host class `{host['class']}`: a difference below {threshold:.0%} is not trusted here. "
              f"Rounds: {host.get('rounds', '?')}, base and pull request measured in turns. {host.get('cpu', '')}".strip(), ""]
+    if host.get("base_commit"):
+        lines += [f"Base commit `{host['base_commit']}`.", ""]
     if host.get("runner") or host.get("harness_cpus"):
         lines += [f"Runner `{host.get('runner') or 'not recorded'}`; harness on CPUs `{host.get('harness_cpus') or 'any'}`, "
                   f"PostgreSQL and RabbitMQ on CPUs `{host.get('services_cpus') or 'any'}`.", ""]
@@ -470,7 +518,15 @@ def render(results, failures, host, bdn_table, read_split, noise, items=None, ce
     if failures:
         lines += ["**Failed measurements:**", ""] + [f"- {f}" for f in failures] + [""]
     for item, title in items.items():
-        lines += [f"## {item}: {title}", "", "| Check | A | B | Result |", "| --- | --- | --- | --- |"]
+        lines += [f"## {item}: {title}", ""]
+        of_item = [c for c, _ in results if c.item == item]
+        if item in ITEM_BASES and any(_reads_base(c) for c in of_item):
+            measured = host.get("base_commit")
+            lines += [f"Base: measured against `{measured[:12] if measured else 'a commit host.json does not record'}`; "
+                      f"{item} compares against `{ITEM_BASES[item]}`.", ""]
+        if item in ITEM_MIN_DELAY_MS:
+            lines += [f"Delay: {host.get('delay_ms', '?')} ms each way; {item} needs at least {ITEM_MIN_DELAY_MS[item]:g} ms.", ""]
+        lines += ["| Check | A | B | Result |", "| --- | --- | --- | --- |"]
         for c, v in results:
             if c.item != item:
                 continue
@@ -555,8 +611,11 @@ def report(args):
     host["class"], host["class_note"] = host_class(args.host_class, host, runs)
     threshold = HOST_CLASSES[host["class"]]
     # BenchmarkDotNet runs every launch of one job before the other's, so its launches are not pairs.
-    results = [(c, judge(c, samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric), threshold, paired=c.a[0] != "bdn"))
-               for c in checks]
+    results = []
+    for c in checks:
+        a, b = samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric)
+        unmet = unmet_condition(c, host)
+        results.append((c, Verdict(MISSING, unmet, a, b) if unmet else judge(c, a, b, threshold, paired=c.a[0] != "bdn")))
     tables = sorted(Path(args.bdn).glob("**/*-report-github.md")) if args.bdn else []
     read_split = [(p.parent.name, p.read_text(encoding="utf-8")) for p in sorted(root.glob("read-split/*/read-split.md"))]
     text = render(results, failures, host, tables[0].read_text(encoding="utf-8") if tables else "", read_split, noise_section(root), items, cells)
@@ -637,6 +696,14 @@ def pending(args):
     print(f"bdn={'true' if any(c.a[0] == 'bdn' or c.b[0] == 'bdn' for c in checks) else 'false'}")
     print(f"base={'true' if any(arm.build == 'base' for step in plan for arm in step.arms) or any(c.a[:2] == ('bdn', 'base') for c in checks) else 'false'}")
     return 0
+
+
+def inputs(args):
+    """Exits 1, naming each problem, when a manual run's inputs cannot answer its items (input_problems)."""
+    problems = input_problems(select_items(args.items), args.base, args.delay_ms, args.rounds)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return 1 if problems else 0
 
 
 # ---------------------------------------------------------------------------------------------------------- running
@@ -730,7 +797,9 @@ def run(args):
     (root / "host.json").write_text(json.dumps({"rounds": args.rounds, "cpu": f"{cpu}, {os.cpu_count()} logical CPUs.", "perf": perf,
                                                 "delay_ms": args.delay_ms, "broker_delay_ms": args.broker_delay_ms, "harness_cpus": cpus,
                                                 "services_cpus": os.environ.get("GATES_SERVICES_CPUS", ""), "runner": os.environ.get("GATES_RUNNER", ""),
-                                                "items": items, "steps": [s.name for s in steps]}), encoding="utf-8")
+                                                "items": items, "steps": [s.name for s in steps],
+                                                "base_commit": getattr(args, "base_commit", "") if any(a.build == "base" for s in steps for a in s.arms) else ""}),
+                                     encoding="utf-8")
     print(f"items {', '.join(items)}; steps {', '.join(f'{s.name} ({len(s.arms)} arms)' for s in steps) or 'none'}", flush=True)
     failed = 0
     try:
@@ -778,6 +847,8 @@ def main():
     r.add_argument("--head-comparisons", required=True)
     r.add_argument("--base-comparisons", help="needed only when a selected item reads the base commit")
     r.add_argument("--head-tuning", help="needed only when a selected item reads the chain stage")
+    r.add_argument("--base-commit", default=os.environ.get("GATES_BASE_COMMIT", ""),
+                   help="the full id of the base build, recorded in host.json and checked against the item's base")
     r.add_argument("--rounds", type=int, default=10)
     r.add_argument("--items", default="", help="comma list of ITEMS to measure; empty measures them all")
     r.add_argument("--steps", default="", help="comma list of steps, to run a part of what the items need")
@@ -803,6 +874,12 @@ def main():
     n = commands.add_parser("pending")
     n.add_argument("--items", default="")
     n.set_defaults(action=pending)
+    i = commands.add_parser("inputs", help="check a manual run's inputs against its items (ci/gates-decide.sh)")
+    i.add_argument("--items", default="")
+    i.add_argument("--base", default="", help="the resolved full id of the base commit")
+    i.add_argument("--delay-ms", type=float, default=0.25)
+    i.add_argument("--rounds", type=int, default=10)
+    i.set_defaults(action=inputs)
     args = parser.parse_args()
     return args.action(args)
 

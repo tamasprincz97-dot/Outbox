@@ -25,6 +25,14 @@ if [ "$gates" = true ] && ! grep -qxE '(lanes|bdn)=true' <<< "$pending"; then
   gates=false
   echo "Nothing waits for a decision in gates.py, so the gates job is skipped." >&2
 fi
+# A manual run must be able to answer its items: T1 and B1 each against their own base commit (so not both in one run),
+# C2 at a delay of 0.5 ms or more, D1 on 20 rounds. A wrong input would give a believable verdict on another question.
+if [ "$gates" = true ] && [ "${LATCHKEY_CI_EVENT_CLASS:-}" = workflow_dispatch ]; then
+  resolved=""
+  if grep -qx 'base=true' <<< "$pending"; then resolved=$(bash ci/base-commit.sh); fi
+  python3 benchmarks/Outbox.Gates/gates.py inputs --items "${LATCHKEY_INPUT_ITEMS:-}" --base "$resolved" \
+    --delay-ms "${LATCHKEY_INPUT_DELAY_MS:-0.25}" --rounds "${LATCHKEY_INPUT_ROUNDS:-10}"
+fi
 runner="${LATCHKEY_INPUT_RUNNER:-small}"
 case "$runner" in
   small | large | xlarge) ;;

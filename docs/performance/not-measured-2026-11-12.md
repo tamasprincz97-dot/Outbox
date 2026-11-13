@@ -15,7 +15,8 @@ published.
 `Decision gates` each, chosen with its `items` input; the inputs per item are in
 [benchmarks/Outbox.Gates/README.md](../../benchmarks/Outbox.Gates/README.md) ("What waits for a decision"). None of these
 runs has happened yet, so every entry below is still not measured. A2 (fillfactor) is an E12 measurement, not a lane, and
-is not among these items.
+is not among these items. The `decide` job refuses a manual run whose base, delay or rounds are not its item's (one item
+per run for T1 and B1), and each report names the base commit it measured.
 
 | Item | Entries it covers | Inputs |
 |---|---|---|

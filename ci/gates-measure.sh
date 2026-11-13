@@ -21,14 +21,27 @@ flock "$BENCHMARK_LOCK" bash -euo pipefail -c '
 
 if [ "${GATES_PIN:-false}" = true ]; then
   eval "$(bash ci/gates-cpus.sh)"
-  export GATES_HARNESS_CPUS GATES_SERVICES_CPUS GATES_PROXY_CPUS="$GATES_SERVICES_CPUS"
-  echo "harness on CPUs $GATES_HARNESS_CPUS, services and proxies on CPUs $GATES_SERVICES_CPUS"
+  if [ -n "${GATES_SERVICES_CPUS:-}" ]; then
+    export GATES_HARNESS_CPUS GATES_SERVICES_CPUS GATES_PROXY_CPUS="$GATES_SERVICES_CPUS"
+    echo "harness on CPUs $GATES_HARNESS_CPUS, services and proxies on CPUs $GATES_SERVICES_CPUS"
+    # Docker's userland proxy forwards every connection to the published loopback ports (55432, 55672). It is
+    # service-side work, so it goes beside the services, not onto the harness's cores. Only the proxies of these ports.
+    for pid in $(pgrep -f 'docker-proxy .*-host-port (55432|55672)( |$)' || true); do
+      taskset -apc "$GATES_SERVICES_CPUS" "$pid" > /dev/null 2>&1 \
+        || sudo -n taskset -apc "$GATES_SERVICES_CPUS" "$pid" > /dev/null 2>&1 \
+        || echo "warning: could not pin docker-proxy $pid to CPUs $GATES_SERVICES_CPUS" >&2
+    done
+  else
+    echo "warning: GATES_PIN is set, but this machine has fewer than two cores to split; nothing is pinned" >&2
+  fi
 fi
 bash benchmarks/Outbox.Gates/host.sh check
 
 base=()
 if [ "$needs_base" = true ]; then
-  base=(--base-comparisons artifacts/gates/base/bin/Outbox.Comparisons/release/Outbox.Comparisons.dll)
+  # The base commit's full id goes into host.json, where the report checks it against the item's base.
+  base=(--base-comparisons artifacts/gates/base/bin/Outbox.Comparisons/release/Outbox.Comparisons.dll
+        --base-commit "$(git -C "$BASE_ROOT" rev-parse HEAD)")
 fi
 flock "$BENCHMARK_LOCK" python3 benchmarks/Outbox.Gates/gates.py run results --items "$items" \
   --rounds "${LATCHKEY_INPUT_ROUNDS:-10}" --delay-ms "${LATCHKEY_INPUT_DELAY_MS:-0.25}" \

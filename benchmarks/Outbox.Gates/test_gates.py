@@ -488,6 +488,11 @@ class RunTests(unittest.TestCase):
         host = json.loads((self.root / "host.json").read_text(encoding="utf-8"))
         self.assertEqual(["P1"], host["items"])
         self.assertEqual(["process"], host["steps"])
+        # P1 reads no base arm, so no base commit is claimed; B1 records the one it measured.
+        self.assertEqual("", host["base_commit"])
+        self.run_items("B1", base_commit="07a1aab" + "0" * 33)
+        host = json.loads((self.root / "host.json").read_text(encoding="utf-8"))
+        self.assertEqual("07a1aab" + "0" * 33, host["base_commit"])
 
 
 class NewRuleTests(unittest.TestCase):
@@ -561,6 +566,75 @@ class SelectedReportTests(ReportFixture):
         self.assertEqual(0, code)
         self.assertIn("| P1 | numbers | **measured** | no gate: 1 supporting comparisons", text)
         self.assertIn("| Princz (head) | process | 512 B x 100 | 2,006 msg/s (2,002 to 2,010, n=5)", text)
+
+    def test_a_run_against_another_base_commit_does_not_answer_the_item(self):
+        self.write_every_step()
+        self.write_bdn()
+        merge_base = "ea2feda" + "0" * 33
+        code, text = self.report_items("B1", {"base_commit": merge_base})
+        self.assertEqual(2, code)
+        self.assertIn("| B1 |", text)
+        self.assertIn("**not measured**", text)
+        self.assertIn(f"Base commit `{merge_base}`", text)
+        self.assertIn("B1 compares against 07a1aab", text)
+        # The right base is judged as before (here without the BenchmarkDotNet session), and the report names it.
+        code, text = self.report_items("B1", {"base_commit": "07a1aab" + "0" * 33})
+        self.assertNotIn("measured against base commit", text)
+        self.assertIn("**met**", text)
+        self.assertIn("Base: measured against `07a1aab00000`; B1 compares against `07a1aab`.", text)
+
+    def test_c2_at_a_shorter_delay_does_not_answer_the_item(self):
+        self.write_every_step()
+        code, text = self.report_items("C2", {"delay_ms": 0.25})
+        self.assertEqual(2, code)
+        self.assertIn("delay 0.25 ms each way, C2 needs at least 0.5 ms", text)
+        self.assertEqual(0, self.report_items("C2", {"delay_ms": 0.5})[0])
+
+
+class ItemConditionTests(unittest.TestCase):
+    """The real items' bases, delay and sample counts, as the decide job checks them before a runner is paid for."""
+
+    T1_BASE = "d7bc78e" + "1" * 33
+    B1_BASE = "07a1aab" + "2" * 33
+
+    def test_each_item_needs_its_own_base_commit(self):
+        self.assertEqual([], gates.input_problems(["T1"], self.T1_BASE, 0.25, 10))
+        self.assertEqual([], gates.input_problems(["B1"], self.B1_BASE, 0.25, 10))
+        problems = gates.input_problems(["B1"], "ea2feda" + "3" * 33, 0.25, 10)
+        self.assertEqual(1, len(problems))
+        self.assertIn("set the input base to 07a1aab", problems[0])
+        self.assertIn("base commit is empty", gates.input_problems(["T1"], "", 0.25, 10)[0])
+        # Items without a base arm take any base.
+        self.assertEqual([], gates.input_problems(["C1", "P1", "A1H"], "", 0.25, 10))
+
+    def test_items_with_different_bases_cannot_share_a_run(self):
+        problems = gates.input_problems(gates.select_items(""), self.B1_BASE, 1.0, 20)
+        self.assertEqual(1, len(problems))
+        self.assertIn("T1 and B1 compare against different base commits", problems[0])
+
+    def test_c2_needs_its_delay_and_d1_its_twenty_rounds(self):
+        self.assertIn("C2 needs delay_ms of at least 0.5", gates.input_problems(["C2"], "", 0.25, 10)[0])
+        self.assertEqual([], gates.input_problems(["C2"], "", 0.5, 10))
+        self.assertIn("D1 needs rounds of at least 20, not 10", gates.input_problems(["D1"], "", 0.25, 10)[0])
+        self.assertEqual([], gates.input_problems(["D1"], "", 0.25, 20))
+
+    def test_d1_decides_nothing_on_fewer_than_twenty_samples(self):
+        d1 = [c for c in gates.CHECKS if c.item == "D1"]
+        self.assertTrue(d1 and all(c.min_samples == gates.D1_SAMPLES == 20 for c in d1))
+        ten = rounds(*[7000 + i for i in range(10)])
+        twenty = rounds(*[7000 + i for i in range(20)])
+        for c in d1:
+            self.assertEqual(gates.MISSING, gates.judge(c, ten, ten, SHARED).state, c.text)
+            self.assertNotEqual(gates.MISSING, gates.judge(c, twenty, twenty, SHARED).state, c.text)
+
+    def test_the_inputs_command_exits_1_on_a_problem(self):
+        class Args:
+            items, base, delay_ms, rounds = "B1", "", 0.25, 10
+
+        with mock.patch("sys.stderr"):
+            self.assertEqual(1, gates.inputs(Args))
+        Args.base = self.B1_BASE
+        self.assertEqual(0, gates.inputs(Args))
 
 
 if __name__ == "__main__":

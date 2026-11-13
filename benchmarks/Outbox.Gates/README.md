@@ -12,6 +12,15 @@ workflow, because the base commit, the delays and the runner differ between them
 measures: `gates.py` runs only the arms the item's checks read (so an item that reads no base arm builds no base commit)
 and the report judges only that item, so the others do not show up as "not measured".
 
+What an item is asked against is data in `gates.py` (`ITEM_BASES`, `ITEM_MIN_DELAY_MS`, and `min_samples` on D1's
+checks), because a run against another base commit or at a shorter delay prints a believable verdict on another
+question. In a manual run the `decide` job runs `gates.py inputs` with the resolved base commit and stops, before a
+runner is paid for, when the base is not the item's (T1 `d7bc78e`, B1 `07a1aab`), when T1 and B1 share a run (an empty
+`items` selects both, so a manual run names its items), when C2's `delay_ms` is under 0.5 or when D1's `rounds` is
+under 20. `host.json` records the base commit's full id (`--base-commit`), the report prints it at the top and in T1's
+and B1's sections, and `report` gives an item's checks "not measured" when the recorded base or delay is not the
+item's, or when an arm has fewer samples than the check needs.
+
 | Item | What it measures | Inputs of the manual run | Runner, about |
 | --- | --- | --- | --- |
 | **T1** | The reused time limits (`OutboxPhaseDeadline`, `f7613c2`): the process lane, allocation per batch and rate, against the commit before the change | `items` = `T1`, `base` = `d7bc78e` | `small`, 20 min |
@@ -74,7 +83,8 @@ message of the pull request, each on a line of its own, read by `ci/gates-decide
 - The stall comparison on the marker `[benchmark-experiments]`. About 15 minutes.
 - A marker keeps its runs going on every later push of the pull request. To stop them, start the workflow by hand instead (an empty commit `git commit --allow-empty -m "[benchmark-gates]"` adds one).
 - By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run gates.yml --ref <branch>` (`workflow_dispatch`, inputs `items`, `base`, `rounds`, `delay_ms`, `broker_delay_ms`, `runner`, `host_class`, `gates`, `experiments`). The table under "What waits for a decision" has the inputs per item. An unknown item fails the `decide` job before a runner is paid for.
-- A pull request run has no inputs: it measures every item, against the merge base, on `small`. That mixes T1's and B1's base commits and takes long; use it to prove the plumbing, and the manual runs for the numbers.
+- A pull request run has no inputs: it measures every item, against the merge base, on `small`, with 10 rounds and the 0.25 ms delays. The `inputs` check does not stop it, but its report gives T1 and B1 (unless the merge base is their base), C2 (delay) and D1 (samples) "not measured", so it fails; use it to prove the plumbing, and the manual runs for the numbers.
+- The `large` and `xlarge` jobs time out after 60 minutes (one item takes well under half an hour), the `small` job after 150, for the pull request run of every item.
 
 ## Runner and host class
 
@@ -87,7 +97,12 @@ are KVM virtual machines with no steal at idle and no hardware PMU.
   keeping both SMT siblings of a core together: `ci/services.sh` starts PostgreSQL and RabbitMQ with `--cpuset-cpus` on
   the lower half, `gates.py` runs every harness process under `taskset` on the upper half (`GATES_HARNESS_CPUS`), and
   the delay proxies run beside the services (`GATES_PROXY_CPUS`), since they stand in for the network. The report
-  prints both CPU lists. On `xlarge` that is 4 cores (8 vCPU) each side.
+  prints both CPU lists. On `xlarge` that is 4 cores (8 vCPU) each side. Docker's userland proxy (`docker-proxy`)
+  forwards every connection to the published loopback ports 55432 and 55672, which is service-side work too, so
+  `ci/gates-measure.sh` pins the proxies of those two ports to the services' half with `taskset` (with `sudo -n` when
+  needed); when it cannot, it prints a warning, and the proxy may then run on the harness's cores. The kernel's
+  loopback network work is not pinned: it runs on whichever core sends. With fewer than two cores nothing is pinned
+  and the job says so.
 - `host_class` = `shared` (5%) is the default. **`dedicated` (3%) only on `xlarge`, with the pinning above and a mean
   steal under 1% over the harness processes.** `gates.py report` checks the three from `host.json` and the per-run steal
   and falls back to `shared` with the reason at the top of the report when one fails; `host.sh check` at the start of the

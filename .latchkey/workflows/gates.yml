@@ -23,7 +23,7 @@ on:
         type: boolean
         default: true
       items:
-        description: Items of gates.py to measure and report, comma separated (T1, B1, C1, C2, D1, A1H, P1). Empty measures them all; one run per item is meant
+        description: Items of gates.py to measure and report, comma separated (T1, B1, C1, C2, D1, A1H, P1). One run per item; decide refuses T1 and B1 together (and so an empty list), a base that is not the item's, C2 under 0.5 ms and D1 under 20 rounds
         default: ''
       broker_delay_ms:
         description: Delay added in front of RabbitMQ for C1's remote-broker step, in ms each way
@@ -135,7 +135,8 @@ jobs:
     needs: decide
     if: needs.decide.outputs.gates == 'true' && needs.decide.outputs.runner == 'large'
     runs-on: large
-    timeout-minutes: 150
+    # One item takes well under half an hour here; a hang should not bill 150 minutes at this size.
+    timeout-minutes: 60
     env:
       GATES_RUNNER: large
       GATES_PIN: 'true'
@@ -145,7 +146,8 @@ jobs:
     needs: decide
     if: needs.decide.outputs.gates == 'true' && needs.decide.outputs.runner == 'xlarge'
     runs-on: xlarge
-    timeout-minutes: 150
+    # One item takes well under half an hour here; a hang should not bill 150 minutes at this size.
+    timeout-minutes: 60
     env:
       GATES_RUNNER: xlarge
       GATES_PIN: 'true'
