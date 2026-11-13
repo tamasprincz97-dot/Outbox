@@ -166,7 +166,8 @@ is built, it sits behind an option that is off by default; the off row is the co
 
 - Each outbox row written through EF comes back with `RETURNING retry_count`. The save sends one command with every
   INSERT, so this is one extra result row per event, not an extra round trip. EF command logging of `POST /orders` and
-  `POST /orders/bulk` shows it.
+  `POST /orders/bulk` shows it. Removed after this run (`ValueGeneratedNever()` on the mapping; see the
+  [release notes](release-notes.md)), so every number on this page was measured with the read-back in place.
 - The harness's first run warmed only `POST /orders`, so the first capture paid for MassTransit's topology deployment
   (217 ms p95 on publish). The harness now warms every operation. Numbers quoted from that shakedown run are cold-start
   numbers.

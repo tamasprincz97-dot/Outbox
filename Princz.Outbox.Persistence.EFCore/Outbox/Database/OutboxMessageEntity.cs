@@ -130,6 +130,9 @@ namespace Princz.Outbox.Persistence.EFCore
                 .HasColumnOrder(7)
                 .HasColumnType("integer")
                 .HasDefaultValue(0)
+                // The default is for writers that leave the column out. EF always sends its 0: a default alone makes EF
+                // treat the column as store-generated and add RETURNING retry_count to every inserted row.
+                .ValueGeneratedNever()
                 .IsRequired();
 
             builder.Property(e => e.NextRetryAt)

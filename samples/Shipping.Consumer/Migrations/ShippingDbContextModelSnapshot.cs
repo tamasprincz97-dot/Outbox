@@ -101,7 +101,6 @@ namespace Samples.Shipping.Consumer.Migrations
                         .HasColumnOrder(1);
 
                     b.Property<int>("RetryCount")
-                        .ValueGeneratedOnAdd()
                         .HasColumnType("integer")
                         .HasDefaultValue(0)
                         .HasColumnName("retry_count")

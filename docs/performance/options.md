@@ -26,7 +26,7 @@ Use it when you accept this cost: the ambiguous window now covers the insert as 
 
 ## Publishing committed bytes from memory (removed)
 
-This mode inserted rows with a lease so a local queue could publish them without reading them back. It depended on persisted leases, which the row-lock dispatcher removed, so selecting it now throws. Its measured gain was small outside multi-message transactions. Earlier results remain in [the result notes](results-2026-11-04.md).
+This mode inserted rows with a lease so a local queue could publish them without reading them back. It depended on persisted leases, which the row-lock dispatcher removed (`b1c94aa`). The mode, its queue and its options (`CommittedBatchCapacity`, `MaxCommittedBatchBytes`) no longer exist, so there is nothing left to select. [Why it is not being rebuilt](sample-apps-2026-11-13.md) is in the 2026-11-13 write-up, under "Sharing one batch object". Its measured gain was small outside multi-message transactions. Earlier results remain in [the result notes](results-2026-11-04.md).
 
 ## Bounded overlapping dispatch batches
 

@@ -79,16 +79,19 @@ public abstract class OutboxDatabaseBenchmarkBase
         internal NpgsqlArrayWriteBuffer Insert { get; } = new(OutboxLayoutSql.Single);
     }
 
+    /// <summary>The benchmark database that every database benchmark connects to.</summary>
+    internal static NpgsqlConnectionStringBuilder Database() => new()
+    {
+        Host = "localhost", Port = 5432, Username = "postgres", Password = "postgres",
+        Database = "outbox-mainflow-benchmark",
+        MaxAutoPrepare = 0, // explicit preparation only, as with production's default connection string
+        MaxPoolSize = 100, Enlist = false, Timeout = 60,
+    };
+
     [GlobalSetup]
     public void Setup()
     {
-        var builder = new NpgsqlConnectionStringBuilder
-        {
-            Host = "localhost", Port = 5432, Username = "postgres", Password = "postgres",
-            Database = "outbox-mainflow-benchmark",
-            MaxAutoPrepare = 0, // explicit preparation only, as with production's default connection string
-            MaxPoolSize = 100, Enlist = false, Timeout = 60,
-        };
+        var builder = Database();
         using (var db = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(builder.ConnectionString).Options))
         {
             db.Database.Migrate();

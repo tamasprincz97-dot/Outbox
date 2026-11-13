@@ -200,6 +200,39 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "retry" }, await ReadNamesAsync());
     }
 
+    // retry_count is 0 on every new row and the mapping says EF never generates it, so the INSERT sends it and reads
+    // nothing back. With only HasDefaultValue(0), EF left the column out and added RETURNING retry_count to every row.
+    [Fact]
+    public async Task AmbientMessage_Saved_InsertsTheOutboxRowWithoutReadingItBack()
+    {
+        await ResetAsync();
+        var recorder = new RecordCommands();
+        using var context = CreateContext(recorder);
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("first"));
+
+        await context.SaveChangesAsync();
+
+        var inserts = recorder.Commands.Where(sql => sql.Contains("INSERT INTO outbox.", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(inserts);
+        Assert.All(inserts, sql => Assert.DoesNotContain("RETURNING", sql, StringComparison.Ordinal));
+        using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
+    // EF runs every modification batch through ExecuteReader, with or without a RETURNING clause.
+    private sealed class RecordCommands : DbCommandInterceptor
+    {
+        public List<string> Commands { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
     private sealed class CancelFirstCommand(CancellationTokenSource cancellation) : DbCommandInterceptor
     {
         private bool _cancel = true;
