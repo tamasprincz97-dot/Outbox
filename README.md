@@ -35,7 +35,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 - The nine package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
-- [`samples/`](samples/README.md) — a minimal orders API (EF interceptor), a dispatcher worker (RabbitMQ) and an inbox consumer (MassTransit), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
+- [`samples/`](samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
 
 ## Build
 

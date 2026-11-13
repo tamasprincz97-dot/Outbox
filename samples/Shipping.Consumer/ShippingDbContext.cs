@@ -24,6 +24,9 @@ public sealed class ShippingDbContext(DbContextOptions<ShippingDbContext> option
             shipment.Property(s => s.MessageId).HasColumnName("message_id");
             shipment.Property(s => s.Customer).HasColumnName("customer").HasMaxLength(200);
             shipment.Property(s => s.CreatedAt).HasColumnName("created_at");
+            shipment.Property(s => s.Status).HasColumnName("status").HasMaxLength(20);
+            shipment.Property(s => s.OrderVersion).HasColumnName("order_version");
+            shipment.Property(s => s.PaidAt).HasColumnName("paid_at");
         });
     }
 }
@@ -34,6 +37,16 @@ public sealed class Shipment
     public Guid MessageId { get; set; }
     public string Customer { get; set; } = "";
     public DateTimeOffset CreatedAt { get; set; }
+    public string Status { get; set; } = ShipmentStatus.Pending;
+    /// <summary>The newest order version applied; an event with a version at or below it is stale and dropped.</summary>
+    public int OrderVersion { get; set; }
+    public DateTimeOffset? PaidAt { get; set; }
+}
+
+public static class ShipmentStatus
+{
+    public const string Pending = "pending";
+    public const string Cancelled = "cancelled";
 }
 
 /// <summary>For <c>dotnet ef migrations add</c>; it never connects.</summary>

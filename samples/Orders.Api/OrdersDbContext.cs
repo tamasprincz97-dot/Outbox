@@ -23,6 +23,9 @@ public sealed class OrdersDbContext(DbContextOptions<OrdersDbContext> options) :
             order.Property(o => o.Customer).HasColumnName("customer").HasMaxLength(200);
             order.Property(o => o.Total).HasColumnName("total").HasPrecision(12, 2);
             order.Property(o => o.PlacedAt).HasColumnName("placed_at");
+            order.Property(o => o.Status).HasColumnName("status").HasMaxLength(20);
+            // Raised with every change and carried in each event, so a consumer can drop an event older than one it applied.
+            order.Property(o => o.Version).HasColumnName("version").IsConcurrencyToken();
         });
     }
 }
@@ -33,6 +36,14 @@ public sealed class Order
     public string Customer { get; set; } = "";
     public decimal Total { get; set; }
     public DateTimeOffset PlacedAt { get; set; }
+    public string Status { get; set; } = OrderStatus.Placed;
+    public int Version { get; set; } = 1;
+}
+
+public static class OrderStatus
+{
+    public const string Placed = "placed";
+    public const string Cancelled = "cancelled";
 }
 
 /// <summary>For <c>dotnet ef migrations add</c>; it never connects.</summary>

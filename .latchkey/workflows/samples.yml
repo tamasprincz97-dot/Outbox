@@ -1,8 +1,8 @@
 name: Samples
 
-# Builds samples/Samples.sln and runs samples/smoke.sh: the API, the worker and the consumer against PostgreSQL and
-# RabbitMQ from samples/compose.yml, end to end, including one redelivery the inbox must skip. A functional check, not a
-# measurement, so it runs on the small runner (it passes in about 25 s on a 2-CPU machine once built).
+# Builds samples/Samples.sln and runs samples/smoke.sh: the orders API, its worker, the billing service and the shipping
+# consumer against PostgreSQL (wal_level=logical) and RabbitMQ from samples/compose.yml, end to end, in the eight scenarios
+# listed at the top of the script. A functional check, not a measurement, so it runs on the small runner.
 on:
   pull_request:
   push:

@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # End-to-end check of the samples. Starts PostgreSQL and RabbitMQ (compose.yml) unless SMOKE_REUSE_SERVICES=true, builds
-# Samples.sln unless SMOKE_NO_BUILD=true, runs the consumer, the API and the worker, places SMOKE_ORDERS orders and waits
-# until each has exactly one shipment. Then it makes the worker publish one message a second time (its outbox row is
-# marked unprocessed again, as after a crash between publish and save) and checks that the inbox skipped it.
+# Samples.sln unless SMOKE_NO_BUILD=true, and runs the four apps. Then, each against its own orders:
+#   1. SMOKE_ORDERS orders (interceptor, bound overload) get one shipment and one pending payment each;
+#   2. a bulk request (interceptor, ambient overload) ships every order in it;
+#   3. a cancellation (explicit EF unit of work, routed by type id) cancels its shipment, with the order's version;
+#   4. a payment capture (Npgsql unit of work, Split layout, zstd MemoryPack, MassTransit publisher) marks the shipment paid,
+#      and the billing outbox keeps no row (DeleteMessage);
+#   5. a "flaky" order fails its first two publishes, is retried and ships;
+#   6. a "poison" order is rejected into the dead letters, does not ship, and ships once replayed;
+#   7. one message is published a second time (its outbox row is marked unprocessed again, as after a crash between
+#      publish and save) and the inbox skips it;
+#   8. the rows carry the traceparent and the correlation id, and the metrics counted the publishes.
 # Stops everything on exit and fails on any error. SMOKE_TIMEOUT (seconds) is the deadline for the waits after the build;
 # each HTTP request has its own 10 s limit, and compose waits up to 120 s for healthy services. App logs: SMOKE_LOGS.
 # SMOKE_REUSE_SERVICES=true uses the outbox-sample-* containers that already run (compose.yml) and leaves them running;
@@ -14,6 +22,7 @@ orders=${SMOKE_ORDERS:-20}
 timeout_s=${SMOKE_TIMEOUT:-300}
 logs=${SMOKE_LOGS:-$here/artifacts/smoke}
 api=http://127.0.0.1:5080
+billing=http://127.0.0.1:5081
 end=$((SECONDS + timeout_s))
 pids=()
 
@@ -40,7 +49,8 @@ services_up() {
     return
   fi
   docker run -d --name outbox-sample-postgres -e POSTGRES_PASSWORD=sample -e POSTGRES_DB=orders -p 127.0.0.1:55442:5432 \
-    --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30 postgres:17.11-alpine > /dev/null
+    --health-cmd "pg_isready -U postgres" --health-interval 2s --health-retries 30 postgres:17.11-alpine \
+    postgres -c wal_level=logical -c max_replication_slots=4 -c max_wal_senders=4 > /dev/null
   docker run -d --name outbox-sample-rabbitmq -e RABBITMQ_DEFAULT_USER=sample -e RABBITMQ_DEFAULT_PASS=sample -p 127.0.0.1:55673:5672 \
     --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 5s --health-retries 30 rabbitmq:4.4-alpine > /dev/null
   for container in outbox-sample-postgres outbox-sample-rabbitmq; do
@@ -85,6 +95,11 @@ step "starting the consumer"
 start Samples.Shipping.Consumer Shipping.Consumer
 wait_until "the consumer's bus" grep -q "Bus started" "$logs/Samples.Shipping.Consumer.log"
 
+step "starting the billing service"
+start Samples.Billing.Service Billing.Service
+wait_until "the billing service" http "$billing/health"
+wait_until "the billing service's bus" grep -q "Bus started" "$logs/Samples.Billing.Service.log"
+
 step "starting the API"
 start Samples.Orders.Api Orders.Api
 wait_until "the API" http "$api/health"
@@ -92,41 +107,103 @@ wait_until "the API" http "$api/health"
 step "starting the worker"
 start Samples.Orders.Worker Orders.Worker
 
-step "placing $orders orders"
-ids=()
-for i in $(seq 1 "$orders"); do
-  response=$(http -X POST "$api/orders" -H 'Content-Type: application/json' -d "{\"customer\":\"customer-$i\",\"total\":$i.50}")
+place() { # place <customer> <total>: prints the new order's id
+  local response id
+  response=$(http -X POST "$api/orders" -H 'Content-Type: application/json' -d "{\"customer\":\"$1\",\"total\":$2}")
   id=$(sed -nE 's/.*"id":"([0-9a-f-]{36})".*/\1/p' <<< "$response")
   [ -n "$id" ] || fail "POST /orders returned no id: $response"
-  ids+=("$id")
-done
-http "$api/orders/${ids[0]}" > /dev/null || fail "GET /orders/${ids[0]} did not find the order"
-
-# Every check below is limited to this run's orders and their messages (a shipment's message_id is the outbox row id).
-order_list=$(printf "'%s'," "${ids[@]}"); order_list=${order_list%,}
-shipments() { sql shipping "SELECT count(*) FROM shipments WHERE order_id IN ($order_list)"; }
-all_shipped() { [ "$(shipments)" = "$orders" ]; }
-wait_until "$orders shipments" all_shipped
-message_list=$(sql shipping "SELECT string_agg(quote_literal(message_id::text), ',') FROM shipments WHERE order_id IN ($order_list)")
-all_processed() {
-  [ "$(sql orders "SELECT count(*) FROM outbox.outbox_messages WHERE id IN ($message_list) AND processed_on_utc IS NOT NULL")" = "$orders" ]
+  echo "$id"
 }
-wait_until "the worker to mark $orders outbox rows processed" all_processed
-[ "$(sql shipping "SELECT count(*) FROM outbox.inbox_messages WHERE message_id IN ($message_list)")" = "$orders" ] \
-  || fail "expected $orders inbox markers"
-step "$orders orders shipped, one shipment and one inbox marker each"
+quoted() { local list; list=$(printf "'%s'," "$@"); echo "${list%,}"; }
+count() { sql "$1" "$2"; }
+equals() { [ "$(sql "$1" "$2")" = "$3" ]; }
 
-# At-least-once: the dispatcher publishes a message again when its outcome was not saved. Simulate that for one row.
+# 1. Orders through the interceptor.
+step "1. placing $orders orders"
+ids=()
+for i in $(seq 1 "$orders"); do ids+=("$(place "customer-$i" "$i.50")"); done
+http "$api/orders/${ids[0]}" > /dev/null || fail "GET /orders/${ids[0]} did not find the order"
+order_list=$(quoted "${ids[@]}")
+wait_until "$orders shipments" equals shipping "SELECT count(*) FROM shipments WHERE order_id IN ($order_list)" "$orders"
+message_list=$(sql shipping "SELECT string_agg(quote_literal(message_id::text), ',') FROM shipments WHERE order_id IN ($order_list)")
+wait_until "the worker to mark $orders outbox rows processed" \
+  equals orders "SELECT count(*) FROM outbox.outbox_messages WHERE id IN ($message_list) AND processed_on_utc IS NOT NULL" "$orders"
+[ "$(count shipping "SELECT count(*) FROM outbox.inbox_messages WHERE message_id IN ($message_list)")" = "$orders" ] \
+  || fail "expected $orders inbox markers in shipping"
+wait_until "$orders pending payments" equals billing "SELECT count(*) FROM payments WHERE order_id IN ($order_list) AND status = 'pending'" "$orders"
+[ "$(count billing "SELECT count(*) FROM outbox.inbox_messages WHERE message_id IN ($message_list)")" = "$orders" ] \
+  || fail "expected $orders inbox markers in billing"
+step "   $orders orders shipped and billed, one inbox marker each in both consumers"
+
+# 2. The ambient overload: three orders and their events in one SaveChanges.
+step "2. placing three orders in one request"
+bulk=$(http -X POST "$api/orders/bulk" -H 'Content-Type: application/json' \
+  -d '[{"customer":"bulk-1","total":1},{"customer":"bulk-2","total":2},{"customer":"bulk-3","total":3}]')
+mapfile -t bulk_ids < <(grep -oE '[0-9a-f]{8}-[0-9a-f-]{27}' <<< "$bulk")
+[ "${#bulk_ids[@]}" = 3 ] || fail "POST /orders/bulk returned $bulk"
+wait_until "the bulk orders' shipments" equals shipping "SELECT count(*) FROM shipments WHERE order_id IN ($(quoted "${bulk_ids[@]}"))" 3
+
+# 3. Cancellation through an explicit EF unit of work; RoutingKeyForType sends it to order.cancelled.
+cancelled=${ids[1]}
+step "3. cancelling order $cancelled"
+http -X POST "$api/orders/$cancelled/cancel" -H 'Content-Type: application/json' -d '{"reason":"changed my mind"}' > /dev/null
+wait_until "the shipment of $cancelled to be cancelled" \
+  equals shipping "SELECT status || '/' || order_version FROM shipments WHERE order_id = '$cancelled'" "cancelled/2"
+
+# 4. Payment capture on the Npgsql path; MassTransitOutboxPublisher delivers PaymentCaptured in MassTransit's envelope.
+paid=${ids[2]}
+step "4. capturing the payment of order $paid"
+http -X POST "$billing/payments/$paid/capture" > /dev/null
+wait_until "the shipment of $paid to be paid" equals shipping "SELECT paid_at IS NOT NULL FROM shipments WHERE order_id = '$paid'" t
+[ "$(count billing "SELECT status FROM payments WHERE order_id = '$paid'")" = captured ] || fail "payment of $paid not captured"
+wait_until "the billing outbox to delete its published rows" \
+  equals billing "SELECT count(*) FROM outbox.outbox_message_records" 0
+[ "$(count billing "SELECT count(*) FROM pg_inherits WHERE inhparent = 'outbox.outbox_message_records'::regclass")" -gt 0 ] \
+  || fail "the billing outbox is not partitioned"
+
+# 5. Two failed publishes (Failed, RetryAfter 1 s), then success on the third attempt.
+step "5. placing a flaky order"
+flaky=$(place flaky-1 5)
+wait_until "the flaky order to ship" equals shipping "SELECT count(*) FROM shipments WHERE order_id = '$flaky'" 1
+[ "$(count orders "SELECT retry_count FROM outbox.outbox_messages WHERE correlation_id = '$flaky'")" = 2 ] \
+  || fail "the flaky order's message was not retried twice"
+
+# 6. Rejected: dead-lettered at once; replay resends it with its id and content.
+step "6. placing a poison order"
+poison=$(place poison-1 6)
+dead_listed() { http "$api/admin/outbox/dead-letters" | grep -q "$poison_message"; }
+poison_message=""
+find_poison() { poison_message=$(sql orders "SELECT id FROM outbox.outbox_messages WHERE correlation_id = '$poison' AND failed_permanently_on_utc IS NOT NULL"); [ -n "$poison_message" ]; }
+wait_until "the poison message to be dead-lettered" find_poison
+dead_listed || fail "GET /admin/outbox/dead-letters does not list $poison_message"
+[ "$(count shipping "SELECT count(*) FROM shipments WHERE order_id = '$poison'")" = 0 ] || fail "the poison order shipped before its replay"
+http -X POST "$api/admin/outbox/dead-letters/$poison_message/replay" > /dev/null
+wait_until "the replayed poison order to ship" equals shipping "SELECT count(*) FROM shipments WHERE order_id = '$poison'" 1
+
+# 7. At-least-once: the dispatcher publishes a message again when its outcome was not saved. Simulate that for one row.
 message=$(sql shipping "SELECT message_id FROM shipments WHERE order_id = '${ids[0]}'")
-step "publishing message $message a second time"
+step "7. publishing message $message a second time"
 sql orders "UPDATE outbox.outbox_messages SET processed_on_utc = NULL WHERE id = '$message'" > /dev/null
 skipped() { grep -q "messageId: $message was already processed, skipping" "$logs/Samples.Shipping.Consumer.log"; }
 wait_until "the inbox to skip $message" skipped
-republished() { [ "$(sql orders "SELECT processed_on_utc IS NOT NULL FROM outbox.outbox_messages WHERE id = '$message'")" = t ]; }
-wait_until "the worker to save the second publish" republished
-[ "$(shipments)" = "$orders" ] || fail "the duplicate created a shipment"
-[ "$(sql shipping "SELECT count(*) FROM outbox.inbox_messages WHERE message_id = '$message'")" = 1 ] || fail "expected one inbox marker for $message"
-# EF logs a failed query against the missing migrations history on the first MigrateAsync; that one is expected.
-if grep -qE "R-FAULT|^(fail|crit): (Princz|MassTransit|Samples)" "$logs"/*.log; then fail "an app logged a failure"; fi
+wait_until "the worker to save the second publish" equals orders "SELECT processed_on_utc IS NOT NULL FROM outbox.outbox_messages WHERE id = '$message'" t
+[ "$(count shipping "SELECT count(*) FROM shipments WHERE order_id IN ($order_list)")" = "$orders" ] || fail "the duplicate created a shipment"
+[ "$(count shipping "SELECT count(*) FROM outbox.inbox_messages WHERE message_id = '$message'")" = 1 ] || fail "expected one inbox marker for $message"
 
-step "PASS: $orders orders shipped once each; the redelivered message $message was skipped by the inbox"
+# 8. Tracing, correlation and metrics.
+step "8. checking traceparent, correlation id and metrics"
+[ "$(count orders "SELECT count(*) FROM outbox.outbox_messages WHERE id IN ($message_list) AND traceparent IS NOT NULL")" = "$orders" ] \
+  || fail "rows written inside a request should store its traceparent"
+[ "$(count orders "SELECT correlation_id FROM outbox.outbox_messages WHERE id = '$message'")" = "${ids[0]}" ] \
+  || fail "the correlation id should be the order id"
+http "$billing/metrics" | grep -q '"outbox.messages_published":[1-9]' || fail "billing's metrics counted no publish"
+
+# Expected failures are left out: EF's query against the missing migrations history on the first MigrateAsync (its
+# category is not matched), the injected ones (the message names the sample's rule) and a PaymentCaptured that came
+# before its shipment (MassTransit retries it). A log entry is its level line plus the indented message line.
+unexpected=$(awk '/^(fail|crit): (Princz|MassTransit|Samples)/ { head = FILENAME ": " $0; next }
+  head != "" { if ($0 !~ /the sample.s (flaky rule|reject list)|No shipment for order/) print head " " $0; head = "" }
+  /R-FAULT/ { print FILENAME ": " $0 }' "$logs"/*.log)
+[ -z "$unexpected" ] || fail "an app logged a failure: $unexpected"
+
+step "PASS: every scenario above"

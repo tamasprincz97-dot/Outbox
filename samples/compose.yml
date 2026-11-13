@@ -1,6 +1,6 @@
 # PostgreSQL and RabbitMQ for the samples, on loopback ports that the benchmark harnesses do not use.
 #   docker compose -f samples/compose.yml up -d --wait                  # services only; run the apps with dotnet run
-#   docker compose -f samples/compose.yml --profile apps up -d --build  # services and the three apps in containers
+#   docker compose -f samples/compose.yml --profile apps up -d --build  # services and the four apps in containers
 #   docker compose -f samples/compose.yml --profile apps down -v        # stop and delete the data
 name: outbox-sample
 
@@ -10,7 +10,9 @@ services:
     container_name: outbox-sample-postgres
     environment:
       POSTGRES_PASSWORD: sample
-      POSTGRES_DB: orders # the consumer's migrations create the shipping database
+      POSTGRES_DB: orders # the consumer's migrations create the shipping database, the billing service the billing one
+    # logical: for the billing service's WAL watcher (one replication slot and one WAL sender per dispatcher)
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=4", "-c", "max_wal_senders=4"]
     ports: ["127.0.0.1:55442:5432"]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "postgres"]
@@ -53,6 +55,19 @@ services:
       RabbitMq__Port: "5672"
     # The API's migrations create the outbox tables; restart covers a worker that fails at startup before they or RabbitMQ are ready.
     depends_on: { postgres: { condition: service_healthy }, rabbitmq: { condition: service_healthy }, orders-api: { condition: service_started } }
+    restart: on-failure
+
+  billing-service:
+    profiles: [apps]
+    build: { context: .., dockerfile: samples/Dockerfile, args: { PROJECT: Billing.Service/Samples.Billing.Service.csproj, APP: Samples.Billing.Service } }
+    container_name: outbox-sample-billing-service
+    environment:
+      ConnectionStrings__Billing: Host=postgres;Database=billing;Username=postgres;Password=sample
+      RabbitMq__Host: rabbitmq
+      RabbitMq__Port: "5672"
+      Urls: http://0.0.0.0:8080
+    ports: ["127.0.0.1:5081:8080"]
+    depends_on: { postgres: { condition: service_healthy }, rabbitmq: { condition: service_healthy } }
     restart: on-failure
 
   shipping-consumer:

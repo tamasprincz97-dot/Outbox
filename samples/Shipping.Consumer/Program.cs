@@ -2,21 +2,22 @@ using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Princz.Outbox.Persistence.EFCore;
 using Samples.Contracts;
+using Samples.Shared;
 using Samples.Shipping.Consumer;
 
 var builder = Host.CreateApplicationBuilder(args);
+builder.Services.AddSampleTelemetry(); // the inbox's duplicate counter and handler duration
 
 // The inbox: a dedicated context per delivery, created by the factory, holds the marker and the business writes.
 builder.Services.AddDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("Shipping")));
 builder.Services.AddInboxServices<ShippingDbContext>();
 
-// RabbitMqOutboxPublisher sends the stored payload as it is (here System.Text.Json, content type application/json),
-// not in MassTransit's envelope, so this receiver reads raw JSON. The id the inbox keys on is OrderPlaced.OutboxMessageId
-// in the payload. The endpoint binds its queue to the producer's exchange instead of MassTransit's per-type exchanges.
 var rabbit = builder.Configuration.GetSection("RabbitMq");
 builder.Services.AddMassTransit(bus =>
 {
     bus.AddConsumer<OrderPlacedConsumer>();
+    bus.AddConsumer<OrderCancelledConsumer>();
+    bus.AddConsumer<PaymentCapturedConsumer>();
     bus.UsingRabbitMq((context, cfg) =>
     {
         cfg.Host(rabbit["Host"], rabbit.GetValue<ushort>("Port"), "/", host =>
@@ -24,16 +25,30 @@ builder.Services.AddMassTransit(bus =>
             host.Username(rabbit["Username"]!);
             host.Password(rabbit["Password"]!);
         });
-        cfg.UseRawJsonDeserializer(RawSerializerOptions.AnyMessageType, isDefault: true);
-        cfg.ReceiveEndpoint("sample.shipping.order-placed", endpoint =>
-        {
-            endpoint.ConfigureConsumeTopology = false;
-            endpoint.Bind(OrderTopology.Exchange, binding =>
+
+        // RabbitMqOutboxPublisher sends the stored payload as it is (here System.Text.Json, content type application/json),
+        // not in MassTransit's envelope, so these endpoints read raw JSON. The id the inbox keys on is OutboxMessageId in
+        // the payload. They bind to the producer's topic exchange by routing key, not to MassTransit's per-type exchanges.
+        void FromOrders(string queue, string routingKey, Action<IReceiveEndpointConfigurator> consumer) =>
+            cfg.ReceiveEndpoint(queue, endpoint =>
             {
-                binding.ExchangeType = "topic";
-                binding.RoutingKey = OrderTopology.OrderPlacedRoutingKey;
+                endpoint.UseRawJsonDeserializer(RawSerializerOptions.AnyMessageType, isDefault: true);
+                endpoint.ConfigureConsumeTopology = false;
+                endpoint.Bind(OrderTopology.Exchange, binding =>
+                {
+                    binding.ExchangeType = "topic";
+                    binding.RoutingKey = routingKey;
+                });
+                consumer(endpoint);
             });
-            endpoint.ConfigureConsumer<OrderPlacedConsumer>(context);
+        FromOrders("sample.shipping.order-placed", OrderTopology.OrderPlacedRoutingKey, e => e.ConfigureConsumer<OrderPlacedConsumer>(context));
+        FromOrders("sample.shipping.order-cancelled", OrderTopology.OrderCancelledRoutingKey, e => e.ConfigureConsumer<OrderCancelledConsumer>(context));
+
+        // MassTransitOutboxPublisher (billing) publishes in MassTransit's envelope to its per-type exchange: default topology.
+        cfg.ReceiveEndpoint("sample.shipping.payment-captured", endpoint =>
+        {
+            endpoint.UseMessageRetry(retry => retry.Interval(10, TimeSpan.FromSeconds(1)));
+            endpoint.ConfigureConsumer<PaymentCapturedConsumer>(context);
         });
     });
 });
