@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The event contracts. An assembly that only declares events references Princz.Outbox.Abstractions alone. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" />
+  </ItemGroup>
+</Project>

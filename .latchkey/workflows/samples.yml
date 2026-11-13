@@ -1,0 +1,62 @@
+name: Samples
+
+# Builds samples/Samples.sln and runs samples/smoke.sh: the API, the worker and the consumer against PostgreSQL and
+# RabbitMQ from samples/compose.yml, end to end, including one redelivery the inbox must skip. A functional check, not a
+# measurement, so it runs on the small runner (it passes in about 25 s on a 2-CPU machine once built).
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+latchkey:
+  schema: 1
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  # Latchkey CI does not skip a job for `paths:`, so this job decides (ci/samples-decide.sh). Manual runs always run.
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the samples
+        run: bash ci/samples-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+
+  samples:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 20
+    steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      - name: Build the samples
+        run: dotnet build samples/Samples.sln -c Release -nologo -v q
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+
+      - name: Run the samples end to end
+        run: SMOKE_NO_BUILD=true SMOKE_LOGS=ci-artifacts/samples bash samples/smoke.sh
+
+      # The three apps' logs, kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: samples-smoke-logs
+          from: ci-artifacts
+          path: .
