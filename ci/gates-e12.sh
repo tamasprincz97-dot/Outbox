@@ -123,7 +123,7 @@ if [ -n "$free_gb" ] && [ "$free_gb" -lt $(( keep_wal + 10 )) ]; then
   exit 1
 fi
 
-docker rm -f "$container" > /dev/null 2>&1 || true
+docker rm -fv "$container" > /dev/null 2>&1 || true
 # The design's pins (README "Run on the timed container"); wal_keep_size keeps the window's WAL for pg_walinspect.
 docker run -d --name "$container" "${pin_pg[@]}" --shm-size 2g \
   -v "$PWD/benchmarks/postgresql.conf:/etc/postgresql/postgresql.conf:ro" \
@@ -155,7 +155,7 @@ status=0
 flock "$BENCHMARK_LOCK" timeout --signal INT --kill-after 2m "${bound}m" \
   "${pin_harness[@]}" dotnet "$dll" "${options[@]}" --output "$output" --pg-container "$container" || status=$?
 docker logs --tail 200 "$container" > "$output/postgres.log" 2>&1 || true
-docker rm -f "$container" > /dev/null 2>&1 || true
+docker rm -fv "$container" > /dev/null 2>&1 || true
 
 if [ -f "$output/results.md" ]; then cat "$output/results.md"; else echo "E12 wrote no results.md" >&2; fi
 [ "$status" -eq 124 ] && echo "E12 ran out of its $bound minutes." >&2
