@@ -4,7 +4,7 @@
 // SQL: arms differ only by ALTER / CREATE TRIGGER / EnableSql / the L1-LP DDL applied to a fresh cell database.
 //
 //   dotnet run -c Release --project benchmarks/Experiments/e12-split-layout -- [--profile standard|full] [--smoke] [--dry-run]
-//   options: --reps 3 --window 60 --warmup 20 --drain 20000 --per-commit 10 --arms L1-U,S-U --payloads 1k,M --output <dir>
+//   options: --reps 3 --window 60 --warmup 20 --drain 20000 --per-commit 10 --arms L1-U,S-U --payloads 1k,M [--grid] --output <dir>
 //            --soak <minutes> [--hold-snapshot] --apply-server-settings --pg-container outbox-comparisons-pg
 //
 // PostgreSQL: OUTBOX_COMPARISON_CONNECTION (default 127.0.0.1:55432). Databases e12_single_tpl, e12_split_tpl (templates, rebuilt
@@ -81,7 +81,17 @@ internal static class Program
             : soak > 0 ? (arms.Length > 0 ? arms : ["L1-U", "L1-D", "S-U", "L1-U-IC", "S-U-IC"])
                 .Select(a => new Cell(Arms.All.Single(x => x.Name == a), "M", 0, 1, "array")).ToList()
             : Arms.Matrix(s.Profile);
-        if (!smoke && soak == 0)
+        if (args.Contains("--grid"))
+        {
+            // Every arm at every payload, 0% retries, ConcurrentBatches 1, array writer: the cells the profile matrix leaves out
+            // (the fillfactor arms at 4 KiB and above, S-UF below profile M). Payload-major, so one payload's arms run side by side.
+            if (smoke || soak > 0 || arms.Length == 0 || payloads.Length == 0)
+                throw new ArgumentException("--grid needs --arms and --payloads, and no --smoke or --soak.");
+            foreach (var p in payloads.Where(p => !Arms.AllPayloads.Contains(p)))
+                throw new ArgumentException($"Unknown payload {p}; payloads: {string.Join(", ", Arms.AllPayloads)}.");
+            cells = [.. payloads.SelectMany(p => arms.Select(a => new Cell(Arms.All.Single(x => x.Name == a), p, 0, 1, "array")))];
+        }
+        else if (!smoke && soak == 0)
             cells = cells.Where(c => (arms.Length == 0 || arms.Contains(c.Arm.Name)) && (payloads.Length == 0 || payloads.Contains(c.Payload))).ToList();
 
         // Each run: create the cell, warm-up, window, settle, drain, diagnostics (measured: ~5 s besides the warm-up, window and drain).
@@ -421,6 +431,11 @@ internal static class Program
             m["wal_bytes_lsn"] = double.Parse((await Scalar(admin, $"SELECT ('{lsn1}'::pg_lsn - '{lsn0}'::pg_lsn)::float8"))!, CultureInfo.InvariantCulture);
             m["wal_bytes_stat"] = io1.GetValueOrDefault("wal:wal_bytes") - io0.GetValueOrDefault("wal:wal_bytes");
             m["wal_bytes"] = wal.Count > 0 ? wal.Sum(r => r.CombinedBytes) : m["wal_bytes_lsn"];
+            // 1 when pg_get_wal_stats returned nothing (segments removed: wal_keep_size too small), so wal_bytes is the LSN delta.
+            m["wal_records_missing"] = wal.Count > 0 ? 0 : 1;
+            // Checkpoints inside the window: requested ones are forced by WAL volume (max_wal_size), not by checkpoint_timeout.
+            m["checkpoints_timed"] = io1.GetValueOrDefault("checkpointer:num_timed") - io0.GetValueOrDefault("checkpointer:num_timed");
+            m["checkpoints_requested"] = io1.GetValueOrDefault("checkpointer:num_requested") - io0.GetValueOrDefault("checkpointer:num_requested");
             m["wal_fpi_bytes"] = wal.Sum(r => r.FpiBytes);
             m["wal_records"] = wal.Sum(r => r.Count);
             foreach (var group in wal.GroupBy(r => WalGroup(r.Record))) m["wal_" + group.Key + "_bytes"] = group.Sum(r => r.CombinedBytes);

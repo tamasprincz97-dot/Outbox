@@ -94,6 +94,10 @@ internal static class Results
         md.AppendLine(mismatches.Length == 0 ? "- Server settings match design §7."
             : $"- **Server settings differ from design §7** (numbers are not the timed result): {string.Join("; ", mismatches)}. " +
               "track_io_timing is set per cell database regardless.");
+        if (env.GetValueOrDefault("pgSettings") is SortedDictionary<string, string> pg)
+            md.AppendLine("- Server sizing (not pinned by design §7, but it changes eviction, checkpoint writes and which WAL survives): " +
+                string.Join(", ", new[] { "shared_buffers", "max_wal_size", "wal_keep_size", "checkpoint_completion_target", "data_checksums" }
+                    .Select(k => $"{k} = {pg.GetValueOrDefault(k) ?? "missing"}")) + ".");
         md.AppendLine("- Every pg_settings value is in environment.json.").AppendLine();
 
         md.AppendLine("## Method").AppendLine();
@@ -123,8 +127,10 @@ internal static class Results
         }
         md.AppendLine();
 
+        WindowConditions(md, runs);
         Section7(md, d, env);
         Revision6(md, d);
+        FillfactorA2(md, d);
         Revision4(md, d);
         Revision7(md, d);
 
@@ -288,6 +294,63 @@ internal static class Results
         md.AppendLine();
     }
 
+    /// <summary>Runs whose window did not have the conditions the rules assume: WAL-driven checkpoints, or no WAL record breakdown.</summary>
+    private static void WindowConditions(StringBuilder md, List<RunResult> runs)
+    {
+        md.AppendLine("## Window conditions").AppendLine();
+        var requested = runs.Where(r => r.Error is null && r.M.GetValueOrDefault("checkpoints_requested") > 0).ToArray();
+        var missing = runs.Where(r => r.Error is null && r.M.GetValueOrDefault("wal_records_missing") > 0).ToArray();
+        md.AppendLine(requested.Length == 0
+            ? "- Every checkpoint inside a window was timed (none requested by WAL volume)."
+            : $"- **{requested.Length} run(s) had checkpoints requested by WAL volume** (max_wal_size reached; the window does not measure the " +
+              "checkpoint_timeout interval): " + string.Join(", ", requested.Select(r => $"{r.Run} ({r.M["checkpoints_requested"]:0})")) + ".");
+        md.AppendLine(missing.Length == 0
+            ? "- Every window has its WAL record breakdown (wal_records.csv)."
+            : $"- **{missing.Length} run(s) have no WAL record breakdown** (segments removed before pg_get_wal_stats read them: raise wal_keep_size); " +
+              "their WAL/msg is the LSN delta and their FPI and record columns are empty: " + string.Join(", ", missing.Select(r => r.Run)) + ".");
+        md.AppendLine();
+    }
+
+    /// <summary>
+    /// Plan 2026-11-11 item A2, gate to ship a fillfactor on the churn table: WAL/msg at least 25% below the control at 256 B and 1 KiB,
+    /// claim p99 at most 1.1x, heap at the end at most 1.25x. Applied per payload to every fillfactor arm that ran beside its control.
+    /// </summary>
+    private static void FillfactorA2(StringBuilder md, Data d)
+    {
+        var pairs = new[] { ("L1-UF", "L1-U"), ("L1-UF60", "L1-U"), ("L1-UF70", "L1-U"), ("S-UF", "S-U") };
+        var present = pairs.SelectMany(p => Arms.AllPayloads.Where(x => d.Has(p.Item1, x) && d.Has(p.Item2, x)).Select(x => (p.Item1, p.Item2, x))).ToArray();
+        md.AppendLine("## Plan 2026-11-11 item A2: fillfactor gate to ship").AppendLine();
+        md.AppendLine("Gate: WAL/msg at least 25% below the control (medians) at 256 B and 1 KiB, claim p99 at most 1.1x, heap at the end at most 1.25x. " +
+            "At other payloads the same clauses are shown for reading, not for the gate. The control is L1-U for the L1 arms and S-U for S-UF.").AppendLine();
+        if (present.Length == 0) { md.AppendLine("No fillfactor arm ran beside its control.").AppendLine(); return; }
+        md.AppendLine("| option | payload | WAL <= 0.75x | claim p99 <= 1.1x | heap end <= 1.25x | FPI B/msg option / control | result |").AppendLine("|---|---|---|---|---|---|---|");
+        foreach (var (option, control, payload) in present)
+        {
+            var wal = Ratio(d.V(option, payload, "wal_bytes_per_msg"), d.V(control, payload, "wal_bytes_per_msg"), .75, "WAL/msg");
+            var claim = Ratio(d.V(option, payload, "claim_p99_ms"), d.V(control, payload, "claim_p99_ms"), 1.1, "claim p99");
+            var heap = Ratio(d.V(option, payload, "heap_bytes"), d.V(control, payload, "heap_bytes"), 1.25, "heap");
+            var all = Verdict.All(wal, claim, heap);
+            md.AppendLine($"| {option} vs {control} | {payload} | {wal} | {claim} | {heap} | " +
+                $"{Cell(d.V(option, payload, "wal_fpi_bytes_per_msg"))} / {Cell(d.V(control, payload, "wal_fpi_bytes_per_msg"))} | {all.Outcome} |");
+        }
+        md.AppendLine();
+        foreach (var (option, control) in pairs)
+        {
+            var gate = new[] { "256", "1k" }.Select(p => d.Has(option, p) && d.Has(control, p)
+                ? Verdict.All(Ratio(d.V(option, p, "wal_bytes_per_msg"), d.V(control, p, "wal_bytes_per_msg"), .75, "WAL/msg"),
+                    Ratio(d.V(option, p, "claim_p99_ms"), d.V(control, p, "claim_p99_ms"), 1.1, "claim p99"),
+                    Ratio(d.V(option, p, "heap_bytes"), d.V(control, p, "heap_bytes"), 1.25, "heap"))
+                : Verdict.Missing(p)).ToArray();
+            if (!present.Any(x => x.Item1 == option)) continue;
+            var result = Verdict.All(gate);
+            md.AppendLine($"- {option}: " + (result.Pass ? "**PASS** at 256 B and 1 KiB: the gate to ship is met."
+                : result.Outcome == "FAIL" ? "**FAIL**: the gate to ship is not met."
+                : "insufficient in this run: the gate needs 256 B and 1 KiB beside the control. Rows from separate runs (other VMs) can be read together by hand."));
+        }
+        md.AppendLine().AppendLine("A PASS here is from one host and one server; the plan also asks that the WAL record breakdown explain the result " +
+            "(wal_records.csv) before the storage parameter ships.").AppendLine();
+    }
+
     private static readonly Dictionary<string, string> PartitionBaseline = new()
     {
         ["L1-U-P"] = "L1-U", ["S-U-P"] = "S-U", ["S-DS-P"] = "S-DS", ["L1-D-P"] = "L1-D", ["S-D-P"] = "S-D",
@@ -419,18 +482,21 @@ internal static class Results
             md.AppendLine("L1-LP did not run.").AppendLine();
             return;
         }
-        md.AppendLine("| payload | retry | cb | moved-row failures | batches' messages republished | duplicates | WAL B/msg | claim p99 ms | L1-U WAL | S-DS WAL | S-DS claim p99 |");
+        // REVISION 7 named Split's DeleteState mode (S-DS), which the library no longer has; Split is S-U, as docs/storage-layouts.md reads the rule.
+        const string Split = "S-U";
+        md.AppendLine("Split's control is S-U: the rule named S-DS, whose DeleteState mode the library no longer has.").AppendLine();
+        md.AppendLine("| payload | retry | cb | moved-row failures | batches' messages republished | duplicates | WAL B/msg | claim p99 ms | L1-U WAL | S-U WAL | S-U claim p99 |");
         md.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|");
         foreach (var r in d.Of("L1-LP").Select(r => (r.Payload, r.Retry, r.Cb)).Distinct().OrderBy(x => x.Payload).ThenBy(x => x.Retry).ThenBy(x => x.Cb))
             md.AppendLine($"| {r.Payload} | {r.Retry:P0} | {r.Cb} | {Cell(d.V("L1-LP", r.Payload, "moved_row_failures", r.Retry, r.Cb))} | " +
                 $"{Cell(d.V("L1-LP", r.Payload, "moved_row_messages", r.Retry, r.Cb))} | {Cell(d.V("L1-LP", r.Payload, "duplicates", r.Retry, r.Cb))} | " +
                 $"{Cell(d.V("L1-LP", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V("L1-LP", r.Payload, "claim_p99_ms", r.Retry, r.Cb))} | " +
-                $"{Cell(d.V("L1-U", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V("S-DS", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | " +
-                $"{Cell(d.V("S-DS", r.Payload, "claim_p99_ms", r.Retry, r.Cb))} |");
+                $"{Cell(d.V("L1-U", r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | {Cell(d.V(Split, r.Payload, "wal_bytes_per_msg", r.Retry, r.Cb))} | " +
+                $"{Cell(d.V(Split, r.Payload, "claim_p99_ms", r.Retry, r.Cb))} |");
         md.AppendLine();
 
         // Fixed rule: zero moved-row failures at ConcurrentBatches 8 (every L1-LP cell at cb 8), and at the same cell (profile M,
-        // cb 8, 0% retries) WAL/msg >= 15% lower than both L1-U and S-DS with non-overlapping ranges and claim p99 <= 1.1x S-DS.
+        // cb 8, 0% retries) WAL/msg >= 15% lower than both L1-U and Split with non-overlapping ranges and claim p99 <= 1.1x Split.
         var cb8 = d.Of("L1-LP").Where(r => r.Cb == 8 && r.Error is null).ToArray();
         var moved = cb8.Sum(r => r.M.GetValueOrDefault("moved_row_failures"));
         var clauses = new List<(string, Verdict)>
@@ -438,8 +504,8 @@ internal static class Results
             ("zero moved-row failures at ConcurrentBatches 8", cb8.Length == 0 ? Verdict.Missing("L1-LP at cb 8")
                 : new Verdict(moved == 0 ? "PASS" : "FAIL", $"{moved} over {cb8.Length} run(s)")),
             ("WAL/msg >= 15% lower than L1-U, non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V("L1-U", M, "wal_bytes_per_msg", 0, 8), .15, "vs L1-U")),
-            ("WAL/msg >= 15% lower than S-DS, non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V("S-DS", M, "wal_bytes_per_msg", 0, 8), .15, "vs S-DS")),
-            ("claim p99 <= 1.1x S-DS", Ratio(d.V("L1-LP", M, "claim_p99_ms", 0, 8), d.V("S-DS", M, "claim_p99_ms", 0, 8), 1.1, "claim p99")),
+            ("WAL/msg >= 15% lower than Split (S-U), non-overlapping", Lower(d.V("L1-LP", M, "wal_bytes_per_msg", 0, 8), d.V(Split, M, "wal_bytes_per_msg", 0, 8), .15, "vs S-U")),
+            ("claim p99 <= 1.1x Split (S-U)", Ratio(d.V("L1-LP", M, "claim_p99_ms", 0, 8), d.V(Split, M, "claim_p99_ms", 0, 8), 1.1, "claim p99")),
             ("no loss or unexplained duplicate", Disqualified(d, "L1-LP") is { Length: > 0 } bad ? new Verdict("FAIL", bad) : new Verdict("PASS", "")),
         };
         var all = Verdict.All(clauses.Select(c => c.Item2).ToArray());

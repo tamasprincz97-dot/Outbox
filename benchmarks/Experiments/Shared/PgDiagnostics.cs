@@ -330,9 +330,12 @@ public static class PgDiagnostics
             SELECT 'slru:' || name, v.k, v.v::float8 FROM pg_stat_slru,
                 LATERAL (VALUES ('blks_zeroed', blks_zeroed), ('blks_hit', blks_hit), ('blks_read', blks_read), ('blks_written', blks_written)) v(k, v)
             UNION ALL
-            SELECT 'wal', v.k, v.v FROM pg_stat_wal,
-                LATERAL (VALUES ('wal_records', wal_records::float8), ('wal_fpi', wal_fpi::float8), ('wal_bytes', wal_bytes::float8),
-                                ('wal_buffers_full', wal_buffers_full::float8), ('wal_sync', wal_sync::float8)) v(k, v)
+            -- Through jsonb: PostgreSQL 18 moved wal_sync from pg_stat_wal to pg_stat_io, and a missing column must not fail the query.
+            SELECT 'wal', v.k, v.v FROM (SELECT to_jsonb(w) AS j FROM pg_stat_wal w) w,
+                LATERAL (VALUES ('wal_records', (j ->> 'wal_records')::float8), ('wal_fpi', (j ->> 'wal_fpi')::float8),
+                                ('wal_bytes', (j ->> 'wal_bytes')::float8), ('wal_buffers_full', (j ->> 'wal_buffers_full')::float8),
+                                ('wal_sync', (j ->> 'wal_sync')::float8)) v(k, v)
+            WHERE v.v IS NOT NULL
             UNION ALL
             SELECT 'checkpointer', v.k, v.v::float8 FROM pg_stat_checkpointer,
                 LATERAL (VALUES ('num_timed', num_timed), ('num_requested', num_requested), ('buffers_written', buffers_written)) v(k, v)

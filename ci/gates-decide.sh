@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Prints gates=, bdn=, experiments= and runner= for the Decision gates workflow.
-# By hand: gates and experiments from the inputs. On a pull request: the markers [benchmark-gates] and
-# [benchmark-experiments] in a commit message of the pull request (Latchkey CI cannot read labels), or a change to
-# the gates themselves. A marker counts only on a line of its own, so a message that mentions one starts nothing. Either way the gates job is skipped while gates.py holds no step and no check.
+# Prints gates=, bdn=, experiments=, runner= and e12= for the Decision gates workflow.
+# By hand: gates, experiments and e12 from the inputs. On a pull request: the markers [benchmark-gates],
+# [benchmark-experiments] and [benchmark-e12] (E12's partitioning preset, about 2.5 hours on a large runner) in a
+# commit message of the pull request (Latchkey CI cannot read labels), or, for the gates job, a change to the gates
+# themselves. A marker counts only on a line of its own, so a message that mentions one starts nothing. Either way the gates job is skipped while gates.py holds no step and no check.
 set -euo pipefail
 
-gates=false; experiments=false
+gates=false; experiments=false; e12=false
 if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = workflow_dispatch ]; then
   gates="${LATCHKEY_INPUT_GATES:-true}"; experiments="${LATCHKEY_INPUT_EXPERIMENTS:-false}"
+  e12="${LATCHKEY_INPUT_E12:-false}"
 else
   base=$(bash ci/base-commit.sh)
   messages=$(git log --format=%B "$(git merge-base "$base" HEAD)..HEAD")
   if grep -qxE '[[:space:]]*\[benchmark-gates\][[:space:]]*' <<< "$messages"; then gates=true; fi
   if grep -qxE '[[:space:]]*\[benchmark-experiments\][[:space:]]*' <<< "$messages"; then experiments=true; fi
+  if grep -qxE '[[:space:]]*\[benchmark-e12\][[:space:]]*' <<< "$messages"; then e12=true; fi
   if [ "$gates" = false ] && bash ci/changed-files.sh | grep -qE '^(benchmarks/Outbox\.Gates/|\.latchkey/workflows/gates\.yml$)'; then
     gates=true
   fi
@@ -41,4 +44,4 @@ esac
 if [ "${LATCHKEY_INPUT_HOST_CLASS:-shared}" = dedicated ] && [ "$runner" != xlarge ]; then
   echo "host_class dedicated needs the xlarge runner; the report will use shared." >&2
 fi
-printf 'gates=%s\nbdn=%s\nexperiments=%s\nrunner=%s\n' "$gates" "$bdn" "$experiments" "$runner"
+printf 'gates=%s\nbdn=%s\nexperiments=%s\nrunner=%s\ne12=%s\n' "$gates" "$bdn" "$experiments" "$runner" "$e12"

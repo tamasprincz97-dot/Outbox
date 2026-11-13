@@ -3,8 +3,9 @@ name: Decision gates
 # Measures the changes that wait for a decision (benchmarks/Outbox.Gates/README.md) and reports, per plan item, whether
 # its gate was met. It runs on a pull request whose commits carry the marker [benchmark-gates], or that changes the gates
 # themselves, and only while gates.py holds steps or checks. The stall comparison (E3, this build against the base
-# commit) needs the marker [benchmark-experiments]. Latchkey CI cannot read labels, so the markers go in a commit
-# message of the pull request; or start the workflow by hand.
+# commit) needs the marker [benchmark-experiments], and E12 (the table layouts, job e12) the marker [benchmark-e12] or
+# the input e12. Latchkey CI cannot read labels, so the markers go in a commit message of the pull request; or start
+# the workflow by hand.
 on:
   pull_request:
   workflow_dispatch:
@@ -42,6 +43,37 @@ on:
         description: Also run the E3 stall comparison against the base commit (about 15 minutes)
         type: boolean
         default: false
+      e12:
+        description: Run E12, the table-layout experiment, on its own PostgreSQL (job e12; set gates to false to run it alone)
+        type: boolean
+        default: false
+      e12_preset:
+        description: E12 preset - partitioning, fillfactor, fillfactor-split (each about 2.5 h), custom or smoke
+        default: partitioning
+      e12_postgres:
+        description: E12 PostgreSQL image (postgres:18.6-alpine has data checksums on by default)
+        default: postgres:17.11-alpine
+      e12_checkpoint_timeout:
+        description: E12 checkpoint_timeout; empty takes the preset's (30s, fillfactor 5min)
+        default: ''
+      e12_arms:
+        description: E12 arms, comma-separated; empty takes the preset's
+        default: ''
+      e12_payloads:
+        description: E12 payloads (256, 1k, 4kj, 16kj, 64k, M); empty takes the preset's
+        default: ''
+      e12_reps:
+        description: E12 repetitions; empty takes the preset's (3)
+        default: ''
+      e12_window:
+        description: E12 measured window in seconds; empty takes the preset's (60, fillfactor 660)
+        default: ''
+      e12_warmup:
+        description: E12 warm-up in seconds; empty takes the preset's (20)
+        default: ''
+      e12_drain:
+        description: E12 drain backlog in messages; empty takes the preset's (20000)
+        default: ''
 
 latchkey:
   schema: 1
@@ -60,7 +92,7 @@ jobs:
   decide:
     runs-on: small
     timeout-minutes: 5
-    outputs: [gates, bdn, experiments, runner]
+    outputs: [gates, bdn, experiments, runner, e12]
     steps:
       - name: Decide what to measure
         run: |
@@ -192,5 +224,39 @@ jobs:
         if: always()
         with:
           name: decision-gate-experiments
+          from: ci-artifacts
+          path: .
+
+  # E12 (benchmarks/Experiments/e12-split-layout): partitioning and fillfactor, judged by the rules in its README.
+  # large = 8 vCPU (4 cores x SMT): PostgreSQL gets two cores and the harness the other two. ci/gates-e12.sh bounds the
+  # run by E12's own estimate and refuses one that would not fit E12_JOB_MINUTES, which must equal timeout-minutes
+  # (180, the most Latchkey allows; every preset is cut to fit it).
+  e12:
+    needs: decide
+    if: needs.decide.outputs.e12 == 'true'
+    runs-on: large
+    timeout-minutes: 180
+    env:
+      E12_JOB_MINUTES: '180'
+    steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      - name: E12 on its own PostgreSQL (outbox-e12-pg)
+        run: bash ci/gates-e12.sh
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: decision-gate-e12
           from: ci-artifacts
           path: .

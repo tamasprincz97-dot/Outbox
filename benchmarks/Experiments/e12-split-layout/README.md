@@ -65,6 +65,7 @@ Payload M is 80% 500 B, 18% 4 KB and 2% 64 KB of JSON text. The 256 B, 1 KiB and
 Narrow any profile with `--arms a,b` and `--payloads 1k,M`. Other options:
 
 - `--reps`, `--window`, `--warmup`, `--drain` and `--per-commit` override the profile's values.
+- `--grid` (with `--arms` and `--payloads`) runs every named arm at every named payload, 0% retries, ConcurrentBatches 1, instead of the profile's cells. The fillfactor arms at 4 KiB and above and `S-UF` below profile M are only reachable this way.
 - `--output <dir>` writes the results elsewhere (default `results/`).
 - `--pg-container <name>` names the container that `environment.json` describes (default `outbox-comparisons-pg`).
 
@@ -95,6 +96,31 @@ Started with `docker run` and no settings, the shared server runs with `checkpoi
 - **Mismatches are flagged.** `results.md` then lists them under "Server settings differ from design §7". `track_io_timing` is set per cell database either way.
 - **Fixing them on a dedicated container.** `--apply-server-settings` sets them with `ALTER SYSTEM` and `pg_reload_conf()`. Never pass it against a shared server.
 - **Concurrent use.** E12 takes an advisory lock, so two E12 runs cannot share a server. Other activity on the server adds to the WAL range; `foreign_active_max` in runs.csv shows it.
+
+## Run in CI
+
+The **Decision gates** workflow (`.latchkey/workflows/gates.yml`) has a job `e12`, started by hand with the input `e12` = `true` (and `gates` = `false` to run it alone) or on a pull request by a commit whose message has `[benchmark-e12]` on a line of its own (the `partitioning` preset). `ci/gates-e12.sh` does what the section above describes:
+
+- **Its own server.** It starts `outbox-e12-pg` on 127.0.0.1:55434 from `benchmarks/postgresql.conf` (`shared_buffers` 1GB, as the shared benchmark server and the 2026-11-12 A2 lead) with the pinned settings above on the command line, `checkpoint_timeout` from the preset or the input `e12_checkpoint_timeout`, and the image from `e12_postgres`: `postgres:17.11-alpine` (default) or `postgres:18.6-alpine`, whose `initdb` turns data checksums on (more full-page images, A2's PostgreSQL 18 question). `max_wal_size` / `wal_keep_size` are the design's 4GB with 30 s checkpoints; with longer checkpoints they follow the largest payload (8GB as the lead, 16GB at `16kj`, 24GB / 32GB at `64k`), so checkpoints stay timed and `pg_get_wal_stats` still finds the window's WAL. `E12_MAX_WAL_SIZE` / `E12_WAL_KEEP_SIZE` (GB) override; the run is refused when the disk under Docker has less than `wal_keep_size` plus 10 GB free. The alpine images ship the four extensions. E12 creates them in its templates. PostgreSQL 18 moved `wal_sync` out of `pg_stat_wal`; `io.csv` reads that view through `to_jsonb` so the column's absence does not empty the file.
+- **Separate cores.** On a `large` runner (8 vCPU, 4 cores x SMT) PostgreSQL gets the first two cores with their SMT siblings (`docker --cpuset-cpus`) and the harness the other two (`taskset`). The runners are KVM VMs with no hardware PMU, not bare metal.
+- **Presets.** Inputs `e12_arms`, `e12_payloads`, `e12_reps`, `e12_window`, `e12_warmup` and `e12_drain` override them when not empty.
+
+| preset | cells | timings | E12's estimate |
+|---|---|---|---|
+| `partitioning` | L1-U, L1-UF, L1-D, S-U, S-D, the four `-P` arms, P25 and P38, the `-DL` arms and their non-P twins at 5%, L1-LP at ConcurrentBatches 1, 4 and 8 (and 5% at 8) with L1-U and S-U at the same cells; all at profile M (the standard matrix narrowed) | 3 reps, 20 s warm-up, 60 s window, 20k drain, 30 s checkpoints | 29 cells, 87 runs, 2 h 09 min |
+| `fillfactor` | `--grid` of L1-U, L1-UF, L1-UF60, L1-UF70 at one payload (`1k` unless `e12_payloads` names another) | 3 reps, 20 s warm-up, 660 s window, 20k drain, 5 min checkpoints | 4 cells, 12 runs, 2 h 17 min |
+| `fillfactor-split` | `--grid` of S-U and S-UF at 1k and M | as `fillfactor` | 4 cells, 12 runs, 2 h 17 min |
+| `custom` | the standard profile narrowed by `e12_arms` and `e12_payloads` | standard | depends |
+| `smoke` | `--smoke` | about a minute | 2 cells |
+
+- **Time limit.** A Latchkey job runs 180 minutes at most. The script refuses a run whose estimate plus 10% and 12 minutes of setup exceeds that, and stops E12 twelve minutes before the job's limit, counted from the script's start (the allowance covers the job's earlier steps, the kill grace and the upload), so the partial `results.md` is still uploaded. That is why A2 is cut into one payload per `fillfactor` run.
+- **Output.** `results/e12/<preset>-pg<major>/` (E12's files, `cells.txt`, the server log), uploaded as the artifact `decision-gate-e12` (7 days); `results.md` is also printed to the job log.
+- **Expected mismatch.** With 5-minute checkpoints `results.md` lists `checkpoint_timeout` under "Server settings differ from design §7". That is the A2 setting, not an error.
+- **Window conditions.** `runs.csv` has `checkpoints_timed`, `checkpoints_requested` (forced by WAL volume) and `wal_records_missing` per run; `results.md` names every run with a requested checkpoint or no WAL record breakdown, since A2 rests on the five-minute interval and on the FPI split.
+- **A2 gate.** `results.md` applies plan 2026-11-11 item A2's gate to ship (WAL/msg at least 25% below the control at 256 B and 1 KiB, claim p99 at most 1.1x, heap at the end at most 1.25x) to `L1-UF`, `L1-UF60`, `L1-UF70` (control `L1-U`) and `S-UF` (control `S-U`) at every payload that ran. The `fillfactor` preset runs one payload, so 256 B and 1 KiB come from two runs and the gate is read across them by hand.
+- **Not the lead's machine.** The settings are the lead's; the host is a CI VM with separate cores, not the 2-vCPU host with a 2.5 GB memory limit the 2026-11-12 row ran on.
+- **Rules that cannot be judged.** REVISION 4 rule 4 (`-gen`) has no arm any more and reads "insufficient". The REVISION 7 rule named S-DS; `results.md` now judges it against S-U, as `docs/storage-layouts.md` reads it.
+- **Locally**, the same script: `E12_PRESET=smoke bash ci/gates-e12.sh`; `E12_DRY_RUN=1` lists the cells and the estimate and starts nothing.
 
 ## Run on the diagnostics image (soak and plan work, never timed numbers)
 
@@ -171,6 +197,7 @@ dotnet run -c Release --project benchmarks/Experiments/e12-split-layout -- --soa
   - zero moved-row failures;
   - WAL/msg at least 15% lower than both L1-U and S-DS, with non-overlapping ranges;
   - claim p99 at most 1.1x S-DS.
+  - S-DS's DeleteState mode is gone, so `results.md` uses S-U (Split's MarkProcessed) for the two S-DS clauses.
 
 ## Deviations from design §7
 
