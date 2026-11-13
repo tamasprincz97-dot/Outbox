@@ -55,6 +55,7 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/storage-layouts.md`: the two table layouts, the schema and partitioning.
 - `docs/superpowers/plans/`: the newest file is the current plan with its gates.
 - `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
+- `docs/handover-2026-11-13.md`: the PR #12 review fixes, the sample-app benchmark (`benchmarks/Outbox.SampleApps`) and the batch-sharing verdict.
 - `docs/handover-2026-11-12.md`: where PR #10 stands after its measurements and decisions, and the next task.
 - `docs/handover-2026-11-09.md`: history only. Its paths, commits and counts are stale.
 - `docs/superpowers/plans/2026-11-12-package-split.md`: why the library is nine packages, and which internals cross between them.

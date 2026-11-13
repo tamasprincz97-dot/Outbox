@@ -104,9 +104,10 @@ app.MapPost("/payments/{orderId:guid}/capture", async (Guid orderId, IOutboxUnit
         """, unitOfWork.Connection, unitOfWork.Transaction) { Parameters = { new() { Value = orderId } } };
     if (await capture.ExecuteScalarAsync(ct) is not decimal amount)
         return Results.NotFound(new { error = "no pending payment for this order" }); // disposing without commit rolls back
-    unitOfWork.AddOutboxMessage(new PaymentCaptured { OrderId = orderId, Amount = amount, CapturedAtUtc = DateTime.UtcNow });
+    var captured = new PaymentCaptured { OrderId = orderId, Amount = amount, CapturedAtUtc = DateTime.UtcNow };
+    unitOfWork.AddOutboxMessage(captured);
     await unitOfWork.CommitAsync(ct);
-    return Results.Ok(new { orderId, amount });
+    return Results.Ok(new { orderId, amount, messageId = captured.OutboxMessageId }); // the consumers' inbox key
 });
 
 app.MapGet("/payments/{orderId:guid}", async (Guid orderId, CancellationToken ct) =>

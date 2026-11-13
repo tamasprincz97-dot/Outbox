@@ -81,6 +81,7 @@ graphify-out/*
 .ua/diff-overlay.json
 *.log
 benchmarks/Experiments/*/results*/
+benchmarks/Outbox.SampleApps/results/
 
 # Per-machine notes for coding agents
 CLAUDE.local.md

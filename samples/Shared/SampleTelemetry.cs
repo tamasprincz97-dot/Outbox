@@ -19,6 +19,10 @@ public sealed class SampleTelemetry : IDisposable
     private readonly ActivityListener _activities;
     private readonly MeterListener _meters = new();
     private readonly ConcurrentDictionary<string, double> _totals = new();
+    // Every histogram measurement with its UTC time, for benchmarks/Outbox.SampleApps; only when SAMPLE_TELEMETRY_RAW names
+    // a file, written when the host disposes this. ponytail: unbounded in memory, fine for a benchmark run of minutes.
+    private readonly string? _rawPath = Environment.GetEnvironmentVariable("SAMPLE_TELEMETRY_RAW");
+    private readonly ConcurrentQueue<(string Name, long UtcTicks, double Value)> _raw = new();
 
     public SampleTelemetry()
     {
@@ -45,6 +49,7 @@ public sealed class SampleTelemetry : IDisposable
     {
         if (instrument is Counter<long>) _totals.AddOrUpdate(instrument.Name, value, (_, total) => total + value);
         else _totals[instrument.Name] = value;
+        if (_rawPath is not null && instrument is Histogram<double>) _raw.Enqueue((instrument.Name, DateTime.UtcNow.Ticks, value));
     }
 
     /// <summary>Counter totals, and the last value of each histogram and gauge, by instrument name.</summary>
@@ -58,6 +63,8 @@ public sealed class SampleTelemetry : IDisposable
     {
         _meters.Dispose();
         _activities.Dispose();
+        if (_rawPath is not null)
+            File.WriteAllLines(_rawPath, _raw.Select(m => FormattableString.Invariant($"{m.Name},{m.UtcTicks},{m.Value:R}")));
     }
 }
 
