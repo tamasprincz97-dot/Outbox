@@ -47,6 +47,10 @@ What to look for:
   `AddOutboxListenNotify` a commit in the API cannot wake another process.
 - The outbox row id is the event's `OutboxMessageId`. The same id is the AMQP `message-id`, `shipments.message_id` and
   `outbox.inbox_messages.message_id` in the `shipping` database.
+- On the first start, the API and the consumer each log one EF Core `fail:` line, and both are expected. The API's
+  comes from the query against `__EFMigrationsHistory`, which does not exist yet. The consumer's comes from connecting
+  to the `shipping` database before it is created. `MigrateAsync` then creates what is missing, and both apps start
+  normally.
 
 ## At least once, and what the inbox does
 
@@ -62,7 +66,9 @@ and waits until each order has one shipment. Then it marks one outbox row unproc
 before saving, and checks three things: the worker publishes the row again, the consumer logs `... was already processed,
 skipping message`, and no second shipment exists. `shipments.order_id` is the primary key, so a duplicate that got past
 the inbox would fail its insert. CI runs the script (`.latchkey/workflows/samples.yml`). Options are at the top of the
-script; `SMOKE_REUSE_SERVICES=true` uses containers that already run.
+script. `SMOKE_REUSE_SERVICES=true` uses the `outbox-sample-*` containers from `compose.yml` that already run and leaves
+them running. The checks count only the orders the run places, so earlier orders in those databases do not matter.
+`SMOKE_TIMEOUT` (default 300 s) bounds the waits after the build, and each HTTP request has a 10 s limit.
 
 ## Kept out on purpose
 

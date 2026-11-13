@@ -3,14 +3,16 @@
 # Samples.sln unless SMOKE_NO_BUILD=true, runs the consumer, the API and the worker, places SMOKE_ORDERS orders and waits
 # until each has exactly one shipment. Then it makes the worker publish one message a second time (its outbox row is
 # marked unprocessed again, as after a crash between publish and save) and checks that the inbox skipped it.
-# Stops everything on exit and fails on any error or after SMOKE_TIMEOUT seconds. App logs: SMOKE_LOGS.
+# Stops everything on exit and fails on any error. SMOKE_TIMEOUT (seconds) is the deadline for the waits after the build;
+# each HTTP request has its own 10 s limit, and compose waits up to 120 s for healthy services. App logs: SMOKE_LOGS.
+# SMOKE_REUSE_SERVICES=true uses the outbox-sample-* containers that already run (compose.yml) and leaves them running;
+# the checks count only the orders this run places, so rows from earlier runs do not matter.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 orders=${SMOKE_ORDERS:-20}
 timeout_s=${SMOKE_TIMEOUT:-300}
 logs=${SMOKE_LOGS:-$here/artifacts/smoke}
-pg_container=${SMOKE_PG_CONTAINER:-outbox-sample-postgres}
 api=http://127.0.0.1:5080
 end=$((SECONDS + timeout_s))
 pids=()
@@ -49,9 +51,10 @@ services_down() {
   if have_compose; then docker compose -f "$here/compose.yml" down -v > /dev/null 2>&1 || true
   else docker rm -f -v outbox-sample-postgres outbox-sample-rabbitmq > /dev/null 2>&1 || true; fi
 }
+http() { curl -fsS --max-time 10 "$@"; }
 fail() { echo "smoke: FAIL: $*" >&2; exit 1; }
 step() { echo "smoke: $*"; }
-sql() { docker exec -i "$pg_container" psql -U postgres -d "$1" -tAc "$2"; }
+sql() { docker exec -i outbox-sample-postgres psql -U postgres -d "$1" -tAc "$2"; }
 # Polls a command until it succeeds; fails with the message once the overall deadline passes.
 wait_until() {
   local what=$1; shift
@@ -84,29 +87,37 @@ wait_until "the consumer's bus" grep -q "Bus started" "$logs/Samples.Shipping.Co
 
 step "starting the API"
 start Samples.Orders.Api Orders.Api
-wait_until "the API" curl -fsS "$api/health"
+wait_until "the API" http "$api/health"
 
 step "starting the worker"
 start Samples.Orders.Worker Orders.Worker
 
 step "placing $orders orders"
-first=""
+ids=()
 for i in $(seq 1 "$orders"); do
-  response=$(curl -fsS -X POST "$api/orders" -H 'Content-Type: application/json' -d "{\"customer\":\"customer-$i\",\"total\":$i.50}")
-  [ -n "$first" ] || first=$(sed -E 's/.*"id":"([^"]+)".*/\1/' <<< "$response")
+  response=$(http -X POST "$api/orders" -H 'Content-Type: application/json' -d "{\"customer\":\"customer-$i\",\"total\":$i.50}")
+  id=$(sed -nE 's/.*"id":"([0-9a-f-]{36})".*/\1/p' <<< "$response")
+  [ -n "$id" ] || fail "POST /orders returned no id: $response"
+  ids+=("$id")
 done
-curl -fsS "$api/orders/$first" > /dev/null || fail "GET /orders/$first did not find the order"
+http "$api/orders/${ids[0]}" > /dev/null || fail "GET /orders/${ids[0]} did not find the order"
 
-shipments() { sql shipping "SELECT count(*) FROM shipments"; }
+# Every check below is limited to this run's orders and their messages (a shipment's message_id is the outbox row id).
+order_list=$(printf "'%s'," "${ids[@]}"); order_list=${order_list%,}
+shipments() { sql shipping "SELECT count(*) FROM shipments WHERE order_id IN ($order_list)"; }
 all_shipped() { [ "$(shipments)" = "$orders" ]; }
 wait_until "$orders shipments" all_shipped
-[ "$(sql orders "SELECT count(*) FROM outbox.outbox_messages WHERE processed_on_utc IS NOT NULL")" = "$orders" ] \
-  || fail "not every outbox row is marked processed"
-[ "$(sql shipping "SELECT count(*) FROM outbox.inbox_messages")" = "$orders" ] || fail "expected $orders inbox markers"
+message_list=$(sql shipping "SELECT string_agg(quote_literal(message_id::text), ',') FROM shipments WHERE order_id IN ($order_list)")
+all_processed() {
+  [ "$(sql orders "SELECT count(*) FROM outbox.outbox_messages WHERE id IN ($message_list) AND processed_on_utc IS NOT NULL")" = "$orders" ]
+}
+wait_until "the worker to mark $orders outbox rows processed" all_processed
+[ "$(sql shipping "SELECT count(*) FROM outbox.inbox_messages WHERE message_id IN ($message_list)")" = "$orders" ] \
+  || fail "expected $orders inbox markers"
 step "$orders orders shipped, one shipment and one inbox marker each"
 
 # At-least-once: the dispatcher publishes a message again when its outcome was not saved. Simulate that for one row.
-message=$(sql orders "SELECT id FROM outbox.outbox_messages ORDER BY id LIMIT 1")
+message=$(sql shipping "SELECT message_id FROM shipments WHERE order_id = '${ids[0]}'")
 step "publishing message $message a second time"
 sql orders "UPDATE outbox.outbox_messages SET processed_on_utc = NULL WHERE id = '$message'" > /dev/null
 skipped() { grep -q "messageId: $message was already processed, skipping" "$logs/Samples.Shipping.Consumer.log"; }
