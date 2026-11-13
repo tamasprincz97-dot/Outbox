@@ -47,6 +47,22 @@ public static class OrderTopology
     public const string OrderPlacedRoutingKey = "order.placed";
     public const string OrderCancelledRoutingKey = "order.cancelled";
 
+    public const string ShippingOrderPlacedQueue = "sample.shipping.order-placed";
+    public const string ShippingOrderCancelledQueue = "sample.shipping.order-cancelled";
+    public const string BillingOrderPlacedQueue = "sample.billing.order-placed";
+
+    /// <summary>
+    /// Every queue that must receive the exchange's events, with its routing key. The worker declares them before it
+    /// publishes: RabbitMQ drops a message for a binding that does not exist yet, even when another queue took it and the
+    /// broker confirmed it, so a consumer that starts after the first publish would never see that event.
+    /// </summary>
+    public static readonly IReadOnlyList<(string Queue, string RoutingKey)> Subscriptions =
+    [
+        (ShippingOrderPlacedQueue, OrderPlacedRoutingKey),
+        (ShippingOrderCancelledQueue, OrderCancelledRoutingKey),
+        (BillingOrderPlacedQueue, OrderPlacedRoutingKey),
+    ];
+
     /// <summary>For <c>RabbitMqOutboxPublisherOptions.RoutingKeyForType</c>; null falls back to the default routing key.</summary>
     public static string? RoutingKeyFor(int typeId) => typeId switch
     {

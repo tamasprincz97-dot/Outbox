@@ -34,7 +34,7 @@ Shipping.Consumer (MassTransit, EF inbox)       Billing.Service (MassTransit, Np
 | `Shared` | `SampleTelemetry`, linked into every app: an `ActivityListener` that records activities, so rows written in a request store its `traceparent`, and a `MeterListener` that totals the `Princz.Outbox` instruments, logs them every 10 s and serves them at `/metrics`. |
 | `Orders.Api` | EF Core producer. `OrdersDbContext` derives from `OutboxDbContext`. `POST /orders` uses `OutboxSaveChangesInterceptor.AddPendingMessage(db, ...)` (bound to the context). `POST /orders/bulk` uses the ambient `AddPendingMessage(message)` overload. `POST /orders/{id}/cancel` builds an `EFCoreOutboxUnitOfWork<T>` around its own context and transaction, so the order update and the outbox row commit together. The interceptor and unit of work signal `AddOutboxListenNotify`'s notifier after commit. `/admin/outbox/backlog`, `/admin/outbox/dead-letters` and `.../{id}/replay` use `IOutboxStore` (`GetBacklogAsync`, `GetDeadLettersAsync`, `ReplayAsync`) through `AddOutboxServices<OrdersDbContext>()`. It runs no dispatcher. |
 | `Orders.Worker` | The dispatcher as its own deployment: `AddOutboxServices<OutboxDbContext>(OutboxDispatchConnections.Lanes)`, `AddOutboxProcessorBackgroundService()`, `AddOutboxCleanupService()`, `AddOutboxListenNotify`, and `OutboxOptions` with two concurrent batches, `ClaimWithSave`, `BatchPublish`, short `RetryIntervals` and retention. `RabbitMqOutboxPublisher` gets `RoutingKeyForType` and the store's `Serializer`. `FaultInjectingPublisher`, a custom `IOutboxBatchPublisher` around it, returns `Rejected` for customers named `poison*`, which go to the dead letters, and `Failed` with `RetryAfter` twice for customers named `flaky*`. |
-| `Shipping.Consumer` | EF inbox (`AddInboxServices<ShippingDbContext>()`), three `InboxConsumer<T>`s writing on `session.DbContext`. `OrderPlaced` and `OrderCancelled` arrive as raw JSON from the orders exchange, each on its own routing key, and the version check copes with either arriving first. `PaymentCaptured` arrives in MassTransit's envelope from billing, on the default topology. |
+| `Shipping.Consumer` | EF inbox (`AddInboxServices<ShippingDbContext>()`), three `InboxConsumer<T>`s writing on `session.DbContext`. `OrderPlaced` and `OrderCancelled` arrive as raw JSON from the orders exchange, each on its own routing key and endpoint, so the two can run at once for one order: each writes its shipment with one `INSERT ... ON CONFLICT` statement, and the version check sits in the conflict branch. `PaymentCaptured` arrives in MassTransit's envelope from billing, on the default topology. |
 | `Billing.Service` | The direct Npgsql path in one process. The database is created from `outbox-split.sql` plus `OutboxPartitioning.EnableSql`, and the service registers `AddOutboxStorageLayout(Split)`, `AddOutboxPartitioning()` and `AddOutboxCompletion(DeleteMessage)`. `AddNpgsqlOutboxServices` runs with a writer mode from config (`Array`, `Batch` or `Copy`) and a separate dispatch data source (`UseOutboxDispatchSettings`, `synchronous_commit=off`, `Lanes`). `AddOutboxWalWatcher` is on by default. `OrderPlaced` comes in through `AddNpgsqlInboxServices` on `session.Transaction`, with a fixed `ConsumerId`. `POST /payments/{id}/capture` enlists its `UPDATE` on `INpgsqlOutboxUnitOfWork.Connection`/`.Transaction`. `PaymentCaptured` goes out through `AddMassTransitOutboxPublisher()`. `Billing:Serializer` picks the stored format: `json`, `messagepack`, `messagepack-lz4`, `messagepack-native`, `memorypack` or `zstd-memorypack` (the default, with `billing-v1.zdict`, trained by `dotnet run -- train-dictionary`). |
 
 ## Run it
@@ -85,7 +85,18 @@ marker. If the handler fails, both roll back and the redelivery runs it again. T
 Effects outside the consumer's database, such as an e-mail, need their own idempotency.
 
 Delivery has no per-entity order either: batches publish concurrently and retries take their own lane. The order events
-carry the order's version, and the shipping consumer drops an event older than the one it applied.
+carry the order's version, and the shipping consumer drops an event older than the one it applied. Its two order
+endpoints can also handle the events of one order at the same moment, in separate transactions, so neither handler reads
+and then inserts: each is one upsert, and PostgreSQL makes the second wait for the first and take its conflict branch.
+
+## Queues exist before the first publish
+
+RabbitMQ routes a message only to the queues bound at that moment. Publisher confirms and `mandatory` do not help: the
+broker confirms a message that reached one consumer's queue while another consumer's queue did not exist yet, and that
+consumer never sees it. So each publisher declares the queues it must reach before it publishes. `Orders.Worker` declares
+`OrderTopology.Subscriptions` at startup, before its dispatcher runs, and billing declares shipping's `PaymentCaptured`
+queue through MassTransit's publish topology (`BindQueue`). The consumers can then start in any order and later: their
+messages wait in the queues. A new consumer queue goes in that list too.
 
 `samples/smoke.sh` checks all of this, in eight scenarios listed at its top: orders through the interceptor, a bulk
 request, a cancellation, a payment capture, a flaky order, a poison order with replay, a forced redelivery the inboxes

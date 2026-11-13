@@ -54,6 +54,7 @@ services:
       RabbitMq__Host: rabbitmq
       RabbitMq__Port: "5672"
     # The API's migrations create the outbox tables; restart covers a worker that fails at startup before they or RabbitMQ are ready.
+    # It declares the consumers' queues before it publishes, so billing and shipping may start after it.
     depends_on: { postgres: { condition: service_healthy }, rabbitmq: { condition: service_healthy }, orders-api: { condition: service_started } }
     restart: on-failure
 

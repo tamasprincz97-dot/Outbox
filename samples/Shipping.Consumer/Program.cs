@@ -41,11 +41,11 @@ builder.Services.AddMassTransit(bus =>
                 });
                 consumer(endpoint);
             });
-        FromOrders("sample.shipping.order-placed", OrderTopology.OrderPlacedRoutingKey, e => e.ConfigureConsumer<OrderPlacedConsumer>(context));
-        FromOrders("sample.shipping.order-cancelled", OrderTopology.OrderCancelledRoutingKey, e => e.ConfigureConsumer<OrderCancelledConsumer>(context));
+        FromOrders(OrderTopology.ShippingOrderPlacedQueue, OrderTopology.OrderPlacedRoutingKey, e => e.ConfigureConsumer<OrderPlacedConsumer>(context));
+        FromOrders(OrderTopology.ShippingOrderCancelledQueue, OrderTopology.OrderCancelledRoutingKey, e => e.ConfigureConsumer<OrderCancelledConsumer>(context));
 
         // MassTransitOutboxPublisher (billing) publishes in MassTransit's envelope to its per-type exchange: default topology.
-        cfg.ReceiveEndpoint("sample.shipping.payment-captured", endpoint =>
+        cfg.ReceiveEndpoint(PaymentTopology.ShippingPaymentCapturedQueue, endpoint =>
         {
             endpoint.UseMessageRetry(retry => retry.Interval(10, TimeSpan.FromSeconds(1)));
             endpoint.ConfigureConsumer<PaymentCapturedConsumer>(context);

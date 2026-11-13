@@ -29,7 +29,19 @@ var connectionFactory = new ConnectionFactory
 };
 await using var connection = await connectionFactory.CreateConnectionAsync("outbox-sample-worker");
 await using (var channel = await connection.CreateChannelAsync())
+{
     await channel.ExchangeDeclareAsync(OrderTopology.Exchange, ExchangeType.Topic, durable: true);
+    // The consumers' queues too, before the dispatcher starts: an event published before a queue is bound never reaches
+    // it. The shape is a MassTransit receive endpoint's (a fanout exchange named after the queue, bound to the queue and
+    // to the orders exchange), so the consumers' own declarations find it in place and add no second route.
+    foreach (var (queue, routingKey) in OrderTopology.Subscriptions)
+    {
+        await channel.ExchangeDeclareAsync(queue, ExchangeType.Fanout, durable: true);
+        await channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false);
+        await channel.QueueBindAsync(queue, queue, routingKey: "");
+        await channel.ExchangeBindAsync(destination: queue, source: OrderTopology.Exchange, routingKey);
+    }
+}
 
 // One serializer instance for the store and the publisher, so each row is sent with the content type of its format.
 var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));

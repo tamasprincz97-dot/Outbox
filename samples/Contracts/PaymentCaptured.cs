@@ -29,6 +29,12 @@ public sealed partial record PaymentCaptured : IOutboxEvent, IOutboxCorrelated
     Guid? IOutboxCorrelated.CorrelationId => OrderId;
 }
 
+/// <summary>The queues that must receive <see cref="PaymentCaptured"/>; billing declares them before it publishes.</summary>
+public static class PaymentTopology
+{
+    public const string ShippingPaymentCapturedQueue = "sample.shipping.payment-captured";
+}
+
 /// <summary>Every event type of the samples with its stable id. Each process registers them once at startup.</summary>
 public static class SampleEvents
 {

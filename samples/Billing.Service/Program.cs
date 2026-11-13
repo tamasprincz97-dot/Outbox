@@ -68,7 +68,13 @@ builder.Services.AddMassTransit(bus =>
             host.Username(rabbit["Username"]!);
             host.Password(rabbit["Password"]!);
         });
-        cfg.ReceiveEndpoint("sample.billing.order-placed", endpoint =>
+        // Shipping's queue for PaymentCaptured, declared and bound to the type's exchange before the first publish, so a
+        // payment captured while shipping has never started waits in that queue. BindQueue binds the named exchange to the
+        // queue and nothing to that exchange, so it names the type's own exchange. Shipping's endpoint adds a second route
+        // to the same queue later; RabbitMQ still puts one copy of a message in a queue, however many routes reach it.
+        var paymentExchange = cfg.MessageTopology.GetMessageTopology<PaymentCaptured>().EntityName;
+        cfg.Publish<PaymentCaptured>(publish => publish.BindQueue(paymentExchange, PaymentTopology.ShippingPaymentCapturedQueue));
+        cfg.ReceiveEndpoint(OrderTopology.BillingOrderPlacedQueue, endpoint =>
         {
             endpoint.UseRawJsonDeserializer(RawSerializerOptions.AnyMessageType, isDefault: true);
             endpoint.ConfigureConsumeTopology = false;

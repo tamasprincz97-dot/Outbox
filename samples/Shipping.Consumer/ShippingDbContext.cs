@@ -18,7 +18,7 @@ public sealed class ShippingDbContext(DbContextOptions<ShippingDbContext> option
         modelBuilder.Entity<Shipment>(shipment =>
         {
             shipment.ToTable("shipments");
-            // One shipment per order: if the inbox let a redelivery through, this key would fail the second insert.
+            // One shipment per order. The order consumers' upserts conflict on this key (ON CONFLICT (order_id)).
             shipment.HasKey(s => s.OrderId);
             shipment.Property(s => s.OrderId).HasColumnName("order_id");
             shipment.Property(s => s.MessageId).HasColumnName("message_id");
