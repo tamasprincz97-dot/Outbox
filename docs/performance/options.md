@@ -131,6 +131,16 @@ The core `IOutboxSerializer.DeserializeMemory` default method preserves existing
 
 The direct RabbitMQ adapter sends stored bytes, including the header. Set `RabbitMqOutboxPublisherOptions.Serializer` to the same resolved serializer used by the producer. `IOutboxSerializer.GetContentType` identifies each row, so legacy JSON retains `application/json` and new MessagePack uses `MessagePackOutboxSerializer.ContentType`. An explicit publisher `ContentType` overrides all rows; omit it for mixed tables. Without a serializer or override, payloads starting with `{` or `[` keep JSON metadata and anything else is sent as `application/octet-stream`. That is a first-byte check, so set `Serializer` for binary rows. Receivers need the matching decoder and legacy fallback; a raw MessagePack decoder alone does not understand the outbox version header.
 
+## Kafka and NATS JetStream publishers
+
+Register one publisher as `IOutboxPublisher`. `OutboxOptions.BatchPublish` enables its batch path, and `PublishParallelism` caps outstanding deliveries per dispatch batch. The optional `TopicForType` and `SubjectForType` callbacks can run more than once during concurrent first use of a type id. Keep them deterministic and free of side effects. `ContentType` overrides the stored format's mapping, and `Serializer` supplies the mapping for custom formats.
+
+Kafka defaults to `acks=all` and idempotence. With `acks=1`, explicitly turn off idempotence. The publisher requires broker acknowledgements and owns its producer. Keep `message.timeout.ms` below `PublishBatchTimeout`. `OnError` can forward client diagnostics to the host logger. A broker-side batch rejection can affect multiple records, so the dispatcher retries interrupted records in separate single-record Kafka batches. Cancellation after a send was accepted or shutdown without a report leaves the delivery outcome unknown.
+
+NATS uses a host-owned connection and a subject captured by a provisioned JetStream stream. `AckTimeout` defaults to the connection's request timeout and should fit within the dispatch deadline. A PubAck with the stream and stored sequence confirms delivery, including a duplicate within JetStream's deduplication window. After cancellation during an open-connection request, the client may already have sent it. In the single-publish API this cancellation propagates. In the batch API the outcome is `Unavailable`.
+
+See the [comparison harness](../../benchmarks/Outbox.Comparisons/README.md) for the publishing and end-to-end workloads.
+
 ## Payload reads and allocation work
 
 Payloads are read with asynchronous streaming. A synchronous `GetBytes` option was removed: it could block a thread on network I/O and showed no consistent gain.

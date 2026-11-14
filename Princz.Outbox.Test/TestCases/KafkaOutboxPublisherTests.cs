@@ -105,6 +105,7 @@ public sealed class ObservedProducer(IProducer<byte[]?, byte[]> inner) : IProduc
     public Action<int>? OnQueueFull { get; set; }
     /// <summary>How many of the next Produce calls are refused with Local_QueueFull before the real producer sees them.</summary>
     public int RefuseAsFull { get; set; }
+    public bool SuppressReports { get; set; }
 
     public int Produced => Volatile.Read(ref _produced);
     /// <summary>The most messages ever produced and not yet reported, measured as each Produce starts.</summary>
@@ -128,7 +129,7 @@ public sealed class ObservedProducer(IProducer<byte[]?, byte[]> inner) : IProduc
             {
                 Reports.Wait(TimeSpan.FromSeconds(30));
                 Interlocked.Increment(ref _reported);
-                deliveryHandler!(report);
+                if (!SuppressReports) deliveryHandler!(report);
             });
         }
         catch
@@ -310,19 +311,51 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task MessageOverTheTopicLimit_IsFailedForRetryByTheBroker_AndThePublisherGoesOn()
+    public async Task MessageOverTheTopicLimit_IsRejectedOnlyAfterAnIsolatedRetry()
     {
         var topic = await fixture.CreateTopicAsync(new Dictionary<string, string> { ["max.message.bytes"] = "2048" });
         await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic });
 
-        var rejected = await publisher.PublishAsync(Message(new byte[8192]));
+        var oversized = Message(new byte[8192]);
+        var interrupted = await publisher.PublishAsync(oversized);
+        var rejected = await publisher.PublishAloneAsync(oversized);
         var next = await publisher.PublishAsync(Message([5]));
 
         // The broker judges a whole record batch, so it cannot tell this message from small ones sharing its batch.
-        Assert.Equal(OutboxPublishStatus.Failed, rejected.Status);
+        Assert.Equal(OutboxPublishStatus.Interrupted, interrupted.Status);
+        Assert.Equal(OutboxPublishStatus.Rejected, rejected.Status);
         Assert.Contains(nameof(ErrorCode.MsgSizeTooLarge), rejected.Error);
         Assert.Equal(OutboxPublishStatus.Published, next.Status);
         Assert.Equal(new byte[] { 5 }, Assert.Single(fixture.Read(topic)).Message.Value);
+    }
+
+    [Fact]
+    public async Task DisposeAfterDrainDeadline_CompletesSingleAndBatchWithoutCallerTokens()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic },
+            producer => new ObservedProducer(producer) { SuppressReports = true }, drainTimeout: TimeSpan.FromSeconds(1));
+        var results = KafkaPublisherFixture.Unset(2);
+        var single = publisher.PublishAsync(Message()).AsTask();
+        var batch = publisher.PublishBatchAsync([Message(), Message()], results, maxInFlight: 2).AsTask();
+
+        await publisher.DisposeAsync();
+        Assert.Equal(OutboxPublishStatus.Unavailable, (await single.WaitAsync(TimeSpan.FromSeconds(5))).Status);
+        await batch.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Unavailable, result.Status));
+    }
+
+    [Theory]
+    [InlineData("acks", "0")]
+    [InlineData("request.required.acks", "0")]
+    [InlineData("transactional.id", "outbox-transaction")]
+    public void Configuration_RejectsSettingsIncompatibleWithConfirmedPublishing(string key, string value)
+    {
+        var config = fixture.Producer();
+        config.EnableIdempotence = false;
+        config.Set(key, value);
+
+        Assert.Throws<ArgumentException>("config", () => new KafkaOutboxPublisher(config, new KafkaOutboxPublisherOptions { Topic = "outbox-test" }));
     }
 
     [Fact]
@@ -431,7 +464,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     [InlineData(ErrorCode.NoError, true, OutboxPublishStatus.Published)]
     // Produce checks the message alone; the broker's report covers a whole record batch.
     [InlineData(ErrorCode.MsgSizeTooLarge, false, OutboxPublishStatus.Rejected)]
-    [InlineData(ErrorCode.MsgSizeTooLarge, true, OutboxPublishStatus.Failed)]
+    [InlineData(ErrorCode.MsgSizeTooLarge, true, OutboxPublishStatus.Interrupted)]
     [InlineData(ErrorCode.InvalidRecord, true, OutboxPublishStatus.Rejected)]
     [InlineData(ErrorCode.InvalidTimestamp, true, OutboxPublishStatus.Failed)]
     [InlineData(ErrorCode.Local_MsgTimedOut, true, OutboxPublishStatus.Unavailable)]
@@ -440,7 +473,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     [InlineData(ErrorCode.TopicAuthorizationFailed, true, OutboxPublishStatus.Outage)]
     [InlineData(ErrorCode.Local_PurgeQueue, true, OutboxPublishStatus.Outage)]
     [InlineData(ErrorCode.OutOfOrderSequenceNumber, true, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.Local_InvalidDifferentRecord, true, OutboxPublishStatus.Failed)]
+    [InlineData(ErrorCode.Local_InvalidDifferentRecord, true, OutboxPublishStatus.Interrupted)]
     [InlineData(ErrorCode.PolicyViolation, true, OutboxPublishStatus.Failed)]
     public void Classify_MapsEachErrorCodeToItsOutcome(ErrorCode code, bool reported, OutboxPublishStatus expected)
     {

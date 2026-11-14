@@ -62,7 +62,8 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<ComparisonMessage
                     received.TryWrite(JsonSerializer.Deserialize<ComparisonMessage>(consumer.Consume(stop).Message.Value, Program.Json)
                         ?? throw new InvalidOperationException($"{name}: null message"));
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { received.TryComplete(ex); }
         }) { IsBackground = true, Name = $"{name} consumer" };
         _reader.Start();
         _publisher = new KafkaOutboxPublisher(new ProducerConfig { BootstrapServers = Bootstrap, LingerMs = lingerMs },
@@ -113,7 +114,8 @@ internal sealed class NatsEndpoint(string name, ChannelWriter<ComparisonMessage>
                     received.TryWrite(JsonSerializer.Deserialize<ComparisonMessage>(message.Data, Program.Json)
                         ?? throw new InvalidOperationException($"{name}: null message"));
             }
-            catch (OperationCanceledException) { }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { received.TryComplete(ex); }
         }, CancellationToken.None);
         _publisher = new NatsOutboxPublisher(_connection, new NatsOutboxPublisherOptions { Subject = subject });
     }
@@ -124,7 +126,13 @@ internal sealed class NatsEndpoint(string name, ChannelWriter<ComparisonMessage>
         await _stop.CancelAsync();
         if (_reader is not null) await _reader;
         _stop.Dispose();
-        if (_js is not null) await _js.DeleteStreamAsync(_stream);
-        if (_connection is not null) await _connection.DisposeAsync();
+        try
+        {
+            if (_js is not null) await _js.DeleteStreamAsync(_stream);
+        }
+        finally
+        {
+            if (_connection is not null) await _connection.DisposeAsync();
+        }
     }
 }

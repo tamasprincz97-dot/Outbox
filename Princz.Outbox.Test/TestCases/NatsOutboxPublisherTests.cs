@@ -317,7 +317,7 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         // Subscribed on the publishers' connection, so the server has both subscriptions before the first request.
         await using var silent = await connection.SubscribeCoreAsync<byte[]>(prefix + ".silent");
         await using var service = await connection.SubscribeCoreAsync<byte[]>(prefix + ".service");
-        var answering = Task.Run(async () => await (await service.Msgs.ReadAsync()).ReplyAsync("{}"u8.ToArray()));
+        var answering = Task.Run(async () => await (await service.Msgs.ReadAsync()).ReplyAsync("{\"stream\":\"orders\"}"u8.ToArray()));
         await using var silentPublisher = new NatsOutboxPublisher(connection,
             new NatsOutboxPublisherOptions { Subject = prefix + ".silent", AckTimeout = TimeSpan.FromMilliseconds(200) });
         await using var servicePublisher = new NatsOutboxPublisher(connection, new NatsOutboxPublisherOptions { Subject = prefix + ".service" });

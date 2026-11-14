@@ -130,7 +130,7 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task SmallMessagesSharingABrokerBatchOverTheTopicLimit_AreFailedForRetry_NotRejected()
+    public async Task SmallMessagesSharingABrokerBatchOverTheTopicLimit_PublishAfterIsolatedRetries()
     {
         var topic = await fixture.CreateTopicAsync(new Dictionary<string, string> { ["max.message.bytes"] = "2048" });
         var config = fixture.Producer();
@@ -142,13 +142,15 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
 
         await publisher.PublishBatchAsync(messages, results, maxInFlight: messages.Length);
 
-        // Each message fits the limit alone, so none may be dead-lettered.
+        // Each message fits the limit alone. The dispatcher can retry it without charging the failed batch.
         Assert.All(results, result =>
         {
-            Assert.Equal(OutboxPublishStatus.Failed, result.Status);
+            Assert.Equal(OutboxPublishStatus.Interrupted, result.Status);
             Assert.Contains(nameof(ErrorCode.MsgSizeTooLarge), result.Error);
         });
-        Assert.Empty(fixture.Read(topic));
+        var isolated = await Task.WhenAll(messages.Select(message => publisher.PublishAloneAsync(message).AsTask()));
+        Assert.All(isolated, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+        Assert.Equal(20, fixture.Read(topic).Count);
     }
 
     [Fact]

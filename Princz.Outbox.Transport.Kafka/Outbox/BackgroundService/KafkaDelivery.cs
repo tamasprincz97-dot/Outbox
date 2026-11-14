@@ -12,16 +12,20 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 {
     private static readonly OutboxPublishResult Canceled =
         OutboxPublishResult.Unavailable("The publish was canceled before Kafka reported the delivery; the message may still arrive.");
+    private static readonly OutboxPublishResult Shutdown =
+        OutboxPublishResult.Unavailable("The producer shut down before Kafka reported the delivery; the message may still arrive.");
 
-    private readonly KafkaOutboxPublisher _owner;
+    private KafkaOutboxPublisher? _owner;
+    private readonly bool _isolated;
     private ManualResetValueTaskSourceCore<OutboxPublishResult> _core = new() { RunContinuationsAsynchronously = true };
     private CancellationTokenRegistration _cancellation;
     private int _owners;
     private int _settled;
 
-    internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner)
+    internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated)
     {
         _owner = owner;
+        _isolated = isolated;
         OnReport = Report;
     }
 
@@ -57,8 +61,17 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     private void Report(DeliveryReport<byte[]?, byte[]> report)
     {
         // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
-        _owner.Leave();
-        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true));
+        _owner!.Leave(this);
+        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated));
+        Release();
+    }
+
+    // The poll thread has stopped, so this takes the producer's share of the waiter.
+    internal void Abandon()
+    {
+        // Confluent can retain the callback handle when a report is dropped. Do not let it retain the publisher too.
+        _owner = null;
+        TrySet(Shutdown);
         Release();
     }
 
@@ -69,7 +82,9 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 
     private void Release()
     {
-        if (Interlocked.Decrement(ref _owners) == 0) _owner.Recycle(this);
+        if (Interlocked.Decrement(ref _owners) != 0) return;
+        if (_owner is { } owner) owner.Recycle(this);
+        else _core.Reset(); // Release any continuation still rooted by a dropped Confluent callback.
     }
 
     public OutboxPublishResult GetResult(short token)

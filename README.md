@@ -8,11 +8,11 @@ New performance work: [selectable writers, optional versioned MessagePack (LZ4 o
 
 Status and breaking changes: [release notes](docs/performance/release-notes.md). Dated handovers under `docs/` are historical.
 
-Transactional outbox/inbox pattern library for .NET. Provides reliable at-least-once message delivery for microservices using PostgreSQL and MassTransit (RabbitMQ).
+Transactional outbox/inbox library for .NET on PostgreSQL, with at-least-once publishing through RabbitMQ, MassTransit, Kafka or NATS JetStream.
 
 ## Packages
 
-The library is nine packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is eleven packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -22,6 +22,8 @@ The library is nine packages, named by what they do and then by the technology. 
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` | RabbitMQ.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
+| `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka |
+| `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher` | NATS.Client.JetStream |
 | `Princz.Outbox.Serialization.MemoryPack` | `AddMemoryPackSerializer` | MemoryPack |
 | `Princz.Outbox.Serialization.MessagePack` | `AddRabbitMqOutboxSerializer`, `AddMessagePackOutboxSerializer` | MessagePack |
 | `Princz.Outbox.Compression.Zstd` | `AddZstdDictionaryOutboxSerializer` | ZstdSharp |
@@ -373,6 +375,36 @@ existing normal MassTransit consumers. It pays a deserialize, a MassTransit rese
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
 (`benchmarks/Outbox.Comparisons/results/publishers-final`).
+
+## Direct Kafka and NATS JetStream publishing
+
+Register the selected publisher as a singleton `IOutboxPublisher` before adding the outbox services. Both send stored bytes. Consumers need the matching decoder and can use the row id to deduplicate deliveries. See `KafkaOutboxHeaders` and `NatsOutboxHeaders` for the wire metadata.
+
+```csharp
+using Confluent.Kafka;
+using Microsoft.Extensions.DependencyInjection;
+using Princz.Outbox;
+using Princz.Outbox.Transport.Kafka;
+
+services.AddSingleton<IOutboxPublisher>(_ => new KafkaOutboxPublisher(
+    new ProducerConfig { BootstrapServers = "localhost:9092", MessageTimeoutMs = 5000 },
+    new KafkaOutboxPublisherOptions { Topic = "outbox-events" }));
+```
+
+Kafka owns its producer and defaults to `acks=all` and idempotence. Use a provisioned topic that accepts null keys. Messages carry the send timestamp and can arrive in a different order across partitions. Keep the producer timeout below `OutboxOptions.PublishBatchTimeout`. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using NATS.Client.Core;
+using Princz.Outbox;
+using Princz.Outbox.Transport.Nats;
+
+services.AddSingleton<IOutboxPublisher>(sp => new NatsOutboxPublisher(
+    sp.GetRequiredService<INatsConnection>(),
+    new NatsOutboxPublisherOptions { Subject = "outbox.events" }));
+```
+
+Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](docs/performance/options.md#kafka-and-nats-jetstream-publishers)
 
 ## Performance choices and evidence
 

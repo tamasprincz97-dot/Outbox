@@ -9,7 +9,9 @@ using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Compression.Zstd;
 using Princz.Outbox.Serialization.MemoryPack;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Transport.Kafka;
 using Princz.Outbox.Transport.MassTransit;
+using Princz.Outbox.Transport.Nats;
 using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -27,13 +29,15 @@ public class PackageBoundaryTests
     private static readonly Assembly PersistenceEFCore = typeof(OutboxDbContext).Assembly;
     private static readonly Assembly TransportRabbitMq = typeof(RabbitMqOutboxPublisher).Assembly;
     private static readonly Assembly TransportMassTransit = typeof(MassTransitOutboxPublisher).Assembly;
+    private static readonly Assembly TransportKafka = typeof(KafkaOutboxPublisher).Assembly;
+    private static readonly Assembly TransportNats = typeof(NatsOutboxPublisher).Assembly;
     private static readonly Assembly SerializationMemoryPack = typeof(MemoryPackOutboxSerializer).Assembly;
     private static readonly Assembly SerializationMessagePack = typeof(MessagePackOutboxSerializer).Assembly;
     private static readonly Assembly CompressionZstd = typeof(ZstdDictionaryOutboxSerializer).Assembly;
 
     // A reference whose name starts with one of these is a storage, a broker client, a codec or another package of this library.
     private static readonly string[] Specific =
-        ["Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox"];
+        ["Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "Confluent.Kafka", "NATS", "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox"];
 
     private static string[] SpecificReferences(Assembly assembly) =>
     [
@@ -52,12 +56,12 @@ public class PackageBoundaryTests
         Assembly[] assemblies =
         [
             Abstractions, Runtime, PersistenceNpgsql, PersistenceEFCore, TransportRabbitMq, TransportMassTransit,
-            SerializationMemoryPack, SerializationMessagePack, CompressionZstd,
+            TransportKafka, TransportNats, SerializationMemoryPack, SerializationMessagePack, CompressionZstd,
         ];
         Assert.Equal(
             [
                 AbstractionsName, RuntimeName, NpgsqlName, "Princz.Outbox.Persistence.EFCore", "Princz.Outbox.Transport.RabbitMq",
-                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Serialization.MemoryPack",
+                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Transport.Kafka", "Princz.Outbox.Transport.Nats", "Princz.Outbox.Serialization.MemoryPack",
                 "Princz.Outbox.Serialization.MessagePack", "Princz.Outbox.Compression.Zstd",
             ],
             assemblies.Select(assembly => assembly.GetName().Name));
@@ -72,6 +76,7 @@ public class PackageBoundaryTests
             (Abstractions, RuntimeName), (Runtime, RuntimeName), (PersistenceNpgsql, NpgsqlName),
             (PersistenceEFCore, "Princz.Outbox.Persistence.EFCore"), (TransportRabbitMq, "Princz.Outbox.Transport.RabbitMq"),
             (TransportMassTransit, "Princz.Outbox.Transport.MassTransit"),
+            (TransportKafka, "Princz.Outbox.Transport.Kafka"), (TransportNats, "Princz.Outbox.Transport.Nats"),
             (SerializationMemoryPack, "Princz.Outbox.Serialization.MemoryPack"),
             (SerializationMessagePack, "Princz.Outbox.Serialization.MessagePack"), (CompressionZstd, "Princz.Outbox.Compression.Zstd"),
         ];
@@ -109,6 +114,14 @@ public class PackageBoundaryTests
     [Fact]
     public void TransportRabbitMq_ReferencesOnlyTheRabbitMqClient() =>
         Assert.Equal([RuntimeName, AbstractionsName, "RabbitMQ.Client"], SpecificReferences(TransportRabbitMq));
+
+    [Fact]
+    public void TransportKafka_ReferencesOnlyTheKafkaClient() =>
+        Assert.Equal(["Confluent.Kafka", RuntimeName, AbstractionsName], SpecificReferences(TransportKafka));
+
+    [Fact]
+    public void TransportNats_ReferencesOnlyTheNatsClient() =>
+        Assert.Equal(["NATS.Client.Abstractions", "NATS.Client.Core", "NATS.Client.JetStream", RuntimeName, AbstractionsName], SpecificReferences(TransportNats));
 
     [Fact]
     public void TransportMassTransit_ReferencesOnlyMassTransit()

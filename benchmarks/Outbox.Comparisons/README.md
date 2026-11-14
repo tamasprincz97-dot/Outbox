@@ -24,7 +24,7 @@ The CI report lists the former single-dispatcher rows under **Retired lease-base
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
 
-`docker compose -f benchmarks/compose.yml up -d` starts PostgreSQL with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time), RabbitMQ, a one-node Kafka (KRaft) on `127.0.0.1:39092` and NATS with JetStream on `127.0.0.1:44222`. Use it on a benchmark host; the plain commands start PostgreSQL with its defaults. The publisher and broker lanes need all four, because their Kafka and NATS rows have no fallback.
+`docker compose -f benchmarks/compose.yml up -d` starts PostgreSQL with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time), RabbitMQ, a one-node Kafka (KRaft) on `127.0.0.1:39092` and NATS with JetStream on `127.0.0.1:44222`. Use it on a benchmark host. The plain commands start PostgreSQL with its defaults. The publisher lane needs the three brokers. A full end-to-end run needs the brokers and PostgreSQL.
 
 ```powershell
 docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
@@ -54,10 +54,10 @@ The publisher lane (`--publishers`) has no row filter. Its rows are `MassTransit
 
 - `Confluent.Kafka-confirmed-raw-p16`, `-batch-p16`, `-p64`: `KafkaOutboxPublisher` at its defaults (acks=all, idempotence, librdkafka's `linger.ms` of 5 ms).
 - `Confluent.Kafka-confirmed-raw-linger0-p16`, `-linger0-batch-p16`: `linger.ms` 0, which prices the 5 ms a batch otherwise waits before it is sent.
-- `Confluent.Kafka-confirmed-raw-fsync-batch-p16`: a topic with `flush.messages=1`, so an ack waits for a disk flush as a RabbitMQ confirm does.
+- `Confluent.Kafka-confirmed-raw-fsync-batch-p16`: a topic with `flush.messages=1` for measuring the cost of waiting for a Kafka disk flush.
 - `NATS.JetStream-confirmed-raw-p4`, `-p16`, `-batch-p16`, `-p64`: `NatsOutboxPublisher`, a JetStream PubAck per message on one connection.
 
-Durability is not equal across them. Each broker is one node. RabbitMQ confirms a persistent message after writing it to disk; a Kafka ack with replication 1 and a NATS PubAck with file storage are page-cache writes, flushed later (NATS every 2 minutes by default). Read every row except the RabbitMQ rows and `-fsync` with that in mind.
+Each broker uses one node. Default Kafka and JetStream rows acknowledge without waiting for an fsync. RabbitMQ classic queues can confirm after a write or after the consumer takes the message, without requiring an fsync. The Kafka `-fsync` publisher row varies Kafka's own flush policy. These runs measure confirmation and arrival in the configured topology and establish no cross-broker crash-durability equivalence. [RabbitMQ storage and confirms](https://www.rabbitmq.com/blog/2025/01/17/how-are-the-messages-stored)
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.
 

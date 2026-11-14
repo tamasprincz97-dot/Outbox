@@ -219,9 +219,9 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     {
         if (reply.Error is { } error) return OutboxPublishResult.Failed(OutboxErrorText.Describe(error));
         if (reply.Data is not { } ack) return NoAck;
-        // A duplicate is a message the stream already holds under this id. Every PubAck names its stream, so a reply without
-        // one came from a responder that is not JetStream and stored nothing.
-        if (ack.Error is not { } failure) return ack.Stream is null ? NoAck : OutboxPublishResult.Published;
+        // A successful PubAck includes both the stream and the stored sequence, also for a duplicate.
+        if (ack.Error is not { } failure)
+            return string.IsNullOrWhiteSpace(ack.Stream) || ack.Seq == 0 ? NoAck : OutboxPublishResult.Published;
         var text = $"JetStream refused the message: {failure.Code} (err_code {failure.ErrCode}) {failure.Description}";
         return failure.ErrCode switch
         {
