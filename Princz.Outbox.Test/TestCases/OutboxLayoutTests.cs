@@ -140,6 +140,28 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
 
     private protected Task<long> CountAsync(string table) => ScalarAsync<long>($"SELECT count(*) FROM {table}");
 
+    // O-6: EF leaves the dispatch state out of the INSERT, so values set on a new entity never reach the row. Under Split the
+    // state row is still inserted, with its id only.
+    [Fact]
+    public async Task EfInsert_IgnoresDispatchStateSetOnANewEntity_AndInsertsEveryTable()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        var id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMinutes(-1));
+        var at = DateTime.UtcNow;
+        db.OutboxMessages.Add(new OutboxMessageEntity
+        {
+            Id = id, TypeId = TestDataFactory.ProductAddedEventTypeId, ContentFormat = OutboxContentFormat.Raw,
+            ContentEncoding = OutboxContentEncoding.None, Content = Content(1),
+            ProcessedOnUtc = at, Error = "set by the caller", RetryCount = 5, NextRetryAt = at, FailedPermanentlyOnUtc = at,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(1L, await CountAsync(Tables.FirstInsert));
+        Assert.Equal(1L, await ScalarAsync<long>($"SELECT count(*) FROM {Tables.State} WHERE id = $1 AND processed_on_utc IS NULL " +
+            "AND error IS NULL AND retry_count = 0 AND next_retry_at IS NULL AND failed_permanently_on_utc IS NULL", id));
+    }
+
     // §6 test 3: DeleteMessage and retention remove the message from every table, and the purge counts are message counts.
     [Fact]
     public async Task DeleteMessageAndPurge_RemoveEveryRowOfEveryTable_AndCountMessages()

@@ -75,40 +75,55 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
 
     public OutboxSerializedContent Serialize<T>(T outboxMessagePayload)
     {
-        var writer = new ArrayBufferWriter<byte>();
-        var encoding = Serialize(outboxMessagePayload, writer);
-        return new(writer.WrittenSpan.ToArray(), encoding);
+        var scratch = RentScratch();
+        try
+        {
+            RequirePlain(_inner.Serialize(outboxMessagePayload, scratch));
+            return new(CompressToArray(scratch.WrittenSpan), OutboxContentEncoding.ZstdDictionary);
+        }
+        finally { ReturnScratch(scratch); }
     }
 
     public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
     {
-        var scratch = t_scratch ?? new ArrayBufferWriter<byte>(4096);
-        t_scratch = null;
+        var scratch = RentScratch();
         try
         {
             RequirePlain(_inner.Serialize(outboxMessagePayload, scratch));
             Compress(scratch.WrittenSpan, bufferWriter);
         }
-        finally
-        {
-            // An oversized buffer is dropped rather than kept for the thread's lifetime.
-            if (scratch.Capacity <= RetainedScratchBytes)
-            {
-                scratch.ResetWrittenCount();
-                t_scratch = scratch;
-            }
-        }
+        finally { ReturnScratch(scratch); }
         return OutboxContentEncoding.ZstdDictionary;
     }
 
     public OutboxSerializedContent Serialize(object message, Type type)
     {
-        var plain = _inner.Serialize(message, type);
-        RequirePlain(plain.Encoding);
-        var writer = new ArrayBufferWriter<byte>(Compressor.GetCompressBound(plain.Content.Length));
-        Compress(plain.Content, writer);
-        return new(writer.WrittenSpan.ToArray(), OutboxContentEncoding.ZstdDictionary);
+        var scratch = RentScratch();
+        try
+        {
+            RequirePlain(_inner.Serialize(message, type, scratch));
+            return new(CompressToArray(scratch.WrittenSpan), OutboxContentEncoding.ZstdDictionary);
+        }
+        finally { ReturnScratch(scratch); }
     }
+
+    public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
+    {
+        var scratch = RentScratch();
+        try
+        {
+            RequirePlain(_inner.Serialize(message, type, scratch));
+            Compress(scratch.WrittenSpan, bufferWriter);
+        }
+        finally { ReturnScratch(scratch); }
+        return OutboxContentEncoding.ZstdDictionary;
+    }
+
+    /// <summary>Rows of another encoding reach the inner serializer as memory, so it need not copy them.</summary>
+    public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+        encoding == OutboxContentEncoding.ZstdDictionary
+            ? Deserialize(data.Span, type, format, encoding)
+            : _inner.DeserializeMemory(data, type, format, encoding);
 
     public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
     {
@@ -142,18 +157,22 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
         }
     }
 
-    private void Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> writer)
+    private void Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> writer) =>
+        writer.Advance(Compress(source, writer.GetSpan(Compressor.GetCompressBound(source.Length))));
+
+    private int Compress(ReadOnlySpan<byte> source, Span<byte> destination)
     {
         var compressor = _compressors.Get();
-        try
-        {
-            var written = compressor.Wrap(source, writer.GetSpan(Compressor.GetCompressBound(source.Length)));
-            writer.Advance(written);
-        }
-        finally
-        {
-            _compressors.Return(compressor);
-        }
+        try { return compressor.Wrap(source, destination); }
+        finally { _compressors.Return(compressor); }
+    }
+
+    // The frame is compressed into a rented buffer, so the row is the only array allocated.
+    private byte[] CompressToArray(ReadOnlySpan<byte> source)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(Compressor.GetCompressBound(source.Length));
+        try { return buffer.AsSpan(0, Compress(source, buffer)).ToArray(); }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     private static void RequirePlain(OutboxContentEncoding encoding)
@@ -165,6 +184,21 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
     // One scratch buffer per thread; serializing never re-enters this method on the same thread.
     [ThreadStatic] private static ArrayBufferWriter<byte>? t_scratch;
     private const int RetainedScratchBytes = 1 << 20;
+
+    private static ArrayBufferWriter<byte> RentScratch()
+    {
+        var scratch = t_scratch ?? new ArrayBufferWriter<byte>(4096);
+        t_scratch = null;
+        return scratch;
+    }
+
+    private static void ReturnScratch(ArrayBufferWriter<byte> scratch)
+    {
+        // An oversized buffer is dropped rather than kept for the thread's lifetime.
+        if (scratch.Capacity > RetainedScratchBytes) return;
+        scratch.ResetWrittenCount();
+        t_scratch = scratch;
+    }
 
     private sealed class Policy<T>(Func<T> create) : PooledObjectPolicy<T> where T : notnull
     {

@@ -24,6 +24,19 @@ namespace Princz.Outbox
         /// <summary>Serialize a message whose concrete type is known only at runtime.</summary>
         OutboxSerializedContent Serialize(object message, Type type);
 
+        /// <summary>
+        /// Appends the content of a message whose concrete type is known only at runtime to <paramref name="bufferWriter"/> and
+        /// returns the encoding applied to it. Writes the same bytes as <see cref="Serialize(object, Type)"/>.
+        /// </summary>
+        /// <remarks>The default copies the result of <see cref="Serialize(object, Type)"/>; the built-in serializers write
+        /// straight into <paramref name="bufferWriter"/>.</remarks>
+        OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
+        {
+            var (content, encoding) = Serialize(message, type);
+            bufferWriter.Write(content);
+            return encoding;
+        }
+
         /// <summary>Reads content stored with <paramref name="format"/> and <paramref name="encoding"/>.</summary>
         /// <exception cref="InvalidDataException">This serializer cannot read that format or encoding.</exception>
         object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding);

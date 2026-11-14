@@ -200,8 +200,9 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "retry" }, await ReadNamesAsync());
     }
 
-    // retry_count is 0 on every new row and the mapping says EF never generates it, so the INSERT sends it and reads
-    // nothing back. With only HasDefaultValue(0), EF left the column out and added RETURNING retry_count to every row.
+    // The dispatch state holds its column default on every new row (O-6) and the mapping says EF never generates it, so the
+    // INSERT leaves those columns out and reads nothing back. With only HasDefaultValue(0), EF added RETURNING retry_count to
+    // every row; before O-6 it sent all five columns.
     [Fact]
     public async Task AmbientMessage_Saved_InsertsTheOutboxRowWithoutReadingItBack()
     {
@@ -215,8 +216,36 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         var inserts = recorder.Commands.Where(sql => sql.Contains("INSERT INTO outbox.", StringComparison.Ordinal)).ToArray();
         Assert.NotEmpty(inserts);
         Assert.All(inserts, sql => Assert.DoesNotContain("RETURNING", sql, StringComparison.Ordinal));
+        foreach (var column in new[] { "processed_on_utc", "error", "retry_count", "next_retry_at", "failed_permanently_on_utc" })
+            Assert.All(inserts, sql => Assert.DoesNotContain(column, sql, StringComparison.Ordinal));
         using var verify = TestDbContextFactory.CreateDbContext();
         Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
+    // One object per buffered message (72 B): the message, its id, traceparent and claim state. Before, an
+    // OutboxPendingMessage and a PendingMessage cost 88 B, plus a 32 B chain node for an ambient message.
+    // The absolute bound holds for optimized code only.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task ContextBoundMessage_Buffered_AllocatesOneObjectPerMessage()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        // A first save leaves the context's buffer at its grown capacity, so the measured adds only add.
+        foreach (var message in Enumerable.Range(0, 100).Select(i => Message("first " + i)).ToArray())
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+        await context.SaveChangesAsync();
+        var messages = Enumerable.Range(0, 100).Select(i => Message("second " + i)).ToArray();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        foreach (var message in messages)
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+        var perMessage = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)messages.Length;
+
+        Assert.True(perMessage <= 72, $"Buffering a message allocated {perMessage:F1} B.");
     }
 
     // EF runs every modification batch through ExecuteReader, with or without a RETURNING clause.

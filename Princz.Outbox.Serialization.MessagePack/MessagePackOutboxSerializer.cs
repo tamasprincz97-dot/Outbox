@@ -84,9 +84,12 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 
     public OutboxSerializedContent Serialize<T>(T payload)
     {
-        var writer = new ArrayBufferWriter<byte>();
-        var encoding = Serialize(payload, writer);
-        return new(writer.WrittenSpan.ToArray(), encoding);
+        // The row is written into per-thread output scratch and copied out once: the result is the only array allocated.
+        var output = Rent(ref t_output);
+        var encoding = Serialize(payload, output);
+        var content = output.WrittenSpan.ToArray();
+        Return(ref t_output, output);
+        return new(content, encoding);
     }
 
     public OutboxContentEncoding Serialize<T>(T payload, IBufferWriter<byte> writer)
@@ -97,40 +100,55 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
             return OutboxContentEncoding.None;
         }
         // Compression depends on the body size, so serialize into per-thread scratch first.
-        var scratch = RentScratch();
+        var scratch = Rent(ref t_scratch);
         MessagePackSerializer.Serialize(scratch, payload, _plain);
         var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
-        ReturnScratch(scratch);
+        Return(ref t_scratch, scratch);
         return encoding;
     }
 
     public OutboxSerializedContent Serialize(object message, Type type)
     {
-        var writer = new ArrayBufferWriter<byte>();
-        var scratch = RentScratch();
-        MessagePackSerializer.Serialize(type, scratch, message, _plain);
-        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
-        ReturnScratch(scratch);
-        return new(writer.WrittenSpan.ToArray(), encoding);
+        var output = Rent(ref t_output);
+        var encoding = Serialize(message, type, output);
+        var content = output.WrittenSpan.ToArray();
+        Return(ref t_output, output);
+        return new(content, encoding);
     }
 
-    // One scratch buffer per thread. Serializing never re-enters this serializer, so a thread uses it once at a time.
+    public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
+    {
+        if (_lz4MinBytes == long.MaxValue)
+        {
+            MessagePackSerializer.Serialize(type, bufferWriter, message, _plain);
+            return OutboxContentEncoding.None;
+        }
+        var scratch = Rent(ref t_scratch);
+        MessagePackSerializer.Serialize(type, scratch, message, _plain);
+        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), bufferWriter);
+        Return(ref t_scratch, scratch);
+        return encoding;
+    }
+
+    // Per-thread buffers: the plain body (scratch) and the row the array overloads copy out (output). Serializing never
+    // re-enters this serializer; if it did, a rented slot is empty and the nested call gets a fresh buffer.
     [ThreadStatic] private static ArrayBufferWriter<byte>? t_scratch;
+    [ThreadStatic] private static ArrayBufferWriter<byte>? t_output;
     private const int RetainedScratchBytes = 1 << 20;
 
-    private static ArrayBufferWriter<byte> RentScratch()
+    private static ArrayBufferWriter<byte> Rent(ref ArrayBufferWriter<byte>? slot)
     {
-        var scratch = t_scratch ?? new ArrayBufferWriter<byte>(4096);
-        t_scratch = null;
-        return scratch;
+        var buffer = slot ?? new ArrayBufferWriter<byte>(4096);
+        slot = null;
+        return buffer;
     }
 
-    private static void ReturnScratch(ArrayBufferWriter<byte> scratch)
+    private static void Return(ref ArrayBufferWriter<byte>? slot, ArrayBufferWriter<byte> buffer)
     {
         // An oversized buffer is dropped rather than kept for the thread's lifetime.
-        if (scratch.Capacity > RetainedScratchBytes) return;
-        scratch.ResetWrittenCount();
-        t_scratch = scratch;
+        if (buffer.Capacity > RetainedScratchBytes) return;
+        buffer.ResetWrittenCount();
+        slot = buffer;
     }
 
     private OutboxContentEncoding WriteBody(ReadOnlySequence<byte> body, IBufferWriter<byte> writer)

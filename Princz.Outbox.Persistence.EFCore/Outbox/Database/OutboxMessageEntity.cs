@@ -1,9 +1,14 @@
 ﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Persistence.EFCore
 {
+    /// <summary>An outbox row as EF maps it.</summary>
+    /// <remarks>EF does not insert the dispatch state (<see cref="ProcessedOnUtc"/>, <see cref="Error"/>, <see cref="RetryCount"/>,
+    /// <see cref="NextRetryAt"/>, <see cref="FailedPermanentlyOnUtc"/>): a new row starts with the column defaults whatever the
+    /// entity holds. An update of a tracked row still writes them.</remarks>
     public sealed class OutboxMessageEntity
     {
         /// <summary>A time-ordered id (ULID or UUIDv7): its first 48 bits are the enqueue time; no separate time column exists.</summary>
@@ -36,6 +41,12 @@ namespace Princz.Outbox.Persistence.EFCore
     {
         // A W3C traceparent is always 55 characters: 00-{32 hex trace id}-{16 hex span id}-{2 hex flags}.
         private const string TraceParentCheck = "traceparent IS NULL OR octet_length(traceparent) = 55";
+
+        private static readonly string[] DispatchState =
+        [
+            nameof(OutboxMessageEntity.ProcessedOnUtc), nameof(OutboxMessageEntity.Error), nameof(OutboxMessageEntity.RetryCount),
+            nameof(OutboxMessageEntity.NextRetryAt), nameof(OutboxMessageEntity.FailedPermanentlyOnUtc),
+        ];
 
         public void Configure(EntityTypeBuilder<OutboxMessageEntity> builder)
         {
@@ -130,8 +141,8 @@ namespace Princz.Outbox.Persistence.EFCore
                 .HasColumnOrder(7)
                 .HasColumnType("integer")
                 .HasDefaultValue(0)
-                // The default is for writers that leave the column out. EF always sends its 0: a default alone makes EF
-                // treat the column as store-generated and add RETURNING retry_count to every inserted row.
+                // The default fills the column, since EF leaves it out of the INSERT (below). A default alone makes EF treat
+                // the column as store-generated and add RETURNING retry_count to every inserted row, hence ValueGeneratedNever.
                 .ValueGeneratedNever()
                 .IsRequired();
 
@@ -152,6 +163,11 @@ namespace Princz.Outbox.Persistence.EFCore
                 .HasColumnOrder(11)
                 .HasColumnType("bytea")
                 .IsRequired(true);
+
+            // The dispatch state holds its column default at every insert, so EF leaves it out of the INSERT instead of sending
+            // five parameters per row (owner decision O-6). No schema change; updates still write these columns.
+            foreach (var state in DispatchState)
+                builder.Property(state).Metadata.SetBeforeSaveBehavior(PropertySaveBehavior.Ignore);
 
             // Two dispatch streams, so neither claim walks past the other's rows (experiment E1): fresh rows in id (= write
             // time) order, and rows waiting for a retry in due order. Payload bytes belong in the heap: wide INCLUDE values can

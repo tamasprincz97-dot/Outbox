@@ -32,5 +32,11 @@ namespace Princz.Outbox.Serialization.MemoryPack
         {
             return new(MemoryPackSerializer.Serialize(type, message), OutboxContentEncoding.None);
         }
+
+        public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
+        {
+            MemoryPackSerializer.Serialize(type, bufferWriter, message);
+            return OutboxContentEncoding.None;
+        }
     }
 }
