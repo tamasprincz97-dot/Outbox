@@ -159,6 +159,38 @@ public sealed class OutboxDispatcherWindowTests
         Assert.True(perBatch < 24, $"A warm window dispatch of 100 messages allocated {perBatch:F1} bytes.");
     }
 
+    /// <summary>
+    /// Publishes that finish later on the thread pool, as broker confirmations do. The window holds each publisher's own
+    /// ValueTask, so the dispatcher adds no state machine per message; this publisher allocates nothing itself, so what is
+    /// left is per batch.
+    /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task WarmWindowDispatch_OfPublishesFinishingOnTheThreadPool_AllocatesNothingPerMessage()
+    {
+        var store = new ReusableStore(100);
+        var dispatcher = Dispatcher(store, new ThreadPoolPublisher(), parallelism: 16);
+
+        // Off the test's synchronization context, as a worker runs; every thread is counted.
+        var (perBatch, acknowledged) = await Task.Run(async () =>
+        {
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            var sum = 0;
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
+            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
+        });
+
+        Assert.Equal(200 * 100, acknowledged);
+        // A pooled state machine per message cost about 14 KB per batch here (measured). What remains is the dispatch's own state
+        // machines when they miss the pool's per-thread cache.
+        Assert.True(perBatch < 512, $"A warm window dispatch of 100 messages finishing on the thread pool allocated {perBatch:F1} bytes.");
+    }
+
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism, ILogger<OutboxDispatcher>? logger = null) =>
@@ -172,6 +204,47 @@ public sealed class OutboxDispatcherWindowTests
     private sealed class CompletedPublisher : IOutboxPublisher
     {
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(OutboxPublishResult.Published);
+    }
+
+    /// <summary>
+    /// Finishes every publish on a thread-pool thread through reused sources and work items, so it allocates nothing
+    /// itself. The completion runs the waiting callback inline on that thread, as a broker confirmation's does.
+    /// </summary>
+    private sealed class ThreadPoolPublisher : IOutboxPublisher
+    {
+        private readonly System.Collections.Concurrent.ConcurrentQueue<Source> _free = new();
+
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            if (!_free.TryDequeue(out var source)) source = new Source(this);
+            return source.Start();
+        }
+
+        private sealed class Source(ThreadPoolPublisher owner) : System.Threading.Tasks.Sources.IValueTaskSource<OutboxPublishResult>, IThreadPoolWorkItem
+        {
+            private System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<OutboxPublishResult> _core;
+
+            internal ValueTask<OutboxPublishResult> Start()
+            {
+                _core.Reset();
+                var publish = new ValueTask<OutboxPublishResult>(this, _core.Version);
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+                return publish;
+            }
+
+            public void Execute() => _core.SetResult(OutboxPublishResult.Published);
+
+            public OutboxPublishResult GetResult(short token)
+            {
+                try { return _core.GetResult(token); }
+                finally { owner._free.Enqueue(this); }
+            }
+
+            public System.Threading.Tasks.Sources.ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+            public void OnCompleted(Action<object?> continuation, object? state, short token,
+                System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags) => _core.OnCompleted(continuation, state, token, flags);
+        }
     }
 
     private sealed class ThrowingLogger : ILogger<OutboxDispatcher>

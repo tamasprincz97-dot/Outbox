@@ -1,0 +1,349 @@
+using System.Reflection;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using Princz.Outbox.Transport.RabbitMq;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+using RabbitMQ.Client.Exceptions;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>
+/// The RabbitMQ publisher's per-message path over a fake channel that takes every send at once and confirms it from a
+/// thread of its own, as the client's reader thread does. With no broker, what is measured is the library's own work;
+/// <see cref="RabbitMqOutboxPublisherTests"/> covers the same paths against a real broker.
+/// </summary>
+public sealed class RabbitMqPublisherFastPathTests
+{
+    private static OutboxStoredMessage Message(byte index = 0) =>
+        new(Guid.NewGuid(), 1, new byte[] { index }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+
+    /// <summary>
+    /// A send that goes out without suspending returns its confirm waiter as the publish result, and the waiter completes on
+    /// the thread pool as its own work item. A warm dispatch then allocates only each message's id string, which is fresh per
+    /// message on purpose (the client, a logger or a tracing listener may keep it).
+    /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task WarmWindowDispatch_AllocatesOnlyTheMessageIdPerMessage()
+    {
+        using var connection = new FakeConnection(capacity: 40_000);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var dispatcher = new OutboxDispatcher(new ReusableStore(100), publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
+            NullLogger<OutboxDispatcher>.Instance);
+
+        // Off the test's synchronization context, as a worker runs; every thread is counted.
+        var (perBatch, acknowledged) = await Task.Run(async () =>
+        {
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            var sum = 0;
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
+            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
+        });
+
+        Assert.Equal(200 * 100, acknowledged);
+        // The message id is a 36-character string of 96 B. The rest allows for the dispatch's own state machines missing the
+        // pool's per-thread cache. Measured: 9,634-9,766 B per batch; at 6866084, with pooled state machines per message in
+        // the dispatcher and the publisher, 43,860-53,515 B.
+        Assert.True(perBatch < 100 * 96 + 1024, $"A warm dispatch of 100 messages through the publisher allocated {perBatch:F1} bytes.");
+    }
+
+    /// <summary>Many sends on several channels from many dispatches at once: every one is confirmed as its own.</summary>
+    [Fact]
+    public async Task ConcurrentDispatches_OnSeveralChannels_ConfirmEveryMessage()
+    {
+        using var connection = new FakeConnection(capacity: 20_000);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 4 });
+        var acknowledged = 0;
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            var dispatcher = new OutboxDispatcher(new ReusableStore(100), publisher, Options.Create(new OutboxOptions { PublishParallelism = 64 }),
+                NullLogger<OutboxDispatcher>.Instance);
+            for (var i = 0; i < 100; i++) Interlocked.Add(ref acknowledged, (await dispatcher.DispatchAsync()).Acknowledged);
+        })));
+
+        Assert.Equal(4 * 100 * 100, acknowledged);
+        Assert.Equal(4, connection.Channels.Count);
+        Assert.Equal(4 * 100 * 100, connection.Channels.Sum(channel => channel.Published));
+    }
+
+    /// <summary>A nack fails its own message, with the client's exception type in the text; the others are confirmed.</summary>
+    [Fact]
+    public async Task Nack_FailsOnlyItsOwnMessage()
+    {
+        using var connection = new FakeConnection(capacity: 100, nack: tag => tag % 7 == 0);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 30).Select(i => publisher.PublishAsync(Message((byte)i)).AsTask()));
+
+        // One channel numbers its sends from 1 in the order they went out, which is the order of the calls here.
+        for (var i = 0; i < results.Length; i++)
+        {
+            if ((i + 1) % 7 != 0)
+            {
+                Assert.Equal(OutboxPublishStatus.Published, results[i].Status);
+                continue;
+            }
+            Assert.Equal(OutboxPublishStatus.Failed, results[i].Status);
+            Assert.Contains(typeof(PublishException).FullName!, results[i].Error);
+        }
+    }
+
+    /// <summary>
+    /// A send canceled while it waits for its confirm throws for the caller, ends its share of the publisher (disposal does
+    /// not wait for it) and its confirm, arriving late, reaches no later message.
+    /// </summary>
+    [Fact]
+    public async Task CanceledConfirmWait_EndsTheSend_AndItsLateConfirmReachesNoLaterMessage()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+        using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(100)))
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publisher.PublishAsync(Message(), deadline.Token).AsTask());
+        Assert.Equal(1, channel.Published);
+
+        // The confirm of the canceled send goes out first; the next message waits for its own.
+        var next = publisher.PublishAsync(Message(1)).AsTask();
+        channel.Paused = false;
+        Assert.Equal(OutboxPublishStatus.Published, (await next.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+        Assert.Equal(2, channel.Published);
+        await publisher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    /// <summary>
+    /// A channel that shuts down interrupts every send waiting on it, which the dispatcher republishes alone, and the next
+    /// send goes out on a replacement.
+    /// </summary>
+    [Fact]
+    public async Task ChannelShutdown_InterruptsTheSendsInFlight_AndTheNextGoesOutOnAReplacement()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+        var inFlight = Enumerable.Range(0, 5).Select(i => publisher.PublishAsync(Message((byte)i)).AsTask()).ToArray();
+        Assert.Equal(5, channel.Published);
+
+        await channel.ShutDownAsync(new ShutdownEventArgs(ShutdownInitiator.Peer, Constants.PreconditionFailed, "test"));
+
+        var results = await Task.WhenAll(inFlight).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Interrupted, result.Status));
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message(9))).Status);
+        Assert.Equal(2, connection.Channels.Count);
+    }
+
+    /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
+    private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
+    {
+        private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count).Select(i => Message((byte)i)).ToArray();
+        public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
+        public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+            CancellationToken ct = default) =>
+            new(new OutboxSavedOutcomes(confirmed.Length, failures.Length, _messages.Length - confirmed.Length - failures.Length));
+        public ValueTask DisposeAsync() => default;
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    /// <summary>A connection that is always open and creates a <see cref="ConfirmingChannel"/> per channel asked for.</summary>
+    private sealed class FakeConnection : IDisposable
+    {
+        private readonly List<ConfirmingChannel> _channels = [];
+
+        internal FakeConnection(int capacity, Func<ulong, bool>? nack = null)
+        {
+            Proxy = DispatchProxy.Create<IConnection, ConnectionProxy>();
+            ((ConnectionProxy)(object)Proxy).CreateChannel = () =>
+            {
+                var channel = new ConfirmingChannel(capacity, nack);
+                lock (_channels) _channels.Add(channel);
+                return channel;
+            };
+        }
+
+        internal IConnection Proxy { get; }
+
+        internal IReadOnlyList<ConfirmingChannel> Channels
+        {
+            get { lock (_channels) return _channels.ToArray(); }
+        }
+
+        public void Dispose()
+        {
+            foreach (var channel in Channels) channel.Dispose();
+        }
+    }
+
+    public class ConnectionProxy : DispatchProxy
+    {
+        internal Func<IChannel> CreateChannel = null!;
+
+        protected override object? Invoke(MethodInfo? method, object?[]? args) => method!.Name switch
+        {
+            nameof(IConnection.CreateChannelAsync) => Task.FromResult(CreateChannel()),
+            "get_" + nameof(IConnection.IsOpen) => true,
+            _ => throw new NotSupportedException(method.Name),
+        };
+    }
+
+    /// <summary>
+    /// Takes every send at once and settles it from a thread of its own, in sending order, one sequence number at a time:
+    /// an ack, or a nack where <c>nack</c> says so. Its event arguments are made up front, so settling allocates nothing.
+    /// </summary>
+    internal sealed class ConfirmingChannel : IChannel
+    {
+        private readonly BasicAckEventArgs[] _acks;
+        private readonly BasicNackEventArgs[] _nacks;
+        private readonly Func<ulong, bool>? _nack;
+        private readonly Thread _confirmer;
+        private ulong _next = 1;
+        private long _published;
+        private volatile bool _stopped;
+        private volatile bool _open = true;
+
+        internal ConfirmingChannel(int capacity, Func<ulong, bool>? nack)
+        {
+            _nack = nack;
+            _acks = new BasicAckEventArgs[capacity + 1];
+            _nacks = new BasicNackEventArgs[capacity + 1];
+            for (var tag = 1; tag <= capacity; tag++)
+            {
+                _acks[tag] = new BasicAckEventArgs((ulong)tag, multiple: false);
+                _nacks[tag] = new BasicNackEventArgs((ulong)tag, multiple: false, requeue: false);
+            }
+            _confirmer = new Thread(Confirm) { IsBackground = true, Name = "fake confirms" };
+            _confirmer.Start();
+        }
+
+        /// <summary>Holds the confirms back while set.</summary>
+        internal volatile bool Paused;
+
+        internal long Published => Volatile.Read(ref _published);
+
+        internal async Task ShutDownAsync(ShutdownEventArgs reason)
+        {
+            _open = false;
+            CloseReason = reason;
+            if (ChannelShutdownAsync is { } handler) await handler(this, reason);
+        }
+
+        private void Confirm()
+        {
+            long settled = 0;
+            var spin = new SpinWait();
+            while (!_stopped)
+            {
+                if (Paused || settled == Volatile.Read(ref _published))
+                {
+                    spin.SpinOnce();
+                    continue;
+                }
+                var tag = (ulong)++settled;
+                // Past the arguments made up front, settling allocates; the tests stay below that.
+                if (_nack?.Invoke(tag) == true)
+                    BasicNacksAsync!(this, tag < (ulong)_nacks.Length ? _nacks[tag] : new BasicNackEventArgs(tag, multiple: false, requeue: false)).GetAwaiter().GetResult();
+                else BasicAcksAsync!(this, tag < (ulong)_acks.Length ? _acks[tag] : new BasicAckEventArgs(tag, multiple: false)).GetAwaiter().GetResult();
+                spin.Reset();
+            }
+        }
+
+        public ValueTask<ulong> GetNextPublishSequenceNumberAsync(CancellationToken cancellationToken = default) => new(_next);
+
+        public ValueTask BasicPublishAsync<TProperties>(CachedString exchange, CachedString routingKey, bool mandatory, TProperties basicProperties,
+            ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+        {
+            if (!_open) throw new AlreadyClosedException(CloseReason!);
+            _next++;
+            Interlocked.Increment(ref _published);
+            return default;
+        }
+
+        public bool IsOpen => _open;
+        public bool IsClosed => !_open;
+        public ShutdownEventArgs? CloseReason { get; private set; }
+        public int ChannelNumber => 1;
+        public TimeSpan ContinuationTimeout { get; set; }
+        public string? CurrentQueue => null;
+        public IAsyncBasicConsumer? DefaultConsumer { get; set; }
+
+        public event AsyncEventHandler<BasicAckEventArgs>? BasicAcksAsync;
+        public event AsyncEventHandler<BasicNackEventArgs>? BasicNacksAsync;
+        public event AsyncEventHandler<BasicReturnEventArgs>? BasicReturnAsync { add { } remove { } }
+        public event AsyncEventHandler<CallbackExceptionEventArgs>? CallbackExceptionAsync { add { } remove { } }
+        public event AsyncEventHandler<ShutdownEventArgs>? ChannelShutdownAsync;
+        public event AsyncEventHandler<FlowControlEventArgs>? FlowControlAsync { add { } remove { } }
+
+        public Task CloseAsync(ushort replyCode, string replyText, bool abort, CancellationToken cancellationToken = default)
+        {
+            _open = false;
+            return Task.CompletedTask;
+        }
+
+        public Task CloseAsync(ShutdownEventArgs reason, bool abort) => CloseAsync(reason.ReplyCode, reason.ReplyText, abort);
+        public Task CloseAsync(ShutdownEventArgs reason, bool abort, CancellationToken cancellationToken) => CloseAsync(reason.ReplyCode, reason.ReplyText, abort, cancellationToken);
+
+        public void Dispose()
+        {
+            _stopped = true;
+            if (Thread.CurrentThread != _confirmer) _confirmer.Join();
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            Dispose();
+            return default;
+        }
+
+        public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,
+            ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader =>
+            throw new NotSupportedException();
+        public ValueTask BasicAckAsync(ulong deliveryTag, bool multiple, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task BasicCancelAsync(string consumerTag, bool noWait = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<string> BasicConsumeAsync(string queue, bool autoAck, string consumerTag, bool noLocal, bool exclusive,
+            IDictionary<string, object?>? arguments, IAsyncBasicConsumer consumer, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<BasicGetResult?> BasicGetAsync(string queue, bool autoAck, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask BasicNackAsync(ulong deliveryTag, bool multiple, bool requeue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task BasicQosAsync(uint prefetchSize, ushort prefetchCount, bool global, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask BasicRejectAsync(ulong deliveryTag, bool requeue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<uint> ConsumerCountAsync(string queue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ExchangeBindAsync(string destination, string source, string routingKey, IDictionary<string, object?>? arguments = null,
+            bool noWait = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ExchangeDeclareAsync(string exchange, string type, bool durable, bool autoDelete, IDictionary<string, object?>? arguments = null,
+            bool passive = false, bool noWait = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ExchangeDeclarePassiveAsync(string exchange, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task ExchangeDeleteAsync(string exchange, bool ifUnused = false, bool noWait = false, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task ExchangeUnbindAsync(string destination, string source, string routingKey, IDictionary<string, object?>? arguments = null,
+            bool noWait = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<uint> MessageCountAsync(string queue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task QueueBindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null,
+            bool noWait = false, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<QueueDeclareOk> QueueDeclareAsync(string queue = "", bool durable = false, bool exclusive = true, bool autoDelete = true,
+            IDictionary<string, object?>? arguments = null, bool passive = false, bool noWait = false, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+        public Task<QueueDeclareOk> QueueDeclarePassiveAsync(string queue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<uint> QueueDeleteAsync(string queue, bool ifUnused = false, bool ifEmpty = false, bool noWait = false,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<uint> QueuePurgeAsync(string queue, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task QueueUnbindAsync(string queue, string exchange, string routingKey, IDictionary<string, object?>? arguments = null,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task TxCommitAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task TxRollbackAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task TxSelectAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+    }
+}

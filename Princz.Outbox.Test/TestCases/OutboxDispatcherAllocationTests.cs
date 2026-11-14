@@ -141,6 +141,90 @@ public sealed class OutboxDispatcherAllocationTests
         Assert.True(perBatch < 24, $"A warm dispatch of 100 messages allocated {perBatch:F1} bytes.");
     }
 
+    /// <summary>
+    /// Outcomes that recur on every read allocate nothing per message once warm: a failure the publisher gave no text gets a
+    /// fixed one (the formatted text was built twice per message), and an unknown type's counter tag is boxed once per type id.
+    /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Theory(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Theory]
+#endif
+    [InlineData(OutboxPublishStatus.Failed)]
+    [InlineData(OutboxPublishStatus.Rejected)]
+    [InlineData(OutboxPublishStatus.Unavailable)]
+    [InlineData(OutboxPublishStatus.UnknownType)]
+    public async Task WarmDispatch_OfRecurringOutcomesWithoutText_AllocatesNothing(OutboxPublishStatus status)
+    {
+        var store = new ReusableStore(100);
+        var reported = new OutboxPublishResult(status);
+        // One message is published, so an unavailable one is charged as the failure it then is.
+        var dispatcher = Dispatcher(store, new DelegatePublisher((message, _) =>
+            new(message.Content.Span[0] == 0 ? OutboxPublishResult.Published : reported)), parallelism: 1);
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+
+        var acknowledged = 0;
+        var retried = 0;
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++)
+        {
+            var result = dispatcher.DispatchAsync().Result;
+            acknowledged += result.Acknowledged;
+            retried += result.Retried;
+        }
+        var perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+
+        Assert.Equal(200, acknowledged);
+        // Every outcome but an unknown type is charged.
+        Assert.Equal(status == OutboxPublishStatus.UnknownType ? 0 : 200 * 99, retried);
+        // The smallest object is 24 B, so this allows none per batch.
+        Assert.True(perBatch < 24, $"A warm dispatch of 99 {status} outcomes allocated {perBatch:F1} bytes.");
+    }
+
+    /// <summary>
+    /// A traced batch reuses its list of links: the span copies them when it starts. Parsing each traceparent and the span's
+    /// own copy of the links still allocate, so the bound sits between the measured cost with the reused list and the cost
+    /// with a list per batch.
+    /// </summary>
+    // The absolute bound holds for optimized code only; Debug builds allocate more in the async state machines.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task WarmTracedDispatch_ReusesTheListOfLinks()
+    {
+        var stopped = 0;
+        System.Diagnostics.Activity? last = null;
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = source => source.Name == OutboxInstrumentation.ActivitySourceName,
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) =>
+                System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activity =>
+            {
+                stopped++;
+                last = activity;
+            },
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+        var dispatcher = Dispatcher(new ReusableStore(100, traced: true), new CompletedPublisher(), parallelism: 1);
+        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 200; i++) _ = dispatcher.DispatchAsync().Result;
+        var perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+
+        Assert.Equal(250, stopped);
+        Assert.Equal(100, last!.Links.Count());
+        Assert.True(perBatch < LinkedBatchBound, $"A warm traced dispatch of 100 linked messages allocated {perBatch:F1} bytes.");
+    }
+
+    // Measured on .NET 10: 21,512 B per batch with the reused list, 25,568 B with a list per batch (100 links of 40 B, and
+    // the list). The difference is the list, so the bound sits halfway.
+    private const double LinkedBatchBound = 23_500;
+
     [Fact]
     public async Task StoppingBeforeIsolation_SavesConfirmedMessagesAndReleasesInterruptedMessages()
     {
@@ -184,10 +268,11 @@ public sealed class OutboxDispatcherAllocationTests
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
-    private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
+    private sealed class ReusableStore(int count, bool traced = false) : IOutboxStore, IOutboxReadBatch
     {
         private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count)
-            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+            .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None,
+                traced ? $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01" : null)).ToArray();
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,

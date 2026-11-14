@@ -53,6 +53,26 @@ public sealed class OutboxIntegrationBundleTests
         Assert.Equal("queue full", failure.Error);
     }
 
+    /// <summary>A long message is cut while the text is made: one string of the capped length, not a whole one and then a cut.</summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void LongErrorText_IsMadeAsOneCappedString()
+    {
+        var error = new InvalidOperationException(new string('m', 3000));
+        Assert.Equal(OutboxErrorText.MaxLength, OutboxErrorText.Describe(error).Length);
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var text = OutboxErrorText.Describe(error);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(("System.InvalidOperationException: " + error.Message)[..OutboxErrorText.MaxLength], text);
+        // A string of 2048 characters takes 4,118 B; formatting the whole text first added one of 3,034 characters.
+        Assert.InRange(allocated, 2 * OutboxErrorText.MaxLength, 2 * OutboxErrorText.MaxLength + 64);
+    }
+
     [Fact]
     public void StoredError_IsCappedWithTheSameConstant()
     {
