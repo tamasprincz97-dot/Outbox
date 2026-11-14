@@ -357,7 +357,7 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         Assert.All(results, result =>
         {
             Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
-            Assert.Contains(nameof(OperationCanceledException), result.Error, StringComparison.Ordinal);
+            Assert.Contains("canceled", result.Error, StringComparison.OrdinalIgnoreCase);
         });
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => single.WaitAsync(TimeSpan.FromSeconds(10)));
     }

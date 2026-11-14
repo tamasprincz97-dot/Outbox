@@ -20,6 +20,13 @@ public sealed class KafkaOutboxPublisherOptions
     /// <summary>Maps custom formats (1000 and above) to a content type. Known formats map through <see cref="OutboxContentTypes"/>
     /// without it; an unmapped format is sent as application/octet-stream.</summary>
     public IOutboxSerializer? Serializer { get; set; }
+    /// <summary>
+    /// Receives every error the producer raises: a broker that cannot be reached, failed authentication or TLS, all brokers
+    /// down, and fatal errors (<see cref="Error.IsFatal"/>) before the producer is replaced. It runs on the producer's poll
+    /// thread and must return quickly; an exception it throws is ignored. The publisher registers librdkafka's error callback to
+    /// notice fatal errors, which stops librdkafka from logging these errors itself, so pass this to log them.
+    /// </summary>
+    public Action<Error>? OnError { get; set; }
 }
 
 /// <summary>The header names <see cref="KafkaOutboxPublisher"/> writes. Every value is UTF-8 text.</summary>
@@ -48,7 +55,8 @@ public static class KafkaOutboxHeaders
 /// <para>
 /// Each message goes to its topic with a null key, so the default partitioner spreads messages over partitions and only a
 /// one-partition topic keeps their order. The value is the stored content, copied, and the timestamp (CreateTime) is the
-/// time in the row id. Headers: see <see cref="KafkaOutboxHeaders"/>.
+/// send time, so a row that waited in the outbox meets the broker's timestamp limits and retention like a fresh one; the
+/// enqueue time is in the message id. Headers: see <see cref="KafkaOutboxHeaders"/>.
 /// </para>
 /// <para>
 /// A publish completes when librdkafka reports the delivery. A cancellation while waiting reports
@@ -63,12 +71,15 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     /// <summary>One producer and the fatal error it raised, so a late error of a replaced producer cannot mark its successor.</summary>
     private sealed class Generation
     {
-        internal Generation(IEnumerable<KeyValuePair<string, string>> config, Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? wrap)
+        internal Generation(IEnumerable<KeyValuePair<string, string>> config, Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? wrap,
+            Action<Error>? onError)
         {
             var producer = new ProducerBuilder<byte[]?, byte[]>(config)
                 .SetErrorHandler((_, error) =>
                 {
                     if (error.IsFatal) Fatal ??= error;
+                    // Registering this handler turned off librdkafka's own logging of the error, so the caller gets it instead.
+                    onError?.Invoke(error);
                 })
                 .Build();
             Producer = wrap is null ? producer : wrap(producer);
@@ -98,6 +109,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly ConcurrentDictionary<int, TopicPartition> _topics = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
+    private readonly Action<Error>? _onError;
     private readonly Lock _gate = new();
     private readonly Lock _freeGate = new();
     private readonly Stack<KafkaDeliveryWaiter> _free = new();
@@ -146,7 +158,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         _topicForType = options.TopicForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
-        _generation = new Generation(settings, wrap);
+        _onError = options.OnError;
+        _generation = new Generation(settings, wrap, _onError);
     }
 
     /// <summary>
@@ -324,7 +337,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                         return null;
                     }
                     retired = _generation.Producer;
-                    try { _generation = new Generation(_config, _wrap); }
+                    try { _generation = new Generation(_config, _wrap, _onError); }
                     catch (Exception ex)
                     {
                         failure = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
@@ -382,15 +395,17 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
 
     private static byte[] Utf8(string text) => s_textBytes.GetOrAdd(text, static text => System.Text.Encoding.UTF8.GetBytes(text));
 
-    /// <summary>The outcome a delivery report's or a refused Produce call's error stands for.</summary>
-    internal static OutboxPublishResult Classify(Error error)
+    /// <summary>The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for.</summary>
+    internal static OutboxPublishResult Classify(Error error, bool reported = false)
     {
         if (!error.IsError) return OutboxPublishResult.Published;
         var status = error.IsFatal ? OutboxPublishStatus.Outage : error.Code switch
         {
+            // Produce checks this message alone against message.max.bytes. The broker checks a whole record batch, so its
+            // MsgSizeTooLarge also fails the small messages that shared the batch: retried, not dead-lettered (the default arm).
+            ErrorCode.MsgSizeTooLarge when !reported => OutboxPublishStatus.Rejected,
             // The message itself is wrong: sending it again cannot help.
-            ErrorCode.MsgSizeTooLarge or ErrorCode.InvalidMsg or ErrorCode.InvalidMsgSize or ErrorCode.InvalidRecord
-                or ErrorCode.InvalidTimestamp or ErrorCode.Local_BadMsg => OutboxPublishStatus.Rejected,
+            ErrorCode.InvalidMsg or ErrorCode.InvalidMsgSize or ErrorCode.InvalidRecord or ErrorCode.Local_BadMsg => OutboxPublishStatus.Rejected,
             // The broker or the path to it failed for this send; the dispatcher decides from the batch whether that is an outage.
             ErrorCode.Local_MsgTimedOut or ErrorCode.Local_TimedOutQueue or ErrorCode.Local_TimedOut or ErrorCode.Local_Transport
                 or ErrorCode.Local_AllBrokersDown or ErrorCode.RequestTimedOut or ErrorCode.NotEnoughReplicas
@@ -405,8 +420,10 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 // The idempotent producer's fatal codes, also when an error arrives without the fatal flag.
                 or ErrorCode.Local_Fatal or ErrorCode.Local_GaplessGuarantee or ErrorCode.OutOfOrderSequenceNumber
                 or ErrorCode.InvalidProducerEpoch or ErrorCode.UnknownProducerId or ErrorCode.ProducerFenced => OutboxPublishStatus.Outage,
-            // ponytail: Local_InvalidDifferentRecord means another record of the same broker batch was invalid, so this charges an
-            // innocent message a retry. Report Interrupted once PublishAloneAsync isolates sends, as the RabbitMQ publisher does.
+            // InvalidTimestamp: the message carries the send time, so only a host clock out of the broker's bounds causes it.
+            // ponytail: Local_InvalidDifferentRecord and a reported MsgSizeTooLarge can mean another record of the same broker
+            // batch was wrong, so this charges an innocent message a retry. Report Interrupted once PublishAloneAsync isolates
+            // sends, as the RabbitMQ publisher does.
             _ => OutboxPublishStatus.Failed,
         };
         return new OutboxPublishResult(status, Describe(error));

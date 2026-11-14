@@ -183,7 +183,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task StoredTraceparentAndCorrelation_AreSentOnlyWhenPresent_AndTimestampIsTheIdTime()
+    public async Task StoredTraceparentAndCorrelation_AreSentOnlyWhenPresent_AndTimestampIsTheSendTime()
     {
         var topic = await fixture.CreateTopicAsync();
         await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic });
@@ -196,8 +196,10 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         var bare = new OutboxStoredMessage(OutboxMessageIds.New(time.AddSeconds(5)), 7, new byte[] { 2 }, 0, OutboxContentFormat.Raw,
             OutboxContentEncoding.None);
 
+        var before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(full)).Status);
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(bare)).Status);
+        var after = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         var read = fixture.Read(topic);
         Assert.Equal(2, read.Count);
@@ -206,14 +208,16 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         Assert.Equal(traceParent, KafkaPublisherFixture.Header(read[0], KafkaOutboxHeaders.TraceParent));
         Assert.Equal(correlation.ToString("D"), KafkaPublisherFixture.Header(read[0], KafkaOutboxHeaders.CorrelationId));
         Assert.Equal(TimestampType.CreateTime, read[0].Message.Timestamp.Type);
-        Assert.Equal(time.ToUnixTimeMilliseconds(), read[0].Message.Timestamp.UnixTimestampMs);
+        // The send time, not the id time (2026-11-09), so a backlogged row meets the broker's timestamp limits. librdkafka
+        // reads another clock than DateTimeOffset, so the window allows a second either way.
+        Assert.InRange(read[0].Message.Timestamp.UnixTimestampMs, before - 1000, after + 1000);
         Assert.Null(read[0].Message.Key);
 
         Assert.Equal(bare.Id.ToString("D"), KafkaPublisherFixture.Header(read[1], KafkaOutboxHeaders.MessageId));
         Assert.Equal("7", KafkaPublisherFixture.Header(read[1], KafkaOutboxHeaders.Type));
         Assert.Equal([KafkaOutboxHeaders.MessageId, KafkaOutboxHeaders.Type, KafkaOutboxHeaders.ContentType],
             read[1].Message.Headers.Select(header => header.Key));
-        Assert.Equal(time.AddSeconds(5).ToUnixTimeMilliseconds(), read[1].Message.Timestamp.UnixTimestampMs);
+        Assert.InRange(read[1].Message.Timestamp.UnixTimestampMs, before - 1000, after + 1000);
         Assert.Equal(new byte[] { 2 }, read[1].Message.Value);
     }
 
@@ -306,7 +310,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task MessageOverTheTopicLimit_IsRejectedByTheBroker_AndThePublisherGoesOn()
+    public async Task MessageOverTheTopicLimit_IsFailedForRetryByTheBroker_AndThePublisherGoesOn()
     {
         var topic = await fixture.CreateTopicAsync(new Dictionary<string, string> { ["max.message.bytes"] = "2048" });
         await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic });
@@ -314,7 +318,8 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         var rejected = await publisher.PublishAsync(Message(new byte[8192]));
         var next = await publisher.PublishAsync(Message([5]));
 
-        Assert.Equal(OutboxPublishStatus.Rejected, rejected.Status);
+        // The broker judges a whole record batch, so it cannot tell this message from small ones sharing its batch.
+        Assert.Equal(OutboxPublishStatus.Failed, rejected.Status);
         Assert.Contains(nameof(ErrorCode.MsgSizeTooLarge), rejected.Error);
         Assert.Equal(OutboxPublishStatus.Published, next.Status);
         Assert.Equal(new byte[] { 5 }, Assert.Single(fixture.Read(topic)).Message.Value);
@@ -422,20 +427,24 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     }
 
     [Theory]
-    [InlineData(ErrorCode.NoError, OutboxPublishStatus.Published)]
-    [InlineData(ErrorCode.MsgSizeTooLarge, OutboxPublishStatus.Rejected)]
-    [InlineData(ErrorCode.InvalidRecord, OutboxPublishStatus.Rejected)]
-    [InlineData(ErrorCode.Local_MsgTimedOut, OutboxPublishStatus.Unavailable)]
-    [InlineData(ErrorCode.NotEnoughReplicas, OutboxPublishStatus.Unavailable)]
-    [InlineData(ErrorCode.Local_UnknownTopic, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.TopicAuthorizationFailed, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.Local_PurgeQueue, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.OutOfOrderSequenceNumber, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.Local_InvalidDifferentRecord, OutboxPublishStatus.Failed)]
-    [InlineData(ErrorCode.PolicyViolation, OutboxPublishStatus.Failed)]
-    public void Classify_MapsEachErrorCodeToItsOutcome(ErrorCode code, OutboxPublishStatus expected)
+    [InlineData(ErrorCode.NoError, false, OutboxPublishStatus.Published)]
+    [InlineData(ErrorCode.NoError, true, OutboxPublishStatus.Published)]
+    // Produce checks the message alone; the broker's report covers a whole record batch.
+    [InlineData(ErrorCode.MsgSizeTooLarge, false, OutboxPublishStatus.Rejected)]
+    [InlineData(ErrorCode.MsgSizeTooLarge, true, OutboxPublishStatus.Failed)]
+    [InlineData(ErrorCode.InvalidRecord, true, OutboxPublishStatus.Rejected)]
+    [InlineData(ErrorCode.InvalidTimestamp, true, OutboxPublishStatus.Failed)]
+    [InlineData(ErrorCode.Local_MsgTimedOut, true, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.NotEnoughReplicas, true, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.Local_UnknownTopic, true, OutboxPublishStatus.Outage)]
+    [InlineData(ErrorCode.TopicAuthorizationFailed, true, OutboxPublishStatus.Outage)]
+    [InlineData(ErrorCode.Local_PurgeQueue, true, OutboxPublishStatus.Outage)]
+    [InlineData(ErrorCode.OutOfOrderSequenceNumber, true, OutboxPublishStatus.Outage)]
+    [InlineData(ErrorCode.Local_InvalidDifferentRecord, true, OutboxPublishStatus.Failed)]
+    [InlineData(ErrorCode.PolicyViolation, true, OutboxPublishStatus.Failed)]
+    public void Classify_MapsEachErrorCodeToItsOutcome(ErrorCode code, bool reported, OutboxPublishStatus expected)
     {
-        var result = KafkaOutboxPublisher.Classify(new Error(code));
+        var result = KafkaOutboxPublisher.Classify(new Error(code), reported);
 
         Assert.Equal(expected, result.Status);
         if (code != ErrorCode.NoError) Assert.StartsWith($"Kafka error {code}: ", result.Error);
@@ -455,32 +464,71 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     private static extern ErrorCode rd_kafka_test_fatal_error(IntPtr rk, ErrorCode err, [MarshalAs(UnmanagedType.LPStr)] string reason);
 
     [Fact]
-    public async Task FatalProducerError_IsAnOutageForTheOldProducer_AndTheNextPublishReplacesIt()
+    public async Task FatalProducerError_IsAnOutageWhileTheOldProducerHasMessagesInFlight_ThenTheNextPublishReplacesIt()
     {
         var topic = await fixture.CreateTopicAsync();
         var built = new List<IProducer<byte[]?, byte[]>>();
-        await using var publisher = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic },
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Error>();
+        ObservedProducer? first = null;
+        await using var publisher = new KafkaOutboxPublisher(fixture.Producer(),
+            new KafkaOutboxPublisherOptions { Topic = topic, OnError = errors.Enqueue },
             producer =>
             {
                 built.Add(producer);
-                return producer;
+                // Only the first producer is observed; its successor is used as built.
+                return first is null ? first = new ObservedProducer(producer) : producer;
             });
         Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message([1]))).Status);
 
-        // librdkafka's hook for tests raises the fatal error that a fenced or out-of-sequence idempotent producer raises.
+        // librdkafka's hook for tests raises the fatal error that a fenced or out-of-sequence idempotent producer raises. It is
+        // raised right after the next Produce, so its error event is queued before that message's report, which is then held.
         var handle = (SafeHandle)typeof(Handle).GetProperty("LibrdkafkaHandle", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(built[0].Handle)!;
-        Assert.Equal(ErrorCode.NoError, rd_kafka_test_fatal_error(handle.DangerousGetHandle(), ErrorCode.OutOfOrderSequenceNumber, "outbox test"));
-        // The old producer refuses every send from now on, and that refusal is an outage.
-        var refused = Assert.ThrowsAny<KafkaException>(() => built[0].Produce(topic, new Message<byte[]?, byte[]> { Value = [9] }));
-        Assert.Equal(OutboxPublishStatus.Outage, KafkaOutboxPublisher.Classify(refused.Error).Status);
+        var raised = ErrorCode.Unknown;
+        first!.Reports.Reset();
+        first.AfterProduce = _ => raised = rd_kafka_test_fatal_error(handle.DangerousGetHandle(), ErrorCode.OutOfOrderSequenceNumber, "outbox test");
+        var inFlight = publisher.PublishAsync(Message([2])).AsTask();
+        first.AfterProduce = null;
+        Assert.Equal(ErrorCode.NoError, raised);
         // The error callback runs on the producer's poll thread: wait for it instead of racing it.
         Assert.True(SpinWait.SpinUntil(() => publisher.Fatal is not null, TimeSpan.FromSeconds(10)));
 
-        // Nothing is in flight, so this publish replaces the producer and goes out on the new one.
-        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message([2]))).Status);
+        // A report of the old producer is pending, so the producer is kept and every send is an outage, single or batch.
+        var single = await publisher.PublishAsync(Message([3]));
+        var batch = KafkaPublisherFixture.Unset(2);
+        await publisher.PublishBatchAsync([Message([4]), Message([5])], batch, maxInFlight: 2);
+        Assert.Equal(OutboxPublishStatus.Outage, single.Status);
+        Assert.Contains(nameof(ErrorCode.OutOfOrderSequenceNumber), single.Error);
+        Assert.Equal([OutboxPublishStatus.Outage, OutboxPublishStatus.NotSent], batch.Select(result => result.Status));
+        Assert.Single(built);
+
+        // Once the held report has come, nothing of the old producer is in flight: this publish replaces it.
+        first.Reports.Set();
+        await inFlight;
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message([6]))).Status);
         Assert.Equal(2, built.Count);
         Assert.Null(publisher.Fatal);
-        Assert.Equal([1, 2], fixture.Read(topic).Select(result => (int)result.Message.Value[0]));
+        Assert.Contains(errors, error => error.IsFatal && error.Code == ErrorCode.OutOfOrderSequenceNumber);
+        var read = fixture.Read(topic).Select(result => (int)result.Message.Value[0]).ToArray();
+        // Message 2 may or may not have gone out before the fatal error purged the old producer's queue; 3 to 5 never did.
+        Assert.Equal(1, read[0]);
+        Assert.Equal(6, read[^1]);
+        Assert.DoesNotContain(read, value => value is 3 or 4 or 5);
+    }
+
+    [Fact]
+    public async Task UnreachableBroker_ErrorsReachOnError_AndThePublishIsUnavailable()
+    {
+        var errors = new System.Collections.Concurrent.ConcurrentQueue<Error>();
+        // Nothing listens on port 1, so librdkafka reports the connection failures through its error callback.
+        await using var publisher = new KafkaOutboxPublisher(
+            new ProducerConfig { BootstrapServers = "127.0.0.1:1", LingerMs = 1, MessageTimeoutMs = 5000 },
+            new KafkaOutboxPublisherOptions { Topic = "outbox-unreachable", OnError = errors.Enqueue });
+
+        var result = await publisher.PublishAsync(Message());
+
+        Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
+        // The error events are queued for the poll thread before the timed-out report, so they have run when the publish returns.
+        Assert.Contains(errors, error => !error.IsFatal && error.Code is ErrorCode.Local_Transport or ErrorCode.Local_AllBrokersDown);
     }
 }
 

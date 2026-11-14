@@ -82,7 +82,6 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
             Assert.Equal(encoding, KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.ContentEncoding));
             Assert.Equal(row.TraceParent, KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.TraceParent));
             Assert.Equal(row.CorrelationId?.ToString("D"), KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.CorrelationId));
-            Assert.Equal(OutboxMessageIds.GetUnixMilliseconds(row.Id), message.Message.Timestamp.UnixTimestampMs);
             Assert.Equal(row.Content.ToArray(), message.Message.Value);
         }
         var decoded = Assert.IsType<MessagePackOutboxTests.Event>(
@@ -131,6 +130,28 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
+    public async Task SmallMessagesSharingABrokerBatchOverTheTopicLimit_AreFailedForRetry_NotRejected()
+    {
+        var topic = await fixture.CreateTopicAsync(new Dictionary<string, string> { ["max.message.bytes"] = "2048" });
+        var config = fixture.Producer();
+        // A long linger puts every message of the batch into one record batch, which the broker measures as a whole.
+        config.LingerMs = 200;
+        await using var publisher = new KafkaOutboxPublisher(config, new KafkaOutboxPublisherOptions { Topic = topic });
+        var messages = Enumerable.Range(0, 20).Select(i => Message(Enumerable.Repeat((byte)i, 200).ToArray())).ToArray();
+        var results = KafkaPublisherFixture.Unset(messages.Length);
+
+        await publisher.PublishBatchAsync(messages, results, maxInFlight: messages.Length);
+
+        // Each message fits the limit alone, so none may be dead-lettered.
+        Assert.All(results, result =>
+        {
+            Assert.Equal(OutboxPublishStatus.Failed, result.Status);
+            Assert.Contains(nameof(ErrorCode.MsgSizeTooLarge), result.Error);
+        });
+        Assert.Empty(fixture.Read(topic));
+    }
+
+    [Fact]
     public async Task UnknownTopic_IsAnOutageForTheBatch_NotAFailure()
     {
         var config = fixture.Producer();
@@ -167,6 +188,28 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
             Assert.All(held, result => Assert.Equal(OutboxPublishStatus.NotSent, result.Status));
             Assert.Equal(3, producer.Produced);
             Assert.Equal([1, 2, 3], fixture.Read(topic).Select(result => (int)result.Message.Value[0]));
+        }
+    }
+
+    [Fact]
+    public async Task FullProducerQueueWithMessagesInFlight_WaitsForTheOldestReport_AndKeepsTheOrder()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var (publisher, producer) = Observed(topic);
+        await using (publisher)
+        {
+            // The third Produce is refused while two are produced and unread, so the batch must read the oldest before retrying.
+            producer.AfterProduce = produced => { if (produced == 2) producer.RefuseAsFull = 1; };
+            var refused = 0;
+            producer.OnQueueFull = count => refused = count;
+            var results = KafkaPublisherFixture.Unset(5);
+
+            await publisher.PublishBatchAsync([Message([1]), Message([2]), Message([3]), Message([4]), Message([5])], results, maxInFlight: 5);
+
+            Assert.Equal(1, refused);
+            Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+            Assert.Equal(5, producer.Produced);
+            Assert.Equal([1, 2, 3, 4, 5], fixture.Read(topic).Select(result => (int)result.Message.Value[0]));
         }
     }
 

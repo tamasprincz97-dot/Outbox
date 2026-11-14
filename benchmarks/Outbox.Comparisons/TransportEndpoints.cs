@@ -45,7 +45,7 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<ComparisonMessage
                 Name = _topic, NumPartitions = 1, ReplicationFactor = 1,
                 Configs = fsync ? new Dictionary<string, string> { ["flush.messages"] = "1" } : null,
             }]);
-        var consumer = _consumer = new ConsumerBuilder<Ignore, byte[]>(new ConsumerConfig
+        var consumer = _consumer = new ConsumerBuilder<Ignore, byte[]>(new Confluent.Kafka.ConsumerConfig
         {
             BootstrapServers = Bootstrap, GroupId = _topic, EnableAutoCommit = false, AutoOffsetReset = AutoOffsetReset.Earliest,
             // An empty fetch otherwise backs off for 500 ms, which would land in the next operation's clock.

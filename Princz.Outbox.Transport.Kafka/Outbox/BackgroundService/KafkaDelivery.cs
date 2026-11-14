@@ -56,10 +56,10 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 
     private void Report(DeliveryReport<byte[]?, byte[]> report)
     {
-        var owner = _owner;
-        TrySet(KafkaOutboxPublisher.Classify(report.Error));
+        // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
+        _owner.Leave();
+        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true));
         Release();
-        owner.Leave();
     }
 
     private void TrySet(OutboxPublishResult result)
@@ -147,9 +147,10 @@ internal sealed class KafkaMessageScratch
             System.Text.Encoding.UTF8.GetBytes(traceParent, _traceParent.Value);
             set |= 4;
         }
+        // Timestamp stays Timestamp.Default (the send time): the id time would make a backlogged row break the broker's
+        // message.timestamp.before.max.ms and age out of retention as soon as it is appended.
         _message.Key = key;
         _message.Value = payload;
-        _message.Timestamp = new Timestamp(OutboxMessageIds.GetUnixMilliseconds(stored.Id), TimestampType.CreateTime);
         _message.Headers = _headerSets[set] ??= HeaderSet(set);
         return _message;
     }
