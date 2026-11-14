@@ -114,8 +114,9 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 internal sealed class KafkaMessageScratch
 {
     [ThreadStatic] private static KafkaMessageScratch? t_current;
-    // ponytail: a thread keeps its last payload array up to this size; larger messages allocate one each. Pool by size class if
-    // large messages of varying length dominate.
+    // ponytail: Confluent sends a whole array, so the copy needs one of the message's exact length. A thread reuses its last
+    // array (up to this size) only when the next message has the same length; any other message allocates its own, on the
+    // large object heap from 85,000 bytes. Keep one array per length if measurements show this allocation matters.
     private const int MaxKeptPayload = 1 << 20;
 
     private readonly Message<byte[]?, byte[]> _message = new();
@@ -134,7 +135,7 @@ internal sealed class KafkaMessageScratch
     internal static byte[] Utf8(int typeId) => System.Text.Encoding.UTF8.GetBytes(typeId.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
-    internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, byte[]? key, byte[] type, byte[] contentType, byte[]? contentEncoding)
+    internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding)
     {
         var content = stored.Content.Span;
         // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
@@ -164,7 +165,8 @@ internal sealed class KafkaMessageScratch
         }
         // Timestamp stays Timestamp.Default (the send time): the id time would make a backlogged row break the broker's
         // message.timestamp.before.max.ms and age out of retention as soon as it is appended.
-        _message.Key = key;
+        // The key is the correlation header's bytes: librdkafka copies it inside Produce like the value.
+        _message.Key = keyByCorrelationId && (set & 2) != 0 ? _correlationId.Value : null;
         _message.Value = payload;
         _message.Headers = _headerSets[set] ??= HeaderSet(set);
         return _message;

@@ -391,7 +391,7 @@ services.AddSingleton<IOutboxPublisher>(_ => new KafkaOutboxPublisher(
     new KafkaOutboxPublisherOptions { Topic = "outbox-events" }));
 ```
 
-Kafka owns its producer and defaults to `acks=all` and idempotence. Use a provisioned topic that accepts null keys. Messages carry the send timestamp and can arrive in a different order across partitions. Keep the producer timeout below `OutboxOptions.PublishBatchTimeout`. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
+Kafka owns its producer and defaults to `acks=all` and idempotence. Use a provisioned topic that accepts null keys, or set `KeyByCorrelationId` to key each row by its correlation id. Messages carry the send timestamp and can arrive in a different order across partitions. `message.timeout.ms` defaults to 20 seconds; keep it below `OutboxOptions.PublishBatchTimeout`. A missing or unauthorized topic charges only its own rows when other topics publish. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;

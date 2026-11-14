@@ -22,6 +22,13 @@ public sealed class KafkaOutboxPublisherOptions
     /// without it; an unmapped format is sent as application/octet-stream.</summary>
     public IOutboxSerializer? Serializer { get; set; }
     /// <summary>
+    /// Sends a row that has a correlation id with that id as the Kafka key (the text of the
+    /// <see cref="KafkaOutboxHeaders.CorrelationId"/> header), so rows that share a correlation id go to one partition.
+    /// A row without one keeps a null key. Off by default. Publishes run concurrently and a retry comes later, so a shared
+    /// partition does not by itself order the rows.
+    /// </summary>
+    public bool KeyByCorrelationId { get; set; }
+    /// <summary>
     /// Receives every error the producer raises: a broker that cannot be reached, failed authentication or TLS, all brokers
     /// down, and fatal errors (<see cref="Error.IsFatal"/>) before the producer is replaced. It runs on the producer's poll
     /// thread and must return quickly without calling or waiting on the publisher; an exception it throws is ignored.
@@ -52,10 +59,12 @@ public static class KafkaOutboxHeaders
 /// <remarks>
 /// The publisher owns a Confluent producer built from a copy of the caller's <see cref="ProducerConfig"/>. It sets
 /// <c>acks=all</c> and <c>enable.idempotence=true</c> when the caller left them unset, so a published message is on every
-/// in-sync replica and internal retries neither duplicate nor reorder it. It always sets the client's delivery reports on,
+/// in-sync replica and internal retries neither duplicate nor reorder it. It sets <c>message.timeout.ms</c> to 20 seconds
+/// when the caller set neither it nor <c>delivery.timeout.ms</c>. It always sets the client's delivery reports on,
 /// its background poll on and <c>dotnet.producer.delivery.report.fields=none</c>, because it reads only the report's error.
 /// <para>
-/// Each message goes to its topic with a null key, so the default partitioner spreads messages over partitions and only a
+/// Each message goes to its topic with a null key, unless <see cref="KafkaOutboxPublisherOptions.KeyByCorrelationId"/> is
+/// set, so the default partitioner spreads messages over partitions and only a
 /// one-partition topic keeps their order. The value is the stored content, copied, and the timestamp (CreateTime) is the
 /// send time, so a row that waited in the outbox meets the broker's timestamp limits and retention like a fresh one; the
 /// enqueue time is in the message id. Headers: see <see cref="KafkaOutboxHeaders"/>.
@@ -67,8 +76,9 @@ public static class KafkaOutboxHeaders
 /// <para>
 /// A publish completes when librdkafka reports the delivery. A cancellation while waiting reports
 /// <see cref="OutboxPublishStatus.Unavailable"/>: the message stays queued in the producer and may still be delivered, so the
-/// dispatcher can send it again (at-least-once). Set <c>message.timeout.ms</c> below <c>OutboxOptions.PublishBatchTimeout</c>
-/// so a stalled broker surfaces as a timed-out delivery before the deadline. After a fatal producer error every publish reports
+/// dispatcher can send it again (at-least-once). Keep <c>message.timeout.ms</c> below <c>OutboxOptions.PublishBatchTimeout</c>
+/// (the 20-second default is below its 30 seconds), so a stalled broker surfaces as a timed-out delivery before the deadline
+/// and the producer does not keep a queued copy for each time the dispatcher sends the row again. After a fatal producer error every publish reports
 /// <see cref="OutboxPublishStatus.Outage"/> until nothing of the old producer is in flight; the next publish then replaces it.
 /// </para>
 /// </remarks>
@@ -98,8 +108,11 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
 
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
-    // Bounds disposal: a report comes only within message.timeout.ms (default 5 minutes, 0 means never).
+    // Bounds disposal: a report comes only within message.timeout.ms (the caller may set minutes, and 0 means never).
     private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
+    // Below the default PublishBatchTimeout (30 s). librdkafka's own default is 5 minutes, which keeps a message queued long
+    // after the dispatcher gave up on it and sent the row again.
+    private const string DefaultMessageTimeoutMs = "20000";
     // ponytail: a fixed short sleep while librdkafka's queue is full; wake on this publisher's next report if it shows up in measurements.
     private static readonly TimeSpan QueueFullDelay = TimeSpan.FromMilliseconds(5);
     // One entry per type id this process has published, for every publisher: the text depends on the id alone.
@@ -115,6 +128,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly ConcurrentDictionary<int, TopicPartition> _topics = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
+    private readonly bool _keyByCorrelationId;
     private readonly Action<Error>? _onError;
     private readonly TimeSpan _drainTimeout;
     private readonly bool _isolated;
@@ -162,6 +176,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             throw new ArgumentException("The outbox publisher requires broker acknowledgements (acks=all or acks=1).", nameof(config));
         if (!settings.ContainsKey("acks") && !settings.ContainsKey("request.required.acks")) settings["acks"] = "all";
         settings.TryAdd("enable.idempotence", "true");
+        if (!settings.ContainsKey("delivery.timeout.ms")) settings.TryAdd("message.timeout.ms", DefaultMessageTimeoutMs);
         // "none" still carries the error, which is all the publisher reads, and copies no key, value or headers back.
         settings[ConfigPropertyNames.Producer.DeliveryReportFields] = "none";
         // Without reports, or without the poll thread that serves them, no publish would ever complete.
@@ -174,6 +189,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         _topicForType = options.TopicForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
+        _keyByCorrelationId = options.KeyByCorrelationId;
         _onError = options.OnError;
         _drainTimeout = drainTimeout ?? DefaultDrainTimeout;
         _isolated = isolated;
@@ -187,19 +203,25 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     public ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        KafkaOutboxPublisher publisher;
-        lock (_gate)
+        if (Volatile.Read(ref _disposed)) return ValueTask.FromResult(Disposed);
+        var publisher = Volatile.Read(ref _isolatedPublisher);
+        if (publisher is null)
         {
-            if (_disposed) return ValueTask.FromResult(Disposed);
+            // Built off the lock: making a producer takes milliseconds, and every send and every report needs the lock.
+            KafkaOutboxPublisher created;
             try
             {
-                publisher = _isolatedPublisher ??= new KafkaOutboxPublisher(new ProducerConfig(_config), new KafkaOutboxPublisherOptions
+                created = new KafkaOutboxPublisher(new ProducerConfig(_config), new KafkaOutboxPublisherOptions
                 {
                     Topic = _topic.Topic, TopicForType = id => TopicFor(id).Topic, ContentType = _contentType,
-                    Serializer = _serializer, OnError = _onError,
+                    Serializer = _serializer, KeyByCorrelationId = _keyByCorrelationId, OnError = _onError,
                 }, _wrap, _drainTimeout, isolated: true);
             }
             catch (Exception ex) { return ValueTask.FromResult(OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))); }
+            lock (_gate) publisher = _disposed ? null : _isolatedPublisher ??= created;
+            // Another first retry, or disposal, got there first.
+            if (!ReferenceEquals(publisher, created)) _ = created.DisposeAsync().AsTask();
+            if (publisher is null) return ValueTask.FromResult(Disposed);
         }
         return publisher.PublishAsync(message, ct);
     }
@@ -327,7 +349,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         try
         {
             var encoding = OutboxContentTypes.ContentEncoding(message.Encoding);
-            producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, KeyFor(message),
+            producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
                 s_typeBytes.GetOrAdd(message.TypeId, static id => KafkaMessageScratch.Utf8(id)), Utf8(ContentTypeOf(message)),
                 encoding is null ? null : Utf8(encoding)), waiter.OnReport);
             return Produced;
@@ -355,10 +377,6 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 if (--_producing == 0 && _disposed) _producingStopped.TrySetResult();
         }
     }
-
-    // A null key spreads messages over the topic's partitions, with no order between them.
-    // TODO(human): Should correlated messages use their correlation id as the key to share a partition?
-    private static byte[]? KeyFor(in OutboxStoredMessage message) => null;
 
     /// <summary>
     /// Counts one message as in flight and returns the producer to send it with; null with the result when nothing may be sent.
@@ -454,16 +472,22 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             // The broker checks the record batch. Retry on the isolated producer before charging any of its records.
             ErrorCode.MsgSizeTooLarge when !reported || isolated => OutboxPublishStatus.Rejected,
             ErrorCode.MsgSizeTooLarge or ErrorCode.Local_InvalidDifferentRecord when !isolated => OutboxPublishStatus.Interrupted,
+            // Without per-record errors the broker gives these to every record of the batch, so one bad record must not
+            // dead-letter its neighbours.
+            ErrorCode.InvalidMsg or ErrorCode.InvalidMsgSize when reported && !isolated => OutboxPublishStatus.Interrupted,
             // The message itself is wrong: sending it again cannot help.
             ErrorCode.InvalidMsg or ErrorCode.InvalidMsgSize or ErrorCode.InvalidRecord or ErrorCode.Local_BadMsg => OutboxPublishStatus.Rejected,
             // The broker or the path to it failed for this send; the dispatcher decides from the batch whether that is an outage.
             ErrorCode.Local_MsgTimedOut or ErrorCode.Local_TimedOutQueue or ErrorCode.Local_TimedOut or ErrorCode.Local_Transport
                 or ErrorCode.Local_AllBrokersDown or ErrorCode.RequestTimedOut or ErrorCode.NotEnoughReplicas
                 or ErrorCode.NotEnoughReplicasAfterAppend or ErrorCode.LeaderNotAvailable or ErrorCode.NotLeaderForPartition
-                or ErrorCode.BrokerNotAvailable or ErrorCode.NetworkException or ErrorCode.KafkaStorageError => OutboxPublishStatus.Unavailable,
-            // Topic, access, protocol or producer state: no message can be sent until someone fixes it.
-            ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition
-                or ErrorCode.TopicAuthorizationFailed or ErrorCode.ClusterAuthorizationFailed or ErrorCode.SaslAuthenticationFailed
+                or ErrorCode.BrokerNotAvailable or ErrorCode.NetworkException or ErrorCode.KafkaStorageError
+                // One topic is missing or closed to this client. TopicForType can name others that work, so as with an
+                // unroutable RabbitMQ message the dispatcher charges it only when another message of the batch was published.
+                or ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition
+                or ErrorCode.TopicAuthorizationFailed => OutboxPublishStatus.Unavailable,
+            // Access, protocol or producer state: no message can be sent until someone fixes it.
+            ErrorCode.ClusterAuthorizationFailed or ErrorCode.SaslAuthenticationFailed
                 or ErrorCode.Local_Authentication or ErrorCode.Local_Ssl or ErrorCode.InvalidRequiredAcks or ErrorCode.UnsupportedVersion
                 or ErrorCode.UnsupportedForMessageFormat or ErrorCode.UnsupportedCompressionType or ErrorCode.Local_PurgeQueue
                 or ErrorCode.Local_PurgeInflight or ErrorCode.Local_Destroy or ErrorCode.Local_State

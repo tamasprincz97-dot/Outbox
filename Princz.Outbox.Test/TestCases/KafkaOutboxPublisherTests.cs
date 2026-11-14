@@ -296,7 +296,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task UnknownTopic_IsAnOutage_NotAFailure()
+    public async Task UnknownTopic_IsUnavailable_SoTheDispatcherDecidesFromTheBatch()
     {
         // Without auto-creation, librdkafka fails the queued message once the propagation time has passed.
         var config = fixture.Producer();
@@ -306,8 +306,30 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
 
         var result = await publisher.PublishAsync(Message());
 
-        Assert.Equal(OutboxPublishStatus.Outage, result.Status);
+        Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
         Assert.Contains("Kafka error", result.Error);
+    }
+
+    [Fact]
+    public async Task KeyByCorrelationId_SendsTheCorrelationTextAsTheKey_OnBothProducers_AndNoKeyWithoutOne()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        await using var publisher = new KafkaOutboxPublisher(fixture.Producer(),
+            new KafkaOutboxPublisherOptions { Topic = topic, KeyByCorrelationId = true });
+        var correlation = Guid.NewGuid();
+
+        Assert.Equal(OutboxPublishStatus.Published,
+            (await publisher.PublishAsync(KafkaPublisherFixture.Message([1], correlationId: correlation))).Status);
+        // Sent after a keyed one, so the reused message must not carry its key over.
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message([2]))).Status);
+        Assert.Equal(OutboxPublishStatus.Published,
+            (await publisher.PublishAloneAsync(KafkaPublisherFixture.Message([3], correlationId: correlation))).Status);
+
+        var read = fixture.Read(topic);
+        Assert.Equal([1, 2, 3], read.Select(result => (int)result.Message.Value[0]));
+        Assert.Equal(correlation.ToString("D"), Encoding.UTF8.GetString(read[0].Message.Key!));
+        Assert.Null(read[1].Message.Key);
+        Assert.Equal(correlation.ToString("D"), Encoding.UTF8.GetString(read[2].Message.Key!));
     }
 
     [Fact]
@@ -450,12 +472,22 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
             Assert.Equal("all", publisher.Settings["acks"]);
             Assert.Equal("true", publisher.Settings["enable.idempotence"]);
             Assert.Equal("none", publisher.Settings["dotnet.producer.delivery.report.fields"]);
+            // Below the default PublishBatchTimeout, so a stalled broker does not keep a copy queued for each resend.
+            Assert.Equal("20000", publisher.Settings["message.timeout.ms"]);
         }
         var chosen = new ProducerConfig { BootstrapServers = fixture.BootstrapServers, Acks = Acks.Leader, EnableIdempotence = false };
         await using (var publisher = new KafkaOutboxPublisher(chosen, new KafkaOutboxPublisherOptions { Topic = "unused" }))
         {
             Assert.Equal("1", publisher.Settings["acks"]);
             Assert.Equal(chosen.Get("enable.idempotence"), publisher.Settings["enable.idempotence"]);
+        }
+        foreach (var key in new[] { "message.timeout.ms", "delivery.timeout.ms" })
+        {
+            var timed = new ProducerConfig { BootstrapServers = fixture.BootstrapServers };
+            timed.Set(key, "5000");
+            await using var publisher = new KafkaOutboxPublisher(timed, new KafkaOutboxPublisherOptions { Topic = "unused" });
+            Assert.Equal("5000", publisher.Settings[key]);
+            Assert.Single(publisher.Settings.Keys, name => name is "message.timeout.ms" or "delivery.timeout.ms");
         }
     }
 
@@ -466,11 +498,18 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
     [InlineData(ErrorCode.MsgSizeTooLarge, false, OutboxPublishStatus.Rejected)]
     [InlineData(ErrorCode.MsgSizeTooLarge, true, OutboxPublishStatus.Interrupted)]
     [InlineData(ErrorCode.InvalidRecord, true, OutboxPublishStatus.Rejected)]
+    // Without per-record errors the broker reports these for every record of the batch.
+    [InlineData(ErrorCode.InvalidMsg, true, OutboxPublishStatus.Interrupted)]
+    [InlineData(ErrorCode.InvalidMsgSize, true, OutboxPublishStatus.Interrupted)]
     [InlineData(ErrorCode.InvalidTimestamp, true, OutboxPublishStatus.Failed)]
     [InlineData(ErrorCode.Local_MsgTimedOut, true, OutboxPublishStatus.Unavailable)]
     [InlineData(ErrorCode.NotEnoughReplicas, true, OutboxPublishStatus.Unavailable)]
-    [InlineData(ErrorCode.Local_UnknownTopic, true, OutboxPublishStatus.Outage)]
-    [InlineData(ErrorCode.TopicAuthorizationFailed, true, OutboxPublishStatus.Outage)]
+    // One topic of several can be missing or closed, so the dispatcher decides from the batch.
+    [InlineData(ErrorCode.Local_UnknownTopic, true, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.Local_UnknownTopic, false, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.UnknownTopicOrPart, true, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.TopicAuthorizationFailed, true, OutboxPublishStatus.Unavailable)]
+    [InlineData(ErrorCode.ClusterAuthorizationFailed, true, OutboxPublishStatus.Outage)]
     [InlineData(ErrorCode.Local_PurgeQueue, true, OutboxPublishStatus.Outage)]
     [InlineData(ErrorCode.OutOfOrderSequenceNumber, true, OutboxPublishStatus.Outage)]
     [InlineData(ErrorCode.Local_InvalidDifferentRecord, true, OutboxPublishStatus.Interrupted)]
@@ -481,6 +520,16 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
 
         Assert.Equal(expected, result.Status);
         if (code != ErrorCode.NoError) Assert.StartsWith($"Kafka error {code}: ", result.Error);
+    }
+
+    [Theory]
+    [InlineData(ErrorCode.InvalidMsg)]
+    [InlineData(ErrorCode.InvalidMsgSize)]
+    [InlineData(ErrorCode.MsgSizeTooLarge)]
+    public void Classify_BatchWideRejectionOnTheIsolatedProducer_IsRejected(ErrorCode code)
+    {
+        // Alone in its record batch, the message is the one the broker refused.
+        Assert.Equal(OutboxPublishStatus.Rejected, KafkaOutboxPublisher.Classify(new Error(code), reported: true, isolated: true).Status);
     }
 
     [Fact]

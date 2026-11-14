@@ -20,12 +20,13 @@ namespace Princz.Outbox.Transport.Nats;
 /// <para>
 /// Outcomes: a PubAck, also one that reports a duplicate, is <see cref="OutboxPublishStatus.Published"/>. A message larger
 /// than the stream's max_msg_size (err_code 10054) or the server's max_payload is <see cref="OutboxPublishStatus.Rejected"/>.
-/// A duplicate id still being stored (10158) is <see cref="OutboxPublishStatus.Failed"/> with a one-second retry. A
-/// 503-class PubAck error (storage, resources, JetStream unavailable or disabled), a connection that is reconnecting or has
+/// A 503-class PubAck error (insufficient storage, memory or resources, JetStream unavailable or disabled), a connection that is reconnecting or has
 /// failed when the publish starts, and a send that fails while the connection is not open (disposed included) are an
 /// <see cref="OutboxPublishStatus.Outage"/>; a reconnecting connection is not waited for, because the batch would hold its row
 /// locks until the reconnect or the deadline. A connection that never connected connects on the first publish. A subject
-/// that no stream captures, an ack timeout and a blocked writer are <see cref="OutboxPublishStatus.Unavailable"/>, which
+/// that no stream captures, a store that refused the message (10077: a stream or subject limit with DiscardNew), a
+/// duplicate id still being stored (10158: an earlier send of the row is in flight), an ack timeout and a blocked writer
+/// are <see cref="OutboxPublishStatus.Unavailable"/>, which
 /// the dispatcher charges only when another message of the batch was published. Other PubAck errors, an unreadable reply
 /// and a reply from a responder that is not JetStream are <see cref="OutboxPublishStatus.Failed"/>.
 /// </para>
@@ -44,8 +45,6 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
     private static readonly OutboxPublishResult Disconnected = OutboxPublishResult.Outage("The NATS connection is not open.");
     private static readonly OutboxPublishResult NoAck = OutboxPublishResult.Failed("The NATS reply carried no PubAck.");
-    // The server is still storing an earlier send of the same id, so the next attempt is soon acknowledged as a duplicate.
-    private static readonly TimeSpan InProcessRetryAfter = TimeSpan.FromSeconds(1);
     // The longest wait Task.WaitAsync accepts, which the client's reply timeout uses.
     private static readonly TimeSpan MaxAckTimeout = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
     // One entry per type id this process has published, for every publisher: the text depends on the id alone.
@@ -215,7 +214,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         }
     }
 
-    private static OutboxPublishResult Classify(in NatsMsg<PubAckResponse> reply)
+    internal static OutboxPublishResult Classify(in NatsMsg<PubAckResponse> reply)
     {
         if (reply.Error is { } error) return OutboxPublishResult.Failed(OutboxErrorText.Describe(error));
         if (reply.Data is not { } ack) return NoAck;
@@ -227,9 +226,12 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         {
             // The stream's max_msg_size: it never fits.
             10054 => OutboxPublishResult.Rejected(text),
-            10158 => OutboxPublishResult.Failed(text, InProcessRetryAfter),
-            // Store failed (limits with DiscardNew), insufficient storage, memory or resources, JetStream unavailable or disabled.
-            10077 or 10047 or 10028 or 10023 or 10008 or 10076 or 10039 => OutboxPublishResult.Outage(text),
+            // 10158: the server is still storing an earlier send of the same id, so the outcome is unknown, as with an ack
+            // timeout. 10077: the store refused it (limits with DiscardNew), which a per-subject limit does for one subject
+            // only. The dispatcher charges either only when another message of the batch was published.
+            10158 or 10077 => OutboxPublishResult.Unavailable(text),
+            // Insufficient storage, memory or resources, JetStream unavailable or disabled.
+            10047 or 10028 or 10023 or 10008 or 10076 or 10039 => OutboxPublishResult.Outage(text),
             _ when failure.Code == 503 => OutboxPublishResult.Outage(text),
             _ => OutboxPublishResult.Failed(text),
         };

@@ -282,11 +282,12 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
     }
 
     /// <summary>
-    /// A 503-class PubAck error does not depend on the message, so it pauses dispatch instead of spending a retry, and the
-    /// batch starts nothing after it. One in flight at a time makes the order certain.
+    /// A limit with DiscardNew can belong to one subject, so a refused store is unavailable, not an outage: the batch goes
+    /// on and the dispatcher charges the message only when another one was published. One in flight at a time makes the
+    /// order certain.
     /// </summary>
     [Fact]
-    public async Task FullStreamThatDiscardsNew_IsAnOutage_AndTheBatchStartsNothingAfterIt()
+    public async Task FullStreamThatDiscardsNew_IsUnavailable_AndTheBatchGoesOn()
     {
         await using var connection = await NatsTestServer.ConnectAsync(fixture.Url);
         var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection, config =>
@@ -300,8 +301,8 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         await publisher.PublishBatchAsync([NatsTestServer.Message([1]), NatsTestServer.Message([2]), NatsTestServer.Message([3])], results,
             maxInFlight: 1);
 
-        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Outage, OutboxPublishStatus.NotSent], results.Select(result => result.Status));
-        Assert.Contains("err_code 10077", results[1].Error, StringComparison.Ordinal);
+        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable, OutboxPublishStatus.Unavailable], results.Select(result => result.Status));
+        Assert.All(results.Skip(1), result => Assert.Contains("err_code 10077", result.Error, StringComparison.Ordinal));
         Assert.Equal(1, await NatsTestServer.CountAsync(stream));
     }
 
@@ -474,6 +475,27 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
 
         Assert.All(results, result => Assert.Equal(OutboxPublishStatus.NotSent, result.Status));
         Assert.Equal(0, await NatsTestServer.CountAsync(stream));
+    }
+
+    /// <summary>
+    /// 10158 (a duplicate id still being stored) and 10077 (the store refused it, a 503) leave the charge to the dispatcher;
+    /// the other 503s are outages.
+    /// </summary>
+    [Theory]
+    [InlineData(400, 10054, OutboxPublishStatus.Rejected)]
+    [InlineData(503, 10158, OutboxPublishStatus.Unavailable)]
+    [InlineData(503, 10077, OutboxPublishStatus.Unavailable)]
+    [InlineData(503, 10047, OutboxPublishStatus.Outage)]
+    [InlineData(503, 0, OutboxPublishStatus.Outage)]
+    [InlineData(400, 10071, OutboxPublishStatus.Failed)]
+    public void Classify_MapsEachPubAckErrorToItsOutcome(int code, int errCode, OutboxPublishStatus expected)
+    {
+        var ack = new PubAckResponse { Error = new ApiError { Code = code, ErrCode = errCode, Description = "refused" } };
+
+        var result = NatsOutboxPublisher.Classify(new NatsMsg<PubAckResponse>("subject", null, 0, null, ack, null));
+
+        Assert.Equal(expected, result.Status);
+        Assert.Contains($"err_code {errCode}", result.Error, StringComparison.Ordinal);
     }
 
     /// <summary>The type header is made once per type id and does not follow the thread's culture.</summary>

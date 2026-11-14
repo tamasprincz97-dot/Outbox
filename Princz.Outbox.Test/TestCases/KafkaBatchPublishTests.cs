@@ -154,7 +154,7 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
     }
 
     [Fact]
-    public async Task UnknownTopic_IsAnOutageForTheBatch_NotAFailure()
+    public async Task UnknownTopic_IsUnavailableForTheWholeBatch_SoNothingIsCharged()
     {
         var config = fixture.Producer();
         config.AllowAutoCreateTopics = false;
@@ -164,9 +164,33 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
 
         await publisher.PublishBatchAsync([Message(), Message(), Message()], results, maxInFlight: 3);
 
-        Assert.Equal(OutboxPublishStatus.Outage, results[0].Status);
-        // Whether librdkafka fails the rest from their reports or refuses them once the topic is known missing, none is charged.
-        Assert.All(results, result => Assert.True(result.Status is OutboxPublishStatus.Outage or OutboxPublishStatus.NotSent, result.ToString()));
+        // Whether librdkafka fails the rest from their reports or refuses them once the topic is known missing. With nothing
+        // published, the dispatcher counts the batch as an outage.
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Unavailable, result.Status));
+    }
+
+    [Fact]
+    public async Task OneMissingTopicOfSeveral_IsUnavailableForItsMessages_AndTheOthersArePublished()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var missing = $"outbox-missing-{Guid.NewGuid():N}";
+        var config = fixture.Producer();
+        config.AllowAutoCreateTopics = false;
+        config.TopicMetadataPropagationMaxMs = 1000;
+        await using var publisher = new KafkaOutboxPublisher(config,
+            new KafkaOutboxPublisherOptions { Topic = topic, TopicForType = type => type == 2 ? missing : null });
+        var results = KafkaPublisherFixture.Unset(4);
+
+        await publisher.PublishBatchAsync(
+            [
+                KafkaPublisherFixture.Message([1]), KafkaPublisherFixture.Message([2], typeId: 2),
+                KafkaPublisherFixture.Message([3]), KafkaPublisherFixture.Message([4], typeId: 2),
+            ], results, maxInFlight: 4);
+
+        // The missing topic does not stop the batch, so the dispatcher charges its messages and the others complete.
+        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable, OutboxPublishStatus.Published, OutboxPublishStatus.Unavailable],
+            results.Select(result => result.Status));
+        Assert.Equal([1, 3], fixture.Read(topic).Select(result => (int)result.Message.Value[0]));
     }
 
     [Fact]
