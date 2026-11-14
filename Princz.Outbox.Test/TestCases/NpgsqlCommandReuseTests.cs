@@ -105,8 +105,9 @@ public sealed class NpgsqlCommandReuseTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Why the pooled commands are not batches: a prepared batch command moved to another connection executes the first
-    /// connection's statement name there, even after preparing again. If Npgsql fixes this, this test fails.
+    /// Why the pooled save resets its batch before it moves: a prepared batch command moved to another connection executes the
+    /// first connection's statement name there, even after preparing again (NpgsqlBatchResetTests shows the reset). If Npgsql
+    /// fixes this, this test fails.
     /// </summary>
     [Fact]
     public async Task PreparedBatchCommand_CannotMoveToAnotherConnection()

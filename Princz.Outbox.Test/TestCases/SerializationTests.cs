@@ -1,4 +1,5 @@
-﻿using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+﻿using System.Buffers;
+using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils;
 using Xunit;
 using Princz.Outbox.Serialization.MemoryPack;
@@ -7,6 +8,41 @@ namespace Princz.Outbox.Test.TestCases
 {
     public class SerializationTests
     {
+        [Fact]
+        public void RuntimeTypeBufferOverload_AppendsTheBytesOfTheArrayOverload()
+        {
+            var message = new ProductAddedEvent
+            {
+                Id = 5,
+                Name = "Buffered",
+                CreationDate = new DateTime(2026, 11, 14, 9, 0, 0, DateTimeKind.Utc),
+                OutboxMessageId = OutboxMessageIds.New(),
+            };
+            // The JSON and MemoryPack overrides, and the interface default that a custom serializer inherits.
+            foreach (var serializer in new[] { TestDataFactory.JsonOutboxSerializer, TestDataFactory.MemoryPackOutboxSerializer,
+                         new ArrayOnlySerializer(TestDataFactory.JsonOutboxSerializer) })
+            {
+                var buffer = new ArrayBufferWriter<byte>();
+                buffer.Write("prefix"u8);
+                var encoding = serializer.Serialize(message, typeof(ProductAddedEvent), buffer);
+                var expected = serializer.Serialize(message, typeof(ProductAddedEvent));
+                Assert.Equal(expected.Encoding, encoding);
+                Assert.Equal("prefix"u8.ToArray().Concat(expected.Content), buffer.WrittenSpan.ToArray());
+            }
+        }
+
+        /// <summary>Implements only the required members, so the runtime-type buffer overload is the interface default.</summary>
+        private sealed class ArrayOnlySerializer(IOutboxSerializer inner) : IOutboxSerializer
+        {
+            public OutboxContentFormat Format => inner.Format;
+            public OutboxSerializedContent Serialize<T>(T outboxMessagePayload) => inner.Serialize(outboxMessagePayload);
+            public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter) =>
+                inner.Serialize(outboxMessagePayload, bufferWriter);
+            public OutboxSerializedContent Serialize(object message, Type type) => inner.Serialize(message, type);
+            public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+                inner.Deserialize(data, type, format, encoding);
+        }
+
         [Fact]
         public void MemoryPackSerializer_RoundTrip_PreservesData()
         {

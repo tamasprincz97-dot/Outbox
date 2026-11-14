@@ -66,8 +66,9 @@ Measured (E12): Split pays off at 1-4 KiB with MarkProcessed or retries, where S
 |---|---|---|---|
 | `MarkProcessed` (default) | both | sets `processed_on_utc` | rows with `processed_on_utc < cutoff` |
 | `DeleteMessage` | both | deletes the message (both tables under Split) | nothing left to purge |
+| `DeleteInline` | both | deletes rows up to 2,000 stored payload bytes, marks larger rows | marked rows older than the cutoff |
 
-Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). `MarkProcessed` is the default because it keeps processed rows for auditing until retention removes them; `DeleteMessage` writes the least WAL (E12) and leaves no history, so read processed counts from the `outbox.messages_*` counters. Dead letters keep their state rows in both modes and go after `FailedRetentionDuration`. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter, and rows are purged one by one only inside partitions older than `ProcessedRetentionDuration`: with a shorter `FailedRetentionDuration`, a dead letter stays until its partition passes the processed cutoff.
+Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). `MarkProcessed` is the default because it keeps processed rows for auditing until retention removes them; `DeleteMessage` writes the least WAL (E12) and leaves no history, so read processed counts from the `outbox.messages_*` counters. Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter, and rows are purged one by one only inside partitions older than `ProcessedRetentionDuration`: with a shorter `FailedRetentionDuration`, a dead letter stays until its partition passes the processed cutoff.
 
 ## Partitioning by id
 

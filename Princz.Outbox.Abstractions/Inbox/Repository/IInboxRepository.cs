@@ -12,13 +12,17 @@ namespace Princz.Outbox
         /// <param name="messageId">The message's outbox id; never <see cref="Guid.Empty"/>.</param>
         /// <param name="consumerId">The consumer half of the dedup key, stable for one consumer (<c>InboxConsumer&lt;T&gt;.ConsumerId</c>).</param>
         /// <param name="ct">Cancels the claim; the delivery then fails.</param>
-        Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default);
+        ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default);
 
         /// <summary>
         /// Runs one whole processing attempt: begin, handler and commit. A repository whose
         /// database connection retries may run it again, so each attempt must begin its own session.
+        /// A repository without a retrying connection runs <paramref name="attempt"/> once.
         /// </summary>
-        Task ExecuteProcessingAsync(Func<CancellationToken, Task> attempt, CancellationToken ct = default)
-            => attempt(ct);
+        /// <remarks>
+        /// No default body: an implementation of the earlier non-generic overload would otherwise still compile and never run.
+        /// </remarks>
+        ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default);
     }
 }

@@ -58,6 +58,21 @@ namespace Princz.Outbox
             return new(JsonSerializer.SerializeToUtf8Bytes(message, type, _options), OutboxContentEncoding.None);
         }
 
+        public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
+        {
+            var jsonWriter = _writers.Get();
+            try
+            {
+                jsonWriter.Reset(bufferWriter);
+                JsonSerializer.Serialize(jsonWriter, message, type, _options);
+            }
+            finally
+            {
+                _writers.Return(jsonWriter);
+            }
+            return OutboxContentEncoding.None;
+        }
+
         private sealed class WriterPolicy(JsonWriterOptions options) : PooledObjectPolicy<Utf8JsonWriter>
         {
             public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, options);

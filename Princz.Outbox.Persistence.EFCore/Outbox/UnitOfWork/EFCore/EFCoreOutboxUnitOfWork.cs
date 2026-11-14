@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
 using Princz.Outbox.Persistence.Npgsql;
@@ -62,7 +62,8 @@ namespace Princz.Outbox.Persistence.EFCore
             };
         }
 
-        public async Task CommitAsync(CancellationToken ct = default)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        public async ValueTask CommitAsync(CancellationToken ct = default)
         {
             await _lifetime.Operation.WaitAsync(ct);
             try

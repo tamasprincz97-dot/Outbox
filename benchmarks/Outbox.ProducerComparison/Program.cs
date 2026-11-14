@@ -268,7 +268,7 @@ internal static class Program
                 var unit = (INpgsqlOutboxUnitOfWork)owned;
                 foreach (var message in messages) unit.AddOutboxMessage(message);
                 await Business(unit);
-                await ExpectSql(() => unit.CommitAsync(), PostgresErrorCodes.UniqueViolation);
+                await ExpectSql(() => unit.CommitAsync().AsTask(), PostgresErrorCodes.UniqueViolation);
             }
             await AssertEmpty(admin); checks.Add(writer + ":insert-failure-rolls-back-business");
 
@@ -278,7 +278,7 @@ internal static class Program
                 var unit = (INpgsqlOutboxUnitOfWork)owned;
                 foreach (var message in messages) unit.AddOutboxMessage(message);
                 await Business(unit, badParent: true);
-                await ExpectSql(() => unit.CommitAsync(), PostgresErrorCodes.ForeignKeyViolation);
+                await ExpectSql(() => unit.CommitAsync().AsTask(), PostgresErrorCodes.ForeignKeyViolation);
             }
             await AssertEmpty(admin); checks.Add(writer + ":deferred-commit-failure");
 
@@ -302,7 +302,7 @@ internal static class Program
                 await Business(unit);
                 await using var abort = new NpgsqlCommand("SELECT 1/0", unit.Connection, unit.Transaction);
                 await ExpectSql(async () => { await abort.ExecuteNonQueryAsync(); }, PostgresErrorCodes.DivisionByZero);
-                await ExpectSql(() => unit.CommitAsync(), PostgresErrorCodes.InFailedSqlTransaction);
+                await ExpectSql(() => unit.CommitAsync().AsTask(), PostgresErrorCodes.InFailedSqlTransaction);
             }
             await AssertEmpty(admin); checks.Add(writer + ":already-aborted-rejected");
 

@@ -11,7 +11,8 @@ namespace Princz.Outbox.Persistence.EFCore
     internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = true) : IInboxRepository, IDisposable, IAsyncDisposable
         where T : DbContext, IOutboxDbContext
     {
-        public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
         {
             var transaction = await dbContext.Database.BeginTransactionAsync(ct);
             try
@@ -34,10 +35,14 @@ namespace Princz.Outbox.Persistence.EFCore
 
         // A retrying strategy rejects a save inside a transaction opened outside it. After a commit whose
         // outcome is unknown, the retried insert finds the marker and reports a completed duplicate.
-        public Task ExecuteProcessingAsync(Func<CancellationToken, Task> attempt, CancellationToken ct = default)
+        public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default)
         {
             var strategy = dbContext.Database.CreateExecutionStrategy();
-            return strategy.RetriesOnFailure ? strategy.ExecuteAsync(attempt, ct) : attempt(ct);
+            return strategy.RetriesOnFailure
+                ? new ValueTask(strategy.ExecuteAsync((Attempt: attempt, State: state),
+                    static (operation, token) => operation.Attempt(operation.State, token).AsTask(), ct))
+                : attempt(state, ct);
         }
 
         public void Dispose()
@@ -55,7 +60,8 @@ namespace Princz.Outbox.Persistence.EFCore
             public DbContext DbContext => context;
             public DbTransaction Transaction => transaction.GetDbTransaction();
 
-            public async Task CommitAsync(CancellationToken ct = default)
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+            public async ValueTask CommitAsync(CancellationToken ct = default)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 if (_committed)

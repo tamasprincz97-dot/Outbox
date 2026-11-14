@@ -74,7 +74,8 @@ internal static class Program
         var database = await TuningDatabase.Prepare(admin, TypeId);
         if (args.Contains("--read-split"))
         {
-            await ReadSplit.Run(admin, TypeId, int.Parse(Arg("--iterations", "2000")), output);
+            await ReadSplit.Run(admin, TypeId, int.Parse(Arg("--iterations", "2000")), output,
+                int.Parse(Arg("--read-payload", "512")), int.Parse(Arg("--read-batch", "1")));
             return;
         }
         using var metrics = new MeterListener();

@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Princz.Outbox;
 
 /// <summary>Durable storage operations independent of the broker and application DbContext.</summary>
@@ -55,8 +57,10 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// The save never depends on the claim: when the claim fails after the commit, the result still carries the saved
     /// counts, with no next batch. A null <see cref="OutboxSavedAndNext.Next"/> means nothing was claimed, so the caller reads
     /// as usual; a batch without messages means the lane had no eligible row. The caller owns the next batch and disposes it.
-    /// The default saves and claims nothing.
+    /// The default saves and claims nothing. Await the returned value exactly once.
     /// </remarks>
+    // Pooled: a store that keeps the default pays no box per batch when its save suspends.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         int batchSize, CancellationToken ct = default) => new(await SaveAsync(confirmed, failures, ct), null);
 }
@@ -70,12 +74,12 @@ public enum OutboxReadLane
     Due,
 }
 
-/// <summary>The content memory is valid only until its owning batch is disposed. <paramref name="Format"/> and
+/// <summary>The content and traceparent memory are valid until their owning batch is disposed. <paramref name="Format"/> and
 /// <paramref name="Encoding"/> are the row's stored content_format and content_encoding. <paramref name="TraceParent"/> is the
-/// W3C traceparent of the Activity that enqueued the row (null when none was recorded); <paramref name="CorrelationId"/> is
+/// UTF-8 W3C traceparent of the Activity that enqueued the row (empty when none was recorded). <paramref name="CorrelationId"/> is
 /// <see cref="IOutboxCorrelated.CorrelationId"/> of an event that carries one.</summary>
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
-    OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent = null, Guid? CorrelationId = null);
+    OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the

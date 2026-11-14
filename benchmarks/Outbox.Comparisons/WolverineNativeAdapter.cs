@@ -9,6 +9,7 @@ using Wolverine.Postgresql;
 using Wolverine.RabbitMQ;
 using Wolverine.RDBMS;
 using Wolverine.Runtime;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using EnvelopeBatch = System.Collections.Generic.IReadOnlyList<Wolverine.Envelope>;
 using WolverineContext = Wolverine.Runtime.MessageContext;
@@ -89,12 +90,13 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
         for (var i = 0; i < rows.Length; i++) rows[i] = new Envelope { Id = Guid.NewGuid(), Data = JsonSerializer.SerializeToUtf8Bytes(messages[i], Program.Json), MessageType = "comparison.message", ContentType = "application/json", Destination = Destination, SentAt = DateTimeOffset.UtcNow };
         return rows;
     }
-    public override async Task Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         if (mode == WolverineNativeMode.Pass)
         {
             var report = await _host.RunDurabilityPassAsync(TimeSpan.FromSeconds(30), ct);
-            Program.Assert(report.OutgoingSent == batchSize && report.FailedSteps == 0, $"{Name}: pass sent {report.OutgoingSent} of {batchSize} with {report.FailedSteps} failed steps");
+            if (report.OutgoingSent != batchSize || report.FailedSteps != 0) Program.Fail($"{Name}: pass sent {report.OutgoingSent} of {batchSize} with {report.FailedSteps} failed steps");
             return;
         }
         await _committed!.FlushOutgoingMessagesAsync().WaitAsync(ct); _committed = null;
