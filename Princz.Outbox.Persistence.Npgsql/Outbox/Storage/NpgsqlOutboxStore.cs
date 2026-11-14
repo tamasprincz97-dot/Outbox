@@ -65,6 +65,29 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     // Message buffers are pooled per store in both modes; the read batch gives its messages back here.
     private readonly ObjectPool<OutboxMessageBatch> _batches = NpgsqlCommandPool.Create(static () => new OutboxMessageBatch(capacity: 1, reusable: true));
 
+    /// <summary>Where a read batch, and the batch its chained save claims, give their messages back.</summary>
+    internal ObjectPool<OutboxMessageBatch> Batches => _batches;
+
+    /// <summary>
+    /// How the read and a chained save's claim run their reader. SequentialAccess (the default) streams each payload into the
+    /// batch's slab; Default buffers whole rows. Internal: an Outbox.Tuning arm, not an option.
+    /// </summary>
+    internal CommandBehavior ReadBehavior { get; init; } = CommandBehavior.SequentialAccess;
+
+    /// <summary>
+    /// DeleteInline takes a content whose stored size (pg_column_size) is above this as stored out of line, and marks its row
+    /// instead of deleting it. ponytail: PostgreSQL's default toast_tuple_target (2032 B per row) keeps an inline content below
+    /// about 1,990 B, so nothing above this is inline; a smaller value that a long error text pushed out of line is deleted,
+    /// which is correct but also removes its TOAST chunks. Read pg_column_toast_chunk_id (PostgreSQL 17) if that shows up.
+    /// </summary>
+    internal const int InlineLimit = 2000;
+
+    /// <summary>
+    /// Whether an empty read returns before its rollback has finished. A pooled store returns at once and gives the connection
+    /// back when the rollback is done; a lane store waits, because the next read wants the same connection.
+    /// </summary>
+    private protected virtual bool EndsEmptyReadsInBackground => false;
+
     /// <summary>
     /// What a published message's save does (<see cref="OutboxCompletion"/>); retention follows it. Retries and dead letters
     /// are the same in every mode. Set once, when the store is built. Default MarkProcessed.
@@ -135,6 +158,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         var (connection, session) = await AcquireAsync(ct);
         NpgsqlTransaction? transaction = null;
         OutboxMessageBatch? messages = null;
+        bool[]? external = null;
         try
         {
             transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
@@ -143,13 +167,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             {
                 var command = read.Bind(connection, transaction, Sql, lane, batchSize);
                 await command.EnsurePreparedAsync(ct);
-                await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+                await using var reader = await command.ExecuteReaderAsync(ReadBehavior, ct);
                 if (await reader.ReadAsync(ct))
                 {
                     // Buffers are rented only once a row arrives, so an empty read rents none.
                     messages = _batches.Get();
                     messages.Lease(batchSize);
-                    await ReadMessagesAsync(reader, messages, ct, onRow: true);
+                    if (Completion == OutboxCompletion.DeleteInline) external = ArrayPool<bool>.Shared.Rent(batchSize);
+                    await ReadMessagesAsync(reader, messages, ct, onRow: true, external);
                 }
             }
             finally { session.ReturnRead(read); }
@@ -158,22 +183,32 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         {
             // The read may have stopped mid-statement, so the connection is not reused.
             try { await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: false); }
-            finally { if (messages is not null) _batches.Return(messages); }
+            finally
+            {
+                if (messages is not null) _batches.Return(messages);
+                if (external is not null) ArrayPool<bool>.Shared.Return(external);
+            }
             throw;
         }
-        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, session, _batches, lane);
-        // Nothing to publish: the connection goes straight back for the next read, and every empty read shares one batch.
-        await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
+        if (messages is not null) return new NpgsqlOutboxReadBatch(connection, transaction!, messages, external, session, this, lane);
+        // Nothing to publish, so the caller need not wait for the rollback (as the inbox ends a duplicate), and every empty read
+        // shares one batch.
+        if (EndsEmptyReadsInBackground) _ = NpgsqlOutboxReadBatch.EndInBackgroundAsync(connection, transaction!, session);
+        else await NpgsqlOutboxReadBatch.EndAsync(connection, transaction, session, reusable: true);
         return EmptyOutboxReadBatch.Instance;
     }
 
     /// <summary>
     /// Reads id, type id, retry count, content length, content, content format, content encoding, traceparent and correlation
-    /// id, in that order. <paramref name="onRow"/> says the reader is already on the first row. A traced row allocates its
-    /// traceparent string; an untraced, uncorrelated row allocates nothing.
+    /// id, in that order, then, with <paramref name="external"/> (DeleteInline), the stored size. <paramref name="onRow"/> says
+    /// the reader is already on the first row. A traced row allocates its traceparent string; an untraced, uncorrelated row
+    /// allocates nothing.
     /// </summary>
+    /// <param name="external">Set per row read, at the row's index in <paramref name="batch"/>: whether its content is stored
+    /// out of line (above <see cref="InlineLimit"/>).</param>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false)
+    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false,
+        bool[]? external = null)
     {
         for (var more = onRow || await reader.ReadAsync(ct); more; more = await reader.ReadAsync(ct))
         {
@@ -188,6 +223,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
             var encoding = (OutboxContentEncoding)reader.GetInt16(6);
             var traceParent = await reader.IsDBNullAsync(7, ct) ? null : reader.GetString(7);
             Guid? correlationId = await reader.IsDBNullAsync(8, ct) ? null : reader.GetGuid(8);
+            if (external is not null) external[batch.Count] = reader.GetInt32(9) > InlineLimit;
             batch.Add(id, typeId, size, retryCount, format, encoding, traceParent, correlationId);
         }
     }

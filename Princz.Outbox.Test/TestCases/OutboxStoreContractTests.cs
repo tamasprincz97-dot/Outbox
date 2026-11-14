@@ -1,4 +1,6 @@
-﻿using Microsoft.EntityFrameworkCore;
+﻿using System.Data;
+using System.Security.Cryptography;
+using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
@@ -225,6 +227,7 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
     [Theory]
     [InlineData(OutboxCompletion.MarkProcessed)]
     [InlineData(OutboxCompletion.DeleteMessage)]
+    [InlineData(OutboxCompletion.DeleteInline)]
     public async Task Completion_UpdatesOrDeletesTheRow_AndRetriesAreUnchanged(OutboxCompletion completion)
     {
         var deleteOnComplete = completion != OutboxCompletion.MarkProcessed;
@@ -283,6 +286,112 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
             Assert.Equal(2, await verify.OutboxMessages.CountAsync());
         await using var again = await store.ReadBatchAsync(2);
         Assert.Equal(2, (await again.SaveAsync(ids, default)).Completed);
+    }
+
+    private const int Inline = 512, OutOfLine = 8192;
+
+    /// <summary>Rows with random, so incompressible, contents: 8 KB goes out of line (TOAST), 512 B stays in the row.</summary>
+    private async Task<Guid[]> SeedRandomAsync(params int[] sizes)
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        var ids = new Guid[sizes.Length];
+        for (var i = 0; i < sizes.Length; i++)
+        {
+            ids[i] = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - sizes.Length));
+            db.OutboxMessages.Add(new OutboxMessageEntity
+            {
+                Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None,
+                Content = RandomNumberGenerator.GetBytes(sizes[i]),
+            });
+        }
+        await db.SaveChangesAsync();
+        // The premise: PostgreSQL 17 names the TOAST chunk of exactly the out-of-line contents.
+        await db.Database.OpenConnectionAsync();
+        await using var stored = new NpgsqlCommand($"SELECT id, pg_column_toast_chunk_id(content) IS NOT NULL FROM {Tables.FirstInsert}",
+            (NpgsqlConnection)db.Database.GetDbConnection());
+        await using var reader = await stored.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            Assert.Equal(sizes[Array.IndexOf(ids, reader.GetGuid(0))] == OutOfLine, reader.GetBoolean(1));
+        return ids;
+    }
+
+    private async Task<(int Messages, int Records, int Processed)> CountRowsAsync()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var messages = await db.OutboxMessages.CountAsync();
+        var processed = await db.OutboxMessages.CountAsync(m => m.ProcessedOnUtc != null);
+        await db.Database.OpenConnectionAsync();
+        await using var count = new NpgsqlCommand($"SELECT count(*) FROM {Tables.FirstInsert}", (NpgsqlConnection)db.Database.GetDbConnection());
+        return (messages, (int)(long)(await count.ExecuteScalarAsync())!, processed);
+    }
+
+    [Fact]
+    public async Task DeleteInline_DeletesTheRowsStoredInline_AndMarksTheRowStoredOutOfLine()
+    {
+        var ids = await SeedRandomAsync(Inline, OutOfLine, Inline);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source, OutboxCompletion.DeleteInline);
+        await using (var batch = await store.ReadBatchAsync(3))
+        {
+            Assert.Equal([Inline, OutOfLine, Inline], batch.Messages.Select(m => m.Content.Length));
+            // Out of batch order, so the routing has to search.
+            Assert.Equal(3, (await batch.SaveAsync(new[] { ids[2], ids[1], ids[0] }, default)).Completed);
+        }
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            var kept = Assert.Single(await db.OutboxMessages.AsNoTracking().ToListAsync());
+            Assert.Equal(ids[1], kept.Id);
+            Assert.NotNull(kept.ProcessedOnUtc);
+        }
+        // Under Split the deleted messages' records went with their state rows.
+        Assert.Equal((1, 1, 1), await CountRowsAsync());
+        // A batch of one kind: every row deleted, or every row marked.
+        ids = await SeedRandomAsync(Inline, Inline);
+        await using (var batch = await store.ReadBatchAsync(2)) Assert.Equal(2, (await batch.SaveAsync(ids, default)).Completed);
+        Assert.Equal((0, 0, 0), await CountRowsAsync());
+        ids = await SeedRandomAsync(OutOfLine, OutOfLine);
+        await using (var batch = await store.ReadBatchAsync(2)) Assert.Equal(2, (await batch.SaveAsync(ids, default)).Completed);
+        Assert.Equal((2, 2, 2), await CountRowsAsync());
+    }
+
+    [Fact]
+    public async Task DeleteInline_KeepsTheGuardOfBothStatements_AndCommitsNothingOnAViolation()
+    {
+        var ids = await SeedRandomAsync(Inline, OutOfLine);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source, OutboxCompletion.DeleteInline);
+        // The mark finds its row already processed, inside the batch's own transaction.
+        await using (var batch = await store.ReadBatchAsync(2))
+        {
+            await using (var steal = new NpgsqlCommand($"UPDATE {Tables.State} SET processed_on_utc = now() WHERE id = $1", ((NpgsqlOutboxReadBatch)batch).Connection)
+                { Parameters = { new NpgsqlParameter<Guid> { TypedValue = ids[1] } } })
+                await steal.ExecuteNonQueryAsync();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
+            Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        }
+        Assert.Equal((2, 2, 0), await CountRowsAsync());
+        // The delete loses its row to a trigger; the mark before the COMMIT would have succeeded.
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            await db.Database.ExecuteSqlRawAsync(
+                "CREATE FUNCTION outbox.test_skip_inline_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
+                $"CREATE TRIGGER test_skip_inline_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
+                $"WHEN (OLD.id = '{ids[0]}') EXECUTE FUNCTION outbox.test_skip_inline_delete()");
+        try
+        {
+            await using var batch = await store.ReadBatchAsync(2);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
+            Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        }
+        finally
+        {
+            await using var db = TestDbContextFactory.CreateDbContext();
+            await db.Database.ExecuteSqlRawAsync(
+                $"DROP TRIGGER IF EXISTS test_skip_inline_delete ON {Tables.State}; DROP FUNCTION IF EXISTS outbox.test_skip_inline_delete()");
+        }
+        Assert.Equal((2, 2, 0), await CountRowsAsync());
+        await using (var again = await store.ReadBatchAsync(2)) Assert.Equal(2, (await again.SaveAsync(ids, default)).Completed);
+        Assert.Equal((1, 1, 1), await CountRowsAsync());
     }
 
     public static TheoryData<string> UnstorableErrors => new()
@@ -378,6 +487,89 @@ public abstract class PooledOutboxStoreContractTests(LayoutDatabases databases, 
 {
     private protected override NpgsqlOutboxStore CreateStore(NpgsqlDataSource source, OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
         new NpgsqlPooledOutboxStore(source) { Completion = completion, Layout = Layout };
+
+    /// <summary>An empty read returns before its rollback; a rollback that fails must not hand a broken connection back.</summary>
+    [Fact]
+    public async Task FailedBackgroundRollback_OfAnEmptyRead_ClosesItsConnection_AndThrowsNothing()
+    {
+        await using var source = NpgsqlDataSource.Create(PoolSessions.Named(TestDbContextFactory.ConnectionString, out var pool, maxPoolSize: 4));
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = Layout };
+        var connection = await source.OpenConnectionAsync();
+        var transaction = await connection.BeginTransactionAsync();
+        int backend;
+        await using (var probe = new NpgsqlCommand("SELECT pg_backend_pid()", connection, transaction))
+            backend = (int)(await probe.ExecuteScalarAsync())!;
+        await using (var administrator = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString))
+        {
+            await using (var terminate = administrator.CreateCommand($"SELECT pg_terminate_backend({backend})"))
+                await terminate.ExecuteNonQueryAsync();
+            // The signal is asynchronous; the rollback must meet a backend that is already gone.
+            await using var gone = administrator.CreateCommand($"SELECT count(*) FROM pg_stat_activity WHERE pid = {backend}");
+            for (var waited = 0; (long)(await gone.ExecuteScalarAsync())! > 0; waited += 10)
+            {
+                Assert.True(waited < 10_000, "The backend was still running 10 seconds after it was terminated.");
+                await Task.Delay(10);
+            }
+        }
+
+        await NpgsqlOutboxReadBatch.EndInBackgroundAsync(connection, transaction, store);
+
+        Assert.Equal(ConnectionState.Closed, connection.State);
+        var (total, busy) = await PoolSessions.CountAsync(TestDbContextFactory.ConnectionString, pool);
+        Assert.Equal(0, busy);
+        Assert.Equal(0, total);
+        var ids = await SeedAsync(1);
+        await using var batch = await store.ReadBatchAsync(1);
+        Assert.Equal(1, (await batch.SaveAsync(ids, default)).Completed);
+    }
+
+    /// <summary>
+    /// The pooled save moves to whichever connection its batch gets. Its positional batch commands make a move a prepared
+    /// statement lookup; the named multi-statement command before them rewrote its SQL into new strings on every move.
+    /// </summary>
+    [Fact]
+    public async Task SaveMovingBetweenConnections_AllocatesNoMoreThanStayingOnOne()
+    {
+        await using var one = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        await using var two = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=2");
+        // Two physical connections idle in Npgsql's first-in, first-out queue: each batch takes the one the last did not use.
+        await using (await two.OpenConnectionAsync())
+        await using (await two.OpenConnectionAsync()) { }
+        using var staying = CreateStore(one);
+        using var moving = CreateStore(two);
+        const int Batches = 40;
+        var ids = new Guid[1];
+
+        async Task<double> RoundAsync(NpgsqlOutboxStore store, bool alternates)
+        {
+            await SeedAsync(Batches);
+            var last = 0;
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var b = 0; b < Batches; b++)
+            {
+                await using var batch = await store.ReadBatchAsync(1);
+                var pid = ((NpgsqlOutboxReadBatch)batch).Connection.ProcessID;
+                if (b > 0 && alternates != (pid != last)) Assert.Fail($"Batch {b} ran on backend {pid} after {last}.");
+                last = pid;
+                ids[0] = batch.Messages[0].Id;
+                await batch.SaveAsync(ids, default);
+            }
+            return (GC.GetTotalAllocatedBytes(precise: true) - before) / (double)Batches;
+        }
+
+        // Paired rounds, as in OutboxLayoutCrossTests: adjacent rounds share the noise of other tests' work.
+        var differences = new List<double>();
+        for (var round = 0; round < 7; round++)
+        {
+            var stay = await RoundAsync(staying, alternates: false);
+            var move = await RoundAsync(moving, alternates: true);
+            if (round > 0) differences.Add(move - stay); // round 0 prepares both connections and warms the JIT
+        }
+        differences.Sort();
+        var difference = differences[differences.Count / 2];
+        // ponytail: process-wide counter; the rewrite this guards against cost about 575 B per moved save.
+        Assert.True(difference < 200, $"Per batch, moving minus staying: median {difference:F0} B; pairs {string.Join(", ", differences.Select(d => d.ToString("F0")))}.");
+    }
 }
 
 [Collection(Name)]

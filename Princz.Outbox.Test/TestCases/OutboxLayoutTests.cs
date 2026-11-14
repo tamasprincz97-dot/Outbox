@@ -22,20 +22,21 @@ public sealed partial class OutboxLayoutSqlTests
     public static TheoryData<OutboxStorageLayout> Layouts => new() { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split };
 
     private static readonly string[] ReadColumns =
-        ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "traceparent", "correlation_id"];
+        ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "traceparent", "correlation_id",
+            "pg_column_size(content)"];
 
     [GeneratedRegex(@"^\s*SELECT (?<columns>[^\r\n]+)\r?\n\s*FROM", RegexOptions.Multiline)]
     private static partial Regex SelectList();
 
-    [GeneratedRegex(@"@(\w+)")]
-    private static partial Regex ParameterName();
+    [GeneratedRegex(@"\$(\d+)")]
+    private static partial Regex Placeholder();
 
     [GeneratedRegex(@"\b[cr]\.")]
     private static partial Regex Alias();
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void Reads_ReturnTheNineColumnContract(OutboxStorageLayout layout)
+    public void Reads_ReturnTheTenColumnContract(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
         foreach (var read in new[] { sql.FreshRead, sql.DueRead })
@@ -50,28 +51,44 @@ public sealed partial class OutboxLayoutSqlTests
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void Saves_KeepTheCountGuard_AndUseExactlyTheSaveCommandsParameters(OutboxStorageLayout layout)
+    public void Saves_KeepTheCountGuard_AndBindExactlyTheStatementsPlaceholders(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
         foreach (var completion in Enum.GetValues<OutboxCompletion>())
         {
-            var command = new NpgsqlOutboxSaveCommand(sql, completion);
-            foreach (var (complete, retry, statement) in new[] { (true, false, sql.CompleteSql(completion)), (false, true, sql.Retry) })
+            using var command = new NpgsqlOutboxSaveCommand(sql, completion);
+            var mark = completion == OutboxCompletion.DeleteInline;
+            var shapes = new List<(bool Complete, bool Retry, bool Mark, string Statement)>
+            {
+                (true, false, false, sql.CompleteSql(completion)), (false, true, false, sql.Retry),
+            };
+            // DeleteInline also marks the rows stored out of line, in a statement of its own.
+            if (mark) shapes.Add((false, false, true, sql.Complete));
+            foreach (var (complete, retry, marks, statement) in shapes)
             {
                 Assert.Contains("1 / CASE WHEN count(*) = cardinality(", statement, StringComparison.Ordinal);
-                Assert.Contains(statement, command.TextOf(complete, retry), StringComparison.Ordinal);
-                Assert.Equal(BoundParameters(command, complete, retry),
-                    ParameterName().Matches(statement).Select(m => m.Groups[1].Value).Distinct().Order(StringComparer.Ordinal));
+                Assert.Contains(statement, command.TextOf(complete, retry, mark: marks), StringComparison.Ordinal);
+                var bound = BoundParameters(command.BatchOf(complete, retry, mark: marks), statement);
+                Assert.All(bound, p => Assert.Equal("", p.ParameterName));
+                Assert.Equal(Placeholder().Matches(statement).Select(m => int.Parse(m.Groups[1].Value)).Distinct().Order(),
+                    Enumerable.Range(1, bound.Count));
             }
         }
     }
 
-    // The names the save command binds for one shape (its private per-shape command).
-    private static IEnumerable<string> BoundParameters(NpgsqlOutboxSaveCommand command, bool complete, bool retry)
+    // The positional parameters the save binds to one statement of a shape.
+    private static List<NpgsqlParameter> BoundParameters(NpgsqlBatch batch, string statement) =>
+        batch.BatchCommands.Cast<NpgsqlBatchCommand>().Single(c => c.CommandText == statement).Parameters.ToList();
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void DeleteInline_SavesTheDeleteAndTheMark_EachWithItsOwnGuard_ThenCommits(OutboxStorageLayout layout)
     {
-        var shapes = (NpgsqlCommand?[])typeof(NpgsqlOutboxSaveCommand)
-            .GetField("_shapes", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(command)!;
-        return shapes[(complete ? 1 : 0) | (retry ? 2 : 0)]!.Parameters.Select(p => p.ParameterName).Order(StringComparer.Ordinal);
+        var sql = OutboxLayoutSql.For(layout);
+        using var command = new NpgsqlOutboxSaveCommand(sql, OutboxCompletion.DeleteInline);
+        Assert.Equal(string.Join(";\n", sql.DeleteMessage, sql.Complete, sql.Retry, "COMMIT"), command.TextOf(complete: true, retry: true, mark: true));
+        Assert.Equal(string.Join(";\n", sql.Complete, "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT 1", sql.FreshRead),
+            command.TextOf(complete: false, retry: false, chained: true, mark: true));
     }
 
     [Theory]

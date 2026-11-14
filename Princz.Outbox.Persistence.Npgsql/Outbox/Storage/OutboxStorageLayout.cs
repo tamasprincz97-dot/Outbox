@@ -20,15 +20,24 @@ public enum OutboxCompletion
     MarkProcessed = 0,
     /// <summary>Delete the whole message (both tables under Split). No processed history.</summary>
     DeleteMessage = 1,
+    /// <summary>
+    /// Delete a message whose content is stored in its row, and mark one whose content PostgreSQL stored out of line (TOAST)
+    /// as MarkProcessed does: deleting a small row writes less WAL than rewriting it, while deleting a large one also removes
+    /// its TOAST chunks, which the mark leaves alone. Marked rows stay until retention, so only large messages keep a processed
+    /// history. Both layouts.
+    /// </summary>
+    DeleteInline = 2,
 }
 
 /// <summary>
 /// Every statement whose text depends on the layout. Contract every instance keeps:
 /// <list type="bullet">
 /// <item>FreshRead/DueRead: $1 = limit; columns (id uuid, type_id int, retry_count int, octet_length int, content bytea,
-/// content_format smallint, content_encoding smallint, traceparent text NULL, correlation_id uuid NULL), the first seven never
-/// NULL; only state rows are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
-/// <item>Complete/DeleteMessage/Retry: parameter names completed, retry_ids, retry_counts, retry_errors, retry_delays
+/// content_format smallint, content_encoding smallint, traceparent text NULL, correlation_id uuid NULL, pg_column_size int:
+/// the content's stored size, which DeleteInline reads), all but traceparent and correlation_id never NULL; only state rows
+/// are locked, FOR NO KEY UPDATE SKIP LOCKED.</item>
+/// <item>Complete/DeleteMessage/Retry: one statement each, positional, so the save sends each as a batch command:
+/// Complete/DeleteMessage $1 ids uuid[]; Retry $1 ids uuid[], $2 counts integer[], $3 errors text[], $4 delays interval[]
 /// (a NULL delay dead-letters the row); one row out; 1/CASE count guard -> SQLSTATE 22012 on mismatch.</item>
 /// <item>Insert (one batch command per message, one text for every row): $1 id uuid, $2 type_id int, $3 content_format
 /// smallint, $4 content_encoding smallint, $5 correlation_id uuid NULL, $6 traceparent text NULL, $7 content bytea.
@@ -77,7 +86,7 @@ internal sealed class OutboxLayoutSql
     // is enough for the UPDATE outcomes, which never change the key. With DeleteMessage the save's DELETE upgrades the
     // lock to FOR UPDATE, which conflicts only with FOR KEY SHARE (foreign keys; the outbox tables have none). statement_timestamp(), unlike clock_timestamp(), is stable within the statement, so the planner can bound the
     // due scan instead of filtering every waiting row. Dividing by zero in the save statements raises an error inside the
-    // transaction, so the COMMIT later in the same command never runs.
+    // transaction, so the COMMIT later in the same batch never runs.
     /// <summary>The dead-letter gauge counts at most this many rows, so its query stays bounded; the gauge saturates here.</summary>
     internal const int DeadLetterCountCap = 10001;
 
@@ -85,13 +94,13 @@ internal sealed class OutboxLayoutSql
     {
         Layout = OutboxStorageLayout.SingleTable,
         FreshRead = """
-            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id, pg_column_size(content)
             FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
             ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED
             """,
         DueRead = """
-            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id
+            SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, traceparent, correlation_id, pg_column_size(content)
             FROM outbox.outbox_messages
             WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
               AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
@@ -100,19 +109,19 @@ internal sealed class OutboxLayoutSql
         Complete = """
             WITH updated AS (
                 UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
-                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
                 RETURNING id
             )
-            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
             """,
         // OutboxCompletion.DeleteMessage: same guard, but the row is gone instead of waiting for cleanup.
         DeleteMessage = """
             WITH deleted AS (
                 DELETE FROM outbox.outbox_messages
-                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
                 RETURNING id
             )
-            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM deleted
             """,
         Retry = """
             WITH updated AS (
@@ -120,11 +129,11 @@ internal sealed class OutboxLayoutSql
                 SET retry_count = r.count + 1, error = r.error,
                     next_retry_at = clock_timestamp() + r.delay,
                     failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
-                FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
-                WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
+                FROM unnest($1::uuid[], $2::integer[], $3::text[], $4::interval[]) AS r(id, count, error, delay)
+                WHERE m.id = r.id AND m.id = ANY($1::uuid[]) AND m.processed_on_utc IS NULL
                 RETURNING m.id
             )
-            SELECT 1 / CASE WHEN count(*) = cardinality(@retry_ids::uuid[]) THEN 1 ELSE 0 END FROM updated
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
             """,
         DeadLetters = """
             SELECT id, type_id, retry_count, error, failed_permanently_on_utc
@@ -189,7 +198,7 @@ internal sealed class OutboxLayoutSql
                 WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
                 ORDER BY id LIMIT $1
                 FOR NO KEY UPDATE SKIP LOCKED)
-            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id, pg_column_size(r.content)
             FROM c CROSS JOIN LATERAL (
                 SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
                 FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
@@ -201,7 +210,7 @@ internal sealed class OutboxLayoutSql
                   AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
                 ORDER BY next_retry_at, id LIMIT $1
                 FOR NO KEY UPDATE SKIP LOCKED)
-            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
+            SELECT c.id, r.type_id, c.retry_count, octet_length(r.content), r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id, pg_column_size(r.content)
             FROM c CROSS JOIN LATERAL (
                 SELECT r.type_id, r.content, r.content_format, r.content_encoding, r.traceparent, r.correlation_id
                 FROM outbox.outbox_message_records r WHERE r.id = c.id LIMIT 1) r
@@ -209,18 +218,18 @@ internal sealed class OutboxLayoutSql
         Complete = """
             WITH updated AS (
                 UPDATE outbox.outbox_message_state SET processed_on_utc = clock_timestamp()
-                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
                 RETURNING id)
-            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM updated
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
             """,
         DeleteMessage = """
             WITH deleted AS (
                 DELETE FROM outbox.outbox_message_state
-                WHERE id = ANY(@completed::uuid[]) AND processed_on_utc IS NULL
+                WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
                 RETURNING id
             ), records AS (
-                DELETE FROM outbox.outbox_message_records r USING deleted WHERE r.id = deleted.id AND r.id = ANY(@completed::uuid[]))
-            SELECT 1 / CASE WHEN count(*) = cardinality(@completed::uuid[]) THEN 1 ELSE 0 END FROM deleted
+                DELETE FROM outbox.outbox_message_records r USING deleted WHERE r.id = deleted.id AND r.id = ANY($1::uuid[]))
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM deleted
             """,
         // The record is untouched, and on exhaustion it stays for replay.
         Retry = """
@@ -229,10 +238,10 @@ internal sealed class OutboxLayoutSql
                 SET retry_count = r.count + 1, error = r.error,
                     next_retry_at = clock_timestamp() + r.delay,
                     failed_permanently_on_utc = CASE WHEN r.delay IS NULL THEN clock_timestamp() END
-                FROM unnest(@retry_ids::uuid[], @retry_counts::integer[], @retry_errors::text[], @retry_delays::interval[]) AS r(id, count, error, delay)
-                WHERE m.id = r.id AND m.id = ANY(@retry_ids::uuid[]) AND m.processed_on_utc IS NULL
+                FROM unnest($1::uuid[], $2::integer[], $3::text[], $4::interval[]) AS r(id, count, error, delay)
+                WHERE m.id = r.id AND m.id = ANY($1::uuid[]) AND m.processed_on_utc IS NULL
                 RETURNING m.id)
-            SELECT 1 / CASE WHEN count(*) = cardinality(@retry_ids::uuid[]) THEN 1 ELSE 0 END FROM updated
+            SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated
             """,
         DeadLetters = """
             SELECT s.id, r.type_id, s.retry_count, s.error, s.failed_permanently_on_utc
@@ -308,11 +317,11 @@ internal sealed class OutboxLayoutSql
         SELECT id FROM gone
         """;
 
-    /// <summary>The save statement of one completion mode.</summary>
+    /// <summary>The save statement of one completion mode; DeleteInline's (it also marks rows stored out of line with Complete).</summary>
     internal string CompleteSql(OutboxCompletion completion) => completion switch
     {
         OutboxCompletion.MarkProcessed => Complete,
-        OutboxCompletion.DeleteMessage => DeleteMessage,
+        OutboxCompletion.DeleteMessage or OutboxCompletion.DeleteInline => DeleteMessage,
         _ => ThrowHelper.ThrowArgumentOutOfRangeException<string>(nameof(completion)),
     };
 
