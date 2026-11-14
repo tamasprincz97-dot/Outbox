@@ -67,13 +67,14 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
         private bool _committed;
         public DbTransaction Transaction => transaction;
 
-        public async Task CommitAsync(CancellationToken ct = default)
+        // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
+        public Task CommitAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
-                ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
-            await transaction.CommitAsync(ct);
+                ThrowHelper.ThrowInvalidOperationException("The inbox session's commit has already been started.");
             _committed = true;
+            return transaction.CommitAsync(ct);
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

@@ -11,12 +11,14 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// <remarks>
 /// The batch is prepared on every commit, which finds the connection's statement after the first time (no round trip).
 /// A prepared batch command keeps its statement when it moves to another connection and fails there with 26000
-/// (NpgsqlCommandReuseTests), so every commit builds fresh batch commands around the same parameters.
+/// (NpgsqlCommandReuseTests), so every commit first resets each command by assigning it its own text, which drops the
+/// statement (NpgsqlBatchCommandResetTests).
 /// </remarks>
 internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledResettable
 {
     private readonly NpgsqlBatch _batch = new();
     private readonly List<Insert> _inserts = [];
+    private readonly NpgsqlBatchCommand _commit = new("COMMIT");
 
     /// <summary>Beyond this many cached inserts the buffer is not kept.</summary>
     private const int MaxRetained = 1024;
@@ -30,22 +32,19 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         internal readonly NpgsqlParameter<Guid?> Correlation = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
         internal readonly NpgsqlParameter<string?> TraceParent = new() { NpgsqlDbType = NpgsqlDbType.Text };
         internal readonly NpgsqlParameter<ReadOnlyMemory<byte>> Content = new() { NpgsqlDbType = NpgsqlDbType.Bytea };
-        internal NpgsqlBatchCommand Command;
+        internal readonly NpgsqlBatchCommand Command;
 
-        internal Insert(string text) => Command = Create(text);
-
-        /// <summary>A new command around the same parameters, which leave the old one.</summary>
-        internal void Renew()
-        {
-            var text = Command.CommandText;
-            Command.Parameters.Clear();
-            Command = Create(text);
-        }
-
-        private NpgsqlBatchCommand Create(string text) => new(text)
+        internal Insert(string text) => Command = new(text)
         {
             Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content },
         };
+    }
+
+    /// <summary>Drops the statement the command was prepared with, which belongs to the connection it last ran on.</summary>
+    private static NpgsqlBatchCommand Reset(NpgsqlBatchCommand command)
+    {
+        command.CommandText = command.CommandText;
+        return command;
     }
 
     /// <summary>The cached insert commands (tests).</summary>
@@ -62,7 +61,6 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         for (var i = 0; i < rows.Length; i++)
         {
             if (i == _inserts.Count) _inserts.Add(new Insert(sql.Insert));
-            else _inserts[i].Renew();
             var insert = _inserts[i];
             var row = rows[i];
             insert.Id.TypedValue = row.MessageId;
@@ -72,9 +70,9 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             insert.Correlation.TypedValue = row.CorrelationId;
             insert.TraceParent.TypedValue = row.TraceParent;
             insert.Content.TypedValue = content.Slice(row.Offset, row.Size);
-            commands.Add(insert.Command);
+            commands.Add(Reset(insert.Command));
         }
-        if (end) commands.Add(new NpgsqlBatchCommand("COMMIT"));
+        if (end) commands.Add(Reset(_commit));
         _batch.Connection = connection;
         _batch.Transaction = transaction;
         return _batch;

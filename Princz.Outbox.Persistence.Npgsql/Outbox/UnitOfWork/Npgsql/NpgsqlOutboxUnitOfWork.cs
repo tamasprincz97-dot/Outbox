@@ -85,39 +85,38 @@ namespace Princz.Outbox.Persistence.Npgsql
 
         public async Task CommitAsync(CancellationToken ct = default)
         {
-            await _lifetime.Operation.WaitAsync(ct);
+            // A canceled token leaves the unit active, as it did when commits waited on a semaphore.
+            ct.ThrowIfCancellationRequested();
+            _lifetime.BeginCommit();
             try
             {
-                _lifetime.BeginCommit();
-                try
+                if (_count > 0 && UseBinaryCopy)
+                    await WriteCopyAsync(connection, Sql, serializer.Format, _rows.AsMemory(0, _count), bufferWriter.WrittenMemory, ct);
+                else if (_count > 0)
                 {
-                    if (_count > 0 && UseBinaryCopy)
-                        await WriteCopyAsync(connection, Sql, serializer.Format, _rows.AsMemory(0, _count), bufferWriter.WrittenMemory, ct);
-                    else if (_count > 0)
+                    var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql);
+                    try
                     {
-                        var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql);
-                        try
-                        {
-                            var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
-                            await batch.PrepareAsync(ct);
-                            await batch.ExecuteNonQueryAsync(ct);
-                        }
-                        finally
-                        {
-                            if (Buffers is null) buffer.Dispose();
-                            else Buffers.Return(buffer);
-                        }
+                        var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
+                        await batch.PrepareAsync(ct);
+                        // ExecuteNonQuery wraps this reader in one more Task; disposing the reader reads to the end and throws a
+                        // later statement's error.
+                        await using (await batch.ExecuteReaderAsync(ct)) { }
                     }
-                    if (!CommitWithInsert || _count == 0) await transaction.CommitAsync(ct);
-                    _lifetime.Committed(notifier, _count);
+                    finally
+                    {
+                        if (Buffers is null) buffer.Dispose();
+                        else Buffers.Return(buffer);
+                    }
                 }
-                catch
-                {
-                    _lifetime.CommitFailed();
-                    throw;
-                }
+                if (!CommitWithInsert || _count == 0) await transaction.CommitAsync(ct);
+                _lifetime.Committed(notifier, _count);
             }
-            finally { _lifetime.Operation.Release(); }
+            catch
+            {
+                _lifetime.CommitFailed();
+                throw;
+            }
         }
 
         /// <summary>
@@ -153,22 +152,18 @@ namespace Princz.Outbox.Persistence.Npgsql
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask DisposeAsync()
         {
-            await _lifetime.Operation.WaitAsync();
-            try
+            // Waits for a commit in progress, which still writes the payloads.
+            if (!await _lifetime.BeginDisposeAsync()) return;
+            try { await transaction.DisposeAsync(); }
+            finally
             {
-                if (!_lifetime.BeginDispose()) return;
-                try { await transaction.DisposeAsync(); }
+                try { await connection.DisposeAsync(); }
                 finally
                 {
-                    try { await connection.DisposeAsync(); }
-                    finally
-                    {
-                        try { (bufferWriter as IDisposable)?.Dispose(); }
-                        finally { ReturnRows(); _count = 0; }
-                    }
+                    try { (bufferWriter as IDisposable)?.Dispose(); }
+                    finally { ReturnRows(); _count = 0; }
                 }
             }
-            finally { _lifetime.Operation.Release(); }
         }
     }
 }

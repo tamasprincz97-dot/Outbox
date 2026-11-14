@@ -130,23 +130,34 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
 
     private async Task SendAsync(CancellationToken ct)
     {
-        while (true)
+        // One command for every round: a data source command opens its own connection object for each execution and closes
+        // it with the reader, so the object is reused. A failed round may leave that object in any state, so the next round
+        // starts with a new command.
+        NpgsqlCommand? notify = null;
+        try
         {
-            try
+            while (true)
             {
-                await _unsent.WaitAsync(ct);
-                await using var notify = _dataSource.CreateCommand(_notifySql);
-                await notify.ExecuteNonQueryAsync(ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
-                // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
-                try { await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, ct); }
-                catch (OperationCanceledException) { return; }
+                try
+                {
+                    await _unsent.WaitAsync(ct);
+                    notify ??= _dataSource.CreateCommand(_notifySql);
+                    // The reader, not ExecuteNonQuery, which wraps it in one more Task per round.
+                    await using (await notify.ExecuteReaderAsync(ct)) { }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    notify?.Dispose();
+                    notify = null;
+                    OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
+                    // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
             }
         }
+        finally { notify?.Dispose(); }
     }
 
     /// <summary>Stops listening and sending, and waits until the connections are released.</summary>

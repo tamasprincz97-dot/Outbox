@@ -26,7 +26,7 @@ paths:
 ## SQL and Npgsql
 
 - Every statement whose text depends on the table layout lives in `OutboxLayoutSql`, one instance per layout. Change a statement for both `SingleTable` and `Split`, and test both.
-- Statements that must share a round trip are one multi-statement `NpgsqlCommand` with named parameters. A prepared `NpgsqlBatch` keeps its statement name and fails with 26000 on another connection (Npgsql 10.0.3, pinned by `NpgsqlCommandReuseTests`).
+- Statements that must share a round trip are one multi-statement `NpgsqlCommand` with named parameters. A prepared `NpgsqlBatch` keeps its statement name and fails with 26000 on another connection (Npgsql 10.0.3, pinned by `NpgsqlCommandReuseTests`), unless each batch command is first reset by assigning it its own `CommandText`, as the Batch writer does (pinned by `NpgsqlBatchCommandResetTests`).
 - A save ends with `COMMIT` in the same command. Its `1 / CASE` guard raises 22012 before the `COMMIT` when an outcome did not update its row.
 - A failed reply does not prove that a commit failed. After a failed save, dispose the batch and read again; the same save is never sent on another connection.
 - In a multi-statement command the server skips everything after the first error, and the reader reports the error when it reaches that statement. A marker result after a `COMMIT` is how `SaveAndReadNextAsync` knows the commit succeeded.

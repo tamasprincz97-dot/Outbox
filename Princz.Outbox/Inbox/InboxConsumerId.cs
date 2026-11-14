@@ -1,10 +1,16 @@
+using System.Collections.Concurrent;
 
 namespace Princz.Outbox;
 
 /// <summary>The default <c>InboxConsumer&lt;T&gt;.ConsumerId</c>: 32-bit FNV-1a over the UTF-16 code units of the type's stable name.</summary>
 internal static class InboxConsumerId
 {
-    internal static int Of(Type consumerType) => Of(StableName(consumerType));
+    // MassTransit builds a consumer per message, and a generic consumer's stable name is a new string each time.
+    // ponytail: keeps every consumer type alive, so a collectible assembly's consumer cannot unload; use a
+    // ConditionalWeakTable if consumers ever come from one.
+    private static readonly ConcurrentDictionary<Type, int> Ids = new();
+
+    internal static int Of(Type consumerType) => Ids.GetOrAdd(consumerType, static type => Of(StableName(type)));
 
     /// <summary>
     /// The full name, except that a closed generic type spells its arguments by their stable names: its own full name

@@ -58,6 +58,10 @@ internal sealed class OutboxLayoutSql
     internal required string OldestPending { get; init; }
     internal required string Insert { get; init; }
     internal required string InsertUnnest { get; init; }
+    /// <summary>InsertUnnest with positional parameters ($1 ids, $2 types, $3 encodings, $4 format, $5 traceparents,
+    /// $6 correlations, $7 contents), so a pooled command that moves to another connection is not re-parsed. One statement
+    /// only: positional parameters cannot span two.</summary>
+    internal required string InsertUnnestPositional { get; init; }
     /// <summary>Executed in order inside the unit's transaction.</summary>
     internal required CopyTarget[] Copy { get; init; }
     internal required string PurgeProcessed { get; init; }
@@ -161,6 +165,12 @@ internal sealed class OutboxLayoutSql
             SELECT u.id, u.type_id, @format::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
             FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
                 @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)
+            """,
+        InsertUnnestPositional = """
+            INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+            SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+            FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
+                $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)
             """,
         Copy =
         [
@@ -271,6 +281,15 @@ internal sealed class OutboxLayoutSql
                 FROM unnest(@ids::uuid[], @types::integer[], @encodings::smallint[], @traceparents::text[], @correlations::uuid[],
                     @contents::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content))
             INSERT INTO outbox.outbox_message_state (id) SELECT * FROM unnest(@ids::uuid[])
+            """,
+        InsertUnnestPositional = """
+            WITH r AS (
+                INSERT INTO outbox.outbox_message_records
+                    (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+                SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+                FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
+                    $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content))
+            INSERT INTO outbox.outbox_message_state (id) SELECT * FROM unnest($1::uuid[])
             """,
         Copy =
         [
