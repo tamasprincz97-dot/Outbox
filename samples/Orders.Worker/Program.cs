@@ -58,8 +58,11 @@ var rabbitPublisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new 
     Serializer = serializer,
     ChannelCount = 4,
 });
-builder.Services.AddSingleton<IOutboxPublisher>(sp =>
-    new FaultInjectingPublisher(rabbitPublisher, serializer, sp.GetRequiredService<ILogger<FaultInjectingPublisher>>()));
+// SAMPLE_FAULT_INJECTION=off registers the RabbitMQ publisher alone, so the sample-apps benchmark can price the wrapper.
+var faultInjection = Environment.GetEnvironmentVariable("SAMPLE_FAULT_INJECTION") != "off";
+builder.Services.AddSingleton<IOutboxPublisher>(sp => faultInjection
+    ? new FaultInjectingPublisher(rabbitPublisher, sp.GetRequiredService<ILogger<FaultInjectingPublisher>>())
+    : rabbitPublisher);
 
 // The dispatcher touches only the outbox tables, so the library's own OutboxDbContext is enough here: the worker needs
 // no business types. The API's migrations created those tables (SingleTable layout, the same as OutboxDbContext's).

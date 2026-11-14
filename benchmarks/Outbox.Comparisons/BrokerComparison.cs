@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using MassTransit;
@@ -23,7 +25,10 @@ internal static class BrokerComparison
     }
     internal const string RawQueue = "outbox-comparison-raw";
     internal static string AmqpUri => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@localhost:55672/";
-    private const string Limitations = "Libraries run in a fixed order with Princz first after three warm-up operations per cell. Saving is outside the clock, and consumer delivery wait is included. Rows do different work. PrinczDispatcher-*: one transaction that reads with FOR UPDATE SKIP LOCKED, concurrent confirmed publishes while it holds the row locks, then saves the outcomes and commits; called directly with no polling delay. PrinczDispatcher-p4, -p16 and -p64 run the defaults: the dispatcher publishes message by message over four channels through its own in-flight window, at most -p unconfirmed. *-batch turn on OutboxOptions.BatchPublish, so each batch goes to the RabbitMQ publisher's batch path: one channel, sends back to back, confirmations read together. Each row keeps one dispatcher per batch size, as a worker keeps one. PrinczDispatcher-p64-delete: the same as -p64 with OutboxCompletion.DeleteMessage, so the save deletes the published rows as the Wolverine rows do instead of marking them processed. Princz, EricksonLopez, SlimMessageBus and Wolverine: adapters that read, publish one message at a time through one MassTransit publisher with its envelope and consumer pipeline, then complete. The row named Wolverine is this adapter (LoadOutgoingAsync, that publisher, DeleteOutgoingAsync) and is not how Wolverine sends. Wolverine-native: its hot path after a commit. The clock covers FlushOutgoingMessagesAsync, the same raw consumer as PrinczDispatcher-*, and the rows being gone. It does no read, its RabbitMQ sender uses no publisher confirms by default (so a publish returns before the broker has accepted the message and the row is then deleted), and it publishes and deletes one message at a time inside the flush, one delete commit per message. Its durability agent stays on at the default 5 second poll, so that polling is in its allocations and may land in its clock. Wolverine-native-confirmed: a flush under ServerlessWithOutbox, a different code path, which turns on confirms, tracking and mandatory publishing and deletes in one statement. Still no read. Wolverine-native-pass: rows with no owner, one on-demand RunDurabilityPassAsync per operation, ServerlessWithOutbox, OutboxStaleTime zero: read, confirmed publishes one at a time, one delete. It also runs the pass's other steps. This is the nearest row to a PrinczDispatcher-* cycle in work, but its guarantees differ: it does not lock rows, and relies on a store lock where PrinczDispatcher-* hold row locks in an open transaction. Its background durability agent is not a row: its clock locks to the polling interval, so it would measure a timer, and polling at 10, 50 and 100 ms sent duplicates. Wolverine-native runs in Solo, not the default Balanced, so no leader election runs during measurement. *-asynccommit: dispatch writes on a source with synchronous_commit=off, saves on the durable source. Wolverine's flush writes nothing through its store except the deletes, so its saves stay on the caller's durable transaction. A PostgreSQL crash can forget recent dispatch writes and send those messages again: see --crash in README.md. MassTransit's delivery service wakes at commit, so its clock starts slightly after delivery begins. MassTransit completion is observed by PostgreSQL polling inside Operation, whose round trips and allocations count against it; other rows have completed when Dispatch returns. GC allocation includes both producer and consumer in one process; retained/native/server memory unmeasured.";
+    /// <summary>Per cell: past the 30 calls after which tiered compilation promotes a method, so no row's first samples run at tier 0.</summary>
+    internal const int WarmUpOperations = 50;
+    internal static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(30);
+    private const string Limitations = "Each row is initialized, measured and disposed on its own, in a fixed order with Princz first, after 50 warm-up operations per cell. Saving is outside the clock, and consumer delivery wait is included. Every row's consumer reads the delivery's id and compares its data with a Utf8JsonReader instead of building a message, and reads deliveries without a token; each row keeps one token source, armed for each operation, as a worker keeps one stopping token. Rows do different work. PrinczDispatcher-*: one transaction that reads with FOR UPDATE SKIP LOCKED, concurrent confirmed publishes while it holds the row locks, then saves the outcomes and commits; called directly with no polling delay. Their store reads and saves on the dispatch data source README.md documents (UseOutboxDispatchSettings: No Reset On Close, a warm pool of its own), while their saving before the clock stays on the shared source; the Wolverine rows keep their default data source. PrinczDispatcher-p4, -p16 and -p64 run the defaults: the dispatcher publishes message by message over four channels through its own in-flight window, at most -p unconfirmed. *-batch turn on OutboxOptions.BatchPublish, so each batch goes to the RabbitMQ publisher's batch path: one channel, sends back to back, confirmations read together. Each row keeps one dispatcher per batch size, as a worker keeps one. PrinczDispatcher-p64-delete: the same as -p64 with OutboxCompletion.DeleteMessage, so the save deletes the published rows as the Wolverine rows do instead of marking them processed. Princz, EricksonLopez, SlimMessageBus and Wolverine: adapters that read, publish one message at a time through one MassTransit publisher with its envelope and consumer pipeline, then complete. The row named Wolverine is this adapter (LoadOutgoingAsync, that publisher, DeleteOutgoingAsync) and is not how Wolverine sends. Wolverine-native: its hot path after a commit. The clock covers FlushOutgoingMessagesAsync, the same raw consumer as PrinczDispatcher-*, and the rows being gone. It does no read, its RabbitMQ sender uses no publisher confirms by default (so a publish returns before the broker has accepted the message and the row is then deleted), and it publishes and deletes one message at a time inside the flush, one delete commit per message. Its durability agent stays on at the default 5 second poll, so that polling is in its allocations and may land in its clock. Wolverine-native-confirmed: a flush under ServerlessWithOutbox, a different code path, which turns on confirms, tracking and mandatory publishing and deletes in one statement. Still no read. Wolverine-native-pass: rows with no owner, one on-demand RunDurabilityPassAsync per operation, ServerlessWithOutbox, OutboxStaleTime zero: read, confirmed publishes one at a time, one delete. It also runs the pass's other steps. This is the nearest row to a PrinczDispatcher-* cycle in work, but its guarantees differ: it does not lock rows, and relies on a store lock where PrinczDispatcher-* hold row locks in an open transaction. Its background durability agent is not a row: its clock locks to the polling interval, so it would measure a timer, and polling at 10, 50 and 100 ms sent duplicates. Wolverine-native runs in Solo, not the default Balanced, so no leader election runs during measurement. *-asynccommit: dispatch writes on a source with synchronous_commit=off, saves on the durable source. Wolverine's flush writes nothing through its store except the deletes, so its saves stay on the caller's durable transaction. A PostgreSQL crash can forget recent dispatch writes and send those messages again: see --crash in README.md. MassTransit's delivery service wakes at commit, so its clock starts slightly after delivery begins. MassTransit completion is observed by PostgreSQL polling inside Operation, whose round trips and allocations count against it; other rows have completed when Dispatch returns. GC allocation includes both producer and consumer in one process; retained/native/server memory unmeasured.";
     internal static void ConfigureHost(IRabbitMqBusFactoryConfigurator cfg)
     {
         var address = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_RABBITMQ") ?? "rabbitmq://localhost:55672/";
@@ -35,7 +40,11 @@ internal static class BrokerComparison
         await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
-        var received = Channel.CreateUnbounded<ComparisonMessage>(new UnboundedChannelOptions { SingleReader = true });
+        // Decision O-2: Princz dispatchers on the documented dispatch source, the Wolverine rows on their default.
+        await using var dispatchDb = await Program.CreateDispatchSource(asyncCommit: false);
+        await using var asyncDispatchDb = await Program.CreateDispatchSource(asyncCommit: true);
+        var expected = new ExpectedData();
+        var received = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
         var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
         {
             ConfigureHost(cfg);
@@ -43,7 +52,7 @@ internal static class BrokerComparison
             {
                 e.PrefetchCount = 100; e.ConcurrentMessageLimit = 1; e.AutoDelete = true;
                 e.PurgeOnStartup = true;
-                e.Handler<ComparisonMessage>(async context => await received.Writer.WriteAsync(context.Message, context.CancellationToken));
+                e.Handler<ComparisonMessage>(context => { received.Writer.TryWrite(new Delivery(context.Message.OutboxMessageId, expected.Matches(context.Message.Data))); return Task.CompletedTask; });
             });
         });
         await bus.StartAsync();
@@ -52,19 +61,20 @@ internal static class BrokerComparison
         await rawReader.QueueDeclareAsync(RawQueue, durable: true, exclusive: false, autoDelete: false);
         await rawReader.QueuePurgeAsync(RawQueue);
         var rawConsumer = new AsyncEventingBasicConsumer(rawReader);
-        rawConsumer.ReceivedAsync += async (_, delivery) => await received.Writer.WriteAsync(JsonSerializer.Deserialize<ComparisonMessage>(delivery.Body.Span, Program.Json)!);
+        rawConsumer.ReceivedAsync += (_, delivery) => { received.Writer.TryWrite(Delivery.Read(delivery.Body.Span, expected)); return Task.CompletedTask; };
         await rawReader.BasicConsumeAsync(RawQueue, autoAck: true, rawConsumer);
         await using var rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(rawConnection, new RabbitMqOutboxPublisherOptions { RoutingKey = RawQueue, ChannelCount = 4 });
         OutboxDispatcher Dispatcher(IOutboxStore store, int batchSize, int parallelism, bool batch = false) => new(store, rawPublisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism, BatchPublish = batch }), NullLogger<OutboxDispatcher>.Instance);
+        NpgsqlPooledOutboxStore DispatchStore() => new(dispatchDb);
         Adapter[] adapters =
         [
-            new PrinczAdapter(db, name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),
-            new PrinczAdapter(db, name: "PrinczDispatcher-p16", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16)),
-            new PrinczAdapter(db, name: "PrinczDispatcher-p16-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true)),
-            new PrinczAdapter(db, name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
-            new PrinczAdapter(db, name: "PrinczDispatcher-p64-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64, batch: true)),
-            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
-            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(db) { Completion = OutboxCompletion.DeleteMessage }, name: "PrinczDispatcher-p64-delete", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p4", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 4)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p16", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p16-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p64-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64, batch: true)),
+            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDispatchDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(dispatchDb) { Completion = OutboxCompletion.DeleteMessage }, name: "PrinczDispatcher-p64-delete", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
             new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true),
             new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native"),
             new WolverineNativeAdapter(db, WolverineNativeMode.Flush, "Wolverine-native-asynccommit", asyncDb),
@@ -73,18 +83,26 @@ internal static class BrokerComparison
         ];
         adapters = Program.FilterAdapters(adapters);
         var raw = new List<object>();
+        // Kept across operations, so the clock holds no array of the harness.
+        var delivered = new Delivery[100];
         try
         {
             foreach (var a in adapters)
             {
                 Console.WriteLine($"Initializing broker {a.Name}"); await a.Initialize();
+                // One source per row, as a worker has one stopping token; Operation arms it. Reading without a token lets the channel
+                // reuse its waiter, so a delivery that never comes instead completes the channel and fails the read.
+                using var deadline = new CancellationTokenSource();
+                using var stalled = deadline.Token.UnsafeRegister(static writer => ((ChannelWriter<Delivery>)writer!).TryComplete(new TimeoutException("A delivery did not arrive within the operation's limit")), received.Writer);
                 try
                 {
                     foreach (var payloadBytes in new[] { 512, 8192 })
+                    {
+                        expected.Set(Program.CreateMessages(1, payloadBytes)[0].Data);
                         foreach (var batchSize in new[] { 1, 100 })
                         {
                             await a.Reset();
-                            for (var warm = 0; warm < 3; warm++) { var seed = Program.CreateMessages(batchSize, payloadBytes); await a.Write(seed, true); await Operation(a, seed, received.Reader, bus); }
+                            for (var warm = 0; warm < WarmUpOperations; warm++) { var seed = Program.CreateMessages(batchSize, payloadBytes); await a.Write(seed, true); await Operation(a, batchSize, received.Reader, bus, deadline, delivered); }
                             await a.Reset();
                             for (var sample = 0; sample < samples; sample++)
                             {
@@ -95,12 +113,11 @@ internal static class BrokerComparison
                                     var messages = Program.CreateMessages(batchSize, payloadBytes);
                                     await a.Write(messages, true);
                                     var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
-                                    var delivered = await Operation(a, messages, received.Reader, bus);
+                                    await Operation(a, batchSize, received.Reader, bus, deadline, delivered);
                                     times[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                                     allocated += GC.GetTotalAllocatedBytes(true) - before;
-                                    var expected = messages.ToDictionary(x => x.OutboxMessageId, x => x.Data);
-                                    Program.Assert(delivered.Length == batchSize, $"{a.Name}: delivered count");
-                                    foreach (var message in delivered) Program.Assert(expected.Remove(message.OutboxMessageId, out var data) && data == message.Data, $"{a.Name}: duplicate, unexpected identity or payload mismatch");
+                                    var ids = messages.Select(x => x.OutboxMessageId).ToHashSet();
+                                    foreach (var delivery in delivered.AsSpan(0, batchSize)) Program.Assert(delivery.Intact && ids.Remove(delivery.Id), $"{a.Name}: duplicate, unexpected identity or payload mismatch");
                                     await a.VerifyDispatched(batchSize);
                                 }
                                 Array.Sort(times); var elapsed = times.Sum() / 1000;
@@ -110,6 +127,7 @@ internal static class BrokerComparison
                                 await a.Reset();
                             }
                         }
+                    }
                 }
                 finally { await a.DisposeAsync(); }
             }
@@ -120,13 +138,45 @@ internal static class BrokerComparison
         }
         finally { await bus.StopAsync(); }
     }
-    private static async Task<ComparisonMessage[]> Operation(Adapter adapter, ComparisonMessage[] messages, ChannelReader<ComparisonMessage> receiver, IPublishEndpoint publisher)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask Operation(Adapter adapter, int count, ChannelReader<Delivery> receiver, IPublishEndpoint publisher, CancellationTokenSource deadline, Delivery[] delivered)
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        await adapter.Dispatch(publisher, messages.Length, timeout.Token);
-        var delivered = new ComparisonMessage[messages.Length]; for (var i = 0; i < delivered.Length; i++) delivered[i] = await receiver.ReadAsync(timeout.Token);
+        deadline.CancelAfter(OperationTimeout);
+        await adapter.Dispatch(publisher, count, deadline.Token);
+        for (var i = 0; i < count; i++) delivered[i] = await receiver.ReadAsync();
         // Its delivery service commits after the broker publish completes. Include durable completion, not merely consumer arrival.
-        if (adapter is MassTransitAdapter) await WaitForCompletion(adapter, messages.Length).WaitAsync(timeout.Token);
-        return delivered;
+        if (adapter is MassTransitAdapter) await WaitForCompletion(adapter, count).WaitAsync(deadline.Token);
+        // Disarmed rather than reset: TryReset would also drop the registration that fails a stalled read.
+        deadline.CancelAfter(Timeout.InfiniteTimeSpan);
     }
+}
+
+/// <summary>
+/// What a consumer reports of one delivery: its id, and whether its data was the cell's text. <see cref="Read"/> takes both
+/// from the body with a <see cref="Utf8JsonReader"/>, so a consumer allocates nothing per delivery and B/op shows the sender.
+/// </summary>
+internal readonly record struct Delivery(Guid Id, bool Intact)
+{
+    internal static Delivery Read(ReadOnlySpan<byte> json, ExpectedData expected)
+    {
+        var reader = new Utf8JsonReader(json);
+        Guid id = default; var intact = false;
+        while (reader.Read())
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1) continue;
+            if (reader.ValueTextEquals("outboxMessageId"u8)) { reader.Read(); id = reader.GetGuid(); }
+            else if (reader.ValueTextEquals("data"u8)) { reader.Read(); intact = expected.Matches(ref reader); }
+        }
+        return new(id, intact);
+    }
+}
+
+/// <summary>The data text every message of a cell carries (<see cref="Program.CreateMessages"/> repeats one text per size). Set outside the clock.</summary>
+internal sealed class ExpectedData
+{
+    private volatile string _text = "";
+    private volatile byte[] _utf8 = [];
+    internal void Set(string text) { _utf8 = Encoding.UTF8.GetBytes(text); _text = text; }
+    internal bool Matches(string text) => text == _text;
+    internal bool Matches(ref Utf8JsonReader reader) => reader.TokenType == JsonTokenType.String && reader.ValueTextEquals(_utf8);
 }

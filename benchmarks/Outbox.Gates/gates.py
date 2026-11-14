@@ -39,7 +39,8 @@ from pathlib import Path
 HOST_CLASSES = {"shared": 0.05, "dedicated": 0.03, "bare-metal": 0.01}
 MIN_SAMPLES = 5
 ALLOCATION_TOLERANCE = 0.01
-PLAN = "docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md"
+# The items below come from decision O-3, recorded in that README section; the items of 2026-11-11 were decided on 2026-11-12.
+PLAN = "benchmarks/Outbox.Comparisons/README.md, What counts as overtaken (decision O-3)"
 DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare"
 
 # ---- What one round runs. An arm is one process: a build ("base" or "head") and, where the lane can filter, one row.
@@ -48,7 +49,17 @@ DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username
 # step through delay_proxy.py.
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
-STEPS = []
+# Decision O-3: each default Princz row against each Wolverine target of its lane, all on this build, one row per process.
+# The by-design rows (*-asynccommit, Wolverine-native-store-batch, end to end at batch 1 against Wolverine-native,
+# -native-asynccommit and -native-confirmed) are not targets, so they are not measured here.
+STEPS = [
+    Step("producer", "comparisons", ["--iterations", "20"], "producer",
+         [Arm("head", "PrinczArray"), Arm("head", "Princz"), Arm("head", "Wolverine"), Arm("head", "Wolverine-native-publish"),
+          Arm("head", "Wolverine-native-publish-batched")]),
+    Step("storage", "comparisons", ["--storage", "--iterations", "10"], "", [Arm("head", "Princz"), Arm("head", "Princz-readbuffer"), Arm("head", "Wolverine")]),
+    Step("endtoend", "comparisons", ["--broker", "--iterations", "10"], "endtoend", [Arm("head", "PrinczDispatcher-p16"), Arm("head", "Wolverine-native-pass")]),
+    Step("inbox", "comparisons", ["--inbox", "--iterations", "20"], "", [Arm("head", "Princz-repository"), Arm("head", "Wolverine-store")], delayed=True),
+]
 
 # ---- What decides an item. A cell is (step, build, lane, row, payload bytes, batch); payload None takes the lane's only one.
 # A BenchmarkDotNet cell is ("bdn", job, method).
@@ -58,11 +69,43 @@ STEPS = []
 # ahead_share: the share of rounds a faster check needs B ahead in; 1.0 is every round.
 Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share", defaults=(True, 0.0, 1.0))
 
-# Nothing waits for a decision. The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12:
-# docs/performance/decision-gates-2026-11-12.md has the runs and the decisions, and this file's history has their
-# steps and checks. An undecided change adds its item here, its arms to STEPS and its checks to CHECKS.
-ITEMS = {}
-CHECKS = []
+# The items of plan 2026-11-11 (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12: docs/performance/decision-gates-2026-11-12.md
+# has the runs and the decisions, and this file's history has their steps and checks. An undecided change adds its item here,
+# its arms to STEPS and its checks to CHECKS.
+ITEMS = {
+    "O3-producer": "Saving: PrinczArray (the default writer) past Wolverine, Wolverine-native-publish and -publish-batched",
+    "O3-read": "Reading: Princz past Wolverine",
+    "O3-complete": "Completing: Princz past Wolverine",
+    "O3-endtoend": "End to end: PrinczDispatcher-p16 past Wolverine-native-pass",
+    "O3-inbox": "Inbox, delayed database: Princz-repository past Wolverine-store",
+    "R3": "Read Buffer Size 64 KiB on the dispatch source (decision O-5)",
+}
+_CELLS = [(payload, batch) for payload in (512, 8192) for batch in (1, 100)]
+
+
+def _past(item, step, lane, target, row, payload, batch, required=True):
+    """B (head's Princz row) faster than A (head's Wolverine target) in the same rounds, nine rounds of ten."""
+    where = f"{payload} B x {batch}" if payload else lane
+    return Check(item, f"{where}: {row} past {target}", "rate", "faster", (step, "head", lane, target, payload, batch),
+                 (step, "head", lane, row, payload, batch), required, ahead_share=0.9)
+
+
+CHECKS = (
+    [_past("O3-producer", "producer", "producer", target, "PrinczArray", p, b)
+     for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched") for p, b in _CELLS]
+    + [_past("O3-producer", "producer", "producer", "Wolverine", "Princz", p, b, required=False) for p, b in _CELLS]
+    + [_past(f"O3-{lane}", "storage", lane, "Wolverine", "Princz", p, b) for lane in ("read", "complete") for p, b in _CELLS]
+    + [_past("O3-read", "storage", "read", "Wolverine", "Princz-readbuffer", 8192, b, required=False) for b in (1, 100)]
+    + [_past("O3-endtoend", "endtoend", "endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", p, b) for p, b in _CELLS]
+    + [_past("O3-inbox", "inbox", lane, "Wolverine-store", "Princz-repository", None, 1) for lane in ("inbox-first", "inbox-duplicate")]
+    # The larger buffer must earn its place where a payload outgrows the default 8 KiB buffer, and cost nothing at 512 B.
+    + [Check("R3", f"Read 8192 B x {b}: Princz-readbuffer faster than Princz", "rate", "faster", ("storage", "head", "read", "Princz", 8192, b),
+             ("storage", "head", "read", "Princz-readbuffer", 8192, b), ahead_share=0.9) for b in (1, 100)]
+    + [Check("R3", f"Read 512 B x {b}: Princz-readbuffer not slower than Princz", "rate", "not_slower", ("storage", "head", "read", "Princz", 512, b),
+             ("storage", "head", "read", "Princz-readbuffer", 512, b)) for b in (1, 100)]
+    + [Check("R3", f"Read 8192 B x {b}: allocation not above Princz", "alloc", "alloc_not_above", ("storage", "head", "read", "Princz", 8192, b),
+             ("storage", "head", "read", "Princz-readbuffer", 8192, b), required=False) for b in (1, 100)]
+)
 
 MET, NOT_SHOWN, WORSE, UNCLEAR, MISSING = "met", "not shown", "worse", "unclear", "not measured"
 HIGHER_IS_BETTER = {"rate": True, "time": False, "alloc": False, "ns": False}

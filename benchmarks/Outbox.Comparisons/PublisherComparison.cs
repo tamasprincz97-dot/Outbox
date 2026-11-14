@@ -1,7 +1,10 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using MassTransit;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using Princz.Outbox;
@@ -10,7 +13,7 @@ using Princz.Outbox.Transport.RabbitMq;
 
 namespace Outbox.Comparisons;
 
-/// <summary>Stored bytes through confirmed publish and consumer arrival. Database work is excluded.</summary>
+/// <summary>Stored bytes through the dispatcher's publish path, confirmed publish and consumer arrival. Database work is excluded.</summary>
 internal static class PublisherComparison
 {
     internal static async Task Run(int samples, int iterations, string output)
@@ -18,10 +21,11 @@ internal static class PublisherComparison
         Directory.CreateDirectory(output);
         MessageTypeHelper.Add(1, typeof(ComparisonMessage));
         var rows = new List<object>();
-        // -batch: the publisher's own batch path, one PublishBatchAsync per operation. The other rows publish message by message.
+        var expected = new ExpectedData();
+        // -batch: OutboxOptions.BatchPublish, so the dispatcher hands each batch to the publisher's own batch path. The other rows publish message by message.
         foreach (var (direct, parallelism, batch) in new[] { (false, 4, false), (true, 4, false), (true, 16, false), (true, 16, true), (true, 64, false) })
         {
-            var receiver = System.Threading.Channels.Channel.CreateUnbounded<ComparisonMessage>();
+            var receiver = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
             IBusControl? bus = null;
             IConnection? connection = null;
             IChannel? reader = null;
@@ -40,12 +44,7 @@ internal static class PublisherComparison
                     await reader.QueueDeclareAsync("outbox-publisher-direct", durable: true, exclusive: false, autoDelete: false);
                     await reader.QueuePurgeAsync("outbox-publisher-direct");
                     var consumer = new AsyncEventingBasicConsumer(reader);
-                    consumer.ReceivedAsync += async (_, args) =>
-                    {
-                        var message = JsonSerializer.Deserialize<ComparisonMessage>(args.Body.Span, Program.Json)
-                            ?? throw new InvalidOperationException("Null direct message");
-                        await receiver.Writer.WriteAsync(message);
-                    };
+                    consumer.ReceivedAsync += (_, args) => { receiver.Writer.TryWrite(Delivery.Read(args.Body.Span, expected)); return Task.CompletedTask; };
                     await reader.BasicConsumeAsync("outbox-publisher-direct", autoAck: true, consumer);
                     rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
                         new RabbitMqOutboxPublisherOptions { RoutingKey = "outbox-publisher-direct", ChannelCount = 4 });
@@ -59,40 +58,48 @@ internal static class PublisherComparison
                         cfg.ReceiveEndpoint("outbox-publisher-mt", e =>
                         {
                             e.PrefetchCount = 100; e.ConcurrentMessageLimit = 1; e.PurgeOnStartup = true; e.AutoDelete = true;
-                            e.Handler<ComparisonMessage>(async context => await receiver.Writer.WriteAsync(context.Message));
+                            e.Handler<ComparisonMessage>(context => { receiver.Writer.TryWrite(new Delivery(context.Message.OutboxMessageId, expected.Matches(context.Message.Data))); return Task.CompletedTask; });
                         });
                     });
                     await bus.StartAsync();
                     publisher = new MassTransitOutboxPublisher(bus, new SystemTextJsonOutboxSerializer(Program.Json));
                 }
+                // The real dispatcher over an in-memory store, as the process lane runs it, so these rows measure its in-flight window
+                // (or its batch path) rather than a fan-out of the harness's own.
+                var store = new ProcessComparison.MemoryStore([]);
+                // One source per row, armed per operation, as in the broker lane; a delivery that never comes completes the channel.
+                using var deadline = new CancellationTokenSource();
+                using var stalled = deadline.Token.UnsafeRegister(static writer => ((ChannelWriter<Delivery>)writer!).TryComplete(new TimeoutException("A delivery did not arrive within the operation's limit")), receiver.Writer);
+                var delivered = new Delivery[100];
                 foreach (var bytes in new[] { 512, 8192, 51200 })
+                {
+                    expected.Set(Program.CreateMessages(1, bytes)[0].Data);
                     foreach (var batchSize in new[] { 1, 100 })
                     {
-                        for (var warm = 0; warm < 3; warm++)
-                            await Operation(publisher, Program.CreateMessages(batchSize, bytes), receiver.Reader, parallelism, batch);
+                        // One dispatcher per batch size, as a worker keeps one.
+                        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism, BatchPublish = batch }), NullLogger<OutboxDispatcher>.Instance);
+                        for (var warm = 0; warm < BrokerComparison.WarmUpOperations; warm++)
+                        {
+                            store.Messages = Stored(Program.CreateMessages(batchSize, bytes));
+                            await Publish(dispatcher, batchSize, receiver.Reader, deadline, delivered);
+                        }
                         for (var sample = 0; sample < samples; sample++)
                         {
                             var times = new double[iterations]; long allocated = 0;
                             for (var iteration = 0; iteration < iterations; iteration++)
                             {
                                 var input = Program.CreateMessages(batchSize, bytes);
-                                // Identical stored input and concurrency. Wire formats and receiver frameworks differ.
-                                var stored = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1,
-                                    JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0, OutboxContentFormat.Json, OutboxContentEncoding.None)).ToArray();
-                                // The dispatcher rents its result array, so it is made outside the clock here.
-                                var results = batch ? new OutboxPublishResult[stored.Length] : null;
+                                store.Messages = Stored(input);
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
-                                var delivered = await Publish(publisher, stored, receiver.Reader, parallelism, results);
+                                await Publish(dispatcher, batchSize, receiver.Reader, deadline, delivered);
                                 times[iteration] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                                 allocated += GC.GetTotalAllocatedBytes(true) - before;
-                                var expected = input.ToDictionary(x => x.OutboxMessageId, x => x.Data);
-                                foreach (var message in delivered)
-                                    Program.Assert(expected.Remove(message.OutboxMessageId, out var data) && data == message.Data,
-                                        $"{name}: duplicate, unexpected identity or corrupt body");
-                                Program.Assert(expected.Count == 0, $"{name}: missing messages");
+                                var ids = input.Select(x => x.OutboxMessageId).ToHashSet();
+                                foreach (var delivery in delivered.AsSpan(0, batchSize))
+                                    Program.Assert(delivery.Intact && ids.Remove(delivery.Id), $"{name}: duplicate, unexpected identity or corrupt body");
                             }
                             Array.Sort(times);
-                            var row = new { Library = name, Boundary = "stored-bytes-confirmed-publish-and-consumer-arrival", PayloadBytes = bytes,
+                            var row = new { Library = name, Boundary = "stored-bytes-dispatched-confirmed-publish-and-consumer-arrival", PayloadBytes = bytes,
                                 BatchSize = batchSize, SampleNumber = sample, Iterations = iterations,
                                 MessagesPerSecond = iterations * batchSize / (times.Sum() / 1000), MeanMilliseconds = times.Average(),
                                 P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations };
@@ -101,6 +108,7 @@ internal static class PublisherComparison
                             await File.WriteAllTextAsync(Path.Combine(output, "samples.json"), JsonSerializer.Serialize(rows, new JsonSerializerOptions { WriteIndented = true }));
                         }
                     }
+                }
                 Program.Assert(!receiver.Reader.TryRead(out _), $"{name}: unexpected extra message");
             }
             finally
@@ -114,36 +122,25 @@ internal static class PublisherComparison
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new
         {
             completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
-            boundary = "Already stored compact JSON -> concurrent publishes (the -p suffix) over four channels for the direct route -> all confirmations and consumer arrival. No PostgreSQL, input serialization or buffer rent in timing. The -batch row makes one PublishBatchAsync call per operation, which sends on one channel with at most -p messages unconfirmed; its -p twin without -batch is the same limit message by message.",
+            boundary = "Already stored compact JSON -> the real OutboxDispatcher over an in-memory store (no PostgreSQL), so the clock holds its batch copy, outcome bookkeeping and publish path: message by message through its in-flight window, at most -p unconfirmed, over four channels for the direct route; -batch sets OutboxOptions.BatchPublish, so a batch of more than one is one PublishBatchAsync call on one channel with at most -p unconfirmed, and a batch of one takes the single call -> all confirmations and consumer arrival. No input serialization in timing. 50 warm-up operations per cell.",
             durability = "Persistent messages, durable queues, broker confirms; direct uses mandatory routing. Direct routes to its queue; MT publishes its normal envelope through message-type exchange.",
-            allocation = "Process-wide GC.GetTotalAllocatedBytes(true), producer AND consumer allocations; excludes native and broker memory.",
+            allocation = "Process-wide GC.GetTotalAllocatedBytes(true), producer AND consumer allocations; excludes native and broker memory. The direct consumer reads the id and compares the data with a Utf8JsonReader, building no message; the MT consumer's pipeline deserializes as it always does.",
             limitations = "Framework replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receiver vs MT envelope and MT consumer pipeline. One adapter active at a time; sequential adapter order; local Docker shared host. Not a universal transport ranking."
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    private static async Task Operation(IOutboxPublisher publisher, ComparisonMessage[] input, ChannelReader<ComparisonMessage> receiver, int parallelism, bool batch)
-    {
-        var messages = input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0, OutboxContentFormat.Json, OutboxContentEncoding.None)).ToArray();
-        await Publish(publisher, messages, receiver, parallelism, batch ? new OutboxPublishResult[messages.Length] : null);
-    }
+    // Identical stored input for every row. Wire formats and receiver frameworks differ.
+    private static OutboxStoredMessage[] Stored(ComparisonMessage[] input) =>
+        [.. input.Select(m => new OutboxStoredMessage(m.OutboxMessageId, 1, JsonSerializer.SerializeToUtf8Bytes(m, Program.Json), 0, OutboxContentFormat.Json, OutboxContentEncoding.None))];
 
-    /// <summary>With <paramref name="results"/>, one call of the publisher's batch path; without, one publish per message.</summary>
-    private static async Task<ComparisonMessage[]> Publish(IOutboxPublisher publisher, OutboxStoredMessage[] messages, ChannelReader<ComparisonMessage> receiver, int parallelism,
-        OutboxPublishResult[]? results)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask Publish(OutboxDispatcher dispatcher, int count, ChannelReader<Delivery> receiver, CancellationTokenSource deadline, Delivery[] delivered)
     {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        if (results is not null)
-        {
-            await ((IOutboxBatchPublisher)publisher).PublishBatchAsync(messages, results, parallelism, deadline.Token);
-            Program.Assert(Array.TrueForAll(results, static result => result.Status == OutboxPublishStatus.Published), "batch publish: a message was not confirmed");
-        }
-        else
-        {
-            await Parallel.ForAsync(0, messages.Length, new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = deadline.Token },
-                async (i, ct) => await publisher.PublishAsync(messages[i], ct));
-        }
-        var received = new ComparisonMessage[messages.Length];
-        for (var i = 0; i < received.Length; i++) received[i] = await receiver.ReadAsync(deadline.Token);
-        return received;
+        deadline.CancelAfter(BrokerComparison.OperationTimeout);
+        var result = await dispatcher.DispatchAsync(deadline.Token);
+        if (result.Acquired != count || result.Acknowledged != count) Program.Fail($"a message was not confirmed: {result}");
+        for (var i = 0; i < count; i++) delivered[i] = await receiver.ReadAsync();
+        // Disarmed rather than reset: TryReset would also drop the registration that fails a stalled read.
+        deadline.CancelAfter(Timeout.InfiniteTimeSpan);
     }
 }

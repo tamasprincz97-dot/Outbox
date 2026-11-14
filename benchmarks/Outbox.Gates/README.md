@@ -7,7 +7,22 @@ job log and to the `decision-gates` artifact on the run page, kept 7 days.
 
 ## What waits for a decision
 
-Nothing. `STEPS`, `ITEMS` and `CHECKS` in `gates.py` are empty, so the gates job is skipped.
+Whether each default Princz row has overtaken the Wolverine rows that keep the same guarantees (decision O-3,
+`benchmarks/Outbox.Comparisons/README.md`, "What counts as overtaken"). Every arm runs this build, one row per process, and
+each check is `faster` with the Wolverine row as A, the Princz row as B and nine rounds of ten ahead:
+
+| Item | Step and arms | Required checks |
+| --- | --- | --- |
+| `O3-producer` | `producer`: `PrinczArray`, `Princz`, `Wolverine`, `Wolverine-native-publish`, `Wolverine-native-publish-batched` | `PrinczArray`, the default writer, past each Wolverine row in all four cells; the Batch writer (row `Princz`) against `Wolverine` supports |
+| `O3-read`, `O3-complete` | `storage`: `Princz`, `Princz-readbuffer`, `Wolverine` | `Princz` past `Wolverine` in all four cells of each lane |
+| `O3-endtoend` | `endtoend`: `PrinczDispatcher-p16`, `Wolverine-native-pass` | `PrinczDispatcher-p16` past `Wolverine-native-pass` in all four cells |
+| `O3-inbox` | `inbox`, through `delay_proxy.py`: `Princz-repository`, `Wolverine-store` | first delivery and duplicate |
+| `R3` | the `storage` arms above | `Princz-readbuffer` (Read Buffer Size 64 KiB on the dispatch source) faster than `Princz` at 8 KB, and not slower at 512 B; allocation at 8 KB supports. Decides O-5 |
+
+The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-store-batch`, and end to end at batch 1 against
+`Wolverine-native`, `-native-asynccommit` and `-native-confirmed`) are by design, not targets, so no arm measures them.
+`OutboxCompletion.DeleteInline` gets its arm and checks when it lands. A complete cell at 512 B is expected to stay "not shown"
+until the completion default (O-1) changes.
 
 The items of `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md` (B1, C1, C2, E1, A1, A2) were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
@@ -37,7 +52,7 @@ gate's own figure; `ahead_share=0.9` allows one round in ten behind.
 Latchkey CI cannot read pull request labels and does not run on `labeled`, so the opt-ins are markers in a commit
 message of the pull request, read by `ci/gates-decide.sh`:
 
-- On a pull request with a commit whose message carries `[benchmark-gates]`, on every push, while `gates.py` holds a step or a check. Ten rounds of about two minutes, then the BenchmarkDotNet session of about twenty when a check reads it.
+- On a pull request with a commit whose message carries `[benchmark-gates]`, on every push, while `gates.py` holds a step or a check. Ten rounds (about two minutes each for the steps of 2026-11-11; the O-3 steps are not timed yet), then the BenchmarkDotNet session of about twenty when a check reads it.
 - On a pull request that changes this folder or the workflow, without a marker, under the same condition.
 - The stall comparison on the marker `[benchmark-experiments]`. About 15 minutes.
 - A marker keeps its runs going on every later push of the pull request. To stop them, start the workflow by hand instead (an empty commit `git commit --allow-empty -m "[benchmark-gates]"` adds one).
@@ -104,7 +119,7 @@ cd ../..
 python3 benchmarks/Outbox.Gates/gates.py report artifacts/gates/results artifacts/gates/results/report.md --host-class shared --bdn artifacts/gates/results/bdn
 ```
 
-With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. One round takes about two minutes; `--steps process,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
+With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. The steps of O-3 measure only this build, but `run` still takes `--base-comparisons`. One round runs twelve harness processes (not timed yet); `--steps storage,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
 
 `OUTBOX_GATES_JOB=dry` (or `short`) makes the BenchmarkDotNet session a dry run; `--job Dry` on the command line would add a third job instead of changing the two.
 
