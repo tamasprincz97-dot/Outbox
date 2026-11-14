@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using DotNext.Buffers;
@@ -273,7 +273,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         foreach (var lane in new[] { OutboxReadLane.Fresh, OutboxReadLane.Due })
         {
             await using var batch = await store.ReadBatchAsync(10, lane);
-            foreach (var message in batch.Messages) claimed[message.Id] = (message.TraceParent, message.CorrelationId);
+            foreach (var message in batch.Messages) claimed[message.Id] = (message.TraceParent.IsEmpty ? null : System.Text.Encoding.UTF8.GetString(message.TraceParent.Span), message.CorrelationId);
         }
         Assert.Equal(expected, claimed);
 

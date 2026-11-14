@@ -22,7 +22,6 @@
   <ItemGroup>
     <ProjectReference Include="../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" />
     <PackageReference Include="CommunityToolkit.Diagnostics" />
-    <PackageReference Include="DotNext" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.ObjectPool" />
     <PackageReference Include="Microsoft.Extensions.Options" />

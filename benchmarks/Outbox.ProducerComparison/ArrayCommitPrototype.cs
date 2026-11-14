@@ -55,7 +55,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
             _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset, encoding);
         }
 
-        public async Task CommitAsync(CancellationToken ct = default)
+        public async ValueTask CommitAsync(CancellationToken ct = default)
         {
             await _lifetime.Operation.WaitAsync(ct);
             try

@@ -58,12 +58,17 @@ def load(root):
             for row in rows:
                 groups.setdefault((lane, row["Library"], row["PayloadBytes"], row["BatchSize"]), []).append(row)
             for key, group in groups.items():
+                boundaries = {row.get("Boundary") for row in group}
+                if len(boundaries) > 1:
+                    problems.append(f"{name(key)} mixes measurement boundaries")
+                    continue
                 rates = [row["MessagesPerSecond"] for row in group]
                 allocated = [row["AllocatedBytesPerOperation"] for row in group]
                 if not all(math.isfinite(x) and x > 0 for x in rates) or not all(math.isfinite(x) and x >= 0 for x in allocated):
                     problems.append(f"{name(key)} has an invalid measurement")
                     continue
                 cells[key] = {
+                    "boundary": boundaries.pop(),
                     "rate": statistics.median(rates),
                     "min": min(rates),
                     "max": max(rates),
@@ -96,7 +101,7 @@ def keep_lower(cells, recheck):
     """Each cell keeps the lower allocation of its run and the recheck run, and the samples of both."""
     if recheck and os.path.isdir(recheck):
         for key, cell in load(recheck)[0].items():
-            if key in cells:
+            if key in cells and cells[key]["boundary"] == cell["boundary"]:
                 cells[key]["allocated"] = min(cells[key]["allocated"], cell["allocated"])
                 cells[key]["allocations"] = sorted(cells[key]["allocations"] + cell["allocations"])
 
@@ -118,7 +123,10 @@ def compare(current, baseline):
     for key in sorted(current):
         cell, old = current[key], baseline.get(key)
         change = ""
-        if old is not None:
+        if old is not None and cell["boundary"] != old["boundary"]:
+            if is_ours(key[0], key[1]):
+                warnings.append(f"{name(key)}: measurement boundary changed; allocation gate skipped")
+        elif old is not None:
             diff = cell["allocated"] - old["allocated"]
             change = f"{diff:+,.0f}"
             if is_ours(key[0], key[1]):

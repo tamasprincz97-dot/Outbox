@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -48,6 +49,17 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
 
     /// <summary>How many of the pool's connections are still inside a transaction.</summary>
     private async Task<int> BusyAsync(string pool) => (await PoolSessions.CountAsync(TestDbContextFactory.ConnectionString, pool)).Busy;
+
+    /// <summary>A pooled store's empty read rolls back after it has returned, so its connection is busy a moment longer.</summary>
+    private async Task<int> BusyAfterBackgroundRollbacksAsync(string pool)
+    {
+        for (var waited = 0; ; waited += 20)
+        {
+            var busy = await BusyAsync(pool);
+            if (busy == 0 || waited >= 10_000) return busy;
+            await Task.Delay(20);
+        }
+    }
 
     [Theory]
     [InlineData(false)]
@@ -105,7 +117,45 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         await using (var again = await store.ReadBatchAsync(2))
             Assert.Empty(again.Messages);
         // A pooled store holds no connection between batches; a lane store keeps its lane.
-        if (!lanes) Assert.Equal(0, await BusyAsync(pool));
+        if (!lanes) Assert.Equal(0, await BusyAfterBackgroundRollbacksAsync(pool));
+    }
+
+    /// <summary>DeleteInline: one chained save deletes the row stored inline and marks the one stored out of line, and the batch
+    /// it claims knows which of its own rows are which.</summary>
+    [Fact]
+    public async Task SaveAndReadNext_WithDeleteInline_DeletesAndMarks_AndTheClaimedBatchRoutesItsOwnRows()
+    {
+        Guid[] ids;
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+            // Random, so incompressible: the 8 KB contents go out of line (TOAST), the 512 B ones stay in their rows.
+            int[] sizes = [512, 8192, 8192, 512];
+            ids = sizes.Select((_, i) => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - 10))).ToArray();
+            for (var i = 0; i < sizes.Length; i++)
+                db.OutboxMessages.Add(new OutboxMessageEntity
+                {
+                    Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None,
+                    Content = RandomNumberGenerator.GetBytes(sizes[i]),
+                });
+            await db.SaveChangesAsync();
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = Layout, Completion = OutboxCompletion.DeleteInline };
+        var first = await store.ReadBatchAsync(2);
+
+        var (saved, next) = await first.SaveAndReadNextAsync(ids[..2], default, batchSize: 2);
+
+        Assert.Equal(new OutboxSavedOutcomes(Completed: 2, Retried: 0, Released: 0), saved);
+        Assert.NotNull(next);
+        Assert.Equal(ids[2..], IdsOf(next));
+        await first.DisposeAsync();
+        await using (next)
+            Assert.Equal(2, (await next.SaveAsync(ids[2..], default)).Completed);
+        await using var verify = TestDbContextFactory.CreateDbContext();
+        var rows = await verify.OutboxMessages.AsNoTracking().OrderBy(m => m.Id).ToListAsync();
+        Assert.Equal(ids[1..3], rows.Select(m => m.Id));
+        Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
     }
 
     [Fact]

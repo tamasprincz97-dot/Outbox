@@ -8,7 +8,16 @@ Owner decisions (2026-11-14):
 - O-6: EF maps the five default columns with SetBeforeSaveBehavior(Ignore).
 - RabbitMQ.Client 7.2.2: BasicProperties is sealed and a confirm channel copies any other IAmqpHeader per publish, so no custom header type; byte[] header values are wire-identical to strings.
 
-Status: plan only. Implementation not started (the implementer run was cut off).
+## Integration review
+
+The implementation is in `perf/overtake-wolverine`. The historical measurements and estimates below predate this integration.
+
+- O-1 measures the opt-in completion policy separately from O-3. The supported PostgreSQL floor is 14, so the policy uses stored payload size to approximate TOAST placement. It needs a quiet-host ten-round comparison before any default change.
+- O-3 excludes the native-confirmed batch-one comparison from the required scoreboard because it skips the database claim. Its diagnostic row remains available. Publisher allocation comparisons require the same measurement boundary.
+- O-5 still needs the 128 KiB memory check. The existing 64 KiB read-buffer and Tuning arms are experiments. The existing read defaults remain active.
+- Item 9 separates the publisher's in-flight ownership from the caller's ownership of the returned waiter. Confirmation may arrive before the caller is ready to await it. The typed fast result is used only when the send finished writing and registered before confirmation took ownership.
+- The worker retains cancelable notifier waits. Its allocation probe allows the cost of that wait. The Array writer pools its payload writer. The Batch and Copy writers still own theirs.
+- The PostgreSQL read converts traceparent to UTF-8 bytea on the server so the transport receives UTF-8 even when the connection uses another encoding. Producer writes and storage remain text.
 
 # Plan for the next stage: overtake Wolverine's remaining cells and remove allocations
 

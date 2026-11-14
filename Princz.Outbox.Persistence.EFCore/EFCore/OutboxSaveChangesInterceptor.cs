@@ -12,9 +12,9 @@ namespace Princz.Outbox.Persistence.EFCore
     /// </summary>
     public sealed class OutboxSaveChangesInterceptor : SaveChangesInterceptor, IDbTransactionInterceptor
     {
-        // Nodes are immutable so additions in a child ExecutionContext cannot mutate its parent.
+        // The chain's links are immutable so additions in a child ExecutionContext cannot mutate its parent.
         // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
-        private static readonly AsyncLocal<AmbientNode?> Pending = new();
+        private static readonly AsyncLocal<PendingMessage?> Pending = new();
         private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
 
         private readonly IOutboxSerializer _serializer;
@@ -54,8 +54,7 @@ namespace Princz.Outbox.Persistence.EFCore
         public static void AddPendingMessage(Type messageType, object message)
         {
             var id = ValidateMessage(messageType, message);
-            Pending.Value = new AmbientNode(new PendingMessage(new OutboxPendingMessage(messageType, message, id,
-                OutboxEventId.CurrentTraceParent())), TrimConsumedHead());
+            Pending.Value = new PendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent(), TrimConsumedHead());
         }
 
         /// <summary>
@@ -76,7 +75,7 @@ namespace Princz.Outbox.Persistence.EFCore
             lock (state)
             {
                 state.ResetForLease(dbContext.ContextId);
-                state.Pending.Add(new PendingMessage(new OutboxPendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent())));
+                state.Pending.Add(new PendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent(), previous: null));
             }
         }
 
@@ -195,18 +194,19 @@ namespace Princz.Outbox.Persistence.EFCore
                     ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
                 if (state.Pending.Count == 0 && ambientHead is null)
                     return;
-                attempt = new SaveAttempt();
+                // Sized for every candidate, so neither list grows while the save runs.
+                var capacity = state.Pending.Count;
+                for (var node = ambientHead; node is not null; node = node.Previous)
+                    capacity++;
+                attempt = new SaveAttempt(capacity);
                 foreach (var pending in state.Pending)
                     attempt.Claim(pending);
 
-                if (ambientHead is not null)
-                {
-                    var ambient = new List<PendingMessage>();
-                    for (var node = ambientHead; node is not null; node = node.Previous)
-                        ambient.Add(node.Message);
-                    for (var i = ambient.Count - 1; i >= 0; i--)
-                        attempt.Claim(ambient[i]);
-                }
+                // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
+                var ambientStart = attempt.Messages.Count;
+                for (var node = ambientHead; node is not null; node = node.Previous)
+                    attempt.Claim(node);
+                attempt.Messages.Reverse(ambientStart, attempt.Messages.Count - ambientStart);
                 if (attempt.Messages.Count == 0)
                     return;
                 state.Attempt = attempt;
@@ -217,11 +217,11 @@ namespace Princz.Outbox.Persistence.EFCore
                 var now = _timeProvider.GetUtcNow();
                 var format = _serializer.Format;
                 // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
-                foreach (var (_, item) in attempt.Messages)
+                foreach (var item in attempt.Messages)
                     OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
-                foreach (var (_, item) in attempt.Messages)
+                foreach (var item in attempt.Messages)
                 {
-                    var (content, encoding) = _serializer.Serialize(item.Message, item.MessageType);
+                    var (content, encoding) = _serializer.Serialize(item.Message!, item.MessageType);
                     var entity = new OutboxMessageEntity
                     {
                         Id = item.Id,
@@ -259,7 +259,7 @@ namespace Princz.Outbox.Persistence.EFCore
                     return 0;
                 saved = succeeded ? attempt.Messages.Count : 0;
                 state.Attempt = null;
-                foreach (var (pending, _) in attempt.Messages)
+                foreach (var pending in attempt.Messages)
                 {
                     if (succeeded)
                         pending.Complete(attempt);
@@ -282,15 +282,13 @@ namespace Princz.Outbox.Persistence.EFCore
             return saved;
         }
 
-        private static AmbientNode? TrimConsumedHead()
+        private static PendingMessage? TrimConsumedHead()
         {
             var node = Pending.Value;
-            while (node is not null && node.Message.IsConsumed)
+            while (node is not null && node.IsConsumed)
                 node = node.Previous;
             return node;
         }
-
-        private sealed record AmbientNode(PendingMessage Message, AmbientNode? Previous);
 
         private sealed class ContextPendingMessages(DbContextId contextId)
         {
@@ -308,7 +306,7 @@ namespace Princz.Outbox.Persistence.EFCore
                 // A pooled DbContext instance is reused; its lease identifies the logical owner.
                 // Abandon explicit work from a disposed lease and release any ambient snapshot.
                 if (Attempt is { } attempt)
-                    foreach (var (pending, _) in attempt.Messages)
+                    foreach (var pending in attempt.Messages)
                         pending.Release(attempt);
                 Pending.Clear();
                 Attempt = null;
@@ -317,49 +315,49 @@ namespace Princz.Outbox.Persistence.EFCore
             }
         }
 
-        private sealed class SaveAttempt
+        private sealed class SaveAttempt(int capacity)
         {
-            public List<(PendingMessage Pending, OutboxPendingMessage Message)> Messages { get; } = [];
-            public List<OutboxMessageEntity> AddedMessages { get; } = [];
+            public List<PendingMessage> Messages { get; } = new(capacity);
+            public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
 
             public void Claim(PendingMessage pending)
             {
-                if (pending.TryClaim(this, out var message))
-                    Messages.Add((pending, message!));
+                if (pending.TryClaim(this))
+                    Messages.Add(pending);
             }
         }
 
-        private sealed class PendingMessage(OutboxPendingMessage message)
+        /// <summary>
+        /// A buffered message, one object per message. An ambient one is also a link of the flow's chain (<see cref="Previous"/>);
+        /// a context-bound one has none. TraceParent is the traceparent of the Activity recorded when it was added.
+        /// </summary>
+        private sealed class PendingMessage(Type messageType, object message, Guid id, string? traceParent, PendingMessage? previous)
         {
             private static readonly object Consumed = new();
             private object? _owner;
-            private OutboxPendingMessage? _message = message;
+
+            public PendingMessage? Previous { get; } = previous;
+            public Type MessageType { get; } = messageType;
+            public Guid Id { get; } = id;
+            /// <summary>Null once consumed. Read only by the attempt that claimed it, so never null there.</summary>
+            public object? Message { get; private set; } = message;
+            public string? TraceParent { get; private set; } = traceParent;
 
             public bool IsConsumed => ReferenceEquals(Volatile.Read(ref _owner), Consumed);
 
-            public bool TryClaim(SaveAttempt owner, out OutboxPendingMessage? pending)
-            {
-                if (Interlocked.CompareExchange(ref _owner, owner, null) is not null)
-                {
-                    pending = null;
-                    return false;
-                }
-                pending = _message;
-                return true;
-            }
+            public bool TryClaim(SaveAttempt owner) => Interlocked.CompareExchange(ref _owner, owner, null) is null;
 
             public void Complete(SaveAttempt owner)
             {
                 if (!ReferenceEquals(Volatile.Read(ref _owner), owner))
                     return;
-                _message = null; // A restored parent node must not retain the consumed payload.
+                // A restored parent chain must not retain the consumed payload.
+                Message = null;
+                TraceParent = null;
                 Interlocked.Exchange(ref _owner, Consumed);
             }
 
             public void Release(SaveAttempt owner) => Interlocked.CompareExchange(ref _owner, null, owner);
         }
     }
-
-    /// <summary>A pending message; TraceParent is the traceparent of the Activity recorded when it was added.</summary>
-    internal sealed record OutboxPendingMessage(Type MessageType, object Message, Guid Id, string? TraceParent);
 }

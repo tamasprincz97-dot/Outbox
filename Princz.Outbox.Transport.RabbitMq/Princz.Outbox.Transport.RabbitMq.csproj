@@ -19,6 +19,7 @@
   <ItemGroup>
     <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
     <PackageReference Include="CommunityToolkit.Diagnostics" />
+    <PackageReference Include="CommunityToolkit.HighPerformance" />
     <PackageReference Include="DotNext.Threading" />
     <PackageReference Include="RabbitMQ.Client" />
   </ItemGroup>

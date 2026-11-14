@@ -98,8 +98,10 @@ namespace Princz.Outbox.Persistence.Npgsql
         /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed).
         /// DeleteMessage deletes the whole message: measured 35-47% less WAL at 512 B payloads under SingleTable and no payload
         /// rewrite, but no history of published messages, so <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no
-        /// effect. Retries, dead letters and replay are the same in every mode, and inbox deduplication does not depend on
-        /// outbox rows. Applies to the store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either
+        /// effect. DeleteInline deletes a message stored in its row and marks one whose content is stored out of line (TOAST, above
+        /// about 2 KB once compressed), so large messages keep their history until retention; not measured yet. Retries, dead
+        /// letters and replay are the same in every mode, and inbox deduplication does not depend on outbox rows. Applies to the
+        /// store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either
         /// connection mode; call it before or after them. A store you build yourself takes
         /// <see cref="NpgsqlOutboxStore.Completion"/> instead.
         /// </summary>

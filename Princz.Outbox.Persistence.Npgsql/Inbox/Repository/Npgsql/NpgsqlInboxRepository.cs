@@ -16,7 +16,8 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
 
     public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
 
-    public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
         var connection = await _dataSource.OpenConnectionAsync(ct);
         NpgsqlTransaction? transaction = null;
@@ -67,13 +68,14 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
         private bool _committed;
         public DbTransaction Transaction => transaction;
 
-        public async Task CommitAsync(CancellationToken ct = default)
+        // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
+        public ValueTask CommitAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
-                ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
-            await transaction.CommitAsync(ct);
+                ThrowHelper.ThrowInvalidOperationException("The inbox session's commit has already been started.");
             _committed = true;
+            return new ValueTask(transaction.CommitAsync(ct));
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

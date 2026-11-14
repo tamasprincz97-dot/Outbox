@@ -9,10 +9,10 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// connection's statement (no round trip) or creates it (one round trip, once per connection and statement).
 /// </summary>
 /// <remarks>
-/// Only <see cref="NpgsqlCommand"/> may move between connections. A prepared <see cref="NpgsqlBatchCommand"/> keeps its
-/// statement name and executes it on the next connection, which fails with 26000 even after preparing again (Npgsql 10.0.3,
-/// pinned by NpgsqlCommandReuseTests). Pooled statements that must share one round trip are therefore one multi-statement
-/// command with named parameters, never a pooled batch.
+/// A prepared <see cref="NpgsqlBatchCommand"/> keeps its statement name and executes it on the next connection, which fails
+/// with 26000 even after preparing again (Npgsql 10.0.3, pinned by NpgsqlCommandReuseTests). Setting its CommandText again
+/// drops that statement, so a pooled batch moves when its commands' texts are reassigned before it is prepared on the new
+/// connection (NpgsqlBatchResetTests); <see cref="NpgsqlOutboxSaveCommand"/> does that.
 /// </remarks>
 internal static class NpgsqlPreparation
 {
@@ -32,5 +32,20 @@ internal static class NpgsqlPreparation
     {
         command.Transaction = null;
         command.Connection = null;
+    }
+
+    /// <summary>Attaches a pooled batch to the connection and transaction of the work it runs in.</summary>
+    internal static NpgsqlBatch Bind(this NpgsqlBatch batch, NpgsqlConnection connection, NpgsqlTransaction? transaction)
+    {
+        batch.Connection = connection;
+        batch.Transaction = transaction;
+        return batch;
+    }
+
+    /// <summary>Detaches a pooled batch so it holds no connection while it waits in the pool.</summary>
+    internal static void Unbind(this NpgsqlBatch batch)
+    {
+        batch.Transaction = null;
+        batch.Connection = null;
     }
 }

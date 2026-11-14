@@ -22,20 +22,24 @@ public sealed partial class OutboxLayoutSqlTests
     public static TheoryData<OutboxStorageLayout> Layouts => new() { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split };
 
     private static readonly string[] ReadColumns =
-        ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "traceparent", "correlation_id"];
+        ["id", "type_id", "retry_count", "octet_length(content)", "content", "content_format", "content_encoding", "convert_to(traceparent, 'UTF8')", "correlation_id",
+            "pg_column_size(content)"];
 
     [GeneratedRegex(@"^\s*SELECT (?<columns>[^\r\n]+)\r?\n\s*FROM", RegexOptions.Multiline)]
     private static partial Regex SelectList();
 
-    [GeneratedRegex(@"@(\w+)")]
-    private static partial Regex ParameterName();
+    [GeneratedRegex(@", (?![^()]*\))")]
+    private static partial Regex ColumnSeparator();
+
+    [GeneratedRegex(@"\$(\d+)")]
+    private static partial Regex Placeholder();
 
     [GeneratedRegex(@"\b[cr]\.")]
     private static partial Regex Alias();
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void Reads_ReturnTheNineColumnContract(OutboxStorageLayout layout)
+    public void Reads_ReturnTheTenColumnContract(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
         foreach (var read in new[] { sql.FreshRead, sql.DueRead })
@@ -43,35 +47,51 @@ public sealed partial class OutboxLayoutSqlTests
             // The first SELECT whose list spans its own line: the outer one (Split claims lock in a CTE on one line and read
             // the record in a LATERAL after it). The read loop consumes these columns by ordinal.
             var columns = SelectList().Matches(read)[0].Groups["columns"].Value;
-            Assert.Equal(ReadColumns, Alias().Replace(columns, "").Split(", "));
+            Assert.Equal(ReadColumns, ColumnSeparator().Split(Alias().Replace(columns, "")));
             Assert.Contains("FOR NO KEY UPDATE SKIP LOCKED", read, StringComparison.Ordinal);
         }
     }
 
     [Theory]
     [MemberData(nameof(Layouts))]
-    public void Saves_KeepTheCountGuard_AndUseExactlyTheSaveCommandsParameters(OutboxStorageLayout layout)
+    public void Saves_KeepTheCountGuard_AndBindExactlyTheStatementsPlaceholders(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
         foreach (var completion in Enum.GetValues<OutboxCompletion>())
         {
-            var command = new NpgsqlOutboxSaveCommand(sql, completion);
-            foreach (var (complete, retry, statement) in new[] { (true, false, sql.CompleteSql(completion)), (false, true, sql.Retry) })
+            using var command = new NpgsqlOutboxSaveCommand(sql, completion);
+            var mark = completion == OutboxCompletion.DeleteInline;
+            var shapes = new List<(bool Complete, bool Retry, bool Mark, string Statement)>
+            {
+                (true, false, false, sql.CompleteSql(completion)), (false, true, false, sql.Retry),
+            };
+            // DeleteInline also marks the rows stored out of line, in a statement of its own.
+            if (mark) shapes.Add((false, false, true, sql.Complete));
+            foreach (var (complete, retry, marks, statement) in shapes)
             {
                 Assert.Contains("1 / CASE WHEN count(*) = cardinality(", statement, StringComparison.Ordinal);
-                Assert.Contains(statement, command.TextOf(complete, retry), StringComparison.Ordinal);
-                Assert.Equal(BoundParameters(command, complete, retry),
-                    ParameterName().Matches(statement).Select(m => m.Groups[1].Value).Distinct().Order(StringComparer.Ordinal));
+                Assert.Contains(statement, command.TextOf(complete, retry, mark: marks), StringComparison.Ordinal);
+                var bound = BoundParameters(command.BatchOf(complete, retry, mark: marks), statement);
+                Assert.All(bound, p => Assert.Equal("", p.ParameterName));
+                Assert.Equal(Placeholder().Matches(statement).Select(m => int.Parse(m.Groups[1].Value)).Distinct().Order(),
+                    Enumerable.Range(1, bound.Count));
             }
         }
     }
 
-    // The names the save command binds for one shape (its private per-shape command).
-    private static IEnumerable<string> BoundParameters(NpgsqlOutboxSaveCommand command, bool complete, bool retry)
+    // The positional parameters the save binds to one statement of a shape.
+    private static List<NpgsqlParameter> BoundParameters(NpgsqlBatch batch, string statement) =>
+        batch.BatchCommands.Cast<NpgsqlBatchCommand>().Single(c => c.CommandText == statement).Parameters.ToList();
+
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public void DeleteInline_SavesTheDeleteAndTheMark_EachWithItsOwnGuard_ThenCommits(OutboxStorageLayout layout)
     {
-        var shapes = (NpgsqlCommand?[])typeof(NpgsqlOutboxSaveCommand)
-            .GetField("_shapes", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(command)!;
-        return shapes[(complete ? 1 : 0) | (retry ? 2 : 0)]!.Parameters.Select(p => p.ParameterName).Order(StringComparer.Ordinal);
+        var sql = OutboxLayoutSql.For(layout);
+        using var command = new NpgsqlOutboxSaveCommand(sql, OutboxCompletion.DeleteInline);
+        Assert.Equal(string.Join(";\n", sql.DeleteMessage, sql.Complete, sql.Retry, "COMMIT"), command.TextOf(complete: true, retry: true, mark: true));
+        Assert.Equal(string.Join(";\n", sql.Complete, "COMMIT", "BEGIN ISOLATION LEVEL READ COMMITTED", "SELECT 1", sql.FreshRead),
+            command.TextOf(complete: false, retry: false, chained: true, mark: true));
     }
 
     [Theory]
@@ -139,6 +159,28 @@ public abstract class OutboxLayoutContractTests(LayoutDatabases databases, Outbo
     }
 
     private protected Task<long> CountAsync(string table) => ScalarAsync<long>($"SELECT count(*) FROM {table}");
+
+    // O-6: EF leaves the dispatch state out of the INSERT, so values set on a new entity never reach the row. Under Split the
+    // state row is still inserted, with its id only.
+    [Fact]
+    public async Task EfInsert_IgnoresDispatchStateSetOnANewEntity_AndInsertsEveryTable()
+    {
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        var id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMinutes(-1));
+        var at = DateTime.UtcNow;
+        db.OutboxMessages.Add(new OutboxMessageEntity
+        {
+            Id = id, TypeId = TestDataFactory.ProductAddedEventTypeId, ContentFormat = OutboxContentFormat.Raw,
+            ContentEncoding = OutboxContentEncoding.None, Content = Content(1),
+            ProcessedOnUtc = at, Error = "set by the caller", RetryCount = 5, NextRetryAt = at, FailedPermanentlyOnUtc = at,
+        });
+        await db.SaveChangesAsync();
+
+        Assert.Equal(1L, await CountAsync(Tables.FirstInsert));
+        Assert.Equal(1L, await ScalarAsync<long>($"SELECT count(*) FROM {Tables.State} WHERE id = $1 AND processed_on_utc IS NULL " +
+            "AND error IS NULL AND retry_count = 0 AND next_retry_at IS NULL AND failed_permanently_on_utc IS NULL", id));
+    }
 
     // §6 test 3: DeleteMessage and retention remove the message from every table, and the purge counts are message counts.
     [Fact]
@@ -299,7 +341,7 @@ public sealed class SplitOutboxLayoutContractTests(LayoutDatabases databases)
         await ExecuteInAsync(connection, transaction, "UPDATE outbox.outbox_message_state SET failed_permanently_on_utc = NULL, next_retry_at = NULL WHERE id = $1", ids[2]);
         await using (var complete = new NpgsqlCommand(OutboxLayoutSql.Split.Complete, connection, transaction))
         {
-            complete.Parameters.Add(new NpgsqlParameter("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = new[] { ids[2] } });
+            complete.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = [ids[2]] });
             await complete.ExecuteNonQueryAsync();
         }
         Assert.Equal(0L, await ScalarInAsync(connection, transaction, $"SELECT pg_stat_get_xact_tuples_updated('{Records}'::regclass)") - records);

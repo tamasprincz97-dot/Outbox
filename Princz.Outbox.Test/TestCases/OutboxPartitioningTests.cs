@@ -77,7 +77,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     public void Statements_CarryThePruningQuals_AndThePurgeBound(OutboxStorageLayout layout)
     {
         var sql = OutboxLayoutSql.For(layout);
-        Assert.Contains("m.id = ANY(@retry_ids::uuid[])", sql.Retry, StringComparison.Ordinal);
+        Assert.Contains("m.id = ANY($1::uuid[])", sql.Retry, StringComparison.Ordinal);
         foreach (var purge in new[] { sql.PurgeProcessed, sql.PurgeFailed })
         {
             Assert.Contains("id > $4 AND", purge, StringComparison.Ordinal);
@@ -85,7 +85,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         }
         if (layout == OutboxStorageLayout.Split)
         {
-            Assert.Contains("r.id = ANY(@completed::uuid[])", sql.DeleteMessage, StringComparison.Ordinal);
+            Assert.Contains("r.id = ANY($1::uuid[])", sql.DeleteMessage, StringComparison.Ordinal);
             Assert.Contains("r.id < $3", sql.PurgeProcessed, StringComparison.Ordinal);
             Assert.Contains("CROSS JOIN LATERAL", sql.FreshRead, StringComparison.Ordinal);
             Assert.Contains("CROSS JOIN LATERAL", sql.DueRead, StringComparison.Ordinal);
@@ -103,6 +103,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             using var custom = new NpgsqlOutboxSaveCommand(sql, completion, customPlans: true);
             foreach (var (complete, retry) in new[] { (true, false), (false, true), (true, true), (false, false) })
                 Assert.Equal("SET LOCAL plan_cache_mode = force_custom_plan;\n" + plain.TextOf(complete, retry), custom.TextOf(complete, retry));
+            if (completion == OutboxCompletion.DeleteInline)
+                Assert.Equal("SET LOCAL plan_cache_mode = force_custom_plan;\n" + plain.TextOf(true, true, mark: true), custom.TextOf(true, true, mark: true));
         }
     }
 
@@ -288,8 +290,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         return parts;
     }
 
-    /// <summary>The completion modes; both layouts take both.</summary>
-    internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) => [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage];
+    /// <summary>The completion modes; both layouts take each.</summary>
+    internal static OutboxCompletion[] Completions(OutboxStorageLayout layout) =>
+        [OutboxCompletion.MarkProcessed, OutboxCompletion.DeleteMessage, OutboxCompletion.DeleteInline];
 
     private static NpgsqlPooledOutboxStore Store(Db db, TimeProvider clock, OutboxPartitioning? partitioning = null, ILogger? logger = null,
         OutboxCompletion completion = OutboxCompletion.MarkProcessed) =>
@@ -368,7 +371,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         var db = await CreateDatabaseAsync(layout, partitioned);
         var clock = new ManualClock(DateTimeOffset.UtcNow);
         var ids = new List<Guid>();
-        var writers = new[] { "v1", "array", "copy", "ef", "interceptor", "v1" };
+        var writers = new[] { "v1", "array", "copy", "ef", "interceptor", "v1", "array", "v1" };
         for (var i = 0; i < writers.Length; i++)
         {
             var writer = writers[i];
@@ -418,7 +421,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
                 await due.SaveAsync(new[] { second }, ReadOnlyMemory<OutboxRetry>.Empty);
             }
         }
-        // MarkProcessed keeps its completions as history; DeleteMessage removed its two messages. Ids 4 and 5 stay pending.
+        // MarkProcessed keeps its completions as history; DeleteMessage and DeleteInline (small rows, stored inline) removed
+        // their two messages each. Ids 6 and 7 stay pending.
         var split = db.Other is not null;
         Assert.Equal(4, await CountAsync(db, db.Guard));
         if (split) Assert.Equal(4, await CountAsync(db, db.Other!));
@@ -563,10 +567,10 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             await using (var set = new NpgsqlCommand($"SET LOCAL plan_cache_mode = {mode}", connection, transaction))
                 await set.ExecuteNonQueryAsync();
             await using var retry = new NpgsqlCommand(db.Sql.Retry, connection, transaction);
-            retry.Parameters.Add(new NpgsqlParameter<Guid[]>("retry_ids", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid) { TypedValue = [.. ids] });
-            retry.Parameters.Add(new NpgsqlParameter<int[]>("retry_counts", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Integer) { TypedValue = new int[ids.Count] });
-            retry.Parameters.Add(new NpgsqlParameter<string[]>("retry_errors", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { TypedValue = ids.Select(_ => "x").ToArray() });
-            retry.Parameters.Add(new NpgsqlParameter<TimeSpan[]>("retry_delays", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Interval) { TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() });
+            retry.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Uuid, TypedValue = [.. ids] });
+            retry.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Integer, TypedValue = new int[ids.Count] });
+            retry.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text, TypedValue = ids.Select(_ => "x").ToArray() });
+            retry.Parameters.Add(new NpgsqlParameter<TimeSpan[]> { NpgsqlDbType = NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Interval, TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() });
             await retry.PrepareAsync();
             for (var i = 0; i < 6; i++) await retry.ExecuteNonQueryAsync();
             await using var locks = new NpgsqlCommand("""
@@ -655,7 +659,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     public static TheoryData<OutboxStorageLayout, OutboxCompletion> LayoutsAndCompletion() => new()
     {
         { OutboxStorageLayout.SingleTable, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.SingleTable, OutboxCompletion.DeleteMessage },
+        { OutboxStorageLayout.SingleTable, OutboxCompletion.DeleteInline },
         { OutboxStorageLayout.Split, OutboxCompletion.MarkProcessed }, { OutboxStorageLayout.Split, OutboxCompletion.DeleteMessage },
+        { OutboxStorageLayout.Split, OutboxCompletion.DeleteInline },
     };
 
     [Theory]

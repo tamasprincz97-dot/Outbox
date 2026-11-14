@@ -11,8 +11,12 @@ internal static class OutboxErrorText
     /// <summary>What a failed publish stores: <c>"{exception type}: {message}"</c>, capped at <see cref="MaxLength"/>.</summary>
     internal static string Describe(Exception error)
     {
-        var text = $"{error.GetType().FullName}: {error.Message}";
-        return text.Length > MaxLength ? text[..MaxLength] : text;
+        var type = error.GetType().FullName ?? string.Empty;
+        var message = error.Message;
+        // One string, cut while it is made: a long message is not formatted whole first.
+        var room = MaxLength - type.Length - 2;
+        if (room >= message.Length) return string.Concat(type, ": ", message);
+        return room >= 0 ? string.Concat(type.AsSpan(), ": ", message.AsSpan(0, room)) : (type + ": ")[..MaxLength];
     }
 
     /// <summary>
