@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Princz.Outbox;
 
 /// <summary>Durable storage operations independent of the broker and application DbContext.</summary>
@@ -55,8 +57,10 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// The save never depends on the claim: when the claim fails after the commit, the result still carries the saved
     /// counts, with no next batch. A null <see cref="OutboxSavedAndNext.Next"/> means nothing was claimed, so the caller reads
     /// as usual; a batch without messages means the lane had no eligible row. The caller owns the next batch and disposes it.
-    /// The default saves and claims nothing.
+    /// The default saves and claims nothing. Await the returned value exactly once.
     /// </remarks>
+    // Pooled: a store that keeps the default pays no box per batch when its save suspends.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         int batchSize, CancellationToken ct = default) => new(await SaveAsync(confirmed, failures, ct), null);
 }

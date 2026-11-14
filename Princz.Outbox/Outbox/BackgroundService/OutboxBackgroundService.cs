@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -35,7 +36,16 @@ internal sealed class OutboxBackgroundService(
                 await notifier.WaitAsync(stoppingToken);
                 try
                 {
-                    await DrainUntilIdleAsync(stoppingToken);
+                    // Drains until idle here, not in helper methods: this method's box lives as long as the worker, while a
+                    // helper's pooled box is rented and returned on different threads every wake and often misses its cache.
+                    bool mayHaveMore;
+                    do
+                    {
+                        mayHaveMore = Record(await pipeline.DrainAsync(stoppingToken));
+                        // A drain stops at an outage without spending retries; wait before reading the same rows again.
+                        if (_consecutiveOutages > 0)
+                            await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, stoppingToken);
+                    } while ((mayHaveMore || _consecutiveOutages > 0) && !stoppingToken.IsCancellationRequested);
                     consecutiveErrors = 0;
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
@@ -54,21 +64,10 @@ internal sealed class OutboxBackgroundService(
         }
     }
 
-    private async Task DrainUntilIdleAsync(CancellationToken ct)
+    /// <summary>Counts and logs one drain, tracks an outage, and rethrows the drain's error. Returns whether rows may be left.</summary>
+    private bool Record(in OutboxDrainResult drained)
     {
-        bool mayHaveMore;
-        do
-        {
-            mayHaveMore = await DrainOnceAsync(ct);
-            // A drain stops at an outage without spending retries; wait before reading the same rows again.
-            if (_consecutiveOutages > 0)
-                await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, ct);
-        } while ((mayHaveMore || _consecutiveOutages > 0) && !ct.IsCancellationRequested);
-    }
-
-    private async Task<bool> DrainOnceAsync(CancellationToken ct)
-    {
-        var (result, mayHaveMore, error) = await pipeline.DrainAsync(ct);
+        var (result, mayHaveMore, error) = drained;
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
         if (result.PublisherUnavailable)
@@ -104,7 +103,8 @@ internal sealed class OutboxBackgroundService(
     private DateTimeOffset _oldestPendingRefreshedAt = DateTimeOffset.MinValue;
 
     /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
-    internal async Task RefreshOldestPendingAgeAsync(CancellationToken ct)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask RefreshOldestPendingAgeAsync(CancellationToken ct)
     {
         if (store is null) return;
         var now = _timeProvider.GetUtcNow();
