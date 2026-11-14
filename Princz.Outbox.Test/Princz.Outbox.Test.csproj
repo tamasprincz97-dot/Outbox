@@ -13,6 +13,8 @@
     <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="MassTransit.RabbitMQ" />
     <PackageReference Include="Testcontainers.RabbitMq" />
+    <PackageReference Include="Testcontainers.Kafka" />
+    <PackageReference Include="Testcontainers.Nats" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -24,6 +26,8 @@
     <ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.RabbitMq\Princz.Outbox.Transport.RabbitMq.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.MassTransit\Princz.Outbox.Transport.MassTransit.csproj" />
+    <ProjectReference Include="..\Princz.Outbox.Transport.Kafka\Princz.Outbox.Transport.Kafka.csproj" />
+    <ProjectReference Include="..\Princz.Outbox.Transport.Nats\Princz.Outbox.Transport.Nats.csproj" />
     <ProjectReference Include="../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Compression.Zstd/Princz.Outbox.Compression.Zstd.csproj" />

@@ -24,11 +24,12 @@ The CI report lists the former single-dispatcher rows under **Retired lease-base
 
 Use a dedicated, disposable PostgreSQL database. The harness truncates its own outbox schemas (`outbox`, `erickson`, `slim`, `wolverine`, `masstransit`) between samples. Do not point it at an application database. SQL durability is enabled; the producer lane refuses `synchronous_commit=off` or `fsync=off`. Rows named `*-asynccommit` open a second data source with `synchronous_commit=off` for dispatch writes only, and save on the durable one.
 
-`docker compose -f benchmarks/compose.yml up -d` starts the two containers below with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time). Use it on a benchmark host; the plain commands start PostgreSQL with its defaults.
+`docker compose -f benchmarks/compose.yml up -d` starts PostgreSQL with the settings of `benchmarks/postgresql.conf` (1 GB of shared buffers, checkpoints by time), RabbitMQ, a one-node Kafka (KRaft) on `127.0.0.1:39092` and NATS with JetStream on `127.0.0.1:44222`. Use it on a benchmark host; the plain commands start PostgreSQL with its defaults. The publisher and broker lanes need all four, because their Kafka and NATS rows have no fallback.
 
 ```powershell
 docker run -d --name outbox-comparisons-pg -e POSTGRES_PASSWORD=outbox_compare -e POSTGRES_DB=outbox_compare -p 127.0.0.1:55432:5432 postgres:17-alpine
 docker run -d --name outbox-comparisons-rabbit -e RABBITMQ_DEFAULT_USER=compare -e RABBITMQ_DEFAULT_PASS=compare -p 127.0.0.1:55672:5672 rabbitmq:4-alpine
+docker compose -f benchmarks/compose.yml up -d kafka nats
 
 dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "$env:TEMP/outbox-comparison-agent-artifacts" -p:RunAnalyzers=false -- --samples 5 --iterations 40 --output benchmarks/Outbox.Comparisons/results/producer
 
@@ -37,19 +38,26 @@ dotnet run --project benchmarks/Outbox.Comparisons -c Release --artifacts-path "
 
 If the broker rows fail with "Broker unreachable", check that the port was bound (`docker port outbox-comparisons-rabbit`). Windows can reserve a port range that includes 55672 (`netsh interface ipv4 show excludedportrange protocol=tcp`), and Docker then starts the container with no binding. Map a free port instead, for example `-p 127.0.0.1:45672:5672`, and set `OUTBOX_COMPARISON_RABBITMQ=rabbitmq://localhost:45672/` and `OUTBOX_COMPARISON_AMQP=amqp://compare:compare@localhost:45672/`.
 
-The default local connection is visible in the source. Override it with `OUTBOX_COMPARISON_CONNECTION`. `OUTBOX_COMPARISON_RABBITMQ` changes the broker address for MassTransit and `OUTBOX_COMPARISON_AMQP` (an `amqp://` URI) for the raw publisher, raw consumer and Wolverine host; the disposable broker uses the explicit benchmark-only `compare` user. The `Wolverine-native-*` rows of the producer lane hold a connection to that broker and send nothing, so a producer run that selects them needs it running.
+The default local connection is visible in the source. Override it with `OUTBOX_COMPARISON_CONNECTION`. `OUTBOX_COMPARISON_KAFKA` is the Kafka bootstrap address (default `127.0.0.1:39092`) and `OUTBOX_COMPARISON_NATS` the NATS URL (default `nats://127.0.0.1:44222`). Each Kafka row creates its own one-partition topic and deletes it afterwards, and each NATS row its own file-storage stream, so neither needs a reset between runs. `OUTBOX_COMPARISON_RABBITMQ` changes the broker address for MassTransit and `OUTBOX_COMPARISON_AMQP` (an `amqp://` URI) for the raw publisher, raw consumer and Wolverine host; the disposable broker uses the explicit benchmark-only `compare` user. The `Wolverine-native-*` rows of the producer lane hold a connection to that broker and send nothing, so a producer run that selects them needs it running.
 
 `OUTBOX_COMPARISON_LIBRARIES` selects a comma-separated subset of rows by exact name in the producer, read/complete (`--storage`) and broker lanes, and a name the lane does not have is an error:
 
 - Producer: `Princz`, `PrinczV2`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
 - Read and complete: `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-split`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-kafka-p16`, `PrinczDispatcher-kafka-p16-batch`, `PrinczDispatcher-kafka-linger0-p16-batch`, `PrinczDispatcher-nats-p16`, `PrinczDispatcher-nats-p16-batch`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
 
 Each broker row is initialized, measured and disposed independently, so a different library's idle dispatcher does not poll during its measurements.
 
-The `PrinczDispatcher-p4`, `-p16` and `-p64` rows run the defaults: the dispatcher publishes message by message through its own in-flight window. The `-batch` rows turn on `OutboxOptions.BatchPublish`, so each batch goes to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. Compare a row with its `-batch` twin to price the batch path in one run.
+The `PrinczDispatcher-p4`, `-p16` and `-p64` rows run the defaults: the dispatcher publishes message by message through its own in-flight window. The `-batch` rows turn on `OutboxOptions.BatchPublish`, so each batch goes to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. Compare a row with its `-batch` twin to price the batch path in one run. The `PrinczDispatcher-kafka-*` and `-nats-*` rows run the same dispatcher at `-p16` over `KafkaOutboxPublisher` and `NatsOutboxPublisher`; their broker and consumer start with the row and stop after it, so no Kafka or NATS consumer polls while another row is measured.
 
-The publisher lane (`--publishers`) has no row filter. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (one `PublishAsync` per message, that many in flight) and `RabbitMQ.Client-confirmed-raw-batch-p16` (one `PublishBatchAsync` per operation, at most 16 unconfirmed).
+The publisher lane (`--publishers`) has no row filter. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (one `PublishAsync` per message, that many in flight) and `RabbitMQ.Client-confirmed-raw-batch-p16` (one `PublishBatchAsync` per operation, at most 16 unconfirmed), then the same shapes for the two newer publishers:
+
+- `Confluent.Kafka-confirmed-raw-p16`, `-batch-p16`, `-p64`: `KafkaOutboxPublisher` at its defaults (acks=all, idempotence, librdkafka's `linger.ms` of 5 ms).
+- `Confluent.Kafka-confirmed-raw-linger0-p16`, `-linger0-batch-p16`: `linger.ms` 0, which prices the 5 ms a batch otherwise waits before it is sent.
+- `Confluent.Kafka-confirmed-raw-fsync-batch-p16`: a topic with `flush.messages=1`, so an ack waits for a disk flush as a RabbitMQ confirm does.
+- `NATS.JetStream-confirmed-raw-p4`, `-p16`, `-batch-p16`, `-p64`: `NatsOutboxPublisher`, a JetStream PubAck per message on one connection.
+
+Durability is not equal across them. Each broker is one node. RabbitMQ confirms a persistent message after writing it to disk; a Kafka ack with replication 1 and a NATS PubAck with file storage are page-cache writes, flushed later (NATS every 2 minutes by default). Read every row except the RabbitMQ rows and `-fsync` with that in mind.
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.
 
@@ -87,7 +95,7 @@ See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md)
 
 ## CI
 
-The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main` that do, weekly and by hand. Latchkey CI does not filter on `paths:`, so its `decide` job (`ci/comparison-decide.sh`) skips the measurement for other changes. `ci/services.sh` starts the PostgreSQL and RabbitMQ containers. `run-ci.sh` measures these lanes, each compared across libraries:
+The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull requests that touch the library or this harness, on pushes to `main` that do, weekly and by hand. Latchkey CI does not filter on `paths:`, so its `decide` job (`ci/comparison-decide.sh`) skips the measurement for other changes. `ci/services.sh comparison` starts the PostgreSQL, RabbitMQ, Kafka and NATS containers; the gates job starts only the first two. `run-ci.sh` measures these lanes, each compared across libraries:
 
 | Lane | Operation | Libraries |
 | --- | --- | --- |
@@ -95,8 +103,8 @@ The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull reque
 | `read` | Reading pending rows from the database | Princz, Erickson, Slim, Wolverine, MassTransit replica, `Princz-asynccommit`, `Wolverine-asynccommit`, `Princz-delete` (`OutboxCompletion.DeleteMessage`), `Princz-split` (`OutboxStorageLayout.Split`) |
 | `complete` | Marking read rows done, or deleting them | Same as `read`. `Princz` marks rows processed, the most expensive of its modes; Erickson, Wolverine and MassTransit delete, so `Princz-delete` is the row that does the same work as they do |
 | `process` | Per-message work between reading and publishing, no I/O | Princz at its default parallelism, Erickson, Slim replica, Wolverine, MassTransit |
-| `publishers` | Confirmed publishing of stored bytes | Princz's direct and MassTransit publishers |
-| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64, with async commit and with delete on complete, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
+| `publishers` | Confirmed publishing of stored bytes | Princz's direct RabbitMQ, MassTransit, Kafka and NATS publishers |
+| `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4 and 64, with async commit and with delete on complete, over Kafka and NATS at parallelism 16, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
 | `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
 
 These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.

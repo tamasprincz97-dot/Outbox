@@ -5,6 +5,8 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Princz.Outbox.Persistence.EFCore")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.RabbitMq")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.MassTransit")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Transport.Kafka")]
+[assembly: InternalsVisibleTo("Princz.Outbox.Transport.Nats")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Test")]
 [assembly: InternalsVisibleTo("Outbox.Tuning")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Benchmark")]

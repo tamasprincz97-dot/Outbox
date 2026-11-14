@@ -1,0 +1,456 @@
+using System.Buffers;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+using Confluent.Kafka;
+
+namespace Princz.Outbox.Transport.Kafka;
+
+/// <summary>Where and how <see cref="KafkaOutboxPublisher"/> sends. The same semantics as the RabbitMQ publisher's options.</summary>
+public sealed class KafkaOutboxPublisherOptions
+{
+    /// <summary>The topic every message goes to unless <see cref="TopicForType"/> names another. Required, not empty.</summary>
+    public string Topic { get; set; } = string.Empty;
+    /// <summary>
+    /// Optional topic per message type id. Called once per type id, the first time a message of that type is published; the
+    /// result is cached for the publisher's lifetime. Null (or no map) means <see cref="Topic"/>.
+    /// </summary>
+    public Func<int, string?>? TopicForType { get; set; }
+    /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
+    public string? ContentType { get; set; }
+    /// <summary>Maps custom formats (1000 and above) to a content type. Known formats map through <see cref="OutboxContentTypes"/>
+    /// without it; an unmapped format is sent as application/octet-stream.</summary>
+    public IOutboxSerializer? Serializer { get; set; }
+}
+
+/// <summary>The header names <see cref="KafkaOutboxPublisher"/> writes. Every value is UTF-8 text.</summary>
+public static class KafkaOutboxHeaders
+{
+    /// <summary>The row id, as a Guid in "D" format. Consumers deduplicate on it: delivery is at least once.</summary>
+    public const string MessageId = "message-id";
+    /// <summary>The message type id, as invariant decimal text.</summary>
+    public const string Type = "type";
+    /// <summary>The content type of the stored format (see <see cref="OutboxContentTypes"/>), or the configured override.</summary>
+    public const string ContentType = "content-type";
+    /// <summary>The stored encoding (see <see cref="OutboxContentTypes.ContentEncoding"/>); absent for a row with no encoding.</summary>
+    public const string ContentEncoding = "content-encoding";
+    /// <summary>The row's correlation id, as a Guid in "D" format; absent when the row has none.</summary>
+    public const string CorrelationId = "correlation-id";
+    /// <summary>The W3C traceparent recorded when the row was enqueued, forwarded verbatim; absent when none was recorded.</summary>
+    public const string TraceParent = "traceparent";
+}
+
+/// <summary>Publishes stored wire bytes to Kafka and reports each message's outcome from its delivery report.</summary>
+/// <remarks>
+/// The publisher builds and owns one Confluent producer from a copy of the caller's <see cref="ProducerConfig"/>. It sets
+/// <c>acks=all</c> and <c>enable.idempotence=true</c> when the caller left them unset, so a published message is on every
+/// in-sync replica and internal retries neither duplicate nor reorder it. It always sets the client's delivery reports on,
+/// its background poll on and <c>dotnet.producer.delivery.report.fields=none</c>, because it reads only the report's error.
+/// <para>
+/// Each message goes to its topic with a null key, so the default partitioner spreads messages over partitions and only a
+/// one-partition topic keeps their order. The value is the stored content, copied, and the timestamp (CreateTime) is the
+/// time in the row id. Headers: see <see cref="KafkaOutboxHeaders"/>.
+/// </para>
+/// <para>
+/// A publish completes when librdkafka reports the delivery. A cancellation while waiting reports
+/// <see cref="OutboxPublishStatus.Unavailable"/>: the message stays queued in the producer and may still be delivered, so the
+/// dispatcher can send it again (at-least-once). Set <c>message.timeout.ms</c> below <c>OutboxOptions.PublishBatchTimeout</c>
+/// so a stalled broker surfaces as a timed-out delivery before the deadline. After a fatal producer error every publish reports
+/// <see cref="OutboxPublishStatus.Outage"/> until nothing of the old producer is in flight; the next publish then replaces it.
+/// </para>
+/// </remarks>
+public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+{
+    /// <summary>One producer and the fatal error it raised, so a late error of a replaced producer cannot mark its successor.</summary>
+    private sealed class Generation
+    {
+        internal Generation(IEnumerable<KeyValuePair<string, string>> config, Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? wrap)
+        {
+            var producer = new ProducerBuilder<byte[]?, byte[]>(config)
+                .SetErrorHandler((_, error) =>
+                {
+                    if (error.IsFatal) Fatal ??= error;
+                })
+                .Build();
+            Producer = wrap is null ? producer : wrap(producer);
+        }
+
+        internal IProducer<byte[]?, byte[]> Producer { get; }
+        // Written on the poll thread; once set, this producer sends nothing more.
+        internal volatile Error? Fatal;
+    }
+
+    // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
+    private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
+    // Bounds disposal: a report comes only within message.timeout.ms (default 5 minutes, 0 means never).
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(30);
+    // ponytail: a fixed short sleep while librdkafka's queue is full; wake on this publisher's next report if it shows up in measurements.
+    private static readonly TimeSpan QueueFullDelay = TimeSpan.FromMilliseconds(5);
+    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
+    private static readonly ConcurrentDictionary<int, byte[]> s_typeBytes = new();
+    // Content types and encodings: a handful of distinct strings.
+    private static readonly ConcurrentDictionary<string, byte[]> s_textBytes = new(StringComparer.Ordinal);
+
+    private readonly Dictionary<string, string> _config;
+    private readonly Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? _wrap;
+    private readonly TopicPartition _topic;
+    private readonly Func<int, string?>? _topicForType;
+    // Resolved once per type id; a hit allocates nothing, and the partition object is reused because Produce would make one.
+    private readonly ConcurrentDictionary<int, TopicPartition> _topics = new();
+    private readonly string? _contentType;
+    private readonly IOutboxSerializer? _serializer;
+    private readonly Lock _gate = new();
+    private readonly Lock _freeGate = new();
+    private readonly Stack<KafkaDeliveryWaiter> _free = new();
+    private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Replaced under _gate after a fatal error.
+    private Generation _generation;
+    // Messages from just before their Produce call until their report, or until Produce failed; counted under _gate.
+    private int _inFlight;
+    private bool _disposed;
+    private Task? _disposeTask;
+
+    /// <summary>
+    /// Builds the producer from a copy of <paramref name="config"/>; the caller's object is not changed or kept. A caller that
+    /// sets <c>acks</c> to anything but <c>all</c> must also set <c>enable.idempotence=false</c>, because the publisher
+    /// defaults only the settings the caller left unset.
+    /// </summary>
+    /// <exception cref="ArgumentException">The topic is empty, the content type is blank, or Confluent rejects a setting.</exception>
+    /// <exception cref="InvalidOperationException">librdkafka rejects the combination of settings.</exception>
+    public KafkaOutboxPublisher(ProducerConfig config, KafkaOutboxPublisherOptions options) : this(config, options, wrap: null) { }
+
+    /// <summary>The settings every producer of this publisher is built from: the caller's copy with the publisher's changes.</summary>
+    internal IReadOnlyDictionary<string, string> Settings => _config;
+
+    /// <summary>For tests: the fatal error the current producer raised, until a publish replaces the producer.</summary>
+    internal Error? Fatal => _generation.Fatal;
+
+    /// <summary>For tests: <paramref name="wrap"/> decorates every producer the publisher builds.</summary>
+    internal KafkaOutboxPublisher(ProducerConfig config, KafkaOutboxPublisherOptions options,
+        Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? wrap)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Topic);
+        if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
+        var settings = new Dictionary<string, string>(config, StringComparer.Ordinal);
+        if (!settings.ContainsKey("acks") && !settings.ContainsKey("request.required.acks")) settings["acks"] = "all";
+        settings.TryAdd("enable.idempotence", "true");
+        // "none" still carries the error, which is all the publisher reads, and copies no key, value or headers back.
+        settings[ConfigPropertyNames.Producer.DeliveryReportFields] = "none";
+        // Without reports, or without the poll thread that serves them, no publish would ever complete.
+        settings[ConfigPropertyNames.Producer.EnableDeliveryReports] = "true";
+        settings[ConfigPropertyNames.Producer.EnableBackgroundPoll] = "true";
+        _config = settings;
+        _wrap = wrap;
+        _topic = new TopicPartition(options.Topic, Partition.Any);
+        _topicForType = options.TopicForType;
+        _contentType = options.ContentType;
+        _serializer = options.Serializer;
+        _generation = new Generation(settings, wrap);
+    }
+
+    /// <summary>
+    /// Produces one message and completes with the outcome of its delivery report. A full producer queue is waited out, not
+    /// reported; when <paramref name="ct"/> fires before the message was accepted, the result is <see cref="OutboxPublishStatus.NotSent"/>,
+    /// and when it fires while the report is awaited, <see cref="OutboxPublishStatus.Unavailable"/> (the message may still arrive).
+    /// librdkafka copies the content inside the Produce call, so nothing reads the message's memory after this call completes.
+    /// </summary>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        while (true)
+        {
+            var waiter = RentWaiter();
+            var outcome = TryProduce(message, waiter, out var failure);
+            if (outcome == Produced) return await waiter.WaitAsync(ct);
+            waiter.Disarm();
+            if (outcome == NotProduced) return failure;
+            if (!await WaitForRoomAsync(ct)) return OutboxPublishResult.NotSent;
+        }
+    }
+
+    /// <summary>
+    /// Produces the batch back to back, at most <paramref name="maxInFlight"/> without a report read, and reads the reports in
+    /// producing order. Every result is written by this call before it returns; a report that comes later changes nothing.
+    /// </summary>
+    /// <remarks>
+    /// A message that Produce refuses gets its own result and the rest go on, unless the refusal is an outage: then the rest stay
+    /// as the caller set them. At <paramref name="ct"/>, produced messages without a report are
+    /// <see cref="OutboxPublishStatus.Unavailable"/> and the others are left unsent. librdkafka copies each message inside
+    /// Produce, so no content is read after a Produce call returns.
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    public async ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
+        int maxInFlight, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentOutOfRangeException.ThrowIfLessThan(results.Length, messages.Count);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxInFlight);
+        ct.ThrowIfCancellationRequested();
+        var count = messages.Count;
+        if (count == 0) return;
+        if (Volatile.Read(ref _disposed))
+        {
+            results.Span[..count].Fill(Disposed);
+            return;
+        }
+        // A null entry is a message Produce refused: its result is written and no report will come.
+        var waiters = ArrayPool<KafkaDeliveryWaiter?>.Shared.Rent(count);
+        // Messages [settled, sent) are produced and not read yet. Producing stops at the deadline and on an outage.
+        int sent = 0, settled = 0;
+        var stopped = false;
+        try
+        {
+            while (true)
+            {
+                if (!stopped && sent < count && sent - settled < maxInFlight)
+                {
+                    if (ct.IsCancellationRequested)
+                    {
+                        stopped = true;
+                        continue;
+                    }
+                    var waiter = RentWaiter();
+                    var outcome = TryProduce(messages[sent], waiter, out var failure);
+                    if (outcome == Produced)
+                    {
+                        waiters[sent++] = waiter;
+                        continue;
+                    }
+                    waiter.Disarm();
+                    if (outcome == NotProduced)
+                    {
+                        waiters[sent] = null;
+                        results.Span[sent++] = failure;
+                        stopped = failure.Status == OutboxPublishStatus.Outage;
+                        continue;
+                    }
+                    // The queue is full: a report of this batch makes room; with none in flight, wait a moment and try again.
+                    if (settled == sent)
+                    {
+                        stopped = !await WaitForRoomAsync(ct);
+                        continue;
+                    }
+                }
+                if (settled == sent) return;
+                // With more to produce only the oldest is waited for; the ones behind it that are settled too are read with it.
+                var draining = stopped || sent == count;
+                do
+                {
+                    if (waiters[settled] is { } pending)
+                    {
+                        waiters[settled] = null;
+                        var result = await pending.WaitAsync(ct);
+                        results.Span[settled] = result;
+                    }
+                    settled++;
+                }
+                while (settled < sent && (draining || waiters[settled] is not { IsSettled: false }));
+            }
+        }
+        finally
+        {
+            waiters.AsSpan(0, count).Clear();
+            ArrayPool<KafkaDeliveryWaiter?>.Shared.Return(waiters);
+        }
+    }
+
+    // How a Produce attempt ended: the report will settle the waiter, librdkafka's queue was full, or the result is known now.
+    private const int Produced = 0, QueueFull = 1, NotProduced = 2;
+
+    /// <summary>
+    /// Produces <paramref name="message"/> with <paramref name="waiter"/> as its delivery handler. The message object is this
+    /// thread's scratch, filled and produced without an await in between; librdkafka has copied it when Produce returns.
+    /// </summary>
+    private int TryProduce(in OutboxStoredMessage message, KafkaDeliveryWaiter waiter, out OutboxPublishResult failure)
+    {
+        var producer = Enter(out failure);
+        if (producer is null) return NotProduced;
+        try
+        {
+            var encoding = OutboxContentTypes.ContentEncoding(message.Encoding);
+            producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, KeyFor(message),
+                s_typeBytes.GetOrAdd(message.TypeId, static id => KafkaMessageScratch.Utf8(id)), Utf8(ContentTypeOf(message)),
+                encoding is null ? null : Utf8(encoding)), waiter.OnReport);
+            return Produced;
+        }
+        catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
+        {
+            Leave();
+            return QueueFull;
+        }
+        catch (KafkaException ex)
+        {
+            Leave();
+            failure = Classify(ex.Error);
+            return NotProduced;
+        }
+        catch (Exception ex)
+        {
+            Leave();
+            failure = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+            return NotProduced;
+        }
+    }
+
+    // A null key spreads messages over the topic's partitions, with no order between them.
+    private static byte[]? KeyFor(in OutboxStoredMessage message) => null;
+
+    /// <summary>
+    /// Counts one message as in flight and returns the producer to send it with; null with the result when nothing may be sent.
+    /// After a fatal error, the first call that finds nothing in flight replaces the producer: no report of the old one can
+    /// still reach a waiter then.
+    /// </summary>
+    private IProducer<byte[]?, byte[]>? Enter(out OutboxPublishResult failure)
+    {
+        IProducer<byte[]?, byte[]>? retired = null;
+        try
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    failure = Disposed;
+                    return null;
+                }
+                if (_generation.Fatal is { } fatal)
+                {
+                    if (_inFlight > 0)
+                    {
+                        failure = OutboxPublishResult.Outage(Describe(fatal));
+                        return null;
+                    }
+                    retired = _generation.Producer;
+                    try { _generation = new Generation(_config, _wrap); }
+                    catch (Exception ex)
+                    {
+                        failure = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+                        return null;
+                    }
+                }
+                _inFlight++;
+                failure = default;
+                return _generation.Producer;
+            }
+        }
+        // Off the lock: disposing waits for the old poll thread. A failed rebuild disposes it here and again later, which is a no-op.
+        finally { retired?.Dispose(); }
+    }
+
+    /// <summary>Ends what <see cref="Enter"/> counted: the message's report arrived, or its Produce call failed.</summary>
+    internal void Leave()
+    {
+        lock (_gate)
+        {
+            if (--_inFlight == 0 && _disposed) _drained.TrySetResult();
+        }
+    }
+
+    private KafkaDeliveryWaiter RentWaiter()
+    {
+        KafkaDeliveryWaiter? waiter;
+        lock (_freeGate) _free.TryPop(out waiter);
+        waiter ??= new KafkaDeliveryWaiter(this);
+        waiter.Arm();
+        return waiter;
+    }
+
+    internal void Recycle(KafkaDeliveryWaiter waiter)
+    {
+        lock (_freeGate) _free.Push(waiter);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> WaitForRoomAsync(CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(QueueFullDelay, ct);
+            return true;
+        }
+        catch (OperationCanceledException) { return false; }
+    }
+
+    private TopicPartition TopicFor(int typeId) => _topicForType is null ? _topic
+        : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
+
+    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
+        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+
+    private static byte[] Utf8(string text) => s_textBytes.GetOrAdd(text, static text => System.Text.Encoding.UTF8.GetBytes(text));
+
+    /// <summary>The outcome a delivery report's or a refused Produce call's error stands for.</summary>
+    internal static OutboxPublishResult Classify(Error error)
+    {
+        if (!error.IsError) return OutboxPublishResult.Published;
+        var status = error.IsFatal ? OutboxPublishStatus.Outage : error.Code switch
+        {
+            // The message itself is wrong: sending it again cannot help.
+            ErrorCode.MsgSizeTooLarge or ErrorCode.InvalidMsg or ErrorCode.InvalidMsgSize or ErrorCode.InvalidRecord
+                or ErrorCode.InvalidTimestamp or ErrorCode.Local_BadMsg => OutboxPublishStatus.Rejected,
+            // The broker or the path to it failed for this send; the dispatcher decides from the batch whether that is an outage.
+            ErrorCode.Local_MsgTimedOut or ErrorCode.Local_TimedOutQueue or ErrorCode.Local_TimedOut or ErrorCode.Local_Transport
+                or ErrorCode.Local_AllBrokersDown or ErrorCode.RequestTimedOut or ErrorCode.NotEnoughReplicas
+                or ErrorCode.NotEnoughReplicasAfterAppend or ErrorCode.LeaderNotAvailable or ErrorCode.NotLeaderForPartition
+                or ErrorCode.BrokerNotAvailable or ErrorCode.NetworkException or ErrorCode.KafkaStorageError => OutboxPublishStatus.Unavailable,
+            // Topic, access, protocol or producer state: no message can be sent until someone fixes it.
+            ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition
+                or ErrorCode.TopicAuthorizationFailed or ErrorCode.ClusterAuthorizationFailed or ErrorCode.SaslAuthenticationFailed
+                or ErrorCode.Local_Authentication or ErrorCode.Local_Ssl or ErrorCode.InvalidRequiredAcks or ErrorCode.UnsupportedVersion
+                or ErrorCode.UnsupportedForMessageFormat or ErrorCode.UnsupportedCompressionType or ErrorCode.Local_PurgeQueue
+                or ErrorCode.Local_PurgeInflight or ErrorCode.Local_Destroy or ErrorCode.Local_State
+                // The idempotent producer's fatal codes, also when an error arrives without the fatal flag.
+                or ErrorCode.Local_Fatal or ErrorCode.Local_GaplessGuarantee or ErrorCode.OutOfOrderSequenceNumber
+                or ErrorCode.InvalidProducerEpoch or ErrorCode.UnknownProducerId or ErrorCode.ProducerFenced => OutboxPublishStatus.Outage,
+            // ponytail: Local_InvalidDifferentRecord means another record of the same broker batch was invalid, so this charges an
+            // innocent message a retry. Report Interrupted once PublishAloneAsync isolates sends, as the RabbitMQ publisher does.
+            _ => OutboxPublishStatus.Failed,
+        };
+        return new OutboxPublishResult(status, Describe(error));
+    }
+
+    /// <summary>What a failed delivery stores: <c>"Kafka error {code}: {reason}"</c>, capped like every stored error.</summary>
+    internal static string Describe(Error error)
+    {
+        var text = $"Kafka error {error.Code}: {error.Reason}";
+        return text.Length > OutboxErrorText.MaxLength ? text[..OutboxErrorText.MaxLength] : text;
+    }
+
+    /// <summary>
+    /// Reports <see cref="OutboxPublishStatus.Outage"/> for every later call, waits until every message in flight has its report
+    /// (at most 30 seconds), then disposes the producer. Idempotent.
+    /// </summary>
+    /// <remarks>
+    /// ponytail: a message whose report has not come within the bound is dropped with the producer, and its caller waits until
+    /// its own token fires; the dispatcher always passes a deadline. Track the waiters to fail them here if a caller without
+    /// a token needs it.
+    /// </remarks>
+    public ValueTask DisposeAsync()
+    {
+        lock (_gate)
+        {
+            if (_disposeTask is null)
+            {
+                _disposed = true;
+                if (_inFlight == 0) _drained.TrySetResult();
+                // Off the lock: disposing the producer waits for its poll thread, which may be about to call Leave.
+                _disposeTask = Task.Run(DisposeCoreAsync);
+            }
+            return new ValueTask(_disposeTask);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        try { await _drained.Task.WaitAsync(DrainTimeout); }
+        catch (TimeoutException)
+        {
+            // See the remarks on DisposeAsync: the producer goes anyway.
+        }
+        // No Flush: this publisher owns the producer, so once its own count is zero the producer's queue is empty.
+        _generation.Producer.Dispose();
+    }
+}

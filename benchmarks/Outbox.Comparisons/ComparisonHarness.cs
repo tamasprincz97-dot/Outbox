@@ -171,13 +171,15 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
-internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable) : Adapter(db)
+/// <param name="endpoint">A Kafka or NATS broker with its consumer, started in <see cref="Initialize"/> and disposed with the row.</param>
+internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable, IComparisonEndpoint? endpoint = null, string? brokerBoundary = null) : Adapter(db)
 {
     private NpgsqlOutboxUnitOfWorkProvider _provider = null!;
     private IOutboxStore _store = null!;
     private readonly SystemTextJsonOutboxSerializer _serializer = new(Program.Json);
     private bool Split => layout == OutboxStorageLayout.Split;
     public override string Name => name ?? (copy ? "PrinczCopy" : array ? "PrinczArray" : "Princz");
+    public override string BrokerBoundary => brokerBoundary ?? base.BrokerBoundary;
     protected override string Table => Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
     protected override string PayloadSelect => $"select content from {Table} limit 1";
     public override async Task Initialize()
@@ -194,6 +196,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         await using var cmd = Db.CreateCommand("insert into outbox.outbox_message_types(id,assembly_qualified_type_name) values(1,$1) on conflict do nothing"); cmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = typeof(ComparisonMessage).AssemblyQualifiedName! }); await cmd.ExecuteNonQueryAsync();
         MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, TimeProvider.System, null, copy ? OutboxWriterMode.Copy : array ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: commitWithInsert, layout: layout);
         _store = customStore ?? new NpgsqlPooledOutboxStore(Db) { Layout = layout };
+        if (endpoint is not null) await endpoint.StartAsync();
     }
     public override async Task Reset() { await base.Reset(); if (Split) { await using var cmd = Db.CreateCommand("truncate table outbox.outbox_message_state"); await cmd.ExecuteNonQueryAsync(); } }
     public override async Task Write(ComparisonMessage[] messages, bool commit)
@@ -236,7 +239,11 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         for (var i = 0; i < messages.Count; i++) { ids[i] = messages[i].Id; await publisher.Publish(JsonSerializer.Deserialize<ComparisonMessage>(messages[i].Content.Span, Program.Json)!, ct); }
         Program.Assert((await batch.SaveAsync(ids, default, ct)).Completed == batchSize, $"{Name}: completed count");
     }
-    public override ValueTask DisposeAsync() { (_store as IDisposable)?.Dispose(); return ValueTask.CompletedTask; }
+    public override async ValueTask DisposeAsync()
+    {
+        (_store as IDisposable)?.Dispose();
+        if (endpoint is not null) await endpoint.DisposeAsync();
+    }
     protected override string PendingCountSql => $"select count(*) from {(Split ? "outbox.outbox_message_state" : Table)} where processed_on_utc is null";
 }
 

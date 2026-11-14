@@ -37,7 +37,7 @@ RETIRED_LEASE_ROWS = {
 
 
 def is_ours(lane, library):
-    # The publisher lane compares two of this repository's own publishers.
+    # The publisher lane holds only this repository's own publishers (RabbitMQ, MassTransit, Kafka, NATS).
     return lane == "publishers" or library.startswith("Princz")
 
 

@@ -94,6 +94,15 @@ class CompareResultsTests(unittest.TestCase):
         now["publishers"] = rows("RabbitMQ.Client-confirmed-raw", allocated=90000.0)
         self.assertEqual(1, self.compare(self.write("now", now), self.write("base", run_rows())))
 
+    def test_row_new_in_this_run_is_reported_without_a_warning_or_a_gate(self):
+        # A pull request that adds a row (the Kafka and NATS publishers did) has no base cell to compare against.
+        now = run_rows()
+        now["publishers"] += rows("Confluent.Kafka-confirmed-raw-p16", allocated=90000.0)
+        self.assertEqual(0, self.compare(self.write("now", now), self.write("base", run_rows())))
+        self.assertNotIn("::warning::", self.output)
+        with open(self.report, encoding="utf-8") as f:
+            self.assertIn("Confluent.Kafka-confirmed-raw-p16", f.read())
+
     def test_allocation_spikes_in_most_samples_do_not_fail_identical_code(self):
         # Princz producer 8192B/batch100 on unchanged code: 137,659, then 183,270, then 229,135 B/op.
         now = run_rows()
