@@ -77,7 +77,7 @@ internal static class Program
         await using var admin = NpgsqlDataSource.Create(ConnectionString);
         var database = await PrepareDatabase(admin);
 
-        await using var rabbit = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await using var rabbit = new RabbitMqBuilder("rabbitmq:4-alpine").Build();
         await rabbit.StartAsync();
         var amqp = rabbit.GetConnectionString();
         string rabbitVersion;

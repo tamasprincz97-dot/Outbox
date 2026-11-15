@@ -8,7 +8,7 @@ Versions: MassTransit 8.5.12 (EF Core bus outbox), WolverineFx 6.59.1, DotNetCor
 SlimMessageBus.Host.Outbox.PostgreSql 3.5.0, EricksonLopez.Outbox.Storage.PostgreSql 3.0.0. Princz.Outbox is the local
 working tree of 2026-11-11 (`45bf50f` plus the local performance work), not the current packages.
 
-Status (2026-11-15): a dated record. The `CAP` row is in the harness; the harness now pins MassTransit 8.5.7 again, and
+Status (2026-11-15): a dated record. The `CAP` row is in the harness; the harness pins MassTransit 8.5.12, and
 its broker lane changed since. Nothing here is re-measured on the current code.
 
 ## How to read it

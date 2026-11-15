@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+using System.Buffers;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -23,7 +23,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// clears (not the dispatch source under <c>Lanes</c>); set <c>Keepalive</c> on it if a firewall drops idle connections:
 /// the notifier also pings every 30 s of silence.
 /// </remarks>
-public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, IDisposable
+public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, IDisposable
 {
     /// <summary>The default channel name.</summary>
     public const string DefaultChannel = "outbox";
@@ -38,6 +38,8 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     // Signals not yet sent as NOTIFY: any number of them before the sender's next round make one NOTIFY.
     private readonly OutboxNotifier _unsent = new();
     private readonly string _notifySql;
+    // One delegate for every LISTEN connection, not one per reconnect.
+    private readonly NotificationEventHandler _onNotification;
     private Task? _listening;
     private Task? _sending;
     private int _connections;
@@ -52,6 +54,7 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
         _dataSource = dataSource;
         _logger = logger ?? NullLogger.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _onNotification = (_, _) => _local.SignalNewMessages();
     }
 
     /// <summary>The LISTEN channel: a lowercase identifier of at most 63 characters.</summary>
@@ -87,10 +90,12 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     }
 
     /// <summary>A lowercase identifier, so the quoted and unquoted names are the same channel.</summary>
-    internal static bool IsValidChannel(string channel) => ChannelPattern().IsMatch(channel);
+    internal static bool IsValidChannel(string channel) =>
+        channel.Length is > 0 and <= MaxIdentifierLength && !char.IsAsciiDigit(channel[0]) && !channel.AsSpan().ContainsAnyExcept(IdentifierCharacters);
 
-    [GeneratedRegex("^[a-z_][a-z0-9_]{0,62}$")]
-    private static partial Regex ChannelPattern();
+    // PostgreSQL truncates longer identifiers.
+    private const int MaxIdentifierLength = 63;
+    private static readonly SearchValues<char> IdentifierCharacters = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_");
 
     private async Task ListenAsync(CancellationToken ct)
     {
@@ -100,7 +105,7 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
             try
             {
                 await using var connection = await _dataSource.OpenConnectionAsync(ct);
-                connection.Notification += (_, _) => _local.SignalNewMessages();
+                connection.Notification += _onNotification;
                 await using (var listen = new NpgsqlCommand($"LISTEN \"{Channel}\"", connection))
                     await listen.ExecuteNonQueryAsync(ct);
                 failures = 0;

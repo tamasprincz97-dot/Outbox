@@ -3,9 +3,9 @@
 How many managed bytes each stage of the pipeline allocates in steady state, where they come from, and what was removed.
 
 Status (2026-11-15): a dated record. The numbers are for `45bf50f` and the local work on top of it, before the package
-split. Of the removals below, the branch this file was ported to has the cached type string only. The harness was ported
-to the current packages and builds; nothing here is re-measured on them, and the dispatch tables describe a dispatcher
-that still used `Parallel.ForAsync`.
+split. The library has since removed the same allocations in its own way (the 2026-11-14 overtake work), so the "after"
+column is not this code. The harness was ported to the current packages and builds; nothing here is re-measured on
+them, and the dispatch tables describe a dispatcher that still used `Parallel.ForAsync`.
 
 Harness: `benchmarks/Experiments/e15-pipeline-allocations`.
 

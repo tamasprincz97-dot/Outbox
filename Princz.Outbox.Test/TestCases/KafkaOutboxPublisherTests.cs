@@ -31,7 +31,7 @@ public sealed class KafkaPublisherFixture : IAsyncLifetime
     /// in an empty value, which Kafka 4.x refuses at start. One extra listener, never used by the tests, avoids it; it is on
     /// localhost because the broker binds it, and a network alias resolves only on a user-defined network.
     /// </summary>
-    public static KafkaContainer Broker() => new KafkaBuilder().WithImage("apache/kafka:4.4.0").WithListener("localhost:19092").Build();
+    public static KafkaContainer Broker() => new KafkaBuilder("apache/kafka:4.4.0").WithListener("localhost:19092").Build();
     public string BootstrapServers => _container.GetBootstrapAddress();
     public Task InitializeAsync() => _container.StartAsync();
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();

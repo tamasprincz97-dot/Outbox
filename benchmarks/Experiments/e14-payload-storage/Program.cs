@@ -71,7 +71,7 @@ internal static class Program
         var output = Path.Combine(Arg("--output", Path.Combine(ProjectDirectory(), "results")), DateTime.UtcNow.ToString("yyyyMMdd-HHmmss", Inv));
 
         // The Testcontainers module turns fsync, synchronous_commit and full_page_writes off; later -c flags win, and SHOW checks it.
-        await using var container = new PostgreSqlBuilder().WithImage(image)
+        await using var container = new PostgreSqlBuilder(image)
             .WithCommand("-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on", "-c", $"max_connections={producers + 50}")
             .Build();
         await container.StartAsync();

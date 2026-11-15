@@ -186,7 +186,7 @@ internal static class Program
     {
         if (arm is not ("default" or "tuned")) throw new ArgumentException("arm must be default or tuned");
         // The Testcontainers module defaults to fsync/synchronous_commit/full_page_writes off; later -c flags win, and SHOW checks it.
-        var container = new PostgreSqlBuilder().WithImage(s.Image)
+        var container = new PostgreSqlBuilder(s.Image)
             .WithCommand("-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on",
                 "-c", $"autovacuum_naptime={s.NaptimeSeconds}s",
                 "-c", "shared_preload_libraries=pg_stat_statements", "-c", "pg_stat_statements.track=all")

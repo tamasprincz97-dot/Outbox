@@ -49,7 +49,7 @@ internal static class Program
         var (iterations, warmup, perTx, payload, batch) = (IntArg("--iterations", 2000), IntArg("--warmup", 300), IntArg("--per-tx", 3), IntArg("--payload", 200), IntArg("--batch", 100));
         var memoryPack = Arg("--serializer", "json") == "memorypack";
 
-        await using var postgres = new PostgreSqlBuilder().WithImage(Arg("--image", "postgres:17.11-alpine")).Build();
+        await using var postgres = new PostgreSqlBuilder(Arg("--image", "postgres:17.11-alpine")).Build();
         await postgres.StartAsync();
         await using var source = NpgsqlDataSource.Create(postgres.GetConnectionString());
         // The schema script, not the EF migrations: nothing of EF is loaded into the measured process.
@@ -131,7 +131,7 @@ internal static class Program
         IOutboxPublisher publisher = new NoopPublisher();
         if (rabbitImage is not null)
         {
-            rabbit = new RabbitMqBuilder().WithImage(rabbitImage).Build();
+            rabbit = new RabbitMqBuilder(rabbitImage).Build();
             await rabbit.StartAsync();
             connection = await new ConnectionFactory { Uri = new Uri(rabbit.GetConnectionString()) }.CreateConnectionAsync();
             await using var topology = await connection.CreateChannelAsync();

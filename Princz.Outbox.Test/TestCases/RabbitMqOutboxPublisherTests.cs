@@ -23,7 +23,7 @@ namespace Princz.Outbox.Test.TestCases;
 
 public sealed class RabbitMqPublisherFixture : IAsyncLifetime
 {
-    private readonly RabbitMqContainer _container = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+    private readonly RabbitMqContainer _container = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
     public string ConnectionString => _container.GetConnectionString();
     public Task InitializeAsync() => _container.StartAsync();
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();
@@ -319,7 +319,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     [Fact]
     public async Task RecoveredConnection_PublishesAgainOnEveryChannel()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -588,7 +588,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task OversizedRowOnASharedChannel_SpendsOnlyItsOwnRetry()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -625,7 +625,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task IsolatedRetry_IsNotChargedWhenAnotherBatchClosesTheSharedChannel()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -694,7 +694,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task SendHeldBackUntilTheDeadline_ReportsNotSent()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -726,7 +726,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ExchangeDeletedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -768,7 +768,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ConnectionClosedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -807,7 +807,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingBinding_EveryMessageReturned_PausesWithoutSpendingRetries_ButALoneReturnIsCharged()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -847,7 +847,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingExchange_PausesWithoutSpendingRetriesAndResumesOnceDeclared()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -896,7 +896,7 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
     [Fact]
     public async Task StoppedBroker_BothPublishersReportAnOutageAndSpendNoRetries()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         var uri = new Uri(broker.GetConnectionString());
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -130,7 +130,7 @@ internal static class Program
                 throw new InvalidOperationException($"Another E10 run holds advisory lock {RunLock} on {Database}; aborting.");
         }
         await HoldLock();
-        await using var rabbit = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        await using var rabbit = new RabbitMqBuilder("rabbitmq:4-alpine").Build();
         await rabbit.StartAsync();
         var amqp = rabbit.GetConnectionString();
 

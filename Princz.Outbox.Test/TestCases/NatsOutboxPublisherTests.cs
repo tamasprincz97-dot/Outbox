@@ -33,7 +33,7 @@ public sealed class NatsPublisherFixture : IAsyncLifetime
 internal static class NatsTestServer
 {
     // JetStream on, without the builder's default --debug --trace, which log every message.
-    internal static NatsContainer Create() => new NatsBuilder().WithImage("nats:2.15.3-alpine")
+    internal static NatsContainer Create() => new NatsBuilder("nats:2.15.3-alpine")
         .WithCommand(new OverwriteEnumerable<string>(["--http_port", "8222", "--jetstream"])).Build();
 
     internal static async Task<NatsConnection> ConnectAsync(string url)

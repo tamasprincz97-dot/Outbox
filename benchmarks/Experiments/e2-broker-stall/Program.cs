@@ -105,7 +105,7 @@ internal static class Program
 
         await using (var admin = Source(s.Connection, "e2-setup", 1)) await PrepareDatabase(admin);
 
-        var rabbit = new RabbitMqBuilder().WithImage("rabbitmq:4-alpine").Build();
+        var rabbit = new RabbitMqBuilder("rabbitmq:4-alpine").Build();
         await rabbit.StartAsync();
         try
         {
