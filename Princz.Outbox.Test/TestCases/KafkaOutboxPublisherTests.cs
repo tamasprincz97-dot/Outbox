@@ -542,8 +542,22 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         Assert.Equal($"Kafka error {nameof(ErrorCode.PolicyViolation)}: fenced", result.Error);
     }
 
-    [DllImport("librdkafka", CallingConvention = CallingConvention.Cdecl)]
-    private static extern ErrorCode rd_kafka_test_fatal_error(IntPtr rk, ErrorCode err, [MarshalAs(UnmanagedType.LPStr)] string reason);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate ErrorCode TestFatalError(IntPtr rk, ErrorCode err, [MarshalAs(UnmanagedType.LPStr)] string reason);
+
+    /// <summary>
+    /// librdkafka's rd_kafka_test_fatal_error, taken from the library Confluent.Kafka loaded. A DllImport of "librdkafka" does
+    /// not find it everywhere: where libsasl2.so.3 is missing (Debian, Ubuntu), Confluent.Kafka loads centos8-librdkafka.so.
+    /// Call it once a producer exists, so the library is loaded.
+    /// </summary>
+    private static TestFatalError LoadedTestFatalError()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var library = process.Modules.Cast<System.Diagnostics.ProcessModule>()
+            .First(module => module.ModuleName.Contains("librdkafka", StringComparison.OrdinalIgnoreCase)).FileName;
+        return Marshal.GetDelegateForFunctionPointer<TestFatalError>(
+            NativeLibrary.GetExport(NativeLibrary.Load(library), "rd_kafka_test_fatal_error"));
+    }
 
     [Fact]
     public async Task FatalProducerError_IsAnOutageWhileTheOldProducerHasMessagesInFlight_ThenTheNextPublishReplacesIt()
@@ -565,9 +579,10 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         // librdkafka's hook for tests raises the fatal error that a fenced or out-of-sequence idempotent producer raises. It is
         // raised right after the next Produce, so its error event is queued before that message's report, which is then held.
         var handle = (SafeHandle)typeof(Handle).GetProperty("LibrdkafkaHandle", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(built[0].Handle)!;
+        var raiseFatal = LoadedTestFatalError();
         var raised = ErrorCode.Unknown;
         first!.Reports.Reset();
-        first.AfterProduce = _ => raised = rd_kafka_test_fatal_error(handle.DangerousGetHandle(), ErrorCode.OutOfOrderSequenceNumber, "outbox test");
+        first.AfterProduce = _ => raised = raiseFatal(handle.DangerousGetHandle(), ErrorCode.OutOfOrderSequenceNumber, "outbox test");
         var inFlight = publisher.PublishAsync(Message([2])).AsTask();
         first.AfterProduce = null;
         Assert.Equal(ErrorCode.NoError, raised);
