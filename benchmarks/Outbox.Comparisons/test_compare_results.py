@@ -89,6 +89,16 @@ class CompareResultsTests(unittest.TestCase):
         now["producer"] = rows("Princz") + rows("Wolverine", allocated=90000.0)
         self.assertEqual(0, self.compare(self.write("now", now), self.write("base", run_rows())))
 
+    def test_changed_publisher_boundary_skips_the_old_allocation_gate(self):
+        now, baseline = run_rows(), run_rows()
+        for row in now["publishers"]:
+            row["Boundary"] = "with-dispatcher"
+            row["AllocatedBytesPerOperation"] = 90000.0
+        for row in baseline["publishers"]:
+            row["Boundary"] = "publisher-only"
+        self.assertEqual(0, self.compare(self.write("now", now), self.write("base", baseline)))
+        self.assertIn("measurement boundary changed", self.output)
+
     def test_publisher_lane_is_gated(self):
         now = run_rows()
         now["publishers"] = rows("RabbitMQ.Client-confirmed-raw", allocated=90000.0)

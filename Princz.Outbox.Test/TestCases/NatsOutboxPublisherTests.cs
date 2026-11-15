@@ -148,7 +148,7 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         var traceParent = $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01";
         var correlation = Guid.NewGuid();
         var full = new OutboxStoredMessage(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0, OutboxContentFormat.MessagePack,
-            OutboxContentEncoding.MessagePackLz4BlockArray, traceParent, correlation);
+            OutboxContentEncoding.MessagePackLz4BlockArray, System.Text.Encoding.ASCII.GetBytes(traceParent), correlation);
         var bare = new OutboxStoredMessage(OutboxMessageIds.New(), 2, new byte[] { 2 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
         // One after the other, so the second send reuses the first one's header set.

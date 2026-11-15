@@ -17,5 +17,5 @@ public interface IInboxProcessingSession : IAsyncDisposable
     DbTransaction Transaction { get; }
 
     /// <summary>Saves the session's pending business changes, if it tracks any, and commits the completed delivery.</summary>
-    Task CommitAsync(CancellationToken ct = default);
+    ValueTask CommitAsync(CancellationToken ct = default);
 }

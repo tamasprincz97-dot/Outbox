@@ -89,7 +89,7 @@ internal sealed class TrialResult
 
 internal static class Program
 {
-    private const int TypeId = 9201, ProbeTypeId = 9202, DueTypeId = 9203, FreshProbeTypeId = 9204, Batch = 100, MaxRetries = 10, PayloadBytes = 512, ExplainRepeats = 5;
+    private const int TypeId = 9201, ProbeTypeId = 9202, DueTypeId = 9203, FreshProbeTypeId = 9204, Batch = 100, PayloadBytes = 512, ExplainRepeats = 5;
     private const string DatabaseName = "outbox_e1_retry_index";
     private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -621,7 +621,8 @@ internal static class Program
         await read.PrepareAsync();
         await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + readSql, connection);
         explain.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = Batch });
-        var completedIds = new NpgsqlParameter<Guid[]>("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+        // The library's statements are positional: $1 ids.
+        var completedIds = new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid };
         await using var complete = new NpgsqlCommand(CompleteSql, connection) { Parameters = { completedIds } };
         await complete.PrepareAsync();
         var refillCount = new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer };
@@ -700,15 +701,15 @@ internal static class Program
     private static NpgsqlCommand RetryCommand(NpgsqlConnection connection, IReadOnlyList<Guid> ids, IReadOnlyList<int> counts) =>
         new(RetrySql, connection)
         {
+            // The library's Retry is positional: $1 ids, $2 counts, $3 errors, $4 delays.
             Parameters =
             {
-                new NpgsqlParameter<int>("max_retries", NpgsqlDbType.Integer) { TypedValue = MaxRetries },
-                new NpgsqlParameter<Guid[]>("retry_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = ids.ToArray() },
-                new NpgsqlParameter<int[]>("retry_counts", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = counts.ToArray() },
-                new NpgsqlParameter<string[]>("retry_errors", NpgsqlDbType.Array | NpgsqlDbType.Text)
-                    { TypedValue = ids.Select(_ => "System.TimeoutException: e1 simulated broker failure while publishing").ToArray() },
-                new NpgsqlParameter<TimeSpan[]>("retry_delays", NpgsqlDbType.Array | NpgsqlDbType.Interval)
-                    { TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() },
+                new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids.ToArray() },
+                new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = counts.ToArray() },
+                new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text,
+                    TypedValue = ids.Select(_ => "System.TimeoutException: e1 simulated broker failure while publishing").ToArray() },
+                new NpgsqlParameter<TimeSpan[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval,
+                    TypedValue = ids.Select(_ => TimeSpan.FromHours(1)).ToArray() },
             }
         };
 

@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Data.Common;
 using DotNext.Buffers;
 using Microsoft.EntityFrameworkCore;
@@ -147,7 +147,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         // The event's id is its row id, so reusing a saved id makes the insert fail.
         unit.AddOutboxMessage(Message(1) with { OutboxMessageId = id });
 
-        var error = await Record.ExceptionAsync(() => unit.CommitAsync());
+        var error = await Record.ExceptionAsync(() => unit.CommitAsync().AsTask());
         var databaseError = error as PostgresException ?? error?.InnerException as PostgresException;
         Assert.Equal(PostgresErrorCodes.UniqueViolation, databaseError?.SqlState);
         Assert.Equal(0, notifier.Calls);
@@ -274,6 +274,69 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     [Fact]
+    public async Task Notifier_SendsEveryRound_AndRecoversAfterARoundFails()
+    {
+        var channel = "outbox_" + Guid.NewGuid().ToString("N");
+        var application = "notify-" + Guid.NewGuid().ToString("N")[..16];
+        await using var source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(TestDbContextFactory.ConnectionString)
+            { ApplicationName = application, MaxPoolSize = 1 }.ConnectionString);
+        await using var other = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var raw = await other.OpenConnectionAsync();
+        var heard = 0;
+        raw.Notification += (_, _) => Interlocked.Increment(ref heard);
+        await using (var listen = new NpgsqlCommand($"LISTEN \"{channel}\"", raw))
+            await listen.ExecuteNonQueryAsync();
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var pump = Task.Run(async () =>
+        {
+            try { while (true) await raw.WaitAsync(patience.Token); }
+            catch (OperationCanceledException) { }
+        });
+        try
+        {
+            var logger = new FailureCountingLogger();
+            await using var producers = new NpgsqlOutboxNotifier(source, channel, logger);
+            // A signal raised after the previous NOTIFY was heard is a round of its own.
+            for (var round = 1; round <= 3; round++)
+            {
+                producers.SignalNewMessages();
+                while (Volatile.Read(ref heard) < round) await Task.Delay(20, patience.Token);
+            }
+
+            // The sender's idle connection dies: the next round fails, and a later one is sent on a new connection.
+            await using (var kill = other.CreateCommand($"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}'"))
+                await kill.ExecuteNonQueryAsync(patience.Token);
+            await using (var gone = other.CreateCommand($"SELECT count(*) FROM pg_stat_activity WHERE application_name = '{application}'"))
+                while ((long)(await gone.ExecuteScalarAsync(patience.Token))! > 0) await Task.Delay(10, patience.Token);
+            // A failed round's signal is not retried (the listeners poll), so keep signalling.
+            while (Volatile.Read(ref heard) < 4)
+            {
+                producers.SignalNewMessages();
+                await Task.Delay(100, patience.Token);
+            }
+            Assert.True(logger.Failures > 0, "No NOTIFY round failed after its connection was terminated.");
+        }
+        finally
+        {
+            await patience.CancelAsync();
+            await pump;
+        }
+    }
+
+    private sealed class FailureCountingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        private int _failures;
+        public int Failures => Volatile.Read(ref _failures);
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (exception is not null) Interlocked.Increment(ref _failures);
+        }
+    }
+
+    [Fact]
     public async Task Listener_KilledConnection_SignalsFallback_ReconnectsAndHearsTheNextNotify()
     {
         var channel = "outbox_" + Guid.NewGuid().ToString("N");
@@ -324,9 +387,9 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     /// <summary>
-    /// The pooled Batch writer binds every message into its cached typed parameters: past warm-up, a message more in a
-    /// commit costs no parameter object, only the fresh batch command that lets the batch be prepared on any connection
-    /// (about 250 B). Building the parameters per message too, as before, cost about 1 KB.
+    /// The pooled Batch writer binds every message into its cached typed parameters and batch commands: past warm-up, a
+    /// message more in a commit allocates nothing. Renewing each batch command per commit, as before, cost about 250 B per
+    /// message; building the parameters per message too cost about 1 KB.
     /// </summary>
     [Fact]
     public async Task BatchWriter_SteadyState_AllocatesNoParameterPerMessage()
@@ -334,7 +397,8 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var provider = Provider(source, OutboxWriterMode.Batch);
-        const int Small = 1, Large = 33, Rounds = 6;
+        // Many messages per large commit, so the process-wide count's noise is spread thin.
+        const int Small = 1, Large = 129, Rounds = 6;
         var messages = new Queue<ProductAddedEvent>(Enumerable.Range(0, (Small + Large) * (Rounds + 2)).Select(Message));
 
         async Task<long> CommitAsync(int count)
@@ -361,9 +425,63 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         small.Sort();
         large.Sort();
         var perMessage = (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
-        // What remains per message is the batch command, the unit's metadata list growing (about 2 entries per message) and
-        // serialization.
-        Assert.True(perMessage < 700, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+        // Renewed batch commands measured 360-660 B per message on the same test with 33 messages.
+        Assert.True(perMessage < 100, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+    }
+
+    /// <summary>
+    /// The pooled Array command moves to whichever connection the next unit gets. With positional parameters a move costs a
+    /// lookup of that connection's statement (50-250 B measured); with named ones Npgsql re-parsed the SQL into a new string
+    /// on every move (1,064 B more than staying, 1,528 B under Split).
+    /// </summary>
+    [Fact]
+    public async Task ArrayWriter_CommitOnAnotherConnection_AllocatesNoMoreThanOnTheSame()
+    {
+        await ResetAsync();
+        await using var one = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        await using var two = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=2");
+        // Two idle connections, which the pool hands out in turn: each unit of `two` gets the other one (asserted below).
+        await using (await two.OpenConnectionAsync())
+        await using (await two.OpenConnectionAsync()) { }
+        var staying = Provider(one, OutboxWriterMode.Array);
+        var moving = Provider(two, OutboxWriterMode.Array);
+        var next = 0;
+
+        async Task<(long Bytes, int Backend)> CommitAsync(NpgsqlOutboxUnitOfWorkProvider provider)
+        {
+            var message = Message(next++);
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            int backend;
+            await using (var unit = await provider.CreateUnitOfWorkAsync())
+            {
+                backend = ((INpgsqlOutboxUnitOfWork)unit).Connection.ProcessID;
+                unit.AddOutboxMessage(message);
+                await unit.CommitAsync();
+            }
+            return (GC.GetTotalAllocatedBytes(precise: true) - before, backend);
+        }
+
+        // Warm-up: each connection prepares the insert, and the JIT settles.
+        for (var i = 0; i < 4; i++)
+        {
+            await CommitAsync(staying);
+            await CommitAsync(moving);
+        }
+        const int Rounds = 9;
+        var stay = new long[Rounds];
+        var move = new long[Rounds];
+        var backends = new int[Rounds];
+        for (var round = 0; round < Rounds; round++)
+        {
+            stay[round] = (await CommitAsync(staying)).Bytes;
+            (move[round], backends[round]) = await CommitAsync(moving);
+        }
+        for (var round = 1; round < Rounds; round++)
+            Assert.NotEqual(backends[round - 1], backends[round]);
+        Array.Sort(stay);
+        Array.Sort(move);
+        var extra = move[Rounds / 2] - stay[Rounds / 2];
+        Assert.True(extra < 500, $"A commit on another connection allocated {extra} B more than one on the same ({stay[Rounds / 2]} B).");
     }
 
     [Theory]
@@ -405,7 +523,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => unit.CommitAsync(cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => unit.CommitAsync(cancellation.Token).AsTask());
         await unit.DisposeAsync();
 
         Assert.Equal(0, notifier.Calls);
@@ -440,7 +558,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         {
             unit.AddOutboxMessage(Message(1));
             unit.AddOutboxMessage(Message(2) with { OutboxMessageId = id });
-            var error = await Record.ExceptionAsync(() => unit.CommitAsync());
+            var error = await Record.ExceptionAsync(() => unit.CommitAsync().AsTask());
             var databaseError = error as PostgresException ?? error?.InnerException as PostgresException;
             Assert.Equal(PostgresErrorCodes.UniqueViolation, databaseError?.SqlState);
         }
@@ -541,7 +659,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             await command.ExecuteNonQueryAsync();
         unit.AddOutboxMessage(Message(1));
 
-        var error = await Assert.ThrowsAsync<PostgresException>(() => unit.CommitAsync());
+        var error = await Assert.ThrowsAsync<PostgresException>(() => unit.CommitAsync().AsTask());
 
         Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, error.SqlState);
         await unit.DisposeAsync();
@@ -563,7 +681,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             await Assert.ThrowsAsync<PostgresException>(() => command.ExecuteNonQueryAsync());
         unit.AddOutboxMessage(Message(1));
 
-        var error = await Assert.ThrowsAsync<PostgresException>(() => unit.CommitAsync());
+        var error = await Assert.ThrowsAsync<PostgresException>(() => unit.CommitAsync().AsTask());
 
         Assert.Equal(PostgresErrorCodes.InFailedSqlTransaction, error.SqlState);
         await unit.DisposeAsync();
@@ -591,9 +709,11 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
     }
 
     [Theory]
+    [InlineData("v1")]
+    [InlineData("array")]
     [InlineData("v1-onetrip")]
     [InlineData("array-onetrip")]
-    public async Task OneTrip_TokenCancelledDuringBlockedInsert_SavesNothing(string writer)
+    public async Task Writer_TokenCancelledDuringBlockedInsert_SavesNothing(string writer)
     {
         await ResetAsync();
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -612,7 +732,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         unit.AddOutboxMessage(Message(1));
         using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => unit.CommitAsync(cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => unit.CommitAsync(cancellation.Token).AsTask());
 
         await blockTransaction.RollbackAsync();
         await unit.DisposeAsync();
@@ -636,7 +756,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using (var duplicate = await Provider().CreateUnitOfWorkAsync())
         {
             duplicate.AddOutboxMessage(Message(2) with { OutboxMessageId = id });
-            await Assert.ThrowsAsync<PostgresException>(() => duplicate.CommitAsync());
+            await Assert.ThrowsAsync<PostgresException>(() => duplicate.CommitAsync().AsTask());
         }
 
         await using var rows = source.CreateCommand($"SELECT count(*) FROM {Tables.State}");
@@ -678,7 +798,7 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using var unitOfWork = await provider.CreateUnitOfWorkAsync();
         unitOfWork.AddOutboxMessage(new ProductAddedEvent { Id = 1, Name = "retrying", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New() });
 
-        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => unitOfWork.CommitAsync());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => unitOfWork.CommitAsync().AsTask());
 
         Assert.Contains("does not support user-initiated transactions", failure.Message);
         await using var context = TestDbContextFactory.CreateDbContext();

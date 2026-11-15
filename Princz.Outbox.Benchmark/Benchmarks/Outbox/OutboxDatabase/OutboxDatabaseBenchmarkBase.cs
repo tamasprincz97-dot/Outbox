@@ -250,7 +250,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         try
         {
             var command = save.Bind(connection, transaction, confirmed.Span, failures.Span);
-            if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
+            if (prepare) await save.EnsurePreparedAsync(CancellationToken.None);
             await command.ExecuteNonQueryAsync();
         }
         finally { Release(commands, Saves, save); }

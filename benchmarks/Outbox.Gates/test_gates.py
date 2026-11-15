@@ -358,12 +358,58 @@ class PendingTests(unittest.TestCase):
             gates.pending(None)
         return out.getvalue().split()
 
-    def test_nothing_is_pending_today(self):
-        self.assertEqual(["lanes=false", "bdn=false"], self.pending())
+    def test_the_overtake_lanes_are_pending_and_no_benchmark(self):
+        self.assertEqual(["lanes=true", "bdn=false"], self.pending())
 
     def test_steps_and_benchmark_checks_are_reported(self):
         with mock.patch.object(gates, "STEPS", [object()]), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):
             self.assertEqual(["lanes=true", "bdn=true"], self.pending())
+
+
+class OvertakeStepTests(unittest.TestCase):
+    """The steps and checks of decision O-3 (benchmarks/Outbox.Comparisons/README.md, What counts as overtaken)."""
+
+    def test_every_check_reads_a_row_that_a_step_measures(self):
+        arms = {(step.name, arm.build, arm.row) for step in gates.STEPS for arm in step.arms}
+        for c in gates.CHECKS:
+            self.assertIn(c.item, gates.ITEMS)
+            for cell in (c.a, c.b):
+                self.assertIn((cell[0], cell[1], cell[3]), arms, c.text)
+
+    def test_no_check_is_against_a_row_that_gives_up_a_guarantee(self):
+        by_design = {"Wolverine-native", "Wolverine-native-confirmed", "Wolverine-native-store-batch"}
+        for c in gates.CHECKS:
+            if c.item.startswith("O3-"):
+                self.assertNotIn(c.a[3], by_design, c.text)
+                self.assertNotIn("asynccommit", c.a[3], c.text)
+                self.assertTrue(c.a[3].startswith("Wolverine") and c.b[3].startswith("Princz"), c.text)
+
+    def test_each_lane_judges_every_cell_of_the_default_row(self):
+        required = {(c.a[2], c.a[3], c.b[3], c.a[4], c.a[5]) for c in gates.CHECKS if c.required and c.item.startswith("O3-")}
+        for payload in (512, 8192):
+            for batch in (1, 100):
+                for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched"):
+                    self.assertIn(("producer", target, "PrinczArray", payload, batch), required)
+                for lane in ("read", "complete"):
+                    self.assertIn((lane, "Wolverine", "Princz", payload, batch), required)
+                self.assertIn(("endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", payload, batch), required)
+        for lane in ("inbox-first", "inbox-duplicate"):
+            self.assertIn((lane, "Wolverine-store", "Princz-repository", None, 1), required)
+
+    def test_deleteinline_has_its_own_paired_completion_checks(self):
+        checks = [c for c in gates.CHECKS if c.item == "O1"]
+        self.assertEqual({(p, b) for p in (512, 8192) for b in (1, 100)}, {c.b[4:] for c in checks})
+        for c in checks:
+            self.assertEqual(("complete", "Wolverine"), c.a[2:4])
+            self.assertEqual(("complete", "Princz-deleteinline"), c.b[2:4])
+            self.assertEqual(0.9, c.ahead_share)
+            five = rounds(*[100] * 5)
+            self.assertEqual(gates.MISSING, gates.judge(c, five, rounds(*[120] * 5), SHARED).state)
+            ten = rounds(*[100] * 10)
+            self.assertEqual(gates.MET, gates.judge(c, ten, rounds(*([120] * 9), 90), SHARED).state)
+
+    def test_the_inbox_step_runs_through_the_delay_proxy(self):
+        self.assertTrue(next(s for s in gates.STEPS if s.name == "inbox").delayed)
 
 
 if __name__ == "__main__":

@@ -155,12 +155,12 @@ internal sealed class KafkaMessageScratch
             correlationId.TryFormat(_correlationId.Value, out _, "D");
             set |= 2;
         }
-        if (stored.TraceParent is { } traceParent)
+        var traceParent = stored.TraceParent.Span;
+        if (!traceParent.IsEmpty)
         {
-            var length = System.Text.Encoding.UTF8.GetByteCount(traceParent);
             // A W3C traceparent has one length, so the array is made once per thread.
-            if (_traceParent.Value.Length != length) _traceParent.Value = new byte[length];
-            System.Text.Encoding.UTF8.GetBytes(traceParent, _traceParent.Value);
+            if (_traceParent.Value.Length != traceParent.Length) _traceParent.Value = new byte[traceParent.Length];
+            traceParent.CopyTo(_traceParent.Value);
             set |= 4;
         }
         // Timestamp stays Timestamp.Default (the send time): the id time would make a backlogged row break the broker's

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using MassTransit;
 using Microsoft.Extensions.Logging;
 
@@ -28,29 +29,33 @@ namespace Princz.Outbox.Transport.MassTransit
             {
                 // The marker remains uncommitted until the handler succeeds. PostgreSQL
                 // serializes conflicting inserts; an unfinished delivery is never acked.
-                await _inboxRepository.ExecuteProcessingAsync(async attemptCt =>
-                {
-                    await using var session = await _inboxRepository.BeginProcessingAsync(messageId, consumerId, attemptCt);
-                    if (session is null)
-                    {
-                        OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
-                        OutboxLogger.LogInboxDuplicateMessage(_logger, messageId);
-                        return;
-                    }
+                await _inboxRepository.ExecuteProcessingAsync(
+                    static (state, token) => state.Consumer.ProcessAsync(state.Message, state.MessageId, state.ConsumerId, token),
+                    (Consumer: this, context.Message, MessageId: messageId, ConsumerId: consumerId), ct);
+            }
+        }
 
-                    var handlerSw = Stopwatch.GetTimestamp();
-                    try
-                    {
-                        // On failure, session disposal rolls back the marker and enlisted business writes.
-                        // A crash has the same database outcome when the connection closes. MassTransit logs the fault.
-                        await ConsumeMessage(context.Message, session, attemptCt);
-                        await session.CommitAsync(attemptCt);
-                    }
-                    finally
-                    {
-                        OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerSw).TotalMilliseconds);
-                    }
-                }, ct);
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask ProcessAsync(T message, Guid messageId, int consumerId, CancellationToken ct)
+        {
+            await using var session = await _inboxRepository.BeginProcessingAsync(messageId, consumerId, ct);
+            if (session is null)
+            {
+                OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
+                OutboxLogger.LogInboxDuplicateMessage(_logger, messageId);
+                return;
+            }
+
+            var handlerStarted = Stopwatch.GetTimestamp();
+            try
+            {
+                // Session disposal rolls back the marker and enlisted writes after a failed handler.
+                await ConsumeMessage(message, session, ct);
+                await session.CommitAsync(ct);
+            }
+            finally
+            {
+                OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
             }
         }
 

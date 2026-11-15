@@ -105,17 +105,59 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    /// <summary>Publishes one message and completes with its outcome once the broker has confirmed it.</summary>
+    /// <remarks>
+    /// Await the returned value exactly once to return the confirm waiter to its pool. The publisher finishes tracking the
+    /// send when it settles, even if the caller reads the result later.
+    /// </remarks>
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
-        ct.ThrowIfCancellationRequested();
-        while (!TryEnter(out var isolation))
+        if (ct.IsCancellationRequested) return ValueTask.FromCanceled<OutboxPublishResult>(ct);
+        if (!TryEnter(out var isolation))
+            return isolation is null ? new ValueTask<OutboxPublishResult>(Disposed) : PublishHeldBackAsync(message, isolation, ct);
+        var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
+        // A closed channel is replaced on the async path.
+        if (slot.Current is not { IsOpen: true } channel) return SendAsync(slot, message, ct);
+        RabbitMqConfirmedChannel.ConfirmWaiter? waiter;
+        ValueTask rest;
+        try
+        {
+            waiter = channel.TrySend(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message),
+                OutboxContentTypes.ContentEncoding(message.Encoding), TypeName(message.TypeId), message, ct, out rest);
+        }
+        catch (Exception ex)
+        {
+            // Classified with the outcomes of the async path (error path only).
+            waiter = null;
+            rest = ValueTask.FromException(ex);
+        }
+        return waiter is not null ? waiter.WaitAsync(this, ct) : EndSendAsync(rest);
+    }
+
+    /// <summary>A publish that found a message republished alone: it waits until that is done, as sending now could close its channel and fail it.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxPublishResult> PublishHeldBackAsync(OutboxStoredMessage message, Task? isolation, CancellationToken ct)
+    {
+        do
         {
             if (isolation is null) return Disposed;
-            // A message is being republished alone; sending now could close its channel and fail it.
             if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
         }
-        return await SendAsync(message, ct);
+        while (!TryEnter(out isolation));
+        return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
+    }
+
+    /// <summary>Ends a send that <see cref="PublishAsync"/> began and that had to wait, as <see cref="SendAsync"/> ends its own.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<OutboxPublishResult> EndSendAsync(ValueTask sending)
+    {
+        try
+        {
+            await sending;
+            return OutboxPublishResult.Published;
+        }
+        catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
+        finally { Leave(); }
     }
 
     /// <summary>
@@ -134,7 +176,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     }
 
     /// <summary>Ends what <see cref="TryEnter"/> counted.</summary>
-    private void Leave()
+    internal void Leave()
     {
         lock (_gate)
         {
@@ -369,7 +411,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 if (_disposed) return Disposed;
                 _active++;
             }
-            return await SendAsync(message, ct);
+            return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
         }
         finally
         {
@@ -402,11 +444,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
 
     /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, CancellationToken ct)
+    private async ValueTask<OutboxPublishResult> SendAsync(ChannelSlot slot, OutboxStoredMessage message, CancellationToken ct)
     {
         try
         {
-            var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
             if (channel is not { IsOpen: true })
             {
@@ -427,7 +468,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
 
     /// <summary>The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are the caller's.</summary>
-    private bool TryClassify(Exception ex, out OutboxPublishResult result)
+    internal bool TryClassify(Exception ex, out OutboxPublishResult result)
     {
         result = default;
         if (ex is OperationCanceledException) return false;

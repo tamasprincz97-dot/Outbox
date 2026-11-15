@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -26,6 +26,96 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.Equal("System.Collections.Generic.List`1[System.Collections.Generic.KeyValuePair`2[System.String,System.Int32]]",
             InboxConsumerId.StableName(typeof(List<KeyValuePair<string, int>>)));
         Assert.Equal(InboxConsumerId.Of(InboxConsumerId.StableName(typeof(List<int>))), InboxConsumerId.Of(typeof(List<int>)));
+    }
+
+    // MassTransit builds a consumer per message, so the id of its type is looked up per delivery.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void ConsumerId_OfAGenericConsumerType_AllocatesNothingAfterTheFirst()
+    {
+        var type = typeof(Dictionary<string, List<int>>);
+        var expected = InboxConsumerId.Of(InboxConsumerId.StableName(type));
+        Assert.Equal(expected, InboxConsumerId.Of(type));
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var id = InboxConsumerId.Of(type);
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+
+        Assert.Equal(expected, id);
+        Assert.Equal(0, allocated);
+    }
+
+    [Fact]
+    public async Task InboxInsert_ReportsTheMarkerInserted_AndNotInsertedOnceItIsCommitted()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        var messageId = Guid.NewGuid();
+        foreach (var inserted in new[] { true, false })
+        {
+            await using var connection = await source.OpenConnectionAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            Assert.Equal(inserted, await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, 12, CancellationToken.None));
+            await transaction.CommitAsync();
+        }
+    }
+
+    [Fact]
+    public async Task NpgsqlRegistration_SharesOneStatelessRepositoryAcrossScopes()
+    {
+        var services = new ServiceCollection();
+        await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        services.AddNpgsqlInboxServices(dataSource);
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        await using var first = provider.CreateAsyncScope();
+        await using var second = provider.CreateAsyncScope();
+
+        Assert.Same(first.ServiceProvider.GetRequiredService<IInboxRepository>(), second.ServiceProvider.GetRequiredService<IInboxRepository>());
+    }
+
+    [Fact]
+    public async Task NpgsqlSession_SecondCommit_Throws()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var session = await new NpgsqlInboxRepository(source).BeginProcessingAsync(Guid.NewGuid(), 13);
+        Assert.NotNull(session);
+        await session.CommitAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.CommitAsync().AsTask());
+    }
+
+    /// <summary>
+    /// A warm first delivery through the direct Npgsql repository (begin, commit, dispose): 1,984 B before the insert became a
+    /// pooled ValueTask on the reader and the session's commit lost its state machine, about 1,580 B after. What remains is
+    /// mostly Npgsql's: the connection object, its open, execute and commit boxes, the transaction, and the session.
+    /// </summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound()
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        var repository = new NpgsqlInboxRepository(source);
+        var ids = Enumerable.Range(0, 25).Select(_ => Guid.NewGuid()).ToArray();
+
+        async Task<long> DeliverAsync(Guid messageId)
+        {
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            await using (var session = await repository.BeginProcessingAsync(messageId, 11))
+                await session!.CommitAsync();
+            return GC.GetTotalAllocatedBytes(precise: true) - before;
+        }
+
+        for (var i = 0; i < 10; i++) await DeliverAsync(ids[i]);
+        var measured = new long[15];
+        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync(ids[10 + i]);
+        Array.Sort(measured);
+
+        Assert.True(measured[7] < 1_800, $"A warm delivery allocated {measured[7]} B.");
     }
 
     [Fact]
@@ -191,7 +281,7 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
                 await second.Repository.BeginProcessingAsync(id, 2, cancellation.Token));
 
-            var waiting = second.Repository.BeginProcessingAsync(id, 2);
+            var waiting = second.Repository.BeginProcessingAsync(id, 2).AsTask();
             await session.DisposeAsync();
             await using var winner = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
             Assert.NotNull(winner);

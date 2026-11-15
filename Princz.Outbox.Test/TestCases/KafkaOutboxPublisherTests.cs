@@ -80,7 +80,7 @@ public sealed class KafkaPublisherFixture : IAsyncLifetime
         result.Message.Headers.TryGetLastBytes(name, out var value) ? Encoding.UTF8.GetString(value) : null;
 
     public static OutboxStoredMessage Message(byte[]? content = null, int typeId = 1, string? traceParent = null, Guid? correlationId = null) =>
-        new(OutboxMessageIds.New(), typeId, content ?? [1], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None, traceParent, correlationId);
+        new(OutboxMessageIds.New(), typeId, content ?? [1], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None, traceParent is null ? null : System.Text.Encoding.ASCII.GetBytes(traceParent), correlationId);
 
     /// <summary>What the dispatcher presets: a message the publisher never sends keeps it.</summary>
     public static OutboxPublishResult[] Unset(int count) => Enumerable.Repeat(OutboxPublishResult.NotSent, count).ToArray();
@@ -192,7 +192,7 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         var traceParent = $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01";
         var correlation = Guid.NewGuid();
         var full = new OutboxStoredMessage(OutboxMessageIds.New(time), 42, new byte[] { 1 }, 0, OutboxContentFormat.Raw,
-            OutboxContentEncoding.None, traceParent, correlation);
+            OutboxContentEncoding.None, System.Text.Encoding.ASCII.GetBytes(traceParent), correlation);
         // Sent after the full one, so the reused message and headers must not carry its optional values over.
         var bare = new OutboxStoredMessage(OutboxMessageIds.New(time.AddSeconds(5)), 7, new byte[] { 2 }, 0, OutboxContentFormat.Raw,
             OutboxContentEncoding.None);

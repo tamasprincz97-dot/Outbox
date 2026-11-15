@@ -1,28 +1,74 @@
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 
 namespace Princz.Outbox.Persistence.Npgsql;
 
+/// <summary>
+/// A unit of work's state. The Npgsql writers claim the one commit with a compare-and-swap, and a dispose that arrives during
+/// the commit waits for its end, so nothing the commit still uses is released under it.
+/// </summary>
 internal sealed class OutboxWriterLifetime
 {
-    private int _state; // 0: active, 1: committing, 2: committed, 3: failed, 4: disposed
-    internal SemaphoreSlim Operation { get; } = new(1, 1);
+    private const int Active = 0, Committing = 1, Done = 2, Failed = 3, Disposed = 4;
+    private int _state;
+    // Created only by a dispose that arrives during the commit; the commit's end completes it.
+    private TaskCompletionSource? _commitEnded;
+    private SemaphoreSlim? _operation;
+
+    /// <summary>Serialises commit and dispose for the writers that still wait on it (EF Core); created on first use.</summary>
+    internal SemaphoreSlim Operation => LazyInitializer.EnsureInitialized(ref _operation, static () => new SemaphoreSlim(1, 1));
 
     internal void EnsureActive()
     {
         var state = Volatile.Read(ref _state);
-        ObjectDisposedException.ThrowIf(state == 4, this);
-        if (state != 0)
+        ObjectDisposedException.ThrowIf(state == Disposed, this);
+        if (state != Active)
             ThrowHelper.ThrowInvalidOperationException("The outbox unit of work is no longer accepting changes.");
     }
 
-    internal void BeginCommit() { EnsureActive(); Volatile.Write(ref _state, 1); }
-    internal void CommitFailed() => Volatile.Write(ref _state, 3);
-    internal bool BeginDispose() => Interlocked.Exchange(ref _state, 4) != 4;
+    /// <summary>Claims the commit. A lost race throws, because the state never returns to active.</summary>
+    internal void BeginCommit()
+    {
+        if (Interlocked.CompareExchange(ref _state, Committing, Active) != Active)
+            EnsureActive();
+    }
+
+    internal void CommitFailed() => EndCommit(Failed);
+
+    /// <summary>For a writer that holds <see cref="Operation"/>, so that no commit runs beside it.</summary>
+    internal bool BeginDispose() => Interlocked.Exchange(ref _state, Disposed) != Disposed;
+
+    /// <summary>
+    /// Claims the unit for disposal once no commit runs; false when it was already claimed. Allocates nothing unless a commit
+    /// is running.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<bool> BeginDisposeAsync()
+    {
+        while (true)
+        {
+            var state = Volatile.Read(ref _state);
+            if (state == Disposed)
+                return false;
+            if (state != Committing)
+            {
+                if (Interlocked.CompareExchange(ref _state, Disposed, state) == state)
+                    return true;
+                continue;
+            }
+            var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var ended = Interlocked.CompareExchange(ref _commitEnded, created, null) ?? created;
+            // Published with a full fence before the state is read again: either the commit's end sees the waiter, or this
+            // read sees the end.
+            if (Volatile.Read(ref _state) == Committing)
+                await ended.Task;
+        }
+    }
 
     /// <summary>Marks the unit committed, counts its <paramref name="messages"/> as enqueued and wakes the dispatcher.</summary>
     internal void Committed(IOutboxNotifier? notifier, int messages)
     {
-        Volatile.Write(ref _state, 2);
+        EndCommit(Done);
         if (messages == 0)
             return;
         OutboxInstrumentation.MessagesEnqueued.Add(messages);
@@ -34,5 +80,12 @@ internal sealed class OutboxWriterLifetime
             // Durability has already succeeded. A notification failure must not invite a duplicate
             // retry; the dispatcher's periodic polling will still discover committed messages.
         }
+    }
+
+    // Only from Committing: a failure reported after the commit succeeded cannot reopen a unit that is being disposed.
+    private void EndCommit(int state)
+    {
+        Interlocked.CompareExchange(ref _state, state, Committing);
+        Volatile.Read(ref _commitEnded)?.TrySetResult();
     }
 }

@@ -54,10 +54,10 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
         // Optional headers alternate, so a message after one that had them shows whether anything leaked into the reused message.
         var rows = new (OutboxStoredMessage Row, string ContentType, string? Encoding)[]
         {
-            (new(OutboxMessageIds.New(), 1, compressed.Content, 0, OutboxContentFormat.MessagePack, compressed.Encoding, traceParent, correlation),
+            (new(OutboxMessageIds.New(), 1, compressed.Content, 0, OutboxContentFormat.MessagePack, compressed.Encoding, System.Text.Encoding.ASCII.GetBytes(traceParent), correlation),
                 OutboxContentTypes.MessagePack, OutboxContentTypes.MessagePackLz4BlockArrayEncoding),
             (new(OutboxMessageIds.New(), 2, small.Content, 0, OutboxContentFormat.MessagePack, small.Encoding), OutboxContentTypes.MessagePack, null),
-            (new(OutboxMessageIds.New(), 3, json.Serialize(payload).Content, 0, OutboxContentFormat.Json, OutboxContentEncoding.None, traceParent),
+            (new(OutboxMessageIds.New(), 3, json.Serialize(payload).Content, 0, OutboxContentFormat.Json, OutboxContentEncoding.None, System.Text.Encoding.ASCII.GetBytes(traceParent)),
                 OutboxContentTypes.Json, null),
             (new(OutboxMessageIds.New(), 4, "{\"a\":1}"u8.ToArray(), 0, OutboxContentFormat.Raw, OutboxContentEncoding.None, null, correlation),
                 OutboxContentTypes.OctetStream, null),
@@ -80,7 +80,7 @@ public sealed class KafkaBatchPublishTests(KafkaPublisherFixture fixture)
             Assert.Equal(row.TypeId.ToString(System.Globalization.CultureInfo.InvariantCulture), KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.Type));
             Assert.Equal(contentType, KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.ContentType));
             Assert.Equal(encoding, KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.ContentEncoding));
-            Assert.Equal(row.TraceParent, KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.TraceParent));
+            Assert.Equal(row.TraceParent.IsEmpty ? null : System.Text.Encoding.ASCII.GetString(row.TraceParent.Span), KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.TraceParent));
             Assert.Equal(row.CorrelationId?.ToString("D"), KafkaPublisherFixture.Header(message, KafkaOutboxHeaders.CorrelationId));
             Assert.Equal(row.Content.ToArray(), message.Message.Value);
         }

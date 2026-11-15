@@ -1,9 +1,9 @@
 using DotNext.Buffers;
+using System.Buffers;
 using System.Collections;
 using System.Data;
 using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
-using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 
 namespace Princz.Outbox.Persistence.Npgsql;
@@ -13,9 +13,11 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// The session lends the save command for the save alone and takes the connection back on dispose: a pooled store disposes
 /// it, a lane store keeps it open for the next batch. The descriptors and payloads come from the store's message pool, so
 /// the batch is its own message list: the pooled buffers never escape, and a list kept past dispose reads as empty.
+/// <paramref name="external"/> (DeleteInline only, rented from the shared array pool and given back on dispose) says per
+/// message whether its content is stored out of line, so the save marks that row instead of deleting it.
 /// </remarks>
 internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction,
-    OutboxMessageBatch messages, IOutboxDispatchSession session, ObjectPool<OutboxMessageBatch> batches, OutboxReadLane lane)
+    OutboxMessageBatch messages, bool[]? external, IOutboxDispatchSession session, NpgsqlOutboxStore store, OutboxReadLane lane)
     : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>
 {
     private const int Open = 0, Finished = 1, Disposed = 2;
@@ -60,8 +62,8 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         var save = session.RentSave();
         try
         {
-            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span);
-            await command.EnsurePreparedAsync(ct);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, 0, messages, External);
+            await save.EnsurePreparedAsync(ct);
             await command.ExecuteNonQueryAsync(ct);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DivisionByZero)
@@ -95,22 +97,25 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         BeginSave(confirmed.Span, failures.Span);
         var saved = new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
         OutboxMessageBatch? next = null;
+        bool[]? nextExternal = null;
         var committed = false;
         var save = session.RentSave();
         try
         {
-            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, batchSize);
-            await command.EnsurePreparedAsync(ct);
-            await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            var command = save.Bind(connection, transaction, confirmed.Span, failures.Span, batchSize, messages, External);
+            await save.EnsurePreparedAsync(ct);
+            await using var reader = await command.ExecuteReaderAsync(store.ReadBehavior, ct);
             // The reader starts on the first outcome statement's result; the marker is the next result after the last one.
-            for (var outcomes = (confirmed.IsEmpty ? 0 : 1) + (failures.IsEmpty ? 0 : 1); outcomes > 0; outcomes--)
+            for (var outcomes = save.Outcomes; outcomes > 0; outcomes--)
                 await reader.NextResultAsync(ct);
             committed = true;
             if (await reader.NextResultAsync(ct) && await reader.ReadAsync(ct))
             {
-                next = batches.Get();
+                next = store.Batches.Get();
                 next.Lease(batchSize);
-                await NpgsqlOutboxStore.ReadMessagesAsync(reader, next, ct, onRow: true);
+                // Only a DeleteInline batch has flags, and so does the batch its save claims.
+                if (external is not null) nextExternal = ArrayPool<bool>.Shared.Rent(batchSize);
+                await NpgsqlOutboxStore.ReadMessagesAsync(reader, next, ct, onRow: true, nextExternal);
             }
         }
         catch (PostgresException ex) when (!committed && ex.SqlState == PostgresErrorCodes.DivisionByZero)
@@ -127,15 +132,19 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         {
             Faulted = true;
             _claimFailed = true;
-            if (next is not null) batches.Return(next);
+            if (next is not null) store.Batches.Return(next);
+            if (nextExternal is not null) ArrayPool<bool>.Shared.Return(nextExternal);
             return new OutboxSavedAndNext(saved, null);
         }
         // Runs only after the reader is closed, so no value is cleared while Npgsql still writes it.
         finally { session.ReturnSave(save); }
         if (next is null) return new OutboxSavedAndNext(saved, EmptyOutboxReadBatch.Instance);
         _handedOver = true;
-        return new OutboxSavedAndNext(saved, new NpgsqlOutboxReadBatch(connection, transaction, next, session, batches, lane));
+        return new OutboxSavedAndNext(saved, new NpgsqlOutboxReadBatch(connection, transaction, next, nextExternal, session, store, lane));
     }
+
+    // The flags of the messages read; empty without DeleteInline.
+    private ReadOnlySpan<bool> External => external is null ? default : external.AsSpan(0, messages.Count);
 
     /// <summary>Marks the batch saved, so a second save fails, and checks that every outcome belongs to it.</summary>
     private void BeginSave(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
@@ -182,7 +191,11 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
             if (!_handedOver) await EndAsync(connection, transaction, session, !Faulted);
         }
         catch when (_claimFailed) { }
-        finally { batches.Return(messages); }
+        finally
+        {
+            store.Batches.Return(messages);
+            if (external is not null) ArrayPool<bool>.Shared.Return(external);
+        }
     }
 
     /// <summary>Ends the transaction and gives the connection back; a connection whose rollback failed is not reused.</summary>
@@ -201,6 +214,17 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
             throw;
         }
         finally { await session.ReleaseAsync(connection, reusable); }
+    }
+
+    /// <summary>
+    /// Ends an empty read's transaction after the caller has its answer. Nothing awaits this, so it never throws; a rollback
+    /// that fails leaves a broken connection, which the session closes instead of reusing.
+    /// </summary>
+    internal static async Task EndInBackgroundAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, IOutboxDispatchSession session)
+    {
+        try { await EndAsync(connection, transaction, session, reusable: true); }
+        // ponytail: not logged, since the store logs only partition maintenance; the next read reports the same fault.
+        catch (Exception) { }
     }
 }
 

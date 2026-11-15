@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text.Json;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
@@ -118,7 +118,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var traceParent = $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01";
         var correlation = Guid.NewGuid();
         var full = new OutboxStoredMessage(OutboxMessageIds.New(time), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw,
-            OutboxContentEncoding.None, traceParent, correlation);
+            OutboxContentEncoding.None, System.Text.Encoding.UTF8.GetBytes(traceParent), correlation);
         var bare = new OutboxStoredMessage(OutboxMessageIds.New(time.AddSeconds(5)), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw,
             OutboxContentEncoding.None);
         await publisher.PublishAsync(full);

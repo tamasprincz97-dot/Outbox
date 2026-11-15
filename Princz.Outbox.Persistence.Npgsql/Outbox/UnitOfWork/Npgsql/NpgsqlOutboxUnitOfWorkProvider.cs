@@ -30,10 +30,14 @@ namespace Princz.Outbox.Persistence.Npgsql
         private readonly ObjectPool<NpgsqlArrayWriteBuffer> _arrayBuffers = ArrayBufferPool(OutboxLayoutSql.For(layout));
         private readonly ObjectPool<NpgsqlBatchWriteBuffer> _batchBuffers = BatchBufferPool(OutboxLayoutSql.For(layout));
 
+        // A write buffer keeps up to about 1 MB of commands and rows, so after a burst of large units only the core count's
+        // worth stays; the small per-batch objects keep the larger default.
+        private static readonly int WriteBuffersRetained = Environment.ProcessorCount * 2;
+
         private static ObjectPool<NpgsqlArrayWriteBuffer> ArrayBufferPool(OutboxLayoutSql sql) =>
-            NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql));
+            NpgsqlCommandPool.Create(() => new NpgsqlArrayWriteBuffer(sql), WriteBuffersRetained);
         private static ObjectPool<NpgsqlBatchWriteBuffer> BatchBufferPool(OutboxLayoutSql sql) =>
-            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql));
+            NpgsqlCommandPool.Create(() => new NpgsqlBatchWriteBuffer(sql), WriteBuffersRetained);
 
         private static OutboxWriterMode SelectMode(OutboxWriterMode writerMode, bool commitWithInsert)
         {
@@ -46,19 +50,22 @@ namespace Princz.Outbox.Persistence.Npgsql
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWorkAsync(CancellationToken ct = default)
         {
-            var bufferWriter = new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared);
             NpgsqlConnection? connection = null;
             NpgsqlTransaction? transaction = null;
             try
             {
                 connection = await dataSource.OpenConnectionAsync(ct);
                 transaction = await connection.BeginTransactionAsync(ct);
+                // The Array unit's payloads go to its pooled buffer.
                 if (_mode == OutboxWriterMode.Array)
-                    return new NpgsqlArrayOutboxUnitOfWork(connection, transaction, outboxSerializer, bufferWriter, timeProvider, notifier,
+                    return new NpgsqlArrayOutboxUnitOfWork(connection, transaction, outboxSerializer, timeProvider, notifier,
                         _arrayBuffers, _sql, maxIdClockSkew, maxIdAge)
                     { CommitWithInsert = commitWithInsert };
+                // ponytail: Batch and Copy units still allocate a writer each (about 184 B); the Batch buffer is rented only for
+                // the commit, and holding it for the unit's life would overflow its pool under many open units. Pool the
+                // writers on their own if a Batch or Copy producer needs it.
                 return new NpgsqlOutboxUnitOfWork(connection, transaction, outboxSerializer,
-                    bufferWriter, timeProvider, notifier, maxIdClockSkew, maxIdAge)
+                    new PoolingArrayBufferWriter<byte>(ArrayPool<byte>.Shared), timeProvider, notifier, maxIdClockSkew, maxIdAge)
                 {
                     CommitWithInsert = commitWithInsert, UseBinaryCopy = _mode == OutboxWriterMode.Copy, Sql = _sql,
                     Buffers = _mode == OutboxWriterMode.Batch ? _batchBuffers : null,
@@ -67,11 +74,7 @@ namespace Princz.Outbox.Persistence.Npgsql
             catch
             {
                 try { if (transaction is not null) await transaction.DisposeAsync(); }
-                finally
-                {
-                    try { if (connection is not null) await connection.DisposeAsync(); }
-                    finally { bufferWriter.Dispose(); }
-                }
+                finally { if (connection is not null) await connection.DisposeAsync(); }
                 throw;
             }
         }

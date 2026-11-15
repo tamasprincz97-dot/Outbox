@@ -24,7 +24,7 @@ internal interface IComparisonEndpoint : IAsyncDisposable
 
 /// <summary>A fresh one-partition topic per row (an fsync per message with <paramref name="fsync"/>), the library's
 /// publisher at its defaults except <paramref name="lingerMs"/>, and a consumer assigned to the partition.</summary>
-internal sealed class KafkaEndpoint(string name, ChannelWriter<ComparisonMessage> received, double? lingerMs = null, bool fsync = false)
+internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected, double? lingerMs = null, bool fsync = false)
     : IComparisonEndpoint
 {
     internal static string Bootstrap => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_KAFKA") ?? "127.0.0.1:39092";
@@ -59,8 +59,7 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<ComparisonMessage
             try
             {
                 while (true)
-                    received.TryWrite(JsonSerializer.Deserialize<ComparisonMessage>(consumer.Consume(stop).Message.Value, Program.Json)
-                        ?? throw new InvalidOperationException($"{name}: null message"));
+                    received.TryWrite(Delivery.Read(consumer.Consume(stop).Message.Value, expected));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception ex) { received.TryComplete(ex); }
@@ -85,7 +84,7 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<ComparisonMessage
 }
 
 /// <summary>A fresh file-storage stream per row and the library's publisher on its own connection, read by an ordered consumer.</summary>
-internal sealed class NatsEndpoint(string name, ChannelWriter<ComparisonMessage> received) : IComparisonEndpoint
+internal sealed class NatsEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected) : IComparisonEndpoint
 {
     internal static string Url => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_NATS") ?? "nats://127.0.0.1:44222";
     private readonly string _stream = $"OUTBOX_COMPARISON_{Guid.NewGuid():N}";
@@ -111,8 +110,7 @@ internal sealed class NatsEndpoint(string name, ChannelWriter<ComparisonMessage>
             try
             {
                 await foreach (var message in consumer.ConsumeAsync<byte[]>(cancellationToken: stop))
-                    received.TryWrite(JsonSerializer.Deserialize<ComparisonMessage>(message.Data, Program.Json)
-                        ?? throw new InvalidOperationException($"{name}: null message"));
+                    received.TryWrite(Delivery.Read(message.Data, expected));
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception ex) { received.TryComplete(ex); }

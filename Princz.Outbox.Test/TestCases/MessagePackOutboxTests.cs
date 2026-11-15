@@ -32,7 +32,10 @@ public class MessagePackOutboxTests
     {
         var buffer = new ArrayBufferWriter<byte>();
         var encoding = serializer.Serialize(message, buffer);
-        return [serializer.Serialize(message), serializer.Serialize(message!, typeof(T)), new(buffer.WrittenSpan.ToArray(), encoding)];
+        var runtimeBuffer = new ArrayBufferWriter<byte>();
+        var runtimeEncoding = serializer.Serialize(message!, typeof(T), runtimeBuffer);
+        return [serializer.Serialize(message), serializer.Serialize(message!, typeof(T)), new(buffer.WrittenSpan.ToArray(), encoding),
+            new(runtimeBuffer.WrittenSpan.ToArray(), runtimeEncoding)];
     }
 
     [Fact]

@@ -194,7 +194,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             headers[NatsOutboxHeaders.ContentType] = ContentTypeOf(message);
             if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
             if (message.CorrelationId is { } correlation) headers[NatsOutboxHeaders.CorrelationId] = correlation.ToString("D");
-            if (message.TraceParent is { } traceParent) headers[NatsOutboxHeaders.TraceParent] = traceParent;
+            if (!message.TraceParent.IsEmpty) headers[NatsOutboxHeaders.TraceParent] = System.Text.Encoding.ASCII.GetString(message.TraceParent.Span);
             // The client copies payload and headers before this completes, also when it first waits for a reconnect.
             var reply = await _connection.RequestAsync(SubjectFor(message.TypeId), message.Content, headers,
                 NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsJSJsonSerializer<PubAckResponse>.Default, requestOpts: null,

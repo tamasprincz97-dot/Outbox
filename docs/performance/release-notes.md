@@ -1,6 +1,16 @@
-﻿# 1.2.0-preview.2
+# 1.2.0-preview.2
 
-Local preview only; no package is published by this change. This preview breaks the dispatch API.
+Local preview only. This preview breaks the dispatch API.
+
+- Breaking. `OutboxStoredMessage.TraceParent` is now `ReadOnlyMemory<byte>` containing UTF-8 with an empty value for an untraced row. Treat it like `Content` and copy it if it must outlive its owning batch. PostgreSQL keeps the existing text column and producer writes. Dispatch reads directly into its slab and links parsed contexts. The RabbitMQ transport sends AMQP long-string bytes and retains the client's existing tracing injection behavior.
+- Breaking. `OutboxMessageBatch.GetEnumerator()` returns a struct enumerator. Recompile direct callers. Enumeration through the existing collection interfaces still works.
+- Breaking. Inbox and outbox transaction commits and inbox claims return `ValueTask`. `IInboxRepository.ExecuteProcessingAsync<TState>` takes the attempt delegate and state separately and has no default body, so every custom repository implements it (without retries, `=> attempt(state, ct)`); the old non-generic overload no longer compiles silently. Custom repositories with retries must create a fresh attempt on each retry. Consume each returned value once. Use `.AsTask()` at Task-only boundaries.
+- `OutboxCompletion.DeleteInline` is available in both PostgreSQL layouts. It deletes confirmed rows up to 2,000 stored payload bytes and marks larger rows for retention. `MarkProcessed` is the default. Measure the opt-in mode with `Princz-deleteinline` and `PrinczDispatcher-p16-deleteinline`.
+- EF inserts omit the five dispatch-state columns and let their database defaults initialize newly added rows. Values assigned on insert are ignored. EF continues to write those columns on updates. No schema migration is required.
+- `IOutboxSerializer` adds a default `Serialize(object, Type, IBufferWriter<byte>)` overload. Built-in serializers write directly to the destination where supported.
+- PostgreSQL dispatch saves use positional batches. The claim-with-save result marker still distinguishes a committed save from a subsequent claim failure. Array inserts use positional parameters when saving separately from commit. Empty pooled reads finish their rollback in the background. Lane reads wait for their connection before returning.
+- The dispatcher keeps the original publisher results in its window, reuses trace-link storage, and drops the core's DotNext dependency. The direct RabbitMQ publisher tracks ready sends until confirmation, cancellation or shutdown independently of when the caller reads the result.
+- The comparison harness uses documented dispatch data sources, retains `Princz-plainsource` as a control, and measures publishing through the dispatcher. The allocation gate skips publishing samples collected under a different boundary. Quiet-host performance results are pending.
 
 - Breaking (packages): the library is split into eleven packages, named by category and then technology ([plan and decision record](../superpowers/plans/2026-11-12-package-split.md)).
   - `Princz.Outbox.Abstractions` (new): `IOutboxEvent`, `OutboxEvent`, `IOutboxCorrelated`, `OutboxMessageIds`, and the interfaces of the store, read batch, retention, publisher, notifier, serializer, unit of work and inbox repository with their data types. It references the ULID package and nothing else.

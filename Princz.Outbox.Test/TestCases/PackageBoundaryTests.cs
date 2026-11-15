@@ -211,7 +211,7 @@ public class PackageBoundaryTests
     private sealed class PlainSession : IInboxProcessingSession
     {
         public System.Data.Common.DbTransaction Transaction => null!;
-        public Task CommitAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public ValueTask CommitAsync(CancellationToken ct = default) => ValueTask.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

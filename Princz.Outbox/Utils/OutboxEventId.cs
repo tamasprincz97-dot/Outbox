@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 
 namespace Princz.Outbox;
@@ -33,6 +34,11 @@ internal static class OutboxEventId
     internal static string? CurrentTraceParent() =>
         Activity.Current is { Recorded: true, IdFormat: ActivityIdFormat.W3C } activity ? activity.Id : null;
 
-    /// <summary>The event's <see cref="IOutboxCorrelated.CorrelationId"/>, or null for an event that does not carry one.</summary>
-    internal static Guid? CorrelationOf(object? message) => message is IOutboxCorrelated correlated ? correlated.CorrelationId : null;
+    /// <summary>
+    /// The event's <see cref="IOutboxCorrelated.CorrelationId"/>, or null for an event that does not carry one. Generic, so the
+    /// JIT asks a value-type event without boxing it.
+    /// </summary>
+    // Optimized from the first call: unoptimized (tier-0) code boxes a value-type event here, about 56 B per enqueue.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static Guid? CorrelationOf<T>(T message) => message is IOutboxCorrelated ? ((IOutboxCorrelated)message).CorrelationId : null;
 }
