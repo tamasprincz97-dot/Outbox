@@ -77,9 +77,12 @@ public enum OutboxReadLane
 /// <summary>The content and traceparent memory are valid until their owning batch is disposed. <paramref name="Format"/> and
 /// <paramref name="Encoding"/> are the row's stored content_format and content_encoding. <paramref name="TraceParent"/> is the
 /// UTF-8 W3C traceparent of the Activity that enqueued the row (empty when none was recorded). <paramref name="CorrelationId"/> is
-/// <see cref="IOutboxCorrelated.CorrelationId"/> of an event that carries one.</summary>
+/// <see cref="IOutboxCorrelated.CorrelationId"/> of an event that carries one. <paramref name="ContentLease"/> lets a transport keep
+/// the content alive past its batch; it is null when the store cannot do that, and a publisher then finishes reading the
+/// content before its call returns.</summary>
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
-    OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null);
+    OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null,
+    IOutboxContentLease? ContentLease = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);

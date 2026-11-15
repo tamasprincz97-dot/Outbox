@@ -8,7 +8,11 @@ namespace Princz.Outbox;
 /// A store can reuse the same instance, with its arrays, for later batches; it then hands out a per-batch owner instead,
 /// so a reference kept past its batch never reads the next one.
 /// </summary>
-public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable
+/// <remarks>
+/// It is the <see cref="OutboxStoredMessage.ContentLease"/> of its messages. A transport that still reads a payload when
+/// the batch ends takes a hold through it; the slab then stays with those holds, and the batch goes on with a new one.
+/// </remarks>
+public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable, IOutboxContentLease
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
@@ -29,7 +33,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     // batches, and Dropped once its pool lets it go.
     private const int Live = 0, Ended = 1, Pooled = 2, Dropped = 3;
     private int _released;
-
+    // Made by the first hold, so a batch nobody holds costs no object. It lasts while only the batch has a share.
+    private OutboxPayloadHold? _hold;
 
     internal OutboxMessageBatch(int capacity, bool reusable = false)
     {
@@ -75,8 +80,37 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
             var message = _messages[index];
             return new OutboxStoredMessage(message.Id, message.TypeId, _slab.AsMemory(message.Offset, message.Length),
                 message.RetryCount, message.Format, message.Encoding,
-                _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId);
+                _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId, this);
         }
+    }
+
+    /// <summary>
+    /// Holds the payload slab of the current batch. Every hold of one batch is the same object, and the instance keeps it
+    /// for its next batch unless a batch ended with a hold outstanding. So a hold allocates the first time, and the first
+    /// time after such an end.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The batch has ended, so its slab may already be someone else's.</exception>
+    IDisposable IOutboxContentLease.Retain()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        var hold = Volatile.Read(ref _hold);
+        if (hold is null)
+        {
+            var created = new OutboxPayloadHold();
+            hold = Interlocked.CompareExchange(ref _hold, created, null) ?? created;
+        }
+        return hold.Retain();
+    }
+
+    /// <summary>A send that still reads the slab keeps it; this batch then starts over with a new slab and a new hold.</summary>
+    private void EndPayload()
+    {
+        // No send starts at the end of a batch, so the count can only fall while this runs: a reading that has gone
+        // stale costs one slab that could have been reused, and is still correct.
+        if (_hold is not { IsIdle: false } hold) return;
+        hold.EndWith(_slab);
+        _slab = [];
+        _hold = null;
     }
 
     /// <summary>The space for the next payload, at the end of the slab. <see cref="Add"/> commits it.</summary>
@@ -135,6 +169,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     bool IPooledResettable.TryReset()
     {
         Volatile.Write(ref _released, Pooled);
+        EndPayload();
         Count = 0;
         // An oversized slab goes back to the shared pool; the next batch rents a fresh one.
         _written = 0;
@@ -165,6 +200,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
     private void ReleaseArrays()
     {
+        EndPayload();
         _written = 0;
         ReturnSlab();
         if (_messages.Length > 0) ArrayPool<Descriptor>.Shared.Return(_messages);

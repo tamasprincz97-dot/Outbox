@@ -30,10 +30,13 @@ internal sealed class RabbitMqConfirmedChannel
     private ShutdownEventArgs? _closed;
     // Every sequence number up to here has been settled by a multiple-ack, so the next one starts after it.
     private ulong _settledThrough;
+    // Fixed for the publisher that owns this channel: its ZeroCopyBody option.
+    private readonly bool _zeroCopy;
 
-    internal RabbitMqConfirmedChannel(IChannel channel)
+    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy = false)
     {
         Channel = channel;
+        _zeroCopy = zeroCopy;
         channel.BasicAcksAsync += OnAckAsync;
         channel.BasicNacksAsync += OnNackAsync;
         channel.BasicReturnAsync += OnReturnAsync;
@@ -56,7 +59,25 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     internal AsyncExclusiveLock SendLock => _send;
 
-    /// <summary>Completes when the broker confirms this message. Memory and properties must stay valid until then.</summary>
+    /// <summary>
+    /// Hands an armed message to the client. With zero-copy on and a leased message, the client reads the batch's memory
+    /// until the body is on the wire and then releases the hold; from the call on, the client owns that hold, also when the
+    /// call throws. Otherwise the client copies the body before the returned send completes.
+    /// </summary>
+    internal ValueTask PublishAsync(CachedString exchange, CachedString routingKey, ConfirmWaiter waiter, in OutboxStoredMessage message,
+        CancellationToken ct)
+    {
+        // Taken last, so nothing can throw between the hold and the call that takes it over.
+        var owner = _zeroCopy ? message.ContentLease?.Retain() : null;
+        return owner is null
+            ? Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct)
+            : Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, owner, ct);
+    }
+
+    /// <summary>
+    /// Completes when the broker confirms this message. The properties must stay valid until then, and so must the memory
+    /// unless the client holds it through the message's lease.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
         string type, OutboxStoredMessage message, CancellationToken ct)
@@ -67,7 +88,7 @@ internal sealed class RabbitMqConfirmedChannel
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
             waiter = Arm(sequence, message, contentType, contentEncoding, type);
-            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct); }
+            try { await PublishAsync(exchange, routingKey, waiter, message, ct); }
             catch
             {
                 Disarm(waiter);
@@ -107,7 +128,7 @@ internal sealed class RabbitMqConfirmedChannel
 #pragma warning disable SS034, VSTHRD002 // Completed successfully (checked above), so reading the result neither waits nor throws.
             waiter = Arm(sequence.Result, message, contentType, contentEncoding, type);
 #pragma warning restore SS034, VSTHRD002
-            var publishing = Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct);
+            var publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             if (!publishing.IsCompletedSuccessfully)
             {
                 rest = FinishSendAsync(default, publishing, waiter, exchange, routingKey, contentType, contentEncoding, type, message, ct);
@@ -140,7 +161,7 @@ internal sealed class RabbitMqConfirmedChannel
             if (waiter is null)
             {
                 waiter = Arm(await sequence, message, contentType, contentEncoding, type);
-                publishing = Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct);
+                publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             }
             await publishing;
         }

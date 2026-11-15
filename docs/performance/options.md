@@ -56,6 +56,20 @@ What changes with the batch path: a batch's in-flight messages share one channel
 
 Measured on 2026-11-12, and off by default since. The gate was the publisher lane at parallelism 16 reaching the per-message rate at 64 (plan 2026-11-11, item C1), and it was not met: 0.79x on a quiet host, below it in 10 of 10 rounds, and 18% to 26% behind in four CI runs. What the path gives: 10% less allocation per batch at parallelism 16 and 28% less at 64, about 1.1x its per-message twin at 64, level with it at 16 ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md), [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). Not measured: duplicates after a broker stall on this path (E3 with `--batch-publish`). The comparison rows `PrinczDispatcher-p16-batch` and `-p64-batch` run it next to their default twins.
 
+## Zero-copy publish body (RabbitMQ.Client 7.3)
+
+`RabbitMqOutboxPublisherOptions.ZeroCopyBody`, default off. With it on, the publisher passes each payload to RabbitMQ.Client 7.3's `bodyOwner` publish. The client then writes the body from the batch's own memory into its socket pipe, where it otherwise copies it into a pooled buffer of its own first. That is one copy fewer per message, not none.
+
+What it needs: a message with a `ContentLease` (`IOutboxContentLease`). `OutboxMessageBatch` is the lease of every message it hands out, so the Npgsql stores and `OutboxMessageBatch.CopyFrom` qualify. A message without a lease is copied as before.
+
+What changes: the client reads the payload until its write loop has flushed it, which can be after the publish deadline when the broker has stopped reading. The publisher still returns at the deadline. A batch that ends while the client holds one of its payloads leaves its slab to those holds and takes a new one, so the transaction, the row locks and the connection end on time, and the next batch cannot overwrite bytes that are still being sent. The last hold returns the slab to the array pool.
+
+What it costs: one interlocked hold per message; one hold object for a batch instance, at its first hold; and a new slab and hold object for the next batch whenever a batch ends with a payload still held. That last case is not only a broker stall. The client releases a body just after its flush, and the broker's confirm can arrive before that. A store that saves outcomes over a round trip ends its batch later than that. The publishers lane saves to memory, so it shows the case: in one smoke-run cell on the shared VM (51,200-byte payloads, batch 100, one sample of two iterations) the `-zerocopy-p16` row allocated 4.3 MB per batch against 76 KB for its control. That is a lead from one sample and decides nothing.
+
+`RabbitMQ.Client` 7.3.0-beta.0 is a prerelease. `RabbitMqClientBodyOwnerTests` pins that the client releases the owner exactly once after a confirmed publish, an empty body, a publish whose token was already canceled and a publish on a closed channel.
+
+Measurement: none yet. E8 found dispatch allocating about 0.02x the payload, so the expected gain is processor time per message for large payloads. E16 (`benchmarks/Experiments/e16-body-owner`, client level: copy against owner) and the `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `-zerocopy-batch-p16` rows of the publishers lane measure it; each row's control is the row of the same name without `-zerocopy`. The gate of [the plan](../superpowers/plans/2026-11-14-rabbitmq-client-7.3.md): the option stays only if E16 shows the owner arm ahead in processor time per message at a payload size that matters, with ranges that do not overlap.
+
 ## Save and next claim in one round trip
 
 `OutboxOptions.ClaimWithSave`, default off. With it on, while a lane drains, a full batch that made progress saves through `IOutboxReadBatch.SaveAndReadNextAsync`: outcomes, `COMMIT`, `BEGIN`, a one-row marker and the lane's next claim travel as one command. The marker is what separates the two: a failure before it is a failed save, a failure after it is a failed claim, which is reported as a committed save with no next batch. A lane's first batch, a partial batch, the retry lane and custom stores (the interface default) save as before.
@@ -132,6 +146,31 @@ The lower-level `AddMessagePackOutboxSerializer(...)` keeps its existing contrac
 The core `IOutboxSerializer.DeserializeMemory` default method preserves existing custom serializers while allowing memory-based codecs to avoid the span-to-array copy. The normal MassTransit publisher now calls that method and continues to produce its usual MassTransit transport envelope.
 
 The direct RabbitMQ adapter sends stored bytes, including the header. Set `RabbitMqOutboxPublisherOptions.Serializer` to the same resolved serializer used by the producer. `IOutboxSerializer.GetContentType` identifies each row, so legacy JSON retains `application/json` and new MessagePack uses `MessagePackOutboxSerializer.ContentType`. An explicit publisher `ContentType` overrides all rows; omit it for mixed tables. Without a serializer or override, payloads starting with `{` or `[` keep JSON metadata and anything else is sent as `application/octet-stream`. That is a first-byte check, so set `Serializer` for binary rows. Receivers need the matching decoder and legacy fallback; a raw MessagePack decoder alone does not understand the outbox version header.
+
+## Direct RabbitMQ over AMQP 1.0
+
+`RabbitMqAmqp10OutboxPublisher` in `Princz.Outbox.Transport.RabbitMqAmqp10`, on `RabbitMQ.AMQP.Client` 1.4.1. Register it as `IOutboxPublisher` over a connection the host owns. It awaits the broker's outcome for each message on one sender link per routing key, allocates per message and has no batch path, so `OutboxOptions.BatchPublish` does not change it. The README section "Publishing over AMQP 1.0" has the message mapping and the outcomes.
+
+| Option | Default | What it does | Measurement |
+|---|---|---|---|
+| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text, which is what the AMQP 0.9.1 publisher sends. `Uuid` sends AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `DeliveryDelayForType` | none | A delay per type id, asked once per type id and counted from the publish. A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
+| `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
+| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more content bytes is dead-lettered without being sent. Null sends everything | none |
+
+Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it: every publish on that connection is then an outage until the host replaces the connection and the publisher. `AnOversizedMessage_WithNoLocalLimit_EndsTheSession_AndEveryLaterPublishOnTheConnectionIsAnOutage` pins this; when it fails, the client or the broker has changed and the limit can be optional again.
+
+What the publisher does about a link that stops working. These are fixed, not options:
+
+| Situation | Result | What happens next |
+|---|---|---|
+| The target was deleted (`amqp:not-found`, `amqp:resource-deleted`) or is closed to the user (`amqp:unauthorized-access`) | `Outage` when the publisher has one target; `Unavailable` when `RoutingKeyForType` is set, so the rows of that target are charged while the others publish | The link is dropped. A publish opens a new one once the target exists |
+| The client refuses a send itself with the link's old error (the broker detached the link, and client 1.4.1 goes on reporting it open) | `Interrupted`, so the dispatcher republishes the message alone; `Unavailable` when it was sent alone | The link is dropped and the next send opens a new one |
+| A link cannot be opened | As the first row for a missing target, otherwise `Outage` | The failure is kept for one second, so the sends waiting for that link share it. The publisher closes the publisher object the client leaves registered in the connection |
+| A send passed its deadline | The publish throws `OperationCanceledException` | The client keeps the send. With 128 of them unanswered on a link, further publishes there are an `Outage` and are not handed to the client |
+| After a connection recovery the client gave up reattaching a sender (it tries twice) | `Outage` | After 30 seconds like that the link is dropped and the next send opens a new one |
+
+Leads, not measurements: a probe on 2026-11-14 (16 publishes in flight, 512-byte bodies, one link) showed about 9,100 messages per second and about 3.2 KB allocated per message, and a smoke run of the publishers lane on 2026-11-15 showed about 4 KB plus the payload size per message. Both were one run on a shared VM. The `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` rows of the publishers lane measure it against `RabbitMQ.Client-confirmed-raw-p16` and `-p64`. The owner decides from them whether the package ships and whether it needs a batch path first.
 
 ## Kafka and NATS JetStream publishers
 

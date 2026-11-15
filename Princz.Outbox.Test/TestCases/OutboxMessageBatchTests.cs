@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
@@ -84,6 +86,127 @@ public sealed class OutboxMessageBatchTests
             foreach (var _ in batch) { }
         });
     }
+
+    private static void Fill(OutboxMessageBatch batch, int length, byte value)
+    {
+        batch.ReservePayload(length).Span.Fill(value);
+        batch.Add(Guid.NewGuid(), 1, length, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+    }
+
+    [Fact]
+    public void Message_FromABatch_CarriesTheBatchsContentLease()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 2, reusable: true);
+        batch.Lease(2);
+        Fill(batch, length: 16, value: 1);
+        Fill(batch, length: 16, value: 2);
+
+        Assert.NotNull(batch[0].ContentLease);
+        Assert.Same(batch[0].ContentLease, batch[1].ContentLease);
+        // Every hold of one batch is the same object, so taking one allocates nothing.
+        using var first = batch[0].ContentLease!.Retain();
+        using var second = batch[1].ContentLease!.Retain();
+        Assert.Same(first, second);
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    [Fact]
+    public void ReusedBatch_EndedWithAHoldOutstanding_KeepsTheHeldBytesWhileTheNextBatchIsWritten()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1);
+        Fill(batch, length: 4096, value: (byte)'A');
+        var held = batch[0];
+        var owner = held.ContentLease!.Retain();
+
+        Assert.True(((IPooledResettable)batch).TryReset());
+        batch.Lease(1);
+        Fill(batch, length: 4096, value: (byte)'B');
+
+        Assert.Equal(-1, held.Content.Span.IndexOfAnyExcept((byte)'A'));
+        Assert.Equal(-1, batch[0].Content.Span.IndexOfAnyExcept((byte)'B'));
+        var next = batch[0].ContentLease!.Retain();
+        Assert.NotSame(owner, next);
+        next.Dispose();
+        Assert.False(((OutboxPayloadHold)owner).IsReleased);
+        owner.Dispose();
+        Assert.True(((OutboxPayloadHold)owner).IsReleased);
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    [Fact]
+    public void ReusedBatch_EndedWithNoHold_ReusesItsSlabAndItsHold()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1);
+        Fill(batch, length: 4096, value: 1);
+        Assert.True(MemoryMarshal.TryGetArray(batch[0].Content, out var firstArray));
+        var firstOwner = batch[0].ContentLease!.Retain();
+        firstOwner.Dispose();
+
+        Assert.True(((IPooledResettable)batch).TryReset());
+        batch.Lease(1);
+        Fill(batch, length: 4096, value: 2);
+
+        Assert.True(MemoryMarshal.TryGetArray(batch[0].Content, out var secondArray));
+        Assert.Same(firstArray.Array, secondArray.Array);
+        var secondOwner = batch[0].ContentLease!.Retain();
+        Assert.Same(firstOwner, secondOwner);
+        secondOwner.Dispose();
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    [Fact]
+    public void SingleUseBatch_DisposedWithAHoldOutstanding_KeepsTheHeldBytes()
+    {
+        var content = new byte[4096];
+        content.AsSpan().Fill((byte)'A');
+        var batch = OutboxMessageBatch.CopyFrom([new OutboxStoredMessage(Guid.NewGuid(), 1, content, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)]);
+        var held = batch[0];
+        var owner = held.ContentLease!.Retain();
+
+        batch.Dispose();
+        // Rent what the pool would hand out next and scribble on it: the held bytes must not be among them.
+        var other = ArrayPool<byte>.Shared.Rent(4096);
+        other.AsSpan().Fill((byte)'B');
+
+        Assert.Equal(-1, held.Content.Span.IndexOfAnyExcept((byte)'A'));
+        Assert.False(((OutboxPayloadHold)owner).IsReleased);
+        owner.Dispose();
+        Assert.True(((OutboxPayloadHold)owner).IsReleased);
+        ArrayPool<byte>.Shared.Return(other);
+    }
+
+    [Fact]
+    public void Lease_OfABatchThatHasEnded_Throws()
+    {
+        var batch = OutboxMessageBatch.CopyFrom([new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)]);
+        var lease = batch[0].ContentLease!;
+        batch.Dispose();
+
+        // A hold taken now would be on memory the pool may already have handed to someone else.
+        Assert.Throws<ObjectDisposedException>(() => lease.Retain());
+    }
+
+    [Fact]
+    public async Task Hold_RetainedAndReleasedFromManyThreadsWhileTheBatchEnds_IsReleasedExactlyWhenTheLastOneLetsGo()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1);
+        Fill(batch, length: 64, value: 1);
+        var lease = batch[0].ContentLease!;
+        var owners = Enumerable.Range(0, 1000).Select(_ => lease.Retain()).ToArray();
+        var hold = (OutboxPayloadHold)owners[0];
+
+        var releasing = Task.Run(() => Parallel.ForEach(owners.Take(999), owner => owner.Dispose()));
+        Assert.True(((IPooledResettable)batch).TryReset());
+        await releasing;
+
+        Assert.False(hold.IsReleased);
+        owners[999].Dispose();
+        Assert.True(hold.IsReleased);
+    }
+
 
     /// <summary>
     /// An application-defined store's copy costs the batch object alone: the descriptors and the slab come from the shared

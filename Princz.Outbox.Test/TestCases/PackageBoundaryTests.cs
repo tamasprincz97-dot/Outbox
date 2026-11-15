@@ -13,6 +13,7 @@ using Princz.Outbox.Transport.Kafka;
 using Princz.Outbox.Transport.MassTransit;
 using Princz.Outbox.Transport.Nats;
 using Princz.Outbox.Transport.RabbitMq;
+using Princz.Outbox.Transport.RabbitMqAmqp10;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -31,13 +32,17 @@ public class PackageBoundaryTests
     private static readonly Assembly TransportMassTransit = typeof(MassTransitOutboxPublisher).Assembly;
     private static readonly Assembly TransportKafka = typeof(KafkaOutboxPublisher).Assembly;
     private static readonly Assembly TransportNats = typeof(NatsOutboxPublisher).Assembly;
+    private static readonly Assembly TransportRabbitMqAmqp10 = typeof(RabbitMqAmqp10OutboxPublisherOptions).Assembly;
     private static readonly Assembly SerializationMemoryPack = typeof(MemoryPackOutboxSerializer).Assembly;
     private static readonly Assembly SerializationMessagePack = typeof(MessagePackOutboxSerializer).Assembly;
     private static readonly Assembly CompressionZstd = typeof(ZstdDictionaryOutboxSerializer).Assembly;
 
     // A reference whose name starts with one of these is a storage, a broker client, a codec or another package of this library.
     private static readonly string[] Specific =
-        ["Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "Confluent.Kafka", "NATS", "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox"];
+        [
+            "Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "RabbitMQ.AMQP.Client", "Amqp.Net", "Confluent.Kafka", "NATS",
+            "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox",
+        ];
 
     private static string[] SpecificReferences(Assembly assembly) =>
     [
@@ -56,13 +61,14 @@ public class PackageBoundaryTests
         Assembly[] assemblies =
         [
             Abstractions, Runtime, PersistenceNpgsql, PersistenceEFCore, TransportRabbitMq, TransportMassTransit,
-            TransportKafka, TransportNats, SerializationMemoryPack, SerializationMessagePack, CompressionZstd,
+            TransportKafka, TransportNats, TransportRabbitMqAmqp10, SerializationMemoryPack, SerializationMessagePack, CompressionZstd,
         ];
         Assert.Equal(
             [
                 AbstractionsName, RuntimeName, NpgsqlName, "Princz.Outbox.Persistence.EFCore", "Princz.Outbox.Transport.RabbitMq",
-                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Transport.Kafka", "Princz.Outbox.Transport.Nats", "Princz.Outbox.Serialization.MemoryPack",
-                "Princz.Outbox.Serialization.MessagePack", "Princz.Outbox.Compression.Zstd",
+                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Transport.Kafka", "Princz.Outbox.Transport.Nats",
+                "Princz.Outbox.Transport.RabbitMqAmqp10", "Princz.Outbox.Serialization.MemoryPack", "Princz.Outbox.Serialization.MessagePack",
+                "Princz.Outbox.Compression.Zstd",
             ],
             assemblies.Select(assembly => assembly.GetName().Name));
     }
@@ -77,6 +83,7 @@ public class PackageBoundaryTests
             (PersistenceEFCore, "Princz.Outbox.Persistence.EFCore"), (TransportRabbitMq, "Princz.Outbox.Transport.RabbitMq"),
             (TransportMassTransit, "Princz.Outbox.Transport.MassTransit"),
             (TransportKafka, "Princz.Outbox.Transport.Kafka"), (TransportNats, "Princz.Outbox.Transport.Nats"),
+            (TransportRabbitMqAmqp10, "Princz.Outbox.Transport.RabbitMqAmqp10"),
             (SerializationMemoryPack, "Princz.Outbox.Serialization.MemoryPack"),
             (SerializationMessagePack, "Princz.Outbox.Serialization.MessagePack"), (CompressionZstd, "Princz.Outbox.Compression.Zstd"),
         ];
@@ -122,6 +129,10 @@ public class PackageBoundaryTests
     [Fact]
     public void TransportNats_ReferencesOnlyTheNatsClient() =>
         Assert.Equal(["NATS.Client.Abstractions", "NATS.Client.Core", "NATS.Client.JetStream", RuntimeName, AbstractionsName], SpecificReferences(TransportNats));
+
+    [Fact]
+    public void TransportRabbitMqAmqp10_ReferencesOnlyTheAmqp10Client() =>
+        Assert.Equal(["Amqp.Net", RuntimeName, AbstractionsName, "RabbitMQ.AMQP.Client"], SpecificReferences(TransportRabbitMqAmqp10));
 
     [Fact]
     public void TransportMassTransit_ReferencesOnlyMassTransit()

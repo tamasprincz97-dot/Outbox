@@ -26,6 +26,7 @@
     <PackageReference Include="NpgsqlCommandPool" Version="$(CommandPoolVersion)" Condition="'$(CommandPoolFeed)' != ''" />
     <ProjectReference Include="../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMqAmqp10/Princz.Outbox.Transport.RabbitMqAmqp10.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.MassTransit/Princz.Outbox.Transport.MassTransit.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.Kafka/Princz.Outbox.Transport.Kafka.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.Nats/Princz.Outbox.Transport.Nats.csproj" />

@@ -1,0 +1,106 @@
+using Princz.Outbox.Transport.RabbitMqAmqp10;
+using RabbitMQ.AMQP.Client;
+using RabbitMQ.AMQP.Client.Impl;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+/// <summary>The outcome table of the AMQP 1.0 publisher, row by row. No broker.</summary>
+public sealed class Amqp10OutcomesTests
+{
+    /// <summary>What the broker answered for a message: the client gives every such rejection with an error an exception too.</summary>
+    private static PublishOutcome Rejected(string? code, string? description = "d", string? by = null, string? reason = null) =>
+        new(OutcomeState.Rejected, code is null ? null : new Error(code, description),
+            code is null ? null : new AmqpMessageRejectedException("rejected", by, reason));
+
+    /// <summary>What the client reports when it did not send: the link's old error, and no exception.</summary>
+    private static PublishOutcome Refused(string code) => new(OutcomeState.Rejected, new Error(code, "d"));
+
+    public static TheoryData<PublishOutcome, bool, bool, bool, OutboxPublishStatus, bool> Cases => new()
+    {
+        //  outcome                                                                 alone  open   only   status                           linkDead
+        { new PublishOutcome(OutcomeState.Accepted, null),                          false, true,  true,  OutboxPublishStatus.Published,   false },
+        { new PublishOutcome(OutcomeState.Released, null),                          false, true,  true,  OutboxPublishStatus.Unavailable, false },
+        { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "maxlen"),      false, true,  true,  OutboxPublishStatus.Failed,      false },
+        { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "unavailable"), false, true,  true,  OutboxPublishStatus.Unavailable, false },
+        { Rejected("amqp:internal-error"),                                          false, false, true,  OutboxPublishStatus.Outage,      false },
+        { Rejected("amqp:link:message-size-exceeded"),                              false, false, true,  OutboxPublishStatus.Outage,      false },
+        { Rejected("amqp:link:message-size-exceeded"),                              false, true,  true,  OutboxPublishStatus.Interrupted, true  },
+        { Rejected("amqp:link:message-size-exceeded"),                              true,  true,  true,  OutboxPublishStatus.Rejected,    true  },
+        { Rejected("amqp:link:detach-forced"),                                      false, true,  true,  OutboxPublishStatus.Interrupted, true  },
+        { Rejected("amqp:link:detach-forced"),                                      true,  true,  true,  OutboxPublishStatus.Failed,      true  },
+        // The target is gone: an outage for a publisher with that one target, and this target's own trouble otherwise.
+        { Rejected("amqp:not-found"),                                               false, true,  true,  OutboxPublishStatus.Outage,      true  },
+        { Rejected("amqp:not-found"),                                               false, true,  false, OutboxPublishStatus.Unavailable, true  },
+        { Rejected("amqp:unauthorized-access"),                                     true,  true,  true,  OutboxPublishStatus.Outage,      true  },
+        { Rejected("amqp:unauthorized-access"),                                     true,  true,  false, OutboxPublishStatus.Unavailable, true  },
+        { Rejected("amqp:resource-deleted"),                                        false, true,  true,  OutboxPublishStatus.Outage,      true  },
+        { Rejected("amqp:resource-deleted"),                                        false, true,  false, OutboxPublishStatus.Unavailable, true  },
+        { Refused("amqp:resource-deleted"),                                         false, true,  true,  OutboxPublishStatus.Outage,      true  },
+        // The client did not send, so the error is not the message's: never Failed or Rejected, and the link is replaced.
+        { Refused("amqp:illegal-state"),                                            false, true,  true,  OutboxPublishStatus.Interrupted, true  },
+        { Refused("amqp:illegal-state"),                                            true,  true,  true,  OutboxPublishStatus.Unavailable, true  },
+        { Refused("amqp:precondition-failed"),                                      false, true,  false, OutboxPublishStatus.Interrupted, true  },
+        { Refused("amqp:link:message-size-exceeded"),                               true,  true,  true,  OutboxPublishStatus.Unavailable, true  },
+        { Refused("amqp:illegal-state"),                                            false, false, true,  OutboxPublishStatus.Outage,      false },
+        { Rejected("amqp:internal-error"),                                          false, true,  true,  OutboxPublishStatus.Outage,      false },
+        { Rejected("amqp:connection:forced"),                                       false, true,  true,  OutboxPublishStatus.Outage,      false },
+        { Rejected("amqp:precondition-failed"),                                     false, true,  true,  OutboxPublishStatus.Failed,      false },
+        { Rejected(null),                                                           false, true,  true,  OutboxPublishStatus.Failed,      false },
+    };
+
+    [Theory, MemberData(nameof(Cases))]
+    public void Outcome_IsClassified(PublishOutcome outcome, bool alone, bool open, bool onlyTarget, OutboxPublishStatus status, bool linkDead)
+    {
+        var result = Amqp10Outcomes.Classify(outcome, alone, open, onlyTarget, queueFullRetryDelay: null, out var dead);
+
+        Assert.Equal(status, result.Status);
+        Assert.Equal(linkDead, dead);
+    }
+
+    [Fact]
+    public void AFullQueue_NamesTheQueueAndTheReason_AndCarriesTheConfiguredDelay()
+    {
+        var result = Amqp10Outcomes.Classify(Rejected("amqp:resource-limit-exceeded", by: "orders", reason: "maxlen"), false, true, true,
+            TimeSpan.FromSeconds(30), out _);
+
+        Assert.Equal("Queue 'orders' is full (maxlen).", result.Error);
+        Assert.Equal(TimeSpan.FromSeconds(30), result.RetryAfter);
+    }
+
+    [Fact]
+    public void AnUnavailableQueue_IsNamed() =>
+        Assert.Equal("Queue 'orders' is unavailable.",
+            Amqp10Outcomes.Classify(Rejected("amqp:resource-limit-exceeded", by: "orders", reason: "unavailable"), false, true, true, null, out _).Error);
+
+    [Fact]
+    public void AReleasedMessage_SaysItWasReleasedAsUnroutable() =>
+        Assert.Equal("The broker released the message as unroutable.",
+            Amqp10Outcomes.Classify(new PublishOutcome(OutcomeState.Released, null), false, true, true, null, out _).Error);
+
+    [Fact]
+    public void ARejection_CarriesTheBrokersCodeAndDescription()
+    {
+        Assert.Equal("amqp:precondition-failed: no such thing",
+            Amqp10Outcomes.Classify(Rejected("amqp:precondition-failed", "no such thing"), false, true, true, null, out _).Error);
+        Assert.Equal("amqp:link:message-size-exceeded: too big",
+            Amqp10Outcomes.Classify(Rejected("amqp:link:message-size-exceeded", "too big"), alone: true, true, true, null, out _).Error);
+        Assert.Equal("The broker rejected the message.", Amqp10Outcomes.Classify(Rejected(null), false, true, true, null, out _).Error);
+    }
+
+    [Fact]
+    public void ALongBrokerDescription_IsCutToTheStoredLength()
+    {
+        var result = Amqp10Outcomes.Classify(Rejected("amqp:precondition-failed", new string('x', 5000)), false, true, true, null, out _);
+
+        Assert.Equal(OutboxErrorText.MaxLength, result.Error!.Length);
+    }
+
+    [Fact]
+    public void Exceptions_AreAnOutageWhenNothingIsOpen_AndTheMessagesOtherwise()
+    {
+        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(new AmqpNotOpenException("Resource is reconnecting"), open: true).Status);
+        Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(new InvalidOperationException("x"), open: false).Status);
+        Assert.Equal(OutboxPublishStatus.Failed, Amqp10Outcomes.Classify(new InvalidOperationException("x"), open: true).Status);
+    }
+}

@@ -32,6 +32,7 @@
     <ProjectReference Include="..\Princz.Outbox.Transport.MassTransit\Princz.Outbox.Transport.MassTransit.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.Kafka\Princz.Outbox.Transport.Kafka.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.Nats\Princz.Outbox.Transport.Nats.csproj" />
+    <ProjectReference Include="..\Princz.Outbox.Transport.RabbitMqAmqp10\Princz.Outbox.Transport.RabbitMqAmqp10.csproj" />
     <ProjectReference Include="../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Compression.Zstd/Princz.Outbox.Compression.Zstd.csproj" />

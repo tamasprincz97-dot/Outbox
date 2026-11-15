@@ -12,7 +12,7 @@ Transactional outbox/inbox library for .NET on PostgreSQL, with at-least-once pu
 
 ## Packages
 
-The library is eleven packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is twelve packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -20,7 +20,8 @@ The library is eleven packages, named by what they do and then by the technology
 | `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry and the System.Text.Json serializer | no database and no broker client |
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
-| `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` | RabbitMQ.Client |
+| `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
+| `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka |
 | `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher` | NATS.Client.JetStream |
@@ -34,7 +35,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 
 ## Projects
 
-- The nine package projects above, each in a folder named after its package
+- The twelve package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
@@ -79,6 +80,9 @@ of it may still exist.
 - **LISTEN/NOTIFY has costs.** The NOTIFY is sent after the commit and not inside it, because PostgreSQL takes one cluster-wide lock at the commit of each notifying transaction, so producers that notify in their own transaction commit one at a time (experiment E13: 100 producers committing as fast as they can fell from 13,820 to 1,119 commits/s with NOTIFY in their transaction, and their median commit time rose from 6.5 ms to 79 ms; with the notifier's NOTIFY after the commit their rate could not be told apart from the rate with no wake-up path). What it costs instead: the dispatcher wakes about 0.7 ms after the commit returns, the notifier runs one short transaction per burst of commits (about one NOTIFY per 20 commits at 13,000 commits/s) on a pooled connection of `listenDataSource`, and a process that stops between its commit and its NOTIFY leaves those messages to the poll. A listening session that stays in a long transaction lets the notification queue grow until NOTIFY fails (logged; the poll delivers), and LISTEN does not work through PgBouncer in transaction mode (the poll still delivers). Skip it when `PollInterval` is fast enough.
 - **WAL watcher (optional).** `AddOutboxWalWatcher(connectionString)` in the dispatcher wakes it from PostgreSQL's write-ahead log: one logical replication connection receives each commit that inserted outbox rows. The producers send nothing and need no change, so their commits take no notification lock (E13: 12,702 commits/s against 13,820 with no wake-up path, on one machine that also ran the load; the dispatcher wakes about 0.1 ms after the commit returns, against about 0.7 ms with NOTIFY). The watcher only signals: the dispatcher still claims rows with its usual query and keeps polling, so nothing is published from the log and a missed signal costs latency only. Its replication slot is temporary, so a stopped dispatcher never makes the server keep WAL. It needs `wal_level = logical` (a server restart), a role with `REPLICATION`, a direct connection (a transaction pooler cannot carry replication), and one replication slot and one WAL sender per dispatcher instance; the server decodes all of the database's WAL for each watcher, so its cost follows the total write volume. Creating the slot waits for the transactions open at that moment, so a long transaction delays the first connect (the poll carries on). The publication (`outbox_wal`, inserts only) is created on the first connect when the role owns the outbox table; otherwise create it beforehand on `outbox.outbox_messages` (`outbox.outbox_message_state` under Split). Remove the call to turn the watcher off; the publication stays behind, so drop it (`DROP PUBLICATION outbox_wal`) when you stop using the watcher. Point the connection string at the primary: the watcher is tested only there, and a standby can decode the log only from PostgreSQL 16. Details: [docs/performance/experiments-2026-11-10-e13.md](docs/performance/experiments-2026-11-10-e13.md).
 - **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
+- **Client tracing.** If the host listens to the `RabbitMQ.Client.*` activity sources, the client injects its own publish span into the `traceparent` header and the producer's stored value is lost. Set a no-output propagator on the outbox's connection to keep it:
+  `factory.TracingOptions = new ConnectionTracingOptions { Propagator = DistributedContextPropagator.CreateNoOutputPropagator() };`
+  The client's spans are still recorded. The source `RabbitMQ.Client.Connection` (new in RabbitMQ.Client 7.3) emits one `connection attempt` span per reconnect, which shows a broker outage in a trace.
 - **Correlation.** An event implementing `IOutboxCorrelated` stores its `CorrelationId`, sent as the AMQP `correlation-id` (and MassTransit's `CorrelationId`). Use it for a business key that must survive trace sampling; leave it null otherwise.
 - **Storage layout.** `SingleTable` (default, one `outbox_messages` table) or `Split` (immutable `outbox_message_records` plus a narrow, mutable `outbox_message_state`, so completions and retries rewrite only the state row) is fixed when the database is created (`outbox.sql` or `outbox-split.sql`, or the `OutboxDbContext` / `OutboxSplitDbContext` migrations); there is no conversion, so a different layout means a new database. Select Split with `AddOutboxStorageLayout(OutboxStorageLayout.Split)` on the Npgsql path; the EF path reads it from the context. SingleTable stays the default: in experiment E12 Split wrote about 22% less WAL at a mixed payload profile, short of the 25% needed to switch, but 32-36% less at 1-4 KiB payloads, where Split is recommended ([results](docs/performance/experiments-2026-11-10-e12.md)). Under Split, raw SQL against `outbox_messages` breaks and EF's `ExecuteDelete` is not supported on the split entity. Optional id-range partitioning (`OutboxPartitioning.EnableSql` on a new database, plus `AddOutboxPartitioning()`) lets retention drop whole partitions. See [docs/storage-layouts.md](docs/storage-layouts.md).
 
@@ -375,6 +379,72 @@ existing normal MassTransit consumers. It pays a deserialize, a MassTransit rese
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
 (`benchmarks/Outbox.Comparisons/results/publishers-final`).
+
+`RabbitMqOutboxPublisherOptions.ZeroCopyBody` (off by default, not measured) lets RabbitMQ.Client 7.3 send each payload
+from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish
+deadline; a payload the client has not written yet keeps its memory through the message's `ContentLease`. See
+[Zero-copy publish body](docs/performance/options.md#zero-copy-publish-body-rabbitmqclient-73) for what it needs and costs.
+
+### Publishing over AMQP 1.0
+
+`RabbitMqAmqp10OutboxPublisher` (package `Princz.Outbox.Transport.RabbitMqAmqp10`, not measured) is a second direct publisher,
+on the official `RabbitMQ.AMQP.Client`. Start with `RabbitMqOutboxPublisher`. Choose this one when you need one of the four
+things it gives.
+
+**How to create it.** Create a `RabbitMQ.AMQP.Client.IConnection` at host startup, pass it to
+`RabbitMqAmqp10OutboxPublisher.CreateAsync` with `RabbitMqAmqp10OutboxPublisherOptions`, and register the result as
+`IOutboxPublisher`. The host owns the connection: dispose the publisher before it. Recovery, queue locality (`Affinity`), OAuth2
+token refresh and `IMetricsReporter` are settings of that connection. `Exchange` and `RoutingKey` name the target; with an empty
+exchange the routing key is a queue name. `CreateAsync` opens the link of `RoutingKey`, so a missing exchange fails at startup. The client's settings builder defaults to
+SASL ANONYMOUS; set `SaslMechanism.Plain` for a user with a password.
+
+**What it gives.**
+
+- The broker's reason on every refusal. An unroutable message is released (`Unavailable`, as a `basic.return` is on 0.9.1). A full
+  queue (overflow `reject-publish`) refuses with its name, stored as the row's error: `Queue 'orders' is full (maxlen).`
+  `QueueFullRetryDelay` gives such a row its own retry delay.
+- One sender link per routing key (`RoutingKeyForType`), so a target that grants no credit does not hold back the others.
+- Delayed delivery: `DeliveryDelayForType` holds a message type back for a time counted from the publish. It needs a quorum queue
+  on RabbitMQ 4.4 or later; a classic queue ignores the delay and delivers at once.
+- `subject` (the type id) and application properties, which a stream consumer can filter on the server (RabbitMQ 4.1 and 4.2).
+
+**What a reader sees.** An AMQP 0.9.1 reader sees what `RabbitMqOutboxPublisher` sends, so a consumer does not care which
+publisher sent a message. A message with a delivery delay also carries the header `x-opt-delivery-time`.
+
+| Stored row | AMQP 1.0 | Seen over AMQP 0.9.1 |
+|---|---|---|
+| id | `message-id`: "D" text, or a UUID with `IdFormat = Uuid` | `message_id` (with `Uuid`: `urn:uuid:` and the id) |
+| type id | `subject` and the annotation `x-basic-type` | `type` |
+| time in the id | `creation-time`, milliseconds; absent for an id that carries no valid date | `timestamp`, seconds |
+| format | `content-type` | `content_type` |
+| encoding | `content-encoding`, absent for none | `content_encoding` |
+| correlation id | `correlation-id`, in the id's format; absent when null | `correlation_id` |
+| traceparent | application property `traceparent`; no section when the row has none | header `traceparent` |
+| content | one `data` section | body |
+| (always) | `header.durable = true` | persistent |
+
+**What it costs, and its limits.**
+
+- It allocates per message: the client builds and encodes a message object for each send, about 4 KB plus the payload in one
+  smoke run on a shared VM (a lead, not a measurement). It has no batch path.
+- It needs RabbitMQ 4.0 or later, 4.3 for the queue name and reason, 4.4 for delays.
+- **A message over the broker's size limit must never be sent.** RabbitMQ 4.4 answers it by ending the AMQP session, which
+  `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. Every publish is then an outage until
+  the host replaces the connection and the publisher, and the same row would end the next session. `MaxMessageBytes` dead-letters
+  a larger row without sending it. Its default, 16 MiB less 64 KiB, fits a broker with the default `max_message_size`; set it
+  a little below your broker's limit when that differs.
+- A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
+  missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
+  when the target exists again, so nothing is charged and no restart is needed. With `RoutingKeyForType`, a missing target of one
+  type is `Unavailable` instead: its rows are charged while other types publish, and do not block them.
+- A link that cannot be opened is tried again after one second, not for every waiting message.
+- A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
+  publisher allows 128 such sends per link; further publishes there are an outage until the broker answers. So a broker alarm
+  costs at most 128 held messages per link, and the same number of duplicates when it ends.
+- After a connection recovery the client gives up on a sender whose target was missing at that moment. The publisher replaces
+  such a sender after 30 seconds.
+- Two things the client's public surface does not let the publisher repair: a link open that the broker never answered leaves a
+  publisher object registered in the connection, and the session of a connection is shared with the host's consumers on it.
 
 ## Direct Kafka and NATS JetStream publishing
 

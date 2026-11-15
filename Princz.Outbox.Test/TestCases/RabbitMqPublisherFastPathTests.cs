@@ -289,6 +289,14 @@ public sealed class RabbitMqPublisherFastPathTests
             return default;
         }
 
+        // RabbitMQ.Client 7.3: the client reads the caller's memory and releases the owner once the body is written.
+        public ValueTask BasicPublishAsync<TProperties>(CachedString exchange, CachedString routingKey, bool mandatory, TProperties basicProperties,
+            ReadOnlyMemory<byte> body, IDisposable? bodyOwner, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader
+        {
+            try { return BasicPublishAsync(exchange, routingKey, mandatory, basicProperties, body, cancellationToken); }
+            finally { bodyOwner?.Dispose(); }
+        }
+
         public bool IsOpen => _open;
         public bool IsClosed => !_open;
         public ShutdownEventArgs? CloseReason { get; private set; }
@@ -325,6 +333,15 @@ public sealed class RabbitMqPublisherFastPathTests
             return default;
         }
 
+        public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,
+            ReadOnlyMemory<byte> body, IDisposable? bodyOwner, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader =>
+            throw new NotSupportedException();
+        public ValueTask BasicPublishAsync<TProperties>(CachedString exchange, CachedString routingKey, bool mandatory, TProperties basicProperties,
+            System.Buffers.ReadOnlySequence<byte> body, IDisposable? bodyOwner, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader =>
+            throw new NotSupportedException();
+        public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,
+            System.Buffers.ReadOnlySequence<byte> body, IDisposable? bodyOwner, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader =>
+            throw new NotSupportedException();
         public ValueTask BasicPublishAsync<TProperties>(string exchange, string routingKey, bool mandatory, TProperties basicProperties,
             ReadOnlyMemory<byte> body, CancellationToken cancellationToken = default) where TProperties : IReadOnlyBasicProperties, IAmqpHeader =>
             throw new NotSupportedException();

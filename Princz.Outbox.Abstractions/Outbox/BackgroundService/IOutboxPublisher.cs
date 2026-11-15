@@ -50,10 +50,11 @@ public interface IOutboxBatchPublisher : IOutboxPublisher
     /// An entry it does not write keeps the caller's value. The dispatcher presets <see cref="OutboxPublishStatus.NotSent"/>,
     /// so a message that was never sent needs no write. A message sent but not settled when <paramref name="ct"/> is canceled
     /// is <see cref="OutboxPublishStatus.Unavailable"/>. It must not return or throw while a send can still read a message's
-    /// content. It throws only for bugs and cancellation: any other exception fails the whole dispatch, and nothing of the
-    /// batch is saved.
+    /// content, unless it holds that content through the message's <see cref="OutboxStoredMessage.ContentLease"/>. It throws
+    /// only for bugs and cancellation: any other exception fails the whole dispatch, and nothing of the batch is saved.
     /// </remarks>
-    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled, and no send still reads a message's content.</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled, and no send still reads a message's content
+    /// without holding it.</exception>
     ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results, int maxInFlight,
         CancellationToken ct = default);
 }

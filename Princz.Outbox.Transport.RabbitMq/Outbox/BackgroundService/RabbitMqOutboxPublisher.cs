@@ -22,6 +22,12 @@ public sealed class RabbitMqOutboxPublisherOptions
     /// without it; an unmapped format is sent as application/octet-stream.</summary>
     public IOutboxSerializer? Serializer { get; set; }
     public int ChannelCount { get; set; } = 4;
+    /// <summary>
+    /// Sends each payload from the batch's own memory instead of letting the client copy it (RabbitMQ.Client 7.3).
+    /// Needs a store whose messages carry a <see cref="OutboxStoredMessage.ContentLease"/>, which the built-in stores do; a
+    /// message without one is copied as before. Off by default. Not measured: see docs/performance/options.md.
+    /// </summary>
+    public bool ZeroCopyBody { get; set; }
 }
 
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
@@ -60,6 +66,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
+    // Every channel of this publisher is opened with it, the replacements too.
+    private readonly bool _zeroCopy;
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
@@ -80,6 +88,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         _routingKeyForType = options.RoutingKeyForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
+        _zeroCopy = options.ZeroCopyBody;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -100,7 +109,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             for (; created < channels.Length; created++)
             {
                 channels[created] = new RabbitMqConfirmedChannel(
-                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
+                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody);
             }
 
             return new RabbitMqOutboxPublisher(connection, channels, options);
@@ -343,11 +352,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     sending = true;
                     var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
                         TypeName(message.TypeId));
-                    try
-                    {
-                        await channel.Channel.BasicPublishAsync(_exchange, RoutingKeyFor(message.TypeId), mandatory: true, waiter.Properties,
-                            message.Content, ct);
-                    }
+                    try { await channel.PublishAsync(_exchange, RoutingKeyFor(message.TypeId), waiter, message, ct); }
                     catch
                     {
                         channel.Disarm(waiter);
@@ -465,7 +470,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 channel = await ReplaceClosedChannelAsync(slot, ct);
                 if (channel is null) return OutboxPublishResult.Outage("A RabbitMQ channel could not be opened.");
             }
-            // Faults on broker nacks and mandatory returns, both classified below. Memory stays owned by the dispatch batch until this await completes.
+            // Faults on broker nacks and mandatory returns, both classified below. The dispatch batch owns the memory until this
+            // await completes; with ZeroCopyBody the client's hold on the batch's lease keeps it alive until the body is written.
             await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
                 TypeName(message.TypeId), message, ct);
             return OutboxPublishResult.Published;
@@ -537,7 +543,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // disposing, and is what removes a closed channel from the connection's recovery list.
             if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None);
             var channel = new RabbitMqConfirmedChannel(
-                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
+                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), _zeroCopy);
             slot.Current = channel;
             return channel;
         }
