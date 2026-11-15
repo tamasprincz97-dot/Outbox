@@ -33,7 +33,9 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
     private readonly NpgsqlDataSource _dataSource;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+#pragma warning disable CA2213, S2930 // Never disposed: late signals still read its token, and without a timer it holds nothing to release.
     private readonly CancellationTokenSource _stop = new();
+#pragma warning restore CA2213, S2930
     private readonly Lock _gate = new();
     // Signals not yet sent as NOTIFY: any number of them before the sender's next round make one NOTIFY.
     private readonly OutboxNotifier _unsent = new();
@@ -68,7 +70,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
         _local.SignalNewMessages();
         _unsent.SignalNewMessages();
         if (_sending is null)
-            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token));
+            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token), CancellationToken.None);
     }
 
     /// <summary>Wakes the local waiter only, so a worker's poll does not wake every other dispatcher.</summary>
@@ -154,7 +156,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 catch (Exception ex)
                 {
-                    notify?.Dispose();
+                    if (notify is not null) await notify.DisposeAsync();
                     notify = null;
                     OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
                     // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
@@ -163,7 +165,7 @@ public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, ID
                 }
             }
         }
-        finally { notify?.Dispose(); }
+        finally { if (notify is not null) await notify.DisposeAsync(); }
     }
 
     /// <summary>Stops listening and sending, and waits until the connections are released.</summary>

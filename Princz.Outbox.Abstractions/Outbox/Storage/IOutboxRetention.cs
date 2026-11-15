@@ -14,4 +14,5 @@ public interface IOutboxRetention
 /// Rows removed by one <see cref="IOutboxRetention.PurgeAsync"/>: processed and dead-lettered outbox messages, and inbox
 /// entries; with partitioned tables also the partitions created and dropped (a dropped partition's rows are not counted).
 /// </summary>
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxPurged(int Processed, int Failed, int Inbox, int PartitionsCreated = 0, int PartitionsDropped = 0);

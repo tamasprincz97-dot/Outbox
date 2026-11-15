@@ -46,7 +46,9 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     private readonly string _table;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+#pragma warning disable CA2213, S2930 // Never disposed: late waiters still read its token, and without a timer it holds nothing to release.
     private readonly CancellationTokenSource _stop = new();
+#pragma warning restore CA2213, S2930
     private readonly Lock _gate = new();
     private Task? _watching;
     private int _connections;
@@ -122,7 +124,10 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
                     await foreach (var message in connection.StartReplication(slot,
                         new PgOutputReplicationOptions(Publication, PgOutputProtocolVersion.V1, binary: true), ct))
                     {
-                        if (message is InsertMessage) inserted = true;
+                        if (message is InsertMessage)
+                        {
+                            inserted = true;
+                        }
                         else if (message is CommitMessage && inserted)
                         {
                             inserted = false;
@@ -181,21 +186,21 @@ public sealed class NpgsqlWalOutboxNotifier : IOutboxNotifier, IAsyncDisposable,
     }
 
     /// <summary>Stops watching and waits until the connection is closed.</summary>
-    public async ValueTask DisposeAsync()
-    {
-        if (Stop() is { } watching) await watching;
-    }
+    public async ValueTask DisposeAsync() => await Stop();
 
     /// <summary>Stops watching; the connection closes in the background.</summary>
-    public void Dispose() => Stop();
+    public void Dispose() => _ = Stop();
 
-    private Task? Stop()
+    // The watch loop's task the first time, a completed task after that.
+    private Task Stop()
     {
         lock (_gate)
         {
-            if (_stop.IsCancellationRequested) return null;
+            if (_stop.IsCancellationRequested) return Task.CompletedTask;
+#pragma warning disable CA1849, VSTHRD103 // Dispose is synchronous too, and the token's callbacks only wake waiters.
             _stop.Cancel();
-            return _watching;
+#pragma warning restore CA1849, VSTHRD103
+            return _watching ?? Task.CompletedTask;
         }
     }
 }

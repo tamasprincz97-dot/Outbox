@@ -8,7 +8,7 @@ namespace Princz.Outbox;
 /// A store can reuse the same instance, with its arrays, for later batches; it then hands out a per-batch owner instead,
 /// so a reference kept past its batch never reads the next one.
 /// </summary>
-public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDisposable, IPooledResettable
+public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
@@ -16,6 +16,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     private const int RetainedDescriptors = 1024;
 
     // The traceparent follows the payload. Offsets stay valid if the slab grows.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
     private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int TraceParentLength,
         int RetryCount, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId);
 

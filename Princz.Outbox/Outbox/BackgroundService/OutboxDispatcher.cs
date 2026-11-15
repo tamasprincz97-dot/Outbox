@@ -107,7 +107,7 @@ public sealed class OutboxDispatcher(
             if (count == 1 || _options.PublishParallelism == 1)
             {
                 for (var index = 0; index < count; index++)
-                    await PublishAtAsync(index, batch, outcomes, publishToken, ct, alone: false);
+                    await PublishAtAsync(index, batch, outcomes, alone: false, publishToken, ct);
             }
             else if (_batchPublisher is not null)
             {
@@ -123,7 +123,7 @@ public sealed class OutboxDispatcher(
             for (var i = 0; i < count; i++)
             {
                 if (outcomes[i].State != PublishState.Interrupted) continue;
-                await PublishAtAsync(i, batch, outcomes, publishToken, ct, alone: true);
+                await PublishAtAsync(i, batch, outcomes, alone: true, publishToken, ct);
                 if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
             }
             OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
@@ -158,6 +158,7 @@ public sealed class OutboxDispatcher(
                         TimeSpan? retryAfter = outcomes[i].State == PublishState.Rejected ? null
                             : RetryAfter(batch[i].RetryCount, _options.RetryIntervals) is { } delay
                                 ? (outcomes[i].RetryAfter is { } hint && hint >= TimeSpan.Zero ? hint : delay) : null;
+                        // ! A failed, rejected or unavailable outcome always carries its error text.
                         failures[failedCount++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!, retryAfter);
                         if (retryAfter is null) deadLettered++;
                         break;
@@ -260,8 +261,10 @@ public sealed class OutboxDispatcher(
                 if (TraceParentUtf8.TryParse(batch[i].TraceParent.Span, out var context))
                     links.Add(new ActivityLink(context));
             }
+#pragma warning disable SS062 // StopBatchActivity stops it: the span lives in Activity.Current, not in a local.
             activity = OutboxInstrumentation.ActivitySource.StartActivity(BatchSpanName, ActivityKind.Producer,
                 parentContext: default, tags: null, links: links.Count == 0 ? null : links);
+#pragma warning restore SS062
         }
         finally
         {
@@ -294,7 +297,7 @@ public sealed class OutboxDispatcher(
         if (!OutboxInstrumentation.MessageAgeAtPublish.Enabled || completed.IsEmpty) return;
         var now = _timeProvider.GetUtcNow().ToUnixTimeMilliseconds();
         foreach (var id in completed)
-            OutboxInstrumentation.MessageAgeAtPublish.Record((now - OutboxMessageIds.GetUnixMilliseconds(id)) / 1000.0);
+            OutboxInstrumentation.MessageAgeAtPublish.Record((now - OutboxMessageIds.GetUnixMilliseconds(id)) / (double)TimeSpan.MillisecondsPerSecond);
     }
 
     /// <summary>
@@ -461,8 +464,10 @@ public sealed class OutboxDispatcher(
             if (_publishToken.IsCancellationRequested) return;
             ValueTask<OutboxPublishResult> publish;
             // A throw before the publisher returned a task is classified like a faulted task (error path only).
+#pragma warning disable CA2012 // The window keeps the publish and reads its result exactly once, in Observe.
             try { publish = dispatcher.StartPublish(_batch[index], _publishToken); }
             catch (Exception ex) { publish = ValueTask.FromException<OutboxPublishResult>(ex); }
+#pragma warning restore CA2012
             // Nothing is registered on it yet, so a publish that reads as completed has finished completing.
             if (publish.IsCompleted)
             {
@@ -513,7 +518,9 @@ public sealed class OutboxDispatcher(
             try
             {
                 OutboxPublishResult result;
+#pragma warning disable S5034, VSTHRD002 // The publish has finished (Add saw it completed, Reap saw its callback), so this never blocks; a failure is the catch's to classify.
                 try { result = finished.GetAwaiter().GetResult(); }
+#pragma warning restore S5034, VSTHRD002
                 catch (Exception ex)
                 {
                     if (dispatcher.Threw(ex, _batch[index].Id, _publishToken, _abandonToken) is { } outcome) _results[index] = outcome;
@@ -562,7 +569,7 @@ public sealed class OutboxDispatcher(
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask PublishAtAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
-        CancellationToken publishToken, CancellationToken abandonToken, bool alone)
+        bool alone, CancellationToken publishToken, CancellationToken abandonToken)
     {
         // Not started before the deadline: left Unfinished, so it is released without spending a retry.
         if (publishToken.IsCancellationRequested) return;

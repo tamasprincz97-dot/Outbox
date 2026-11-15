@@ -104,7 +104,9 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
             _save = store.NewSave(keepConnection: true);
         }
 
+#pragma warning disable S927 // The interface's name is taken: the lane's own connection is the primary-constructor parameter.
         public ValueTask ReleaseAsync(NpgsqlConnection _, bool reusable)
+#pragma warning restore S927
         {
             _reusable &= reusable;
             store.Return(this);

@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><PackageId>Princz.Outbox.Compression.Zstd</PackageId><Version>1.2.0-preview.1</Version></PropertyGroup>
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Compression.Zstd</PackageId><Version>1.2.0-preview.1</Version></PropertyGroup>
   <ItemGroup><ProjectReference Include="../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" /><PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" /><PackageReference Include="ZstdSharp.Port" /><PackageReference Include="Microsoft.Extensions.ObjectPool" /></ItemGroup>
 </Project>

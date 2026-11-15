@@ -15,7 +15,7 @@ internal sealed class NpgsqlOutboxReadCommand : IPooledResettable
     private readonly NpgsqlCommand?[] _lanes = new NpgsqlCommand?[2];
     private NpgsqlCommand? _bound;
 
-    /// <param name="sql">The owning store's layout; constant per instance, since a read command belongs to one store.</param>
+    // sql is the owning store's layout: constant per instance, since a read command belongs to one store.
     internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxLayoutSql sql, OutboxReadLane lane, int batchSize)
     {
         _bound = _lanes[(int)lane] ??= new NpgsqlCommand(sql.ReadSql(lane))
@@ -118,8 +118,13 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         var commands = batch.BatchCommands;
         if (_customPlans) commands.Add(new NpgsqlBatchCommand(CustomPlansSql));
         if ((shape & Completes) != 0) commands.Add(Ids(_completeSql, _completed));
-        if ((shape & Marks) != 0) commands.Add(Ids(_markSql!, _marked));
+        if ((shape & Marks) != 0)
+        {
+            // ! Only DeleteInline produces the Marks shape, and it sets the mark statement.
+            commands.Add(Ids(_markSql!, _marked));
+        }
         if ((shape & Retries) != 0)
+        {
             commands.Add(new NpgsqlBatchCommand(_retrySql)
             {
                 Parameters =
@@ -130,6 +135,8 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
                     new NpgsqlParameter<List<TimeSpan?>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = _retryDelays },
                 },
             });
+        }
+
         if (shape == 0) commands.Add(new NpgsqlBatchCommand(ProbeSql));
         commands.Add(new NpgsqlBatchCommand("COMMIT"));
         if (chained)
@@ -148,6 +155,11 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     private static NpgsqlBatchCommand Ids(string sql, List<Guid> ids) =>
         new(sql) { Parameters = { new NpgsqlParameter<List<Guid>> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids } } };
 
+    /// <summary>Takes the outcomes into the value lists and binds the batch of their shape to the connection and transaction.</summary>
+    /// <param name="connection">The connection the save runs on.</param>
+    /// <param name="transaction">The read batch's transaction, which the save commits.</param>
+    /// <param name="confirmed">The ids of the published messages.</param>
+    /// <param name="failures">The failed publishes to record.</param>
     /// <param name="nextBatchSize">Above zero, the batch also claims that many fresh rows after its COMMIT.</param>
     /// <param name="messages">DeleteInline: the read batch whose messages <paramref name="confirmed"/> belong to.</param>
     /// <param name="external">DeleteInline: per message of <paramref name="messages"/>, whether its content is stored out of line.</param>
@@ -155,9 +167,19 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         ReadOnlySpan<OutboxRetry> failures, int nextBatchSize = 0, OutboxMessageBatch? messages = null, ReadOnlySpan<bool> external = default)
     {
         // DeleteInline marks the rows stored out of line and deletes the rest; a batch of one kind needs no lookup.
-        if (_markSql is null || !external.Contains(true)) _completed.AddRange(confirmed);
-        else if (!external.Contains(false)) _marked.AddRange(confirmed);
-        else Route(confirmed, messages!, external);
+        if (_markSql is null || !external.Contains(true))
+        {
+            _completed.AddRange(confirmed);
+        }
+        else if (!external.Contains(false))
+        {
+            _marked.AddRange(confirmed);
+        }
+        else
+        {
+            // ! Flags of both kinds come only with the read batch they describe.
+            Route(confirmed, messages!, external);
+        }
         foreach (var failure in failures)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
@@ -176,7 +198,9 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         if (!ReferenceEquals(_preparedOn[_bound], connection))
         {
             // Setting the text drops the statement prepared on the previous connection (a for loop: foreach would box).
+#pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
             for (var i = 0; i < commands.Count; i++) commands[i].CommandText = commands[i].CommandText;
+#pragma warning restore S1656
             _preparedOn[_bound] = null;
         }
         _boundTo = connection;
@@ -209,6 +233,7 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     {
         if (ReferenceEquals(_preparedOn[_bound], _boundTo)) return Task.CompletedTask;
         if (_keepConnection) _preparedOn[_bound] = _boundTo;
+        // ! Bind created the bound batch.
         return _batches[_bound]!.PrepareAsync(ct);
     }
 
@@ -217,7 +242,11 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
 
     public bool TryReset()
     {
-        if (_bound >= 0) _batches[_bound]!.Unbind();
+        if (_bound >= 0)
+        {
+            // ! Bind created the bound batch.
+            _batches[_bound]!.Unbind();
+        }
         _bound = -1;
         _boundTo = null;
         _completed.Clear();

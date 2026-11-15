@@ -53,6 +53,7 @@ public interface IOutboxBatchPublisher : IOutboxPublisher
     /// content. It throws only for bugs and cancellation: any other exception fails the whole dispatch, and nothing of the
     /// batch is saved.
     /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled, and no send still reads a message's content.</exception>
     ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results, int maxInFlight,
         CancellationToken ct = default);
 }

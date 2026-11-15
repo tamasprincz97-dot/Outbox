@@ -120,7 +120,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     // Content types and encodings: a handful of distinct strings.
     private static readonly ConcurrentDictionary<string, byte[]> s_textBytes = new(StringComparer.Ordinal);
 
+#pragma warning disable ZA0101 // Only enumerated, once per producer built; freezing it would cost more than it saves.
     private readonly Dictionary<string, string> _config;
+#pragma warning restore ZA0101
     private readonly Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? _wrap;
     private readonly TopicPartition _topic;
     private readonly Func<int, string?>? _topicForType;
@@ -410,7 +412,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                         return null;
                     }
                 }
+#pragma warning disable SS004 // Reference identity is the point: one waiter object per message in flight.
                 _inFlight.Add(waiter);
+#pragma warning restore SS004
                 _producing++;
                 failure = default;
                 return _generation.Producer;
@@ -455,6 +459,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         catch (OperationCanceledException) { return false; }
     }
 
+    // ! The lambda runs only when _topicForType is set; the first branch takes null.
     private TopicPartition TopicFor(int typeId) => _topicForType is null ? _topic
         : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
 

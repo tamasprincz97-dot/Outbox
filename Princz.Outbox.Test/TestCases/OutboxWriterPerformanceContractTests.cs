@@ -48,8 +48,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             return await provider.CreateUnitOfWorkAsync();
         }
         if (writer == "ef")
+        {
             return await new EFCoreOutboxUnitOfWorkProvider<FirstMicroserviceDbContext>(TestDbContextFactory,
                 TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier).CreateUnitOfWorkAsync();
+        }
 
         var connection = await dataSource.OpenConnectionAsync();
         var transaction = await connection.BeginTransactionAsync();
@@ -656,7 +658,10 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             CREATE TEMP TABLE deferred_child (parent int REFERENCES deferred_parent DEFERRABLE INITIALLY DEFERRED) ON COMMIT DROP;
             INSERT INTO deferred_child VALUES (1);
             """, npgsql.Connection, npgsql.Transaction))
+        {
             await command.ExecuteNonQueryAsync();
+        }
+
         unit.AddOutboxMessage(Message(1));
 
         var error = await Assert.ThrowsAsync<PostgresException>(() => unit.CommitAsync().AsTask());

@@ -69,8 +69,7 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
 
         await using var second = await store.ReadBatchAsync(2);
-        Assert.Single(second.Messages);
-        Assert.Equal(ids[2], second.Messages[0].Id);
+        Assert.Equal(ids[2], Assert.Single(second.Messages).Id);
         Assert.All(first.Messages[0].Content.ToArray(), b => Assert.Equal(1, b));
         Assert.All(second.Messages[0].Content.ToArray(), b => Assert.Equal(3, b));
     }
@@ -114,7 +113,7 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         var message = Assert.Single(replay.Messages);
         Assert.Equal(ids[0], message.Id);
         Assert.Equal(0, message.RetryCount);
-        Assert.Equal(1, (await store.GetDeadLettersAsync(10)).Count);
+        Assert.Single(await store.GetDeadLettersAsync(10));
     }
 
     // N intervals = N attempts: the dispatcher's policy gives failure k the wait intervals[k-1] and the Nth failure no wait
@@ -160,12 +159,15 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         // would reach the fresh rows only after walking every older retry.
         var ids = await SeedAsync(300);
         await using (var db = TestDbContextFactory.CreateDbContext())
+        {
             await db.Database.ExecuteSqlRawAsync($"""
                 WITH r AS (SELECT id, row_number() OVER (ORDER BY id) n FROM {Tables.State})
                 UPDATE {Tables.State} m SET retry_count = 1,
                   next_retry_at = CASE WHEN r.n <= 200 THEN now() + interval '1 hour' ELSE now() - interval '1 minute' END
                 FROM r WHERE m.id = r.id AND r.n <= 250
                 """);
+        }
+
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = CreateStore(source);
 
@@ -236,8 +238,10 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         using var store = CreateStore(source, completion);
         // Mixed: one completion and one retry (not a dead letter) in a single save; the third row is released.
         await using (var batch = await store.ReadBatchAsync(3))
+        {
             Assert.Equal(new OutboxSavedOutcomes(1, 1, 1),
                 await batch.SaveAsync(new[] { ids[0] }, new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
+        }
         // Completions only, on the store's next save command of that shape.
         await using (var batch = await store.ReadBatchAsync(3))
             Assert.Equal(1, (await batch.SaveAsync(new[] { ids[2] }, default)).Completed);
@@ -265,10 +269,13 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         await using (var batch = await store.ReadBatchAsync(2))
             await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(new[] { Guid.NewGuid() }, default));
         await using (var db = TestDbContextFactory.CreateDbContext())
+        {
             await db.Database.ExecuteSqlRawAsync(
                 "CREATE FUNCTION outbox.test_skip_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
                 $"CREATE TRIGGER test_skip_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
                 $"WHEN (OLD.id = '{ids[1]}') EXECUTE FUNCTION outbox.test_skip_delete()");
+        }
+
         try
         {
             // Only the second row's delete is suppressed, so the first one's would commit without the guard.
@@ -366,17 +373,23 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         {
             await using (var steal = new NpgsqlCommand($"UPDATE {Tables.State} SET processed_on_utc = now() WHERE id = $1", ((NpgsqlOutboxReadBatch)batch).Connection)
                 { Parameters = { new NpgsqlParameter<Guid> { TypedValue = ids[1] } } })
+            {
                 await steal.ExecuteNonQueryAsync();
+            }
+
             var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(ids, default));
             Assert.Equal(PostgresErrorCodes.DivisionByZero, Assert.IsType<PostgresException>(error.InnerException).SqlState);
         }
         Assert.Equal((2, 2, 0), await CountRowsAsync());
         // The delete loses its row to a trigger; the mark before the COMMIT would have succeeded.
         await using (var db = TestDbContextFactory.CreateDbContext())
+        {
             await db.Database.ExecuteSqlRawAsync(
                 "CREATE FUNCTION outbox.test_skip_inline_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;" +
                 $"CREATE TRIGGER test_skip_inline_delete BEFORE DELETE ON {Tables.State} FOR EACH ROW " +
                 $"WHEN (OLD.id = '{ids[0]}') EXECUTE FUNCTION outbox.test_skip_inline_delete()");
+        }
+
         try
         {
             await using var batch = await store.ReadBatchAsync(2);

@@ -19,10 +19,13 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         for (var i = 0; i < count; i++)
+        {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
                 Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
             });
+        }
+
         await db.SaveChangesAsync();
     }
 
@@ -133,11 +136,14 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
             int[] sizes = [512, 8192, 8192, 512];
             ids = sizes.Select((_, i) => OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i - 10))).ToArray();
             for (var i = 0; i < sizes.Length; i++)
+            {
                 db.OutboxMessages.Add(new OutboxMessageEntity
                 {
                     Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None,
                     Content = RandomNumberGenerator.GetBytes(sizes[i]),
                 });
+            }
+
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
@@ -214,7 +220,9 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         // Inside the batch's own transaction, so the completion finds one row already processed.
         await using (var steal = new NpgsqlCommand($"UPDATE {Tables.State} SET processed_on_utc = now() WHERE id = $1", ((NpgsqlOutboxReadBatch)batch).Connection)
             { Parameters = { new NpgsqlParameter<Guid> { TypedValue = ids[0] } } })
+        {
             await steal.ExecuteNonQueryAsync();
+        }
 
         await Assert.ThrowsAsync<InvalidOperationException>(() => batch.SaveAndReadNextAsync(ids[..2], default, batchSize: 2).AsTask());
 
@@ -279,7 +287,7 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
         var drained = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(stopping.Token);
 
         // The drain's first batch and the lane's first batch were saved; the batch claimed with the second save was not dispatched.
-        Assert.IsAssignableFrom<OperationCanceledException>(drained.Error);
+        Assert.IsType<OperationCanceledException>(drained.Error, exactMatch: false);
         Assert.Equal(20, await ProcessedAsync());
         Assert.Equal(0, await BusyAsync(pool));
         await using var released = await inner.ReadBatchAsync(100);

@@ -1,10 +1,9 @@
 
-namespace Princz.Outbox
-{
-    public interface IOutboxUnitOfWork : IAsyncDisposable
-    {
-        void AddOutboxMessage<TK>(TK message) where TK : IOutboxEvent;
+namespace Princz.Outbox;
 
-        ValueTask CommitAsync(CancellationToken ct = default);
-    }
+public interface IOutboxUnitOfWork : IAsyncDisposable
+{
+    void AddOutboxMessage<TK>(TK message) where TK : IOutboxEvent;
+
+    ValueTask CommitAsync(CancellationToken ct = default);
 }

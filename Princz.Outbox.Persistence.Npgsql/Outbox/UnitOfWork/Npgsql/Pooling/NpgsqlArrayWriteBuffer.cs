@@ -90,7 +90,9 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _bound?.Unbind();
         _bound = null;
         Payload.Clear(); // after the slices and the command let go of it
-        return _ids.Capacity <= 4096;
+        // ponytail: a buffer that grew past this many rows is dropped, so one huge commit does not stay pinned in the pool.
+        const int RetainedRows = 4096;
+        return _ids.Capacity <= RetainedRows;
     }
 
     public void Dispose()

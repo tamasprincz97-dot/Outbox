@@ -301,7 +301,9 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         var services = new ServiceCollection();
         await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         if (directNpgsql)
+        {
             services.AddNpgsqlInboxServices(dataSource);
+        }
         else
         {
             services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);
@@ -343,7 +345,9 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
                     processed_on_utc timestamptz NOT NULL DEFAULT clock_timestamp(),
                     PRIMARY KEY (message_id, consumer_id));
                 """))
+            {
                 await setup.ExecuteNonQueryAsync();
+            }
 
             var services = new ServiceCollection();
             services.AddSingleton(sourceA);

@@ -190,7 +190,10 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         {
             if (!_handedOver) await EndAsync(connection, transaction, session, !Faulted);
         }
-        catch when (_claimFailed) { }
+        catch when (_claimFailed)
+        {
+            // The save committed; ending the failed claim's transaction must not turn it into an error.
+        }
         finally
         {
             store.Batches.Return(messages);
@@ -223,8 +226,10 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     internal static async Task EndInBackgroundAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, IOutboxDispatchSession session)
     {
         try { await EndAsync(connection, transaction, session, reusable: true); }
-        // ponytail: not logged, since the store logs only partition maintenance; the next read reports the same fault.
-        catch (Exception) { }
+        catch (Exception)
+        {
+            // ponytail: not logged, since the store logs only partition maintenance; the next read reports the same fault.
+        }
     }
 }
 

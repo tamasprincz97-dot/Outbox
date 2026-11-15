@@ -108,8 +108,11 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
     {
         var data = new TheoryData<OutboxStorageLayout, string>();
         foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
-        foreach (var writer in new[] { "v1", "array", "copy", "ef", "interceptor" })
+        {
+            foreach (var writer in new[] { "v1", "array", "copy", "ef", "interceptor" })
             data.Add(layout, writer);
+        }
+
         return data;
     }
 

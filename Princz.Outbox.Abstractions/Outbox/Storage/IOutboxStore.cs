@@ -81,6 +81,7 @@ public enum OutboxReadLane
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
     OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
 /// save (null when none was claimed).</summary>

@@ -28,6 +28,7 @@ public enum MessagePackOutboxResolver
 /// </remarks>
 public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 {
+    /// <summary>The content type of standard MessagePack content (<see cref="OutboxContentTypes.MessagePack"/>).</summary>
     public const string ContentType = OutboxContentTypes.MessagePack;
     /// <summary>Below this size LZ4 costs more CPU than it saves on the wire.</summary>
     public const int DefaultLz4MinBytes = 1024;
@@ -44,6 +45,10 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     private readonly IOutboxSerializer? _legacy;
     private readonly long _lz4MinBytes;
 
+    /// <summary>
+    /// Creates the serializer. With <paramref name="useLz4"/>, payloads of at least <paramref name="lz4MinBytes"/> are stored as
+    /// LZ4 block arrays; rows of another format go to <paramref name="legacySerializer"/>.
+    /// </summary>
     public MessagePackOutboxSerializer(bool useLz4 = false, IOutboxSerializer? legacySerializer = null,
         MessagePackSerializerOptions? options = null, int lz4MinBytes = DefaultLz4MinBytes,
         MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
@@ -82,6 +87,8 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     public string GetContentType(OutboxContentFormat format) =>
         OutboxContentTypes.ContentType(format) ?? _legacy?.GetContentType(format) ?? OutboxContentTypes.OctetStream;
 
+#pragma warning disable S927, CA1725 // Public parameter names: renaming them to the interface's would break callers that name arguments.
+    /// <inheritdoc />
     public OutboxSerializedContent Serialize<T>(T payload)
     {
         // The row is written into per-thread output scratch and copied out once: the result is the only array allocated.
@@ -92,7 +99,9 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         return new(content, encoding);
     }
 
+    /// <inheritdoc />
     public OutboxContentEncoding Serialize<T>(T payload, IBufferWriter<byte> writer)
+#pragma warning restore S927, CA1725
     {
         if (_lz4MinBytes == long.MaxValue)
         {
@@ -107,6 +116,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         return encoding;
     }
 
+    /// <inheritdoc />
     public OutboxSerializedContent Serialize(object message, Type type)
     {
         var output = Rent(ref t_output);
@@ -116,6 +126,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         return new(content, encoding);
     }
 
+    /// <inheritdoc />
     public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
     {
         if (_lz4MinBytes == long.MaxValue)
@@ -162,10 +173,10 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         return OutboxContentEncoding.None;
     }
 
-    private readonly record struct RawBody(ReadOnlySequence<byte> Bytes);
+    internal readonly record struct RawBody(ReadOnlySequence<byte> Bytes);
 
     // Copies already serialized MessagePack bytes as-is so the LZ4 options can compress them.
-    private sealed class RawBodyFormatter : IMessagePackFormatter<RawBody>
+    internal sealed class RawBodyFormatter : IMessagePackFormatter<RawBody>
     {
         public static readonly RawBodyFormatter Instance = new();
         public void Serialize(ref MessagePackWriter writer, RawBody value, MessagePackSerializerOptions options)
@@ -175,9 +186,11 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => throw new NotSupportedException();
     }
 
+    /// <inheritdoc />
     public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
         DeserializeMemory(data.ToArray(), type, format, encoding);
 
+    /// <inheritdoc />
     public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
     {
         if (format is OutboxContentFormat.MessagePack or OutboxContentFormat.MessagePackNative)
@@ -195,6 +208,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     }
 }
 
+/// <summary>Registration of the MessagePack serializer (Princz.Outbox.Serialization.MessagePack).</summary>
 public static class MessagePackOutboxServiceCollectionExtensions
 {
     /// <summary>Registers the direct RabbitMQ default: MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
@@ -207,6 +221,7 @@ public static class MessagePackOutboxServiceCollectionExtensions
         return services;
     }
 
+    /// <summary>Registers <see cref="MessagePackOutboxSerializer"/> with the given settings. First serializer registration wins.</summary>
     public static IServiceCollection AddMessagePackOutboxSerializer(this IServiceCollection services,
         bool useLz4 = false, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null,
         int lz4MinBytes = MessagePackOutboxSerializer.DefaultLz4MinBytes, MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)

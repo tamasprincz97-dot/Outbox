@@ -17,7 +17,9 @@ namespace Princz.Outbox.Transport.RabbitMq;
 /// Failures keep the client's exception types: a nack is a <see cref="PublishException"/>, an unroutable mandatory send a
 /// <see cref="PublishReturnException"/> and a closed channel an <see cref="OperationInterruptedException"/>.
 /// </remarks>
+#pragma warning disable CA1001 // Disposing the send lock under a late publish would throw instead of reporting the closed channel.
 internal sealed class RabbitMqConfirmedChannel
+#pragma warning restore CA1001
 {
     private readonly System.Threading.Lock _gate = new();
     private readonly Dictionary<ulong, ConfirmWaiter> _pending = new();
@@ -102,14 +104,18 @@ internal sealed class RabbitMqConfirmedChannel
                 rest = FinishSendAsync(sequence, default, null, exchange, routingKey, contentType, contentEncoding, type, message, ct);
                 return null;
             }
+#pragma warning disable SS034, VSTHRD002 // Completed successfully (checked above), so reading the result neither waits nor throws.
             waiter = Arm(sequence.Result, message, contentType, contentEncoding, type);
+#pragma warning restore SS034, VSTHRD002
             var publishing = Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct);
             if (!publishing.IsCompletedSuccessfully)
             {
                 rest = FinishSendAsync(default, publishing, waiter, exchange, routingKey, contentType, contentEncoding, type, message, ct);
                 return null;
             }
+#pragma warning disable VSTHRD002 // Completed successfully (checked above): this only gives a pooled send back.
             publishing.GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
         }
         catch
         {
@@ -263,8 +269,12 @@ internal sealed class RabbitMqConfirmedChannel
     internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner)
         : IValueTaskSource, IValueTaskSource<OutboxPublishResult>, IThreadPoolWorkItem
     {
+#pragma warning disable S3459 // A mutable struct that starts from its default value; its own methods write it.
         private ManualResetValueTaskSourceCore<bool> _core;
+#pragma warning restore S3459
         private CancellationTokenRegistration _cancellation;
+        // The waiter and the channel each hold a share; the last one to let go recycles it.
+        private const int WaiterAndChannel = 2;
         private int _owners;
         private int _settled;
         private Exception? _error;
@@ -298,7 +308,7 @@ internal sealed class RabbitMqConfirmedChannel
             Properties.MessageId = id.ToString("D");
             Properties.Type = type;
             // The enqueue time carried by the id, in seconds: a struct on the reused properties, so no allocation.
-            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / 1000);
+            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / TimeSpan.MillisecondsPerSecond);
             // One string per correlated message, like the message id: correlation ids are mostly unique, so a shared
             // string pool would miss and only add a lock. Null clears the previous message's value.
             Properties.CorrelationId = message.CorrelationId?.ToString("D");
@@ -311,13 +321,13 @@ internal sealed class RabbitMqConfirmedChannel
                     ? _traceParent ??= new byte[TraceParentUtf8.Version00Length]
                     : new byte[traceParent.Length];
                 traceParent.CopyTo(header);
-                (Properties.Headers ??= new Dictionary<string, object?>(1))["traceparent"] = header;
+                (Properties.Headers ??= new Dictionary<string, object?>(1, StringComparer.Ordinal))["traceparent"] = header;
             }
             Returned = null;
             _settled = 0;
             _completion = 0;
             _result = default;
-            _owners = 2;
+            _owners = WaiterAndChannel;
         }
 
         /// <summary>
@@ -354,6 +364,7 @@ internal sealed class RabbitMqConfirmedChannel
             // A cancellation ends the wait at once; the channel keeps its share until the broker settles the sequence number.
             // A waiter already decided has nothing left to cancel.
             if (ct.CanBeCanceled && Volatile.Read(ref _settled) == 0)
+                // ! The state is this waiter, passed in the same call.
                 _cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);
         }
 
@@ -373,6 +384,7 @@ internal sealed class RabbitMqConfirmedChannel
             _error = null;
             if (Interlocked.Exchange(ref _completion, Completing) == FastSend)
             {
+                // ! The fast send stores the publisher before it sets FastSend.
                 var publisher = _publisher!;
                 _publisher = null;
                 try

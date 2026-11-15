@@ -10,11 +10,9 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// Npgsql's pool on disposal. A duplicate returns as soon as the insert reports the conflict; its rollback and the return
 /// of its connection finish in the background, so the connection stays busy for as long as before.
 /// </summary>
-internal sealed class NpgsqlInboxRepository : IInboxRepository
+internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource) : IInboxRepository
 {
-    private readonly NpgsqlDataSource _dataSource;
-
-    public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
+    private readonly NpgsqlDataSource _dataSource = dataSource;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
@@ -62,8 +60,10 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
             try { await transaction.DisposeAsync(); }
             finally { await connection.DisposeAsync(); }
         }
-        // ponytail: not logged, since the repository has no logger; the next use of the database reports the same fault.
-        catch (Exception) { }
+        catch (Exception)
+        {
+            // ponytail: not logged, since the repository has no logger; the next use of the database reports the same fault.
+        }
     }
 
     private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession

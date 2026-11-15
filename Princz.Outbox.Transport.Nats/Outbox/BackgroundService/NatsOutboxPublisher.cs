@@ -45,6 +45,11 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
     private static readonly OutboxPublishResult Disconnected = OutboxPublishResult.Outage("The NATS connection is not open.");
     private static readonly OutboxPublishResult NoAck = OutboxPublishResult.Failed("The NATS reply carried no PubAck.");
+    // JetStream API error codes (err_code), named as nats-server names them.
+    private const int StreamMessageExceedsMaximum = 10054, StreamDuplicateMessageConflict = 10158, StreamStoreFailed = 10077,
+        StorageResourcesExceeded = 10047, MemoryResourcesExceeded = 10028, InsufficientResources = 10023,
+        ClusterNotAvailable = 10008, NotEnabled = 10076, NotEnabledForAccount = 10039;
+    private const int ServiceUnavailable = 503;
     // The longest wait Task.WaitAsync accepts, which the client's reply timeout uses.
     private static readonly TimeSpan MaxAckTimeout = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
     // One entry per type id this process has published, for every publisher: the text depends on the id alone.
@@ -225,14 +230,15 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         return failure.ErrCode switch
         {
             // The stream's max_msg_size: it never fits.
-            10054 => OutboxPublishResult.Rejected(text),
+            StreamMessageExceedsMaximum => OutboxPublishResult.Rejected(text),
             // 10158: the server is still storing an earlier send of the same id, so the outcome is unknown, as with an ack
             // timeout. 10077: the store refused it (limits with DiscardNew), which a per-subject limit does for one subject
             // only. The dispatcher charges either only when another message of the batch was published.
-            10158 or 10077 => OutboxPublishResult.Unavailable(text),
+            StreamDuplicateMessageConflict or StreamStoreFailed => OutboxPublishResult.Unavailable(text),
             // Insufficient storage, memory or resources, JetStream unavailable or disabled.
-            10047 or 10028 or 10023 or 10008 or 10076 or 10039 => OutboxPublishResult.Outage(text),
-            _ when failure.Code == 503 => OutboxPublishResult.Outage(text),
+            StorageResourcesExceeded or MemoryResourcesExceeded or InsufficientResources or ClusterNotAvailable or NotEnabled
+                or NotEnabledForAccount => OutboxPublishResult.Outage(text),
+            _ when failure.Code == ServiceUnavailable => OutboxPublishResult.Outage(text),
             _ => OutboxPublishResult.Failed(text),
         };
     }
@@ -259,6 +265,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
         ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
 
+    // ! The lambda runs only when _subjectForType is set; the first branch takes null.
     private string SubjectFor(int typeId) => _subjectForType is null ? _subject
         : _subjects.GetOrAdd(typeId, static (id, self) => self._subjectForType!(id) ?? self._subject, this);
 

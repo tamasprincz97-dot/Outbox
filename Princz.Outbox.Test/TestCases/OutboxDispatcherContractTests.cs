@@ -21,10 +21,13 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         for (var i = 0; i < count; i++)
+        {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
                 Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = [(byte)i]
             });
+        }
+
         await db.SaveChangesAsync();
     }
 
@@ -183,8 +186,11 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     {
         await SeedAsync(1);
         await using (var db = TestDbContextFactory.CreateDbContext())
+        {
             await db.Database.ExecuteSqlRawAsync(
                 $"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+        }
+
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = PooledStore(source);
 

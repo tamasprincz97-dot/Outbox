@@ -43,7 +43,9 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// <summary>Drops the statement the command was prepared with, which belongs to the connection it last ran on.</summary>
     private static NpgsqlBatchCommand Reset(NpgsqlBatchCommand command)
     {
+#pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
         command.CommandText = command.CommandText;
+#pragma warning restore S1656
         return command;
     }
 

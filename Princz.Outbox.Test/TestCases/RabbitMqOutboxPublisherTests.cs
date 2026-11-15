@@ -362,9 +362,12 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         for (var i = 0; i < 10; i++)
+        {
             Assert.Equal(OutboxPublishStatus.Outage,
                 (await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None))).Status);
-        Assert.Equal(1, recorded.Count);
+        }
+
+        Assert.Single(recorded);
     }
 
     [Fact]
@@ -552,7 +555,10 @@ public class GatedChannel : DispatchProxy
     {
         if (method!.Name == nameof(IChannel.BasicPublishAsync)
             && args![Array.FindIndex(method.GetParameters(), static p => p.Name == "body")] is ReadOnlyMemory<byte> { Length: >= 1024 * 1024 })
+        {
             return _gate.PassAsync(() => (ValueTask)Call(method, args)!);
+        }
+
         return Call(method, args);
     }
     private object? Call(MethodInfo method, object?[]? args)
@@ -571,10 +577,13 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         for (var i = 0; i < contents.Length; i++)
+        {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
                 Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = contents[i]
             });
+        }
+
         await db.SaveChangesAsync();
     }
 

@@ -12,25 +12,19 @@ namespace Princz.Outbox;
 /// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
-public sealed class OutboxPipeline
+public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
 {
-    private readonly IOptions<OutboxOptions> _options;
+    private readonly IOptions<OutboxOptions> _options = options;
     // Resolved on the first batch, not at startup, so building the pipeline does not build the publisher.
-    private readonly Lazy<OutboxDispatcher> _dispatcher;
+    // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
+    private readonly Lazy<OutboxDispatcher> _dispatcher = new(() =>
+    {
+        using var scope = scopeFactory.CreateScope();
+        // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
+        return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+    }, LazyThreadSafetyMode.PublicationOnly);
     // The worker drains one at a time, so a drain's state waits here for the next; an overlapping drain makes its own.
     private Drain? _idleDrain;
-
-    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
-    {
-        _options = options;
-        // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
-        _dispatcher = new Lazy<OutboxDispatcher>(() =>
-        {
-            using var scope = scopeFactory.CreateScope();
-            // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
-            return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        }, LazyThreadSafetyMode.PublicationOnly);
-    }
 
     /// <summary>
     /// Runs one wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles over fresh rows. The background worker uses a drain
@@ -49,8 +43,10 @@ public sealed class OutboxPipeline
         {
             // The batches are async I/O, so they start here without a thread-pool hop. An error thrown before a batch's first
             // await (resolving the dispatcher) becomes that batch's failure, so the other batches still finish.
+#pragma warning disable CA2012 // Each started batch is kept in the rented array and awaited exactly once, below.
             for (var i = 0; i < count; i++)
                 batches[i] = StartBatch(ct);
+#pragma warning restore CA2012
 
             // Every batch saves its outcome before an error surfaces, and a failure outranks a cancellation.
             for (var i = 0; i < count; i++)
@@ -115,6 +111,7 @@ public sealed class OutboxPipeline
     private sealed class Drain(OutboxPipeline pipeline)
     {
         private readonly Lock _lock = new();
+        // ! RunAsync sets it before anything reads it.
         private OutboxOptions _settings = null!;
         private CancellationToken _ct;
         private OutboxDispatchResult _total;
@@ -144,8 +141,10 @@ public sealed class OutboxPipeline
                     _lanes = new ValueTask[count];
                     _chains = new OutboxChainedRead?[count];
                 }
+#pragma warning disable CA2012 // Each lane is kept in the drain's array and awaited exactly once, below.
                 for (var i = 0; i < count; i++)
                     _lanes[i] = RunLaneAsync(_settings.ClaimWithSave ? _chains[i] ??= new OutboxChainedRead() : null);
+#pragma warning restore CA2012
                 // Awaiting each lane once, in turn, waits for all of them; lanes report failures through _error.
                 for (var i = 0; i < count; i++)
                 {

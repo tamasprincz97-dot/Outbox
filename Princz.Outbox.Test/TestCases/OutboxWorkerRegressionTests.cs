@@ -78,6 +78,7 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
     {
         await using var db = TestDbContextFactory.CreateDbContext();
         for (var i = 0; i < count; i++)
+        {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
                 Id = OutboxMessageIds.New(), TypeId = 1, ContentFormat = OutboxContentFormat.Json, ContentEncoding = OutboxContentEncoding.None,
@@ -86,6 +87,8 @@ public sealed class OutboxWorkerRegressionTests(TestDbInDockerFixture fixture) :
                     Id = i, Name = "worker", CreationDate = DateTime.UtcNow, OutboxMessageId = OutboxMessageIds.New()
                 }, TestDataFactory.OutboxJsonSerializerOptions)
             });
+        }
+
         await db.SaveChangesAsync();
     }
 

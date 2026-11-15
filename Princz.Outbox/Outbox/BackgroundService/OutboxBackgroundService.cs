@@ -72,7 +72,9 @@ internal sealed class OutboxBackgroundService(
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
         if (result.PublisherUnavailable)
+        {
             OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
+        }
         // A failed read says nothing about the broker, so only a clean drain ends an outage.
         else if (_consecutiveOutages > 0 && error is null)
         {
@@ -84,11 +86,17 @@ internal sealed class OutboxBackgroundService(
     }
 
     /// <summary>Linear backoff after a worker error: 2, 4 ... 30 seconds.</summary>
-    internal static TimeSpan GetErrorDelay(int consecutiveErrors) => TimeSpan.FromSeconds(Math.Min(2 * consecutiveErrors, 30));
+    internal static TimeSpan GetErrorDelay(int consecutiveErrors) =>
+        TimeSpan.FromSeconds(Math.Min(ErrorDelayStepSeconds * consecutiveErrors, MaxDelaySeconds));
+
+    private const int ErrorDelayStepSeconds = 2;
+    private const int MaxDelaySeconds = 30;
+    // 1 << 4 is the last doubled delay (16 s).
+    private const int OutageDelayDoublings = 5;
 
     /// <summary>1, 2, 4, 8, 16, then 30 seconds.</summary>
     internal static TimeSpan GetPublisherOutageDelay(int consecutiveOutages) =>
-        TimeSpan.FromSeconds(consecutiveOutages >= 6 ? 30 : 1 << (consecutiveOutages - 1));
+        TimeSpan.FromSeconds(consecutiveOutages > OutageDelayDoublings ? MaxDelaySeconds : 1 << (consecutiveOutages - 1));
 
     private async Task PollAsync(CancellationToken ct)
     {

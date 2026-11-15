@@ -21,6 +21,10 @@ public static class OutboxMessageIds
     /// <summary>The oldest id time any writer accepts.</summary>
     public static readonly DateTimeOffset MinTimestamp = new(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    // A uuid is 16 bytes; its first 48 bits are the time, so the first 8 bytes shifted right by 16 give it.
+    private const int GuidSize = 16;
+    private const int BitsBelowTimestamp = 16;
+
     /// <summary>A new ULID for the current time.</summary>
     public static Guid New() => Ulid.New(Options);
 
@@ -34,9 +38,9 @@ public static class OutboxMessageIds
     /// <summary>The Unix time in milliseconds in <paramref name="id"/>'s first 48 bits. Allocation-free; never throws.</summary>
     public static long GetUnixMilliseconds(Guid id)
     {
-        Span<byte> bytes = stackalloc byte[16];
+        Span<byte> bytes = stackalloc byte[GuidSize];
         id.TryWriteBytes(bytes, bigEndian: true, out _); // the uuid's text order, which is PostgreSQL's byte order
-        return (long)(System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bytes) >> 16); // the first 48 bits
+        return (long)(System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bytes) >> BitsBelowTimestamp); // the first 48 bits
     }
 
     /// <summary>
@@ -53,8 +57,10 @@ public static class OutboxMessageIds
         if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds())
             Throw(id, ms, floor, now, maxClockSkew);
 
+#pragma warning disable CA2208, S3928 // Every public writer takes the event as its "message" argument, and callers read that name.
         static void Throw(Guid id, long ms, long floor, DateTimeOffset now, TimeSpan maxClockSkew) => throw new ArgumentException(
             $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{DateTimeOffset.FromUnixTimeMilliseconds(floor):O}, {now + maxClockSkew:O}]. " +
             "Ids must be time-ordered: a ULID (OutboxMessageIds.New()) or a UUIDv7 (Guid.CreateVersion7()) made now.", "message");
+#pragma warning restore CA2208, S3928
     }
 }

@@ -113,8 +113,11 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
     {
         var data = new TheoryData<OutboxStorageLayout, string>();
         foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
-        foreach (var writer in new[] { "v1", "v1-onetrip", "array", "array-onetrip", "copy", "ef", "interceptor" })
+        {
+            foreach (var writer in new[] { "v1", "v1-onetrip", "array", "array-onetrip", "copy", "ef", "interceptor" })
             data.Add(layout, writer);
+        }
+
         return data;
     }
 
@@ -343,7 +346,10 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var state = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
         await using (var dead = source.CreateCommand(
             $"UPDATE {state} SET failed_permanently_on_utc = now() WHERE id IN (SELECT id FROM {state} ORDER BY id DESC LIMIT 2)"))
+        {
             Assert.Equal(2, await dead.ExecuteNonQueryAsync());
+        }
+
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
 
         var backlog = await store.GetBacklogAsync();

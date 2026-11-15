@@ -204,7 +204,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             npgsql.AddNpgsqlOutboxServices(source, connections: connections);
             npgsql.AddOutboxPartitioning(TimeSpan.FromHours(12), ahead: 4);
             await using var sp = npgsql.BuildServiceProvider();
-            var store = Assert.IsAssignableFrom<NpgsqlOutboxStore>(sp.GetRequiredService<IOutboxStore>());
+            var store = Assert.IsType<NpgsqlOutboxStore>(sp.GetRequiredService<IOutboxStore>(), exactMatch: false);
             Assert.Equal(TimeSpan.FromHours(12), store.Partitioning!.Interval);
             Assert.Equal(4, store.Partitioning.Ahead);
             Assert.Equal(TimeSpan.FromSeconds(390), store.Partitioning.DetachTimeout); // 2 * 180 + 30
@@ -216,7 +216,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             ef.AddOutboxPartitioning();
             ef.AddOutboxServices<OutboxDbContext>(connections);
             await using var efSp = ef.BuildServiceProvider();
-            var efStore = Assert.IsAssignableFrom<NpgsqlOutboxStore>(efSp.GetRequiredService<IOutboxStore>());
+            var efStore = Assert.IsType<NpgsqlOutboxStore>(efSp.GetRequiredService<IOutboxStore>(), exactMatch: false);
             Assert.Equal(TimeSpan.FromDays(1), efStore.Partitioning!.Interval);
             Assert.Equal(TimeSpan.FromMinutes(2), efStore.Partitioning.DetachTimeout);
         }
@@ -504,6 +504,7 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         Assert.True(parts.Count >= 16);
         var seeded = parts.Take(15).ToList();
         foreach (var part in seeded)
+        {
             await ExecuteAsync(db.Source, $"""
                 WITH r AS (SELECT outbox.id_upper_bound($1::timestamptz + (g * interval '1 ms')) AS base, g FROM generate_series(1, 400) g),
                      ids AS (SELECT (left(base::text, 24) || lpad(to_hex(g), 12, '0'))::uuid AS id FROM r)
@@ -512,6 +513,8 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
                       "INSERT INTO outbox.outbox_message_state (id) SELECT id FROM ids"
                     : "INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, content) SELECT id, 1, 1, 0, '\\x7b7d' FROM ids")}
                 """, part.LoTime);
+        }
+
         var state = db.Guard;
         await ExecuteAsync(db.Source, $"UPDATE outbox.{state} SET next_retry_at = now() - interval '1 minute' WHERE retry_count = 0 AND random() < 0.05");
         await ExecuteAsync(db.Source, $"ANALYZE outbox.{state}");
@@ -602,8 +605,11 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             // The newest two partitions dropped by hand come back, contiguous.
             var before = await PartsAsync(db, db.Guard);
             foreach (var table in db.Sql.Tables)
+            {
                 foreach (var part in before.TakeLast(2))
                     await ExecuteAsync(db.Source, $"DROP TABLE outbox.{table}_p{part.LoTime:yyyyMMddHHmmss}");
+            }
+
             Assert.Equal(2 * db.Sql.Tables.Length, (await Purge(store, clock)).PartitionsCreated);
             Assert.Equal(before.Select(p => (p.Lo, p.Hi)), (await PartsAsync(db, db.Guard)).Select(p => (p.Lo, p.Hi)));
         }
@@ -790,8 +796,10 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         await InsertAsync(db, second);
         await ExecuteAsync(db.Source, $"UPDATE outbox.{db.Guard} SET failed_permanently_on_utc = '2020-01-01', retry_count = 5 WHERE id = $1", second);
         foreach (var part in parts.Take(3))
+        {
             foreach (var table in db.Sql.Tables)
                 await ExecuteAsync(db.Source, $"ALTER TABLE outbox.{table} DETACH PARTITION outbox.{table}_p{part.LoTime:yyyyMMddHHmmss}");
+        }
         // The replay commits into the standalone table (the race a detach window allows).
         await ExecuteAsync(db.Source, $"UPDATE outbox.{db.Guard}_p{parts[1].LoTime:yyyyMMddHHmmss} SET failed_permanently_on_utc = NULL, retry_count = 0 WHERE id = $1", second);
         string? orphanRecords = null;
@@ -936,15 +944,19 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
 
         await ExecuteAsync(db.Source, "DROP INDEX outbox.\"IX_outbox_message_state_fresh\"");
         using (var store = Store(db, clock))
+        {
             Assert.Contains("IX_outbox_message_state_fresh", (await Assert.ThrowsAsync<InvalidOperationException>(
                 () => store.CheckSchemaAsync(true, logger, default))).Message);
+        }
 
         await ExecuteAsync(db.Source, $"CREATE INDEX \"IX_outbox_message_state_fresh\" ON outbox.outbox_message_state (id) WHERE {OutboxSchema.FreshFilter}");
         await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state ADD CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\" " +
             "FOREIGN KEY (id) REFERENCES outbox.outbox_message_records (id)");
         using (var store = Store(db, clock))
+        {
             Assert.Contains("FK_outbox_message_state_outbox_message_records_id", (await Assert.ThrowsAsync<InvalidOperationException>(
                 () => store.CheckSchemaAsync(true, logger, default))).Message);
+        }
 
         await ExecuteAsync(db.Source, "ALTER TABLE outbox.outbox_message_state DROP CONSTRAINT \"FK_outbox_message_state_outbox_message_records_id\"");
         using (var store = Store(db, clock))

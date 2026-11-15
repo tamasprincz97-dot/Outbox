@@ -25,7 +25,7 @@ internal static class OutboxErrorText
     /// </summary>
     internal static string ForStorage(string error)
     {
-        var text = error.Replace("\0", string.Empty);
+        var text = error.Replace("\0", string.Empty, StringComparison.Ordinal);
         if (text.Length > MaxLength) text = text[..MaxLength];
         // Only text with a surrogate can hold an unpaired one; the round trip replaces those with U+FFFD.
         return text.AsSpan().ContainsAnyInRange('\uD800', '\uDFFF') ? Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)) : text;

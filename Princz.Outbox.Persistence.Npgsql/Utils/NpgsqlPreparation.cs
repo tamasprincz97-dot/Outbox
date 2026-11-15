@@ -27,19 +27,19 @@ internal static class NpgsqlPreparation
         return command;
     }
 
-    /// <summary>Detaches a pooled command so it holds no connection while it waits in the pool.</summary>
-    internal static void Unbind(this NpgsqlCommand command)
-    {
-        command.Transaction = null;
-        command.Connection = null;
-    }
-
     /// <summary>Attaches a pooled batch to the connection and transaction of the work it runs in.</summary>
     internal static NpgsqlBatch Bind(this NpgsqlBatch batch, NpgsqlConnection connection, NpgsqlTransaction? transaction)
     {
         batch.Connection = connection;
         batch.Transaction = transaction;
         return batch;
+    }
+
+    /// <summary>Detaches a pooled command so it holds no connection while it waits in the pool.</summary>
+    internal static void Unbind(this NpgsqlCommand command)
+    {
+        command.Transaction = null;
+        command.Connection = null;
     }
 
     /// <summary>Detaches a pooled batch so it holds no connection while it waits in the pool.</summary>

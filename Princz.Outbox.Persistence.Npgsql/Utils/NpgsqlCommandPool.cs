@@ -25,6 +25,6 @@ internal static class NpgsqlCommandPool
     private sealed class Policy<T>(Func<T> create) : PooledObjectPolicy<T> where T : class, IPooledResettable
     {
         public override T Create() => create();
-        public override bool Return(T item) => item.TryReset();
+        public override bool Return(T obj) => obj.TryReset();
     }
 }

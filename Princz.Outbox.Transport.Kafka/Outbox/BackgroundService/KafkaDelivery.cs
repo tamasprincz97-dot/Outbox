@@ -19,6 +19,8 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     private readonly bool _isolated;
     private ManualResetValueTaskSourceCore<OutboxPublishResult> _core = new() { RunContinuationsAsynchronously = true };
     private CancellationTokenRegistration _cancellation;
+    // The waiter and the producer each hold a share; the last one to let go gives the waiter back.
+    private const int WaiterAndProducer = 2;
     private int _owners;
     private int _settled;
 
@@ -36,7 +38,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     {
         _core.Reset();
         _settled = 0;
-        _owners = 2;
+        _owners = WaiterAndProducer;
     }
 
     /// <summary>True once the report or a cancellation has decided the result, so waiting returns at once.</summary>
@@ -47,6 +49,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     {
         // The producer keeps its share until the report comes; a waiter already settled has nothing left to cancel.
         if (ct.CanBeCanceled && !IsSettled)
+            // ! The state is this waiter, passed in the same call.
             _cancellation = ct.UnsafeRegister(static (state, _) => ((KafkaDeliveryWaiter)state!).TrySet(Canceled), this);
         return new ValueTask<OutboxPublishResult>(this, _core.Version);
     }
@@ -61,6 +64,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     private void Report(DeliveryReport<byte[]?, byte[]> report)
     {
         // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
+        // ! Only Abandon clears the owner, after the poll thread that reports has stopped.
         _owner!.Leave(this);
         TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated));
         Release();
@@ -128,6 +132,8 @@ internal sealed class KafkaMessageScratch
     private readonly ValueHeader _traceParent = new(KafkaOutboxHeaders.TraceParent);
     // Confluent's Headers cannot be cleared, so there is one list per combination of the optional headers.
     private readonly Headers?[] _headerSets = new Headers?[8];
+    // The optional headers a message carries: the index of its list in _headerSets.
+    private const int HasContentEncoding = 1, HasCorrelationId = 2, HasTraceParent = 4;
     private byte[] _payload = [];
 
     internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
@@ -148,12 +154,12 @@ internal sealed class KafkaMessageScratch
         if (contentEncoding is not null)
         {
             _contentEncoding.Value = contentEncoding;
-            set |= 1;
+            set |= HasContentEncoding;
         }
         if (stored.CorrelationId is { } correlationId)
         {
             correlationId.TryFormat(_correlationId.Value, out _, "D");
-            set |= 2;
+            set |= HasCorrelationId;
         }
         var traceParent = stored.TraceParent.Span;
         if (!traceParent.IsEmpty)
@@ -161,12 +167,12 @@ internal sealed class KafkaMessageScratch
             // A W3C traceparent has one length, so the array is made once per thread.
             if (_traceParent.Value.Length != traceParent.Length) _traceParent.Value = new byte[traceParent.Length];
             traceParent.CopyTo(_traceParent.Value);
-            set |= 4;
+            set |= HasTraceParent;
         }
         // Timestamp stays Timestamp.Default (the send time): the id time would make a backlogged row break the broker's
         // message.timestamp.before.max.ms and age out of retention as soon as it is appended.
         // The key is the correlation header's bytes: librdkafka copies it inside Produce like the value.
-        _message.Key = keyByCorrelationId && (set & 2) != 0 ? _correlationId.Value : null;
+        _message.Key = keyByCorrelationId && (set & HasCorrelationId) != 0 ? _correlationId.Value : null;
         _message.Value = payload;
         _message.Headers = _headerSets[set] ??= HeaderSet(set);
         return _message;
@@ -182,9 +188,9 @@ internal sealed class KafkaMessageScratch
     private Headers HeaderSet(int set)
     {
         var headers = new Headers { _id, _type, _contentType };
-        if ((set & 1) != 0) headers.Add(_contentEncoding);
-        if ((set & 2) != 0) headers.Add(_correlationId);
-        if ((set & 4) != 0) headers.Add(_traceParent);
+        if ((set & HasContentEncoding) != 0) headers.Add(_contentEncoding);
+        if ((set & HasCorrelationId) != 0) headers.Add(_correlationId);
+        if ((set & HasTraceParent) != 0) headers.Add(_traceParent);
         return headers;
     }
 

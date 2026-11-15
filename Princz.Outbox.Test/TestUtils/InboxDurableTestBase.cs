@@ -10,104 +10,98 @@ using Xunit;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Transport.MassTransit;
 
-namespace Princz.Outbox.Test.TestUtils.PostgreSql
+namespace Princz.Outbox.Test.TestUtils.PostgreSql;
+
+/// <summary>
+/// Base class for inbox correctness tests against PostgreSQL. Uses <see cref="TestDbInDockerFixture"/>.
+/// </summary>
+public abstract class InboxDurableTestBase(TestDbInDockerFixture fixture) : IClassFixture<TestDbInDockerFixture>
 {
+    private readonly TestDbInDockerFixture _fixture = fixture;
+
+    protected TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory
+        => _fixture.TestDbInDocker.TestDbContextFactory;
+
     /// <summary>
-    /// Base class for inbox correctness tests against PostgreSQL. Uses <see cref="TestDbInDockerFixture"/>.
+    /// Builds a service provider with outbox + inbox services on the fixture's Postgres container. Uses AddInboxServices&lt;FirstMicroserviceDbContext&gt;
+    /// so IInboxRepository is wired via factory without requiring OutboxDbContext in DI.
     /// </summary>
-    public abstract class InboxDurableTestBase : IClassFixture<TestDbInDockerFixture>
+    protected ServiceProvider BuildInboxServiceProvider(
+        Action<IBusRegistrationConfigurator>? configureMassTransit = null)
     {
-        private readonly TestDbInDockerFixture _fixture;
+        var services = new ServiceCollection();
 
-        protected TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory
-            => _fixture.TestDbInDocker.TestDbContextFactory;
+        // Postgres — outbox + inbox need a real DbContext
+        services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(_fixture.TestDbInDocker.TestDbContextFactory);
+        services.AddOutboxServices<FirstMicroserviceDbContext>();
+        services.AddMassTransitOutboxPublisher();
 
-        protected InboxDurableTestBase(TestDbInDockerFixture fixture)
+        // Inbox — generic overload wires IInboxRepository via factory
+        services.AddInboxServices<FirstMicroserviceDbContext>();
+
+        services.AddSingleton(TimeProvider.System);
+        services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+
+        services.Configure<OutboxOptions>(opts =>
         {
-            _fixture = fixture;
-        }
+            opts.BatchSize = 100;
+            opts.PollInterval = TimeSpan.FromSeconds(5);
+            opts.PublishParallelism = 4;
+        });
 
-        /// <summary>
-        /// Builds a service provider with outbox + inbox services on the fixture's Postgres container. Uses AddInboxServices&lt;FirstMicroserviceDbContext&gt;
-        /// so IInboxRepository is wired via factory without requiring OutboxDbContext in DI.
-        /// </summary>
-        protected ServiceProvider BuildInboxServiceProvider(
-            Action<IBusRegistrationConfigurator>? configureMassTransit = null)
+        services.AddMassTransitTestHarness(cfg =>
         {
-            var services = new ServiceCollection();
+            configureMassTransit?.Invoke(cfg);
+            cfg.SetTestTimeouts(TimeSpan.FromSeconds(30));
+        });
 
-            // Postgres — outbox + inbox need a real DbContext
-            services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(_fixture.TestDbInDocker.TestDbContextFactory);
-            services.AddOutboxServices<FirstMicroserviceDbContext>();
-            services.AddMassTransitOutboxPublisher();
+        return services.BuildServiceProvider();
+    }
 
-            // Inbox — generic overload wires IInboxRepository via factory
-            services.AddInboxServices<FirstMicroserviceDbContext>();
+    /// <summary>
+    /// Starts listening for the <c>inbox.duplicates_detected</c> metric. Lets a test wait
+    /// deterministically until a duplicate has actually been detected-and-rejected, instead
+    /// of inferring it from bus inactivity (which can resolve before the duplicate delivery
+    /// is even consumed, passing the assertion for the wrong reason).
+    /// </summary>
+    protected static DuplicateDetectionListener ListenForDuplicates() => new();
 
-            services.AddSingleton(TimeProvider.System);
-            services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
+    protected sealed class DuplicateDetectionListener : IDisposable
+    {
+        private readonly MeterListener _listener;
+        private long _count;
 
-            services.Configure<OutboxOptions>(opts =>
-            {
-                opts.BatchSize = 100;
-                opts.PollInterval = TimeSpan.FromSeconds(5);
-                opts.PublishParallelism = 4;
-            });
-
-            services.AddMassTransitTestHarness(cfg =>
-            {
-                configureMassTransit?.Invoke(cfg);
-                cfg.SetTestTimeouts(TimeSpan.FromSeconds(30));
-            });
-
-            return services.BuildServiceProvider();
-        }
-
-        /// <summary>
-        /// Starts listening for the <c>inbox.duplicates_detected</c> metric. Lets a test wait
-        /// deterministically until a duplicate has actually been detected-and-rejected, instead
-        /// of inferring it from bus inactivity (which can resolve before the duplicate delivery
-        /// is even consumed, passing the assertion for the wrong reason).
-        /// </summary>
-        protected static DuplicateDetectionListener ListenForDuplicates() => new();
-
-        protected sealed class DuplicateDetectionListener : IDisposable
+        public DuplicateDetectionListener()
         {
-            private readonly MeterListener _listener;
-            private long _count;
-
-            public DuplicateDetectionListener()
+            _listener = new MeterListener();
+            _listener.InstrumentPublished = (instrument, listener) =>
             {
-                _listener = new MeterListener();
-                _listener.InstrumentPublished = (instrument, listener) =>
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName
+                    && instrument.Name == "inbox.duplicates_detected")
                 {
-                    if (instrument.Meter.Name == OutboxInstrumentation.MeterName
-                        && instrument.Name == "inbox.duplicates_detected")
-                    {
-                        listener.EnableMeasurementEvents(instrument);
-                    }
-                };
-                _listener.SetMeasurementEventCallback<long>(
-                    (instrument, measurement, tags, state) => Interlocked.Add(ref _count, measurement));
-                _listener.Start();
-            }
-
-            public long Count => Interlocked.Read(ref _count);
-
-            /// <summary>Polls until at least <paramref name="target"/> duplicates are observed, or the timeout elapses.</summary>
-            public async Task<bool> WaitForAtLeastAsync(long target, TimeSpan timeout)
-            {
-                var deadline = DateTimeOffset.UtcNow + timeout;
-                while (DateTimeOffset.UtcNow < deadline)
-                {
-                    if (Count >= target)
-                        return true;
-                    await Task.Delay(50);
+                    listener.EnableMeasurementEvents(instrument);
                 }
-                return Count >= target;
-            }
-
-            public void Dispose() => _listener.Dispose();
+            };
+            _listener.SetMeasurementEventCallback<long>(
+                (instrument, measurement, tags, state) => Interlocked.Add(ref _count, measurement));
+            _listener.Start();
         }
+
+        public long Count => Interlocked.Read(ref _count);
+
+        /// <summary>Polls until at least <paramref name="target"/> duplicates are observed, or the timeout elapses.</summary>
+        public async Task<bool> WaitForAtLeastAsync(long target, TimeSpan timeout)
+        {
+            var deadline = DateTimeOffset.UtcNow + timeout;
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (Count >= target)
+                    return true;
+                await Task.Delay(50);
+            }
+            return Count >= target;
+        }
+
+        public void Dispose() => _listener.Dispose();
     }
 }

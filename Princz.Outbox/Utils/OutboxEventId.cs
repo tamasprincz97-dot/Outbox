@@ -14,8 +14,11 @@ internal static class OutboxEventId
     {
         var id = message.OutboxMessageId;
         if (id == Guid.Empty)
+        {
             ThrowHelper.ThrowArgumentException(nameof(message),
                 $"{message.GetType().Name}.{nameof(IOutboxEvent.OutboxMessageId)} is not set. Give every event its own id, for example Guid.CreateVersion7().");
+        }
+
         return id;
     }
 

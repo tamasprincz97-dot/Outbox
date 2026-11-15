@@ -61,7 +61,10 @@ internal static class NatsTestServer
         var consumer = await stream.CreateOrderedConsumerAsync();
         await foreach (var message in consumer.FetchAsync(new NatsJSFetchOpts { MaxMsgs = (int)count, Expires = TimeSpan.FromSeconds(30) },
                            NatsRawSerializer<byte[]>.Default))
+        {
             messages.Add(message);
+        }
+
         Assert.Equal(count, messages.Count);
         return messages;
     }
@@ -684,11 +687,14 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
         for (var i = 0; i < count; i++)
+        {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
                 Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMilliseconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Json,
                 ContentEncoding = OutboxContentEncoding.None, Content = JsonSerializer.SerializeToUtf8Bytes(new { Id = i })
             });
+        }
+
         await db.SaveChangesAsync();
     }
 }

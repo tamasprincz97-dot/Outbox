@@ -40,7 +40,11 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
 {
+    private const int MaxChannelCount = 64;
+
+#pragma warning disable CA1001 // The semaphore is never waited through a handle, so it holds nothing to release.
     private sealed class ChannelSlot(RabbitMqConfirmedChannel channel)
+#pragma warning restore CA1001
     {
         internal volatile RabbitMqConfirmedChannel? Current = channel;
         internal readonly SemaphoreSlim Replacing = new(1, 1);
@@ -88,14 +92,17 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ArgumentNullException.ThrowIfNull(options.RoutingKey);
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, 64);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
         var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
         {
             for (; created < channels.Length; created++)
+            {
                 channels[created] = new RabbitMqConfirmedChannel(
                     await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
+            }
+
             return new RabbitMqOutboxPublisher(connection, channels, options);
         }
         catch
@@ -129,7 +136,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         {
             // Classified with the outcomes of the async path (error path only).
             waiter = null;
+#pragma warning disable CA2012 // TrySend threw, so it handed out no send; this one is awaited once, in EndSendAsync.
             rest = ValueTask.FromException(ex);
+#pragma warning restore CA2012
         }
         return waiter is not null ? waiter.WaitAsync(this, ct) : EndSendAsync(rest);
     }
@@ -263,6 +272,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 }
                 if (!stopped && !broken && sent < count && sent - settled < maxInFlight)
                 {
+                    // ! Not stopped, so there is a channel: a replacement that failed stopped the batch.
                     (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, sent,
                         Math.Min(count - sent, maxInFlight - (sent - settled)), ct);
                     broken |= run == RunChannelClosed;
@@ -506,6 +516,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// </summary>
     internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
+    // ! The lambda runs only when _routingKeyForType is set; the first branch takes null.
     private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey
         : _routingKeys.GetOrAdd(typeId, static (id, self) => self._routingKeyForType!(id) is { } key ? new CachedString(key) : self._routingKey, this);
 
