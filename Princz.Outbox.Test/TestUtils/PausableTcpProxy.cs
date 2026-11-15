@@ -23,6 +23,9 @@ internal sealed class PausableTcpProxy : IAsyncDisposable
     public static PausableTcpProxy Start(string host, int port)
     {
         var proxy = new PausableTcpProxy(host, port);
+        // Accepted sockets inherit it. While paused, the proxy then takes little of what the client sends, so a stall
+        // does not depend on how far this machine lets a loopback receive buffer grow.
+        proxy._listener.Server.ReceiveBufferSize = 64 * 1024;
         proxy._listener.Start();
         proxy.Track(proxy.AcceptAsync());
         return proxy;

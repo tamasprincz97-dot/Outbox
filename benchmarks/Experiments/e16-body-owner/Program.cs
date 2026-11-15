@@ -2,6 +2,8 @@
 // Arm A (the control) publishes with the overload that copies the body into a pooled buffer. Arm B publishes the same
 // bytes with a bodyOwner (RabbitMQ.Client 7.3), so the client skips its pooled copy and copies the caller's memory once, into its socket pipe.
 // Both arms share one connection, one confirmed channel with tracking on, one queue and one body array per size.
+// The library's channels have tracking off; tracking costs both arms the same per message, so it leaves the difference
+// between the arms and makes their ratio smaller than the library would see. The lane's -zerocopy rows measure that.
 // It decides whether RabbitMqOutboxPublisherOptions.ZeroCopyBody is worth having; no library code is in the way.
 // Run it against the broker of benchmarks/compose.yml, on a quiet host, with at least --rounds 10 for a decision.
 using System.Diagnostics;
@@ -36,7 +38,9 @@ internal static class Program
         var sizes = Arg("--sizes", "512,8192,65536,1048576").Split(',').Select(size => int.Parse(size, Inv)).ToArray();
         var messages = int.Parse(Arg("--messages", "4000"), Inv);
         var inFlight = int.Parse(Arg("--in-flight", "16"), Inv);
-        var rounds = int.Parse(Arg("--rounds", "5"), Inv);
+        var rounds = int.Parse(Arg("--rounds", "10"), Inv);
+        // The order swaps every round, so with an odd count arm A runs first once more than arm B.
+        if (rounds % 2 != 0) Console.Error.WriteLine("An odd --rounds lets arm A run first once more than arm B; use an even count for a decision.");
         // The queue keeps an arm's messages until the next purge, so a large size sends fewer of them (never under 200).
         var armBytes = long.Parse(Arg("--arm-bytes", "268435456"), Inv);
 

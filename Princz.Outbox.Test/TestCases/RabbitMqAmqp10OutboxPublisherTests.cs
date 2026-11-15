@@ -595,7 +595,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         Assert.StartsWith("amqp:not-found: ", result.Error, StringComparison.Ordinal);
         // Observed: exactly one.
         Assert.True(beforeTheOutage.Count <= 1, $"{beforeTheOutage.Count} results came before the outage.");
-        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Unavailable("The broker released the message as unroutable."), released));
+        Assert.All(beforeTheOutage, released => Assert.Equal(OutboxPublishResult.Unavailable("The message was released: no queue is bound for it, or its link was closed before the broker answered."), released));
         // The dead link was dropped, and no new one can be opened while the exchange is missing.
         Assert.Equal(0, publisher.LinkCount);
         var reopening = await publisher.PublishAsync(Message());
@@ -643,8 +643,10 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(immediate));
 
         Assert.Equal(immediate.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
-        Assert.Null(await broker.Channel.BasicGetAsync(queue, autoAck: true));
-        Assert.Equal(delayed.Id.ToString("D"), (await broker.GetAsync(queue)).BasicProperties.MessageId);
+        var early = await broker.Channel.BasicGetAsync(queue, autoAck: true);
+        // A machine that stood still past the delay before this read proves nothing about the queue.
+        if (DateTime.UtcNow - published < DeliveryDelay - TimeSpan.FromMilliseconds(100)) Assert.Null(early);
+        Assert.Equal(delayed.Id.ToString("D"), (early ?? await broker.GetAsync(queue)).BasicProperties.MessageId);
         // Counted from the publish; the broker's clock is this machine's.
         Assert.True(DateTime.UtcNow - published >= DeliveryDelay - TimeSpan.FromMilliseconds(100), $"It arrived after {DateTime.UtcNow - published}.");
     }

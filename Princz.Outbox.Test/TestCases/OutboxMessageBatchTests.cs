@@ -189,13 +189,42 @@ public sealed class OutboxMessageBatchTests
     }
 
     [Fact]
+    public void Retain_FirstFromManyThreadsAtOnce_GivesEveryCallerTheSameHold()
+    {
+        const int Threads = 8;
+        using var start = new Barrier(Threads);
+        for (var round = 0; round < 200; round++)
+        {
+            // A new batch each round: only its first holds race to create the hold.
+            using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+            batch.Lease(1);
+            Fill(batch, length: 64, value: 1);
+            var lease = batch[0].ContentLease!;
+            var owners = new IDisposable[Threads];
+            var threads = Enumerable.Range(0, Threads).Select(i => new Thread(() =>
+            {
+                start.SignalAndWait();
+                owners[i] = lease.Retain();
+            })).ToArray();
+            foreach (var thread in threads) thread.Start();
+            foreach (var thread in threads) thread.Join();
+
+            // A second hold object would count its own shares, and the batch would give the slab back under the first.
+            Assert.All(owners, owner => Assert.Same(owners[0], owner));
+            foreach (var owner in owners) owner.Dispose();
+            Assert.True(((OutboxPayloadHold)owners[0]).IsIdle);
+        }
+    }
+
+    [Fact]
     public async Task Hold_RetainedAndReleasedFromManyThreadsWhileTheBatchEnds_IsReleasedExactlyWhenTheLastOneLetsGo()
     {
         using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
         batch.Lease(1);
         Fill(batch, length: 64, value: 1);
         var lease = batch[0].ContentLease!;
-        var owners = Enumerable.Range(0, 1000).Select(_ => lease.Retain()).ToArray();
+        var owners = new IDisposable[1000];
+        Parallel.For(0, owners.Length, i => owners[i] = lease.Retain());
         var hold = (OutboxPayloadHold)owners[0];
 
         var releasing = Task.Run(() => Parallel.ForEach(owners.Take(999), owner => owner.Dispose()));

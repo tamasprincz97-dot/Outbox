@@ -35,8 +35,8 @@ public sealed class RabbitMqAmqp10OutboxPublisherOptions
     public RabbitMqAmqp10IdFormat IdFormat { get; set; }
     /// <summary>A delivery delay per message type id, asked once per type id; null means none. The queue holds the message back
     /// until the delay has passed, counted from the publish, not from the enqueue. Needs a quorum queue on RabbitMQ 4.4 or later;
-    /// a classic queue ignores the delay and delivers the message at once. A negative delay makes every publish
-    /// of its type id throw <see cref="ArgumentOutOfRangeException"/>.</summary>
+    /// a classic queue ignores the delay and delivers the message at once. A negative delay is not kept: the delegate is
+    /// asked again on every publish of its type id, and each of them throws <see cref="ArgumentOutOfRangeException"/>.</summary>
     public Func<int, TimeSpan?>? DeliveryDelayForType { get; set; }
     /// <summary>The retry delay of a message that a full queue refused (overflow reject-publish). Null (the default) uses
     /// OutboxOptions.RetryIntervals. It never adds an attempt. Not negative.</summary>

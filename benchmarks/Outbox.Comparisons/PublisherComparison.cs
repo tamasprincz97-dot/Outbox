@@ -92,10 +92,15 @@ internal static class PublisherComparison
             }
             finally
             {
-                if (rawPublisher is not null) await rawPublisher.DisposeAsync();
-                // The publisher before its connection, as a host disposes them.
-                if (amqp10Publisher is not null) await amqp10Publisher.DisposeAsync();
-                if (amqp10 is not null) { await amqp10.CloseAsync(); amqp10.Dispose(); }
+                // A publisher that fails to close must not keep the queue for the next row, nor replace the row's own error.
+                try
+                {
+                    if (rawPublisher is not null) await rawPublisher.DisposeAsync();
+                    // The publisher before its connection, as a host disposes them.
+                    if (amqp10Publisher is not null) await amqp10Publisher.DisposeAsync();
+                    if (amqp10 is not null) { await amqp10.CloseAsync(); amqp10.Dispose(); }
+                }
+                catch (Exception ex) { Console.Error.WriteLine($"{name}: closing the publisher failed: {ex.Message}"); }
                 if (reader is not null) { await reader.QueueDeleteAsync("outbox-publisher-direct"); await reader.DisposeAsync(); }
                 if (connection is not null) await connection.DisposeAsync();
                 if (bus is not null) await bus.StopAsync();

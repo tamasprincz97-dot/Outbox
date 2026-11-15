@@ -19,7 +19,9 @@ internal static class Amqp10Outcomes
     private const string InternalError = "amqp:internal-error";
     private const string ConnectionPrefix = "amqp:connection:";
 
-    private static readonly OutboxPublishResult Released = OutboxPublishResult.Unavailable("The broker released the message as unroutable.");
+    // The client reports the same outcome for a delivery still queued on a link that is closed, this publisher's own close included.
+    private static readonly OutboxPublishResult Released = OutboxPublishResult.Unavailable(
+        "The message was released: no queue is bound for it, or its link was closed before the broker answered.");
 
     /// <summary>
     /// The result of one outcome. <paramref name="alone"/>: the message was sent through <c>PublishAloneAsync</c>, so a

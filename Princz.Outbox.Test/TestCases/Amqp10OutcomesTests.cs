@@ -75,7 +75,7 @@ public sealed class Amqp10OutcomesTests
 
     [Fact]
     public void AReleasedMessage_SaysItWasReleasedAsUnroutable() =>
-        Assert.Equal("The broker released the message as unroutable.",
+        Assert.Equal("The message was released: no queue is bound for it, or its link was closed before the broker answered.",
             Amqp10Outcomes.Classify(new PublishOutcome(OutcomeState.Released, null), false, true, true, null, out _).Error);
 
     [Fact]
