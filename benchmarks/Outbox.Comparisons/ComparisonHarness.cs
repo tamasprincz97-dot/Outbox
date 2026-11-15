@@ -63,7 +63,7 @@ internal static class Program
         await using var db = NpgsqlDataSource.Create(ConnectionString);
         Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
         Assert(await Scalar(db, "show fsync") == "on", "fsync must be on");
-        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new PrinczAdapter(db, commitWithInsert: true, name: "PrinczOneTrip"), new PrinczAdapter(db, array: true, commitWithInsert: true, name: "PrinczArrayOneTrip"), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
+        Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new PrinczAdapter(db, commitWithInsert: true, name: "PrinczOneTrip"), new PrinczAdapter(db, array: true, commitWithInsert: true, name: "PrinczArrayOneTrip"), new EricksonAdapter(db), new SlimAdapter(db), new CapAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
             new WolverineNativeAdapter(db, WolverineNativeMode.Publish, "Wolverine-native-publish"), new WolverineNativeAdapter(db, WolverineNativeMode.PublishThenEnlist, "Wolverine-native-publish-batched"), new WolverineNativeAdapter(db, WolverineNativeMode.StoreBatch, "Wolverine-native-store-batch")];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new CommandPoolAdapter(db)];

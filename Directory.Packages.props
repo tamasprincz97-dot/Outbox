@@ -13,17 +13,22 @@
     <NuGetAuditLevel>low</NuGetAuditLevel>
   </PropertyGroup>
   <ItemGroup>
-    <!-- Add code analyzers as Global Package refenerences -->
-    <GlobalPackageReference Include="Meziantou.Analyzer" Version="2.0.222" />
-    <GlobalPackageReference Include="Roslynator.Analyzers" Version="4.14.0" />
-    <GlobalPackageReference Include="Roslynator.Formatting.Analyzers" Version="4.14.0" />
-    <GlobalPackageReference Include="Roslynator.CodeAnalysis.Analyzers" Version="4.14.0" />
-    <GlobalPackageReference Include="SonarAnalyzer.CSharp" Version="10.15.0.120848" />
-    <GlobalPackageReference Include="MassTransit.Analyzers" Version="8.5.7" />
-    <GlobalPackageReference Include="xunit.analyzers" Version="1.24.0" />
-    <GlobalPackageReference Include="Microsoft.VisualStudio.Threading.Analyzers" Version="17.14.15" />
+    <!-- Code analyzers for every project, one version each. .editorconfig sets the rules. -->
+    <GlobalPackageReference Include="Meziantou.Analyzer" Version="3.0.324" />
+    <GlobalPackageReference Include="Roslynator.Analyzers" Version="5.0.1" />
+    <GlobalPackageReference Include="Roslynator.Formatting.Analyzers" Version="5.0.1" />
+    <GlobalPackageReference Include="Roslynator.CodeAnalysis.Analyzers" Version="5.0.1" />
+    <GlobalPackageReference Include="SonarAnalyzer.CSharp" Version="10.35.0.4138" />
+    <GlobalPackageReference Include="MassTransit.Analyzers" Version="8.5.12" />
+    <GlobalPackageReference Include="xunit.analyzers" Version="2.3.0" />
+    <GlobalPackageReference Include="Microsoft.VisualStudio.Threading.Analyzers" Version="18.12.1" />
     <GlobalPackageReference Include="SerilogAnalyzer" Version="0.15.0" />
     <GlobalPackageReference Include="Microsoft.EntityFrameworkCore.Analyzers" Version="10.0.8" />
+    <GlobalPackageReference Include="Nullable.Extended.Analyzer" Version="1.19.0" />
+    <GlobalPackageReference Include="SharpSource" Version="1.33.4" />
+    <GlobalPackageReference Include="StyleCop.Analyzers" Version="1.2.0-beta.556" />
+    <GlobalPackageReference Include="Tetractic.CodeAnalysis.ExceptionAnalyzers" Version="1.4.9" />
+    <GlobalPackageReference Include="ZeroAlloc.Analyzers" Version="1.5.0" />
     <PackageVersion Include="AndersPedersen.BenchmarkDotNet.InstructionLevelProfiler" Version="1.0.0" />
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <PackageVersion Include="BenchmarkDotNet.Annotations" Version="0.15.8" />

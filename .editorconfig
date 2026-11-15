@@ -1,16 +1,180 @@
-﻿[*.cs]
+root = true
 
-# MA0004: Use Task.ConfigureAwait
-dotnet_diagnostic.MA0004.severity = none
+# Rules for a performance-focused, modern C# code base. Directory.Packages.props turns every .NET analyzer rule on
+# (AnalysisMode=All) and references the third-party analyzers; Directory.Build.props runs the IDE style rules in the build.
+# This file states the style the build enforces and the rules that are off, each with its reason.
 
-# CA2007: Consider calling ConfigureAwait on the awaited task
+[*.cs]
+
+# ---- Style the build enforces ---------------------------------------------------------------------------------------
+# Braces: none around a single-line statement, required when the statement or its condition spans lines.
+csharp_prefer_braces = when_multiline:warning
+dotnet_diagnostic.IDE0011.severity = warning
+# A constructor that only stores its parameters is a primary constructor.
+csharp_style_prefer_primary_constructors = true:warning
+dotnet_diagnostic.IDE0290.severity = warning
+# File-scoped namespaces, usings outside them.
+csharp_style_namespace_declarations = file_scoped:warning
+dotnet_diagnostic.IDE0161.severity = warning
+csharp_using_directive_placement = outside_namespace:warning
+dotnet_diagnostic.IDE0065.severity = warning
+
+# ---- Sealing ----------------------------------------------------------------------------------------------------------
+# Every class is sealed unless it is designed for inheritance: the JIT devirtualizes calls and type checks get cheaper.
+# CA1852 covers types the assembly does not expose, MA0053 public ones.
+dotnet_diagnostic.CA1852.severity = warning
+dotnet_diagnostic.MA0053.severity = warning
+MA0053.public_class_should_be_sealed = true
+MA0053.exceptions_should_be_sealed = true
+
+# ---- Allocations and strings ----------------------------------------------------------------------------------------
+# Performance rules of every analyzer are warnings: .NET (CA18xx), Meziantou, Roslynator and ZeroAlloc (boxing, closures,
+# LINQ in loops, string concatenation and formatting, missed span and char overloads, struct layout).
+dotnet_analyzer_diagnostic.category-Performance.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Strings.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Memory.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Boxing.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Collections.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Linq.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Delegates.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.ValueTypes.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.DataLayout.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Sealing.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Async.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Logging.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Regex.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Enums.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.Serialization.severity = warning
+
+# ---- Magic values -----------------------------------------------------------------------------------------------------
+# A number with a meaning gets a named constant (S109); a string literal used three times or more gets one too (S1192).
+dotnet_diagnostic.S109.severity = warning
+dotnet_diagnostic.S1192.severity = warning
+
+# ---- Off: the library has no synchronization context to return to -------------------------------------------------
 dotnet_diagnostic.CA2007.severity = none
-
-# VSTHRD200: Use "Async" suffix for async methods
+dotnet_diagnostic.MA0004.severity = none
 dotnet_diagnostic.VSTHRD200.severity = none
-
-# CA1062: Validate arguments of public methods
 dotnet_diagnostic.CA1062.severity = silent
-
-# MA0007: Add a comma after the last value
 dotnet_diagnostic.MA0007.severity = silent
+
+# ---- Off: StyleCop rules that contradict the style above, or misread syntax newer than C# 7 (StyleCop 1.1.118) ------
+# Spacing misreads new(), is not and collection expressions; ordering and layout demand this., braces everywhere, usings
+# inside the namespace and one blank line after every brace. The StyleCop rules that still hold stay on.
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.SpacingRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.OrderingRules.severity = none
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.LayoutRules.severity = none
+# this. prefix
+dotnet_diagnostic.SA1101.severity = none
+# several statements, parameters, constraints, initializers or enum members on one line
+dotnet_diagnostic.SA1107.severity = none
+dotnet_diagnostic.SA1108.severity = none
+dotnet_diagnostic.SA1111.severity = none
+dotnet_diagnostic.SA1116.severity = none
+dotnet_diagnostic.SA1117.severity = none
+dotnet_diagnostic.SA1127.severity = none
+dotnet_diagnostic.SA1128.severity = none
+dotnet_diagnostic.SA1132.severity = none
+dotnet_diagnostic.SA1134.severity = none
+dotnet_diagnostic.SA1136.severity = none
+# attributes sharing one bracket pair, and an argument that spans lines
+dotnet_diagnostic.SA1118.severity = none
+dotnet_diagnostic.SA1133.severity = none
+# string.Empty and new T() spellings
+dotnet_diagnostic.SA1122.severity = none
+dotnet_diagnostic.SA1129.severity = none
+# fields are _camelCase, statics s_camelCase; record and primary-constructor parameters are PascalCase
+dotnet_diagnostic.SA1308.severity = none
+dotnet_diagnostic.SA1309.severity = none
+dotnet_diagnostic.SA1311.severity = none
+dotnet_diagnostic.SA1313.severity = none
+# non-private fields of internal hot-path types (CA1051 guards public ones), parentheses a reader does not need, trailing commas
+dotnet_diagnostic.SA1401.severity = none
+dotnet_diagnostic.SA1407.severity = none
+dotnet_diagnostic.SA1413.severity = none
+# Small types that belong together share a file: a contract's records beside its interface, an options class beside its validator.
+dotnet_diagnostic.SA1402.severity = none
+dotnet_diagnostic.SA1649.severity = none
+dotnet_diagnostic.MA0048.severity = none
+
+# ---- Off for now: documentation ---------------------------------------------------------------------------------------
+# Full XML documentation, exception lists included, is a later milestone (CS1591 is off in the project files too).
+dotnet_analyzer_diagnostic.category-StyleCop.CSharp.DocumentationRules.severity = none
+dotnet_diagnostic.Ex0100.severity = suggestion
+dotnet_diagnostic.Ex0101.severity = suggestion
+dotnet_diagnostic.Ex0104.severity = suggestion
+
+# ---- Off: rules that are wrong for this code -------------------------------------------------------------------------
+# Hosted loops and best-effort signals must survive any failure; each catch says why.
+dotnet_diagnostic.CA1031.severity = none
+dotnet_diagnostic.RCS1075.severity = none
+# An empty body is the loop: while (await next()) { }
+dotnet_diagnostic.S108.severity = none
+# NpgsqlDbType.Array | element is how Npgsql spells an array type.
+dotnet_diagnostic.S3265.severity = none
+# Every statement is a constant or is built from identifiers the library validates (channel, publication, partition names).
+dotnet_diagnostic.CA2100.severity = suggestion
+# The data source, connection and bus a type is given belong to its caller. CA2213 still guards what a type creates.
+dotnet_diagnostic.SS066.severity = none
+# == on strings is ordinal.
+dotnet_diagnostic.MA0006.severity = none
+# ThrowIfNull(options.Exchange) names the expression that failed, which says more than the parameter (Sonar S3236 agrees).
+# CA2208 still guards hand-written parameter names.
+dotnet_diagnostic.MA0015.severity = none
+# Enum sizes are the column types (smallint), and options keep arrays for indexed reads on the hot path.
+dotnet_diagnostic.CA1028.severity = none
+dotnet_diagnostic.CA1819.severity = none
+# Method length, nested conditionals, assignments inside expressions and inner names that repeat outer ones are judgement calls.
+dotnet_diagnostic.MA0051.severity = none
+dotnet_diagnostic.S3358.severity = none
+dotnet_diagnostic.S1121.severity = none
+dotnet_diagnostic.S3218.severity = none
+# Flags double-checked initialization as dead code.
+dotnet_diagnostic.CA1508.severity = suggestion
+# The serializer takes runtime types and the application's JsonSerializerOptions, which can carry a source-generated context.
+dotnet_diagnostic.ZA1001.severity = none
+# An async wrapper is how a synchronous throw becomes a faulted task, and ValueTask<T> to ValueTask needs one; pooled builders make it free.
+dotnet_diagnostic.ZA1101.severity = none
+# List<T> enumerates through a struct already; a span over the list breaks silently if the loop body adds to it.
+dotnet_diagnostic.ZA0103.severity = none
+# No synchronization context here: awaiting a stored loop task is how dispose waits for it. SS033 repeats CA1849.
+dotnet_diagnostic.VSTHRD003.severity = none
+dotnet_diagnostic.SS033.severity = none
+# Ownership moves to the unit of work or back to a pool, which the rule cannot follow.
+dotnet_diagnostic.CA2000.severity = suggestion
+
+# ---- Migrations are generated by EF tooling -------------------------------------------------------------------------
+[**/Migrations/**.cs]
+generated_code = true
+dotnet_analyzer_diagnostic.severity = none
+dotnet_diagnostic.S109.severity = none
+dotnet_diagnostic.S1192.severity = none
+dotnet_diagnostic.MA0053.severity = none
+
+# ---- Tests, benchmarks, experiments and sample apps ---------------------------------------------------------------
+# They keep the style rules above, the compiler's warnings, the .NET analyzers at their default level (the two project
+# files set AnalysisMode=Default) and xUnit's assertion rules. Everything else is a suggestion there: test code is not a
+# hot path, and its method names read as sentences.
+[{Princz.Outbox.Test,Princz.Outbox.Benchmark,benchmarks,samples}/**.cs]
+dotnet_analyzer_diagnostic.severity = suggestion
+dotnet_analyzer_diagnostic.category-Assertions.severity = warning
+dotnet_analyzer_diagnostic.category-Extensibility.severity = warning
+dotnet_analyzer_diagnostic.category-Performance.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Strings.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Memory.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Boxing.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Collections.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Linq.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Delegates.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.ValueTypes.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.DataLayout.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Sealing.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Async.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Logging.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Regex.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Enums.severity = suggestion
+dotnet_analyzer_diagnostic.category-Performance.Serialization.severity = suggestion
+dotnet_diagnostic.S109.severity = suggestion
+dotnet_diagnostic.S1192.severity = suggestion
+dotnet_diagnostic.MA0053.severity = suggestion
+dotnet_diagnostic.CA1852.severity = suggestion
