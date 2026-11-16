@@ -80,6 +80,31 @@ class MicroTests(unittest.TestCase):
         self.assertIn("| M02 | Decode the id's timestamp without a big-endian copy | applied | DirectRead, InlineArray | **faster** |", text)
         self.assertIn("| M03 |", text)
 
+    def test_the_recommendation_follows_the_audit_decision_and_the_verdict(self):
+        for decision, speed, before, after, expected in (
+                ("applied", micro.FASTER, 0, 0, "keep"),
+                ("applied", micro.SLOWER, 0, 0, "revert"),
+                ("applied", micro.LEVEL, 0, 0, "keep unless the old code reads better"),
+                ("applied", micro.LEVEL, 64, 0, "keep"),
+                ("applied", micro.LEVEL, 0, 64, "revert"),
+                ("new", micro.FASTER, None, None, "apply"),
+                ("follow-up", micro.LEVEL, 64, 0, "apply"),
+                ("new", micro.SLOWER, 0, 0, "drop"),
+                ("new", micro.LEVEL, 0, 0, "drop, or measure on a quieter host"),
+                ("left out", micro.FASTER, 0, 0, "reconsider"),
+                ("left out", micro.LEVEL, 0, 0, "stays left out"),
+                ("new", micro.FASTER, 0, 64, ""),
+                ("applied", micro.SLOWER, 64, 0, ""),
+                ("new", micro.MISSING, None, None, "measure again")):
+            self.assertEqual(micro.recommend(decision, speed, before, after), expected, (decision, speed, before, after))
+
+    def test_an_arm_the_library_does_not_have_is_a_candidate_of_its_applied_item(self):
+        rows, failures = self.rows([benchmark("M02_UuidTimestamp", m, v, r)
+                                    for r in range(1, 6) for m, v in (("Control", 1000), ("InlineArray", 400), ("DirectRead", 300))])
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| M02 \| one case \| DirectRead \|.*\| apply \|")
+        self.assertRegex(text, r"\| M02 \| one case \| InlineArray \|.*\| keep \|")
+
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")
         classes = {match for source in sources for match in re.findall(r"public class ([MN]\d+)_\w+ : MicroBenchmark", source.read_text(encoding="utf-8-sig"))}

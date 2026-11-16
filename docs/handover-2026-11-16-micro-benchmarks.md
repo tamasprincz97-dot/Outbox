@@ -23,11 +23,12 @@ The review of `docs/performance/micro-optimization-audit.md` and the benchmarks 
 - **No CI run.** The workflow has never executed. The first run will show whether `flock`, the cache steps and the base worktree behave on the runner, and how long five rounds take (estimated at about an hour, not timed).
 - **No library change.** N01 to N21 exist only as prototypes in the benchmarks.
 - **No test run.** The test suite was not run, because only the benchmark project, scripts and docs changed.
-- **`recommend` in `micro.py` is a stub** marked `TODO(human)`: the keep, revert, apply or drop policy per verdict is the owner's. Until it is written the report's last column says "owner decides".
+- **`recommend` in `micro.py`** was a stub at commit `8c913ce` and is written since: keep or revert an applied item, apply or drop a candidate, reconsider a left-out one, and "owner decides" when time and memory disagree (`benchmarks/Outbox.Micro/README.md`).
 
 ## Next steps
 
 1. Push the branch. The changed paths start the workflow; read the report in the job log or the `micro-optimization-benchmarks` artifact.
+   Or measure on a machine with dedicated cores, where the report can trust 3% or 1% instead of 5%: `benchmarks/Outbox.Micro/dedicated-host.md`. `ci/micro-measure.sh` takes `OUTBOX_MICRO_ROUNDS` and `MICRO_AFFINITY` from the environment for that.
 2. If a verdict comes from a runner with steal above about 1% (`host.sh check` prints it at the start of the measure step), run the workflow again before acting on it.
 3. Decide each item from the report. Apply the candidates that earned their place, in this order of expected worth: N01 (ownership check without sorts), N04 (no row fetch in `Classify`), M23 with N02 (bulk ids), N19 (reset the bound inserts), N14 and N15 (state machines per publish). Revert an applied item that shows nothing only if its code is harder to read than what it replaced.
 4. For each applied item: tests named in the audit's risk column, the release-notes entry moved out of "not measured" with the numbers, and a rejected item recorded in `docs/performance/remaining-ideas.md`.
@@ -36,4 +37,5 @@ The review of `docs/performance/micro-optimization-audit.md` and the benchmarks 
 
 - `docs/performance/release-notes.md` says the library is compiled with `[module: SkipLocalsInit]`. No project carries that attribute; only `NpgsqlOutboxReadBatch.RequireOwned` has it.
 - `.claude/rules/library.md` says the three codec projects grant internals; they have no `Global.cs`.
-- Two skills in the registry fit this work and are not installed: `egorbo/blazingfastdotnet@blazing-fast-dotnet` and `dotnet/runtime@performance-benchmark`.
+- Skills: `egorbo/blazingfastdotnet@blazing-fast-dotnet` is installed at user level since. `dotnet/runtime@performance-benchmark` does not exist under that name; it is `dotnet/runtime@microbenchmark` now and is installed too. It compares two builds of the runtime itself and drives a bot that serves only `dotnet/runtime` pull requests, so little of it applies here.
+- `benchmarks/Outbox.Gates/README.md` names the pinning variable `BENCHMARK_HARNESS_CPUS`; `gates.py` and `host.sh` read `GATES_HARNESS_CPUS`.

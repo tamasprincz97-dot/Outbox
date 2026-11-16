@@ -74,6 +74,8 @@ ITEMS = {
     "N20": ("EF unit of work: compare-exchange instead of a semaphore", "new"),
     "N21": ("One clock reading per unit of work", "new"),
 }
+# Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
+REFINEMENTS = {("M02", "DirectRead")}
 CONTROL = "Control"
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"
 STATES = {gates.MET: FASTER, gates.NOT_SHOWN: LEVEL, gates.UNCLEAR: LEVEL, gates.WORSE: SLOWER, gates.MISSING: MISSING}
@@ -88,8 +90,19 @@ def recommend(decision, speed, bytes_before, bytes_after):
     speed: FASTER, LEVEL, SLOWER or MISSING. bytes_before, bytes_after: allocated bytes per operation, lowest sample.
     Returns a short text for the report's last column, or "" to leave the cell to the reader.
     """
-    # TODO(human): the keep/revert/apply/drop policy. Until it is written the report shows the verdicts alone.
-    return ""
+    if speed == MISSING:
+        return "measure again"
+    known = bytes_before is not None and bytes_after is not None
+    saves, costs = known and bytes_after < bytes_before, known and bytes_after > bytes_before
+    if (speed == FASTER and costs) or (speed == SLOWER and saves):
+        return ""  # time against memory: the rounds cannot settle a trade
+    gain = speed == FASTER or (speed == LEVEL and saves)
+    loss = speed == SLOWER or (speed == LEVEL and costs)
+    if decision == "applied":
+        return "keep" if gain else "revert" if loss else "keep unless the old code reads better"
+    if decision == "left out":
+        return "reconsider" if gain else "stays left out"
+    return "apply" if gain else "drop" if loss else "drop, or measure on a quieter host"
 
 
 # ---------------------------------------------------------------------------------------------------------- loading
@@ -200,7 +213,7 @@ def render(rows, session, failures, host_class):
     lines += ["## Every arm", "", "| Item | Case | Arm | Control | Candidate | Allocated | Result | Recommendation |",
               "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in rows:
-        decision = ITEMS.get(row.item, ("", "new"))[1]
+        decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
         advice = recommend(decision, row.state, row.bytes_before, row.bytes_after) or "owner decides"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")

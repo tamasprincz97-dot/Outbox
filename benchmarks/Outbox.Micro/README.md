@@ -40,8 +40,16 @@ The ratios are judged with the rule of `benchmarks/Outbox.Gates/gates.py`, which
 Allocation compares the lowest sample of each arm. An item with several arms or cases is **faster** when any arm was,
 and **slower** only when every arm lost; the table below it lists each arm.
 
-The workflow measures; the owner decides. `recommend` in `micro.py` is where a keep, revert, apply or drop policy goes;
-until it is written the last column says "owner decides".
+The workflow measures; the owner decides. The last column is `recommend` in `micro.py`, a default the owner can overrule:
+
+- **An applied item**: keep when it is faster or allocates less, revert when it is slower or allocates more, and "keep
+  unless the old code reads better" when nothing was shown.
+- **A follow-up or a new idea**: apply when it is faster or allocates less, drop when it is slower or allocates more, and
+  "drop, or measure on a quieter host" when nothing was shown.
+- **An item the audit left out**: reconsider when it is faster or allocates less; otherwise it stays left out.
+- **Time against memory** (faster and allocates more, or slower and allocates less): "owner decides".
+
+An arm of an applied item that the library does not have (`REFINEMENTS`) is judged as a follow-up.
 
 ## The dispatcher session
 
@@ -59,6 +67,12 @@ together (4, 6, 7 and 10). Its launches are not paired, so its ranges are judged
 
 Five rounds of 101 cases take about an hour on the hosted runner (not timed yet). The tests workflow's
 `benchmarks-dry` job also executes every case once, so a broken benchmark fails there.
+
+## Run it on a quiet host
+
+A Linux machine with dedicated cores can show 3%, and tuned bare metal 1%, where the hosted runner shows 5%.
+[dedicated-host.md](dedicated-host.md) is the step-by-step guide: quiet the machine, check it, run
+`ci/micro-measure.sh`, report with the host class it earned.
 
 ## Run it locally
 
@@ -97,3 +111,4 @@ describes code someone might return to; delete it with its `ITEMS` line otherwis
 
 - `micro.py`: `report`. `ITEMS` at its top names every benchmark class.
 - `test_micro.py`: `python benchmarks/Outbox.Micro/test_micro.py`.
+- `dedicated-host.md`: the run on a machine with dedicated cores.
