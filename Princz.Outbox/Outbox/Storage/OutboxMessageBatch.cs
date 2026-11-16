@@ -12,7 +12,7 @@ namespace Princz.Outbox;
 /// It is the <see cref="OutboxStoredMessage.ContentLease"/> of its messages. A transport that still reads a payload when
 /// the batch ends takes a hold through it; the slab then stays with those holds, and the batch goes on with a new one.
 /// </remarks>
-public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable, IOutboxContentLease
+public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable, IOutboxContentLease, IOutboxBatchIds
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
@@ -50,6 +50,10 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         var batch = new OutboxMessageBatch(messages.Length);
         try
         {
+            // One slab for the whole copy, instead of doubling up from 128 bytes.
+            long total = 0;
+            foreach (ref readonly var message in messages) total += (long)message.Content.Length + message.TraceParent.Length;
+            if (total > 0) batch.ReservePayload(checked((int)total));
             foreach (ref readonly var message in messages)
             {
                 var contentLength = message.Content.Length;
@@ -86,6 +90,17 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
     /// <summary>Reads the id without building payload or traceparent slices.</summary>
     internal Guid GetId(int index) => GetDescriptor(index).Id;
+
+    /// <summary>Copies every id, in order, into the start of <paramref name="destination"/>, with one liveness check.</summary>
+    internal void CopyIdsTo(Span<Guid> destination)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        var source = _messages.AsSpan(0, Count);
+        destination = destination[..source.Length];
+        for (var i = 0; i < source.Length; i++) destination[i] = source[i].Id;
+    }
+
+    void IOutboxBatchIds.CopyIdsTo(Span<Guid> destination) => CopyIdsTo(destination);
 
     private ref readonly Descriptor GetDescriptor(int index)
     {
@@ -249,4 +264,11 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 
         public readonly void Dispose() { }
     }
+}
+
+/// <summary>A message list that copies its ids in one call, so the dispatcher reads no whole message for an id.</summary>
+internal interface IOutboxBatchIds
+{
+    /// <summary>Copies every id, in order, into the start of <paramref name="destination"/>.</summary>
+    void CopyIdsTo(Span<Guid> destination);
 }

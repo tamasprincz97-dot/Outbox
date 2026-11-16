@@ -149,7 +149,12 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
             // Make it due without spending a retry.
             await db.Database.ExecuteSqlRawAsync($"UPDATE {Tables.State} SET next_retry_at = now() - interval '1 second'");
         }
-        Assert.Equal(id, Assert.Single(await store.GetDeadLettersAsync(10)).Id);
+        var dead = Assert.Single(await store.GetDeadLettersAsync(10));
+        Assert.Equal(id, dead.Id);
+        Assert.Equal(1, dead.TypeId);
+        Assert.Equal(intervals.Length, dead.RetryCount);
+        Assert.Equal("failed", dead.Error);
+        Assert.NotEqual(default, dead.FailedOnUtc);
     }
 
     [Fact]

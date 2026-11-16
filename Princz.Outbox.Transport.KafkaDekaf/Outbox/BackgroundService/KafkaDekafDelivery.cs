@@ -10,14 +10,21 @@ namespace Princz.Outbox.Transport.KafkaDekaf;
 /// holds the header snapshot until the record is appended), and after a canceled send nobody knows when it stops. So a
 /// set of headers is written again only after the client delivered its record; after any other end it is dropped, and
 /// the next record gets a new one. The type and content texts are shared arrays nobody writes to.
+/// <para>
+/// A mutable value, kept inline in its waiter and in the single send's pool, so it costs no object of its own. Fill it
+/// through a reference to where it lives: a copy would forget a trace buffer it grew. <c>default</c> holds no arrays;
+/// make one with <c>new()</c>.
+/// </para>
 /// </remarks>
-internal sealed class KafkaDekafRecordHeaders
+internal struct KafkaDekafRecordHeaders
 {
     private const int GuidTextLength = 36;
     private readonly Headers _headers = new(capacity: 6);
     private readonly byte[] _id = new byte[GuidTextLength];
     private readonly byte[] _correlationId = new byte[GuidTextLength];
     private byte[] _traceParent = [];
+
+    public KafkaDekafRecordHeaders() { }
 
     /// <summary>Writes the headers of <paramref name="stored"/> and returns them with the record's key (null for none).</summary>
     internal Headers Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding,
@@ -104,8 +111,8 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
         _headers = new KafkaDekafRecordHeaders();
     }
 
-    /// <summary>The headers of the record this waiter is armed for; valid until the waiter is reused.</summary>
-    internal KafkaDekafRecordHeaders Headers => _headers;
+    /// <summary>The headers of the record this waiter is armed for, in place; valid until the waiter is reused.</summary>
+    internal ref KafkaDekafRecordHeaders Headers => ref _headers;
 
     internal bool IsolatedOwner => _owner.Isolated;
 

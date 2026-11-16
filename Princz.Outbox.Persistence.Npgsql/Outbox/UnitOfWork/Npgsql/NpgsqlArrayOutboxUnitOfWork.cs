@@ -21,6 +21,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     private readonly ObjectPool<NpgsqlArrayWriteBuffer>? _pool;
     private readonly NpgsqlArrayWriteBuffer _buffer;
     private readonly OutboxWriterLifetime _lifetime = new();
+    private long _idUpperMs;
 
     /// <summary>Sends COMMIT in the insert's round trip. See <see cref="OutboxOptions.CommitWithInsert"/>.</summary>
     internal bool CommitWithInsert { get; init; }
@@ -49,7 +50,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
-        var id = OutboxEventId.ForEnqueue(message, _timeProvider.GetUtcNow(), _maxIdClockSkew, _maxIdAge);
+        var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
         var offset = _writer.WrittenCount;
         var encoding = _serializer.Serialize(message, _writer);
         _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(),

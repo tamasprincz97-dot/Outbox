@@ -76,6 +76,38 @@ public sealed class OutboxMessageBatchTests
     }
 
     [Fact]
+    public void CopyIdsTo_CopiesEveryIdInOrder_AndThrowsOnceDisposed()
+    {
+        var rows = Enumerable.Range(0, 5).Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        var batch = OutboxMessageBatch.CopyFrom(rows);
+        // Longer than the batch, as a rented array is: the slots past the batch stay untouched.
+        var ids = new Guid[8];
+
+        batch.CopyIdsTo(ids);
+
+        Assert.Equal(rows.Select(r => r.Id), ids.Take(5));
+        Assert.All(ids.Skip(5), id => Assert.Equal(Guid.Empty, id));
+        batch.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => batch.CopyIdsTo(ids));
+    }
+
+    [Fact]
+    public void ReadBatch_CopiesTheIdsOfItsMessages()
+    {
+        var rows = Enumerable.Range(0, 3).Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        using var messages = OutboxMessageBatch.CopyFrom(rows);
+        // ! Only CopyIdsTo runs here, and it touches the batch alone. The wrapper is never saved or disposed.
+        IOutboxBatchIds batch = new Persistence.Npgsql.NpgsqlOutboxReadBatch(null!, null!, messages, null, null!, null!, OutboxReadLane.Fresh);
+        var ids = new Guid[3];
+
+        batch.CopyIdsTo(ids);
+
+        Assert.Equal(rows.Select(r => r.Id), ids);
+    }
+
+    [Fact]
     public void Enumerator_OfADisposedBatch_Throws()
     {
         var batch = OutboxMessageBatch.CopyFrom([new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0,

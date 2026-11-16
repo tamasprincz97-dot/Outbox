@@ -70,6 +70,8 @@ public sealed class OutboxDispatcher(
         // One limit for reading, then publishing, then saving: the phases follow each other, so a batch takes one source.
         if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
         IOutboxReadBatch owned;
+        // Five clock readings per batch: each phase ends where the next one starts.
+        var readEnded = transactionStarted;
         if (chain?.Next is { } claimed)
         {
             chain.Next = null;
@@ -89,7 +91,8 @@ public sealed class OutboxDispatcher(
                 throw;
             }
             deadline.Stop();
-            OutboxInstrumentation.OutboxReadDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
+            readEnded = Stopwatch.GetTimestamp();
+            OutboxInstrumentation.OutboxReadDuration.Record(Stopwatch.GetElapsedTime(transactionStarted, readEnded).TotalMilliseconds);
         }
         var batch = owned.Messages;
         var count = batch.Count;
@@ -101,6 +104,7 @@ public sealed class OutboxDispatcher(
         }
         var saved = false;
         var failedCount = 0;
+        long saveEnded = 0;
         var outcomes = ArrayPool<PublishResult>.Shared.Rent(count);
         var successes = ArrayPool<Guid>.Shared.Rent(count);
         var failures = ArrayPool<OutboxRetry>.Shared.Rent(count);
@@ -112,7 +116,6 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
-            var started = Stopwatch.GetTimestamp();
             if (count == 1 || _options.PublishParallelism == 1)
             {
                 for (var index = 0; index < count; index++)
@@ -135,7 +138,8 @@ public sealed class OutboxDispatcher(
                 await PublishAtAsync(i, batch, outcomes, alone: true, publishToken, ct);
                 if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
             }
-            OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            var publishEnded = Stopwatch.GetTimestamp();
+            OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(readEnded, publishEnded).TotalMilliseconds);
 
             var successful = 0;
             var deadLettered = 0;
@@ -153,13 +157,16 @@ public sealed class OutboxDispatcher(
                 brokerReachable = outcomes[i].State == PublishState.Published;
             var publisherUnavailable = false;
             var unknownTypes = 0;
+            // Every id at once into the success array, which the loop compacts in place: successful never passes i.
+            var ids = batch as IOutboxBatchIds;
+            ids?.CopyIdsTo(successes.AsSpan(0, count));
             for (var i = 0; i < count; i++)
             {
                 ref readonly var publishOutcome = ref outcomes[i];
                 switch (publishOutcome.State)
                 {
                     case PublishState.Published:
-                        successes[successful++] = batch[i].Id;
+                        successes[successful++] = ids is null ? batch[i].Id : successes[i];
                         break;
                     case PublishState.Failed:
                     case PublishState.Rejected:
@@ -194,7 +201,6 @@ public sealed class OutboxDispatcher(
             // Outcomes must survive a host stop, because an unrecorded publish is sent again: a stop gives the save a grace period.
             deadline.Stop();
             var saveToken = deadline.Start(SaveTimeout, ct, OutcomeGracePeriod);
-            var saveStarted = Stopwatch.GetTimestamp();
             OutboxSavedOutcomes outcome;
             try
             {
@@ -213,7 +219,11 @@ public sealed class OutboxDispatcher(
                     outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
                 }
             }
-            finally { OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds); }
+            finally
+            {
+                saveEnded = Stopwatch.GetTimestamp();
+                OutboxInstrumentation.OutboxSaveDuration.Record(Stopwatch.GetElapsedTime(publishEnded, saveEnded).TotalMilliseconds);
+            }
             saved = true;
             RecordAgeAtPublish(successes.AsSpan(0, successful));
             OutboxInstrumentation.MessagesRetried.Add(outcome.Retried);
@@ -229,13 +239,17 @@ public sealed class OutboxDispatcher(
         finally
         {
             // Every publisher has finished here, so the payloads can go back with the connection.
-            var disposeStarted = Stopwatch.GetTimestamp();
+            // A batch that reached its save ends where the save ended; one that failed before it reads the clock here.
+            var disposeStarted = saveEnded != 0 ? saveEnded : Stopwatch.GetTimestamp();
             try { await owned.DisposeAsync(); }
             finally
             {
-                if (!saved) OutboxInstrumentation.OutboxRollbackDuration.Record(Stopwatch.GetElapsedTime(disposeStarted).TotalMilliseconds);
-                OutboxInstrumentation.OutboxTransactionDuration.Record(Stopwatch.GetElapsedTime(transactionStarted).TotalMilliseconds);
-                ArrayPool<PublishResult>.Shared.Return(outcomes, clearArray: true);
+                var ended = Stopwatch.GetTimestamp();
+                if (!saved) OutboxInstrumentation.OutboxRollbackDuration.Record(Stopwatch.GetElapsedTime(disposeStarted, ended).TotalMilliseconds);
+                OutboxInstrumentation.OutboxTransactionDuration.Record(Stopwatch.GetElapsedTime(transactionStarted, ended).TotalMilliseconds);
+                // Only the slots of this batch were written; the rest of the rented array is still clear.
+                outcomes.AsSpan(0, count).Clear();
+                ArrayPool<PublishResult>.Shared.Return(outcomes);
                 ArrayPool<Guid>.Shared.Return(successes);
                 // Only the written entries hold error text.
                 failures.AsSpan(0, failedCount).Clear();
@@ -322,12 +336,13 @@ public sealed class OutboxDispatcher(
     private async ValueTask PublishInWindowAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
         CancellationToken publishToken, CancellationToken abandonToken)
     {
-        var limit = Math.Min(_options.PublishParallelism, batch.Count);
+        var count = batch.Count;
+        var limit = Math.Min(_options.PublishParallelism, count);
         if (!_windows.TryDequeue(out var window)) window = new PublishWindow(this);
         window.Start(limit, batch, results, publishToken, abandonToken);
         // After an error nothing new starts, but publishers still read the batch's payloads, so every publish in flight
         // finishes before the error leaves.
-        for (var index = 0; index < batch.Count && window.Error is null; index++)
+        for (var index = 0; index < count && window.Error is null; index++)
         {
             while (window.Unfinished == limit)
             {
@@ -373,7 +388,7 @@ public sealed class OutboxDispatcher(
                 // A host stop: a send it cut short is discarded and stays Unfinished, as in PublishAtAsync.
                 ref readonly var outcome = ref reported[i];
                 if (abandoned && outcome.Status == OutboxPublishStatus.Unavailable) continue;
-                results[i] = Classify(outcome, batch[i], alone: false, abandonToken);
+                results[i] = Classify(outcome, batch, i, alone: false, abandonToken);
             }
         }
         finally
@@ -540,7 +555,7 @@ public sealed class OutboxDispatcher(
                     if (dispatcher.Threw(ex, _batch[index].Id, _publishToken, _abandonToken) is { } outcome) _results[index] = outcome;
                     return;
                 }
-                _results[index] = dispatcher.Classify(result, _batch[index], alone: false, _abandonToken);
+                _results[index] = dispatcher.Classify(result, _batch, index, alone: false, _abandonToken);
             }
             catch (Exception ex) { Error ??= ExceptionDispatchInfo.Capture(ex); }
         }
@@ -597,7 +612,7 @@ public sealed class OutboxDispatcher(
             if (Threw(ex, batch[index].Id, publishToken, abandonToken) is { } outcome) results[index] = outcome;
             return;
         }
-        results[index] = Classify(result, batch[index], alone, abandonToken);
+        results[index] = Classify(result, batch, index, alone, abandonToken);
     }
 
     /// <summary>The window's start of one publish; the publisher is reachable from here only.</summary>
@@ -619,14 +634,16 @@ public sealed class OutboxDispatcher(
         return new PublishResult(PublishState.Failed, OutboxErrorText.Describe(ex));
     }
 
-    private PublishResult Classify(in OutboxPublishResult result, in OutboxStoredMessage message, bool alone, CancellationToken abandonToken)
+    /// <summary>Takes the batch and the index, so a published message fetches no row; only a log line or a tag reads one.</summary>
+    private PublishResult Classify(in OutboxPublishResult result, IReadOnlyList<OutboxStoredMessage> batch, int index, bool alone,
+        CancellationToken abandonToken)
     {
         switch (result.Status)
         {
             case OutboxPublishStatus.Published:
                 return new PublishResult(PublishState.Published, null);
             case OutboxPublishStatus.UnknownType:
-                OutboxInstrumentation.UnknownTypes.Add(1, new KeyValuePair<string, object?>("outbox.type_id", UnknownTypeTag(message.TypeId)));
+                OutboxInstrumentation.UnknownTypes.Add(1, new KeyValuePair<string, object?>("outbox.type_id", UnknownTypeTag(batch[index].TypeId)));
                 return new PublishResult(PublishState.UnknownType, null);
             // Republished alone or released, so this attempt's text is never stored.
             case OutboxPublishStatus.Interrupted when !alone:
@@ -644,7 +661,7 @@ public sealed class OutboxDispatcher(
             case OutboxPublishStatus.Rejected:
             {
                 var error = ErrorOf(result);
-                OutboxLogger.LogPublishReported(logger, message.Id, result.Status, error);
+                OutboxLogger.LogPublishReported(logger, batch[index].Id, result.Status, error);
                 return new PublishResult(PublishState.Rejected, error);
             }
             case OutboxPublishStatus.Failed:
@@ -652,7 +669,7 @@ public sealed class OutboxDispatcher(
             case OutboxPublishStatus.Interrupted:
             {
                 var error = ErrorOf(result);
-                OutboxLogger.LogPublishReported(logger, message.Id, result.Status, error);
+                OutboxLogger.LogPublishReported(logger, batch[index].Id, result.Status, error);
                 return new PublishResult(PublishState.Failed, error, result.RetryAfter);
             }
             default:

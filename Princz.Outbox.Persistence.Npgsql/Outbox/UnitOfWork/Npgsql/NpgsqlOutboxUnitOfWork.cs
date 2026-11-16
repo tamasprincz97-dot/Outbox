@@ -26,6 +26,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     // Rented, as the row metadata of a 100-message unit grew a List through about 18 KB of arrays per commit.
     private OutboxContentMetadata[] _rows = [];
     private int _count;
+    private long _idUpperMs;
 
     private readonly OutboxWriterLifetime _lifetime = new();
 
@@ -47,7 +48,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
-        var id = OutboxEventId.ForEnqueue(message, timeProvider.GetUtcNow(), _maxIdClockSkew, maxIdAge);
+        var id = OutboxEventId.ForEnqueue(message, timeProvider, _maxIdClockSkew, maxIdAge, ref _idUpperMs);
         var offset = bufferWriter.WrittenCount;
 
         var encoding = serializer.Serialize(message, bufferWriter);

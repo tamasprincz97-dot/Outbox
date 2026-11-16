@@ -952,6 +952,128 @@ public sealed class KafkaDekafHandOverTests(KafkaPublisherFixture fixture)
     }
 }
 
+/// <summary>
+/// The header state of a Dekaf record, kept as a value inside its waiter. No broker: the waiter is driven by hand, as the
+/// client's handler and the sender would drive it.
+/// </summary>
+public sealed class KafkaDekafRecordHeadersTests
+{
+    private const string Trace = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    private static readonly KafkaTimeoutException DeliveryTimedOut = new(TimeoutKind.Delivery, TimeSpan.Zero, TimeSpan.Zero, "timed out");
+
+    private static OutboxStoredMessage Message(string traceParent = Trace) => new(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0,
+        OutboxContentFormat.Json, OutboxContentEncoding.None, System.Text.Encoding.ASCII.GetBytes(traceParent));
+
+    private static DekafHeaders Fill(ref KafkaDekafRecordHeaders headers, in OutboxStoredMessage message) =>
+        headers.Fill(message, keyByCorrelationId: false, [1], [2], contentEncoding: null, out _);
+
+    private static byte[] ArrayOf(ReadOnlyMemory<byte> value)
+    {
+        Assert.True(MemoryMarshal.TryGetArray(value, out var segment));
+        return segment.Array!;
+    }
+
+    // The id is the first header, the traceparent the last.
+    private static byte[] IdArray(DekafHeaders headers) => ArrayOf(headers[0].Value);
+    private static byte[] TraceArray(DekafHeaders headers) => ArrayOf(headers[headers.Count - 1].Value);
+
+    /// <summary>Never connects: the waiters below need an owner, and disposal must not wait for the count they leave behind.</summary>
+    private static KafkaDekafOutboxPublisher Owner() => new(builder => builder.WithBootstrapServers("localhost:1"),
+        new KafkaDekafOutboxPublisherOptions { Topic = "t" }, produce: null, fire: null, drainTimeout: TimeSpan.FromMilliseconds(1));
+
+    /// <summary>
+    /// A traceparent has one length, so its buffer is made once and reused; a longer one grows it. Filled through a
+    /// reference the grown buffer stays, and a copy, as the single send's pool pushes back, carries it on.
+    /// </summary>
+    [Fact]
+    public void TraceBuffer_IsReusedWhileItFits_AndAGrownOneIsKept()
+    {
+        var headers = new KafkaDekafRecordHeaders();
+        var first = TraceArray(Fill(ref headers, Message()));
+        Assert.Same(first, TraceArray(Fill(ref headers, Message())));
+
+        var longer = Trace + "-00";
+        var grownHeaders = Fill(ref headers, Message(longer));
+        var grown = TraceArray(grownHeaders);
+        Assert.NotSame(first, grown);
+        Assert.Equal(longer, System.Text.Encoding.ASCII.GetString(grownHeaders[grownHeaders.Count - 1].Value.Span));
+
+        var pushedBack = headers;
+        var shorter = Fill(ref pushedBack, Message());
+        Assert.Same(grown, TraceArray(shorter));
+        Assert.Equal(Trace, System.Text.Encoding.ASCII.GetString(shorter[shorter.Count - 1].Value.Span));
+    }
+
+    /// <summary>
+    /// After a failed delivery the waiter's next record gets new header arrays, while the headers the client was given keep
+    /// the failed record's bytes for as long as the client reads them; after a delivered record the same arrays come back.
+    /// </summary>
+    [Fact]
+    public async Task Waiter_RenewsItsHeadersInPlaceAfterAFailure_AndTheClientsOldHeadersKeepTheirBytes()
+    {
+        await using var owner = Owner();
+        var topic = new KafkaDekafOutboxPublisher.Topic("t");
+        var waiter = new KafkaDekafDeliveryWaiter(owner);
+
+        waiter.Arm(topic, probe: false);
+        var failed = Fill(ref waiter.Headers, Message());
+        var failedId = failed[0].Value.ToArray();
+        var failedTrace = TraceArray(failed);
+        waiter.Settle(DeliveryTimedOut, KafkaDekafOutboxPublisher.Classify(DeliveryTimedOut, isolated: false));
+        Assert.Equal(OutboxPublishStatus.Unavailable, (await waiter.WaitAsync(CancellationToken.None)).Status);
+
+        waiter.Arm(topic, probe: false);
+        var renewed = Fill(ref waiter.Headers, Message());
+        Assert.NotSame(failed, renewed);
+        Assert.NotSame(IdArray(failed), IdArray(renewed));
+        Assert.NotSame(failedTrace, TraceArray(renewed));
+        // Late client access: what the client holds for the failed record is untouched by the next fill.
+        Assert.Equal(failedId, failed[0].Value.ToArray());
+        waiter.Settle(null, OutboxPublishResult.Published);
+        Assert.Equal(OutboxPublishStatus.Published, (await waiter.WaitAsync(CancellationToken.None)).Status);
+
+        waiter.Arm(topic, probe: false);
+        var reused = Fill(ref waiter.Headers, Message());
+        Assert.Same(renewed, reused);
+        Assert.Same(TraceArray(renewed), TraceArray(reused));
+    }
+
+    /// <summary>
+    /// A sender that stops waiting leaves the record and its headers with the client: nothing writes them until the client
+    /// reports. A late delivered report keeps the arrays for the next record; a late failure renews them.
+    /// </summary>
+    [Fact]
+    public async Task CanceledWait_LeavesTheHeadersToTheClient_UntilItsLateReport()
+    {
+        await using var owner = Owner();
+        var topic = new KafkaDekafOutboxPublisher.Topic("t");
+        var waiter = new KafkaDekafDeliveryWaiter(owner);
+
+        async Task<DekafHeaders> CancelThenReportLateAsync(Exception? late)
+        {
+            waiter.Arm(topic, probe: false);
+            var sent = Fill(ref waiter.Headers, Message());
+            var id = sent[0].Value.ToArray();
+            using var deadline = new CancellationTokenSource();
+            var wait = waiter.WaitAsync(deadline.Token);
+            await deadline.CancelAsync();
+            var result = await wait;
+            Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
+            Assert.Contains("may still arrive", result.Error, StringComparison.Ordinal);
+            Assert.Equal(id, sent[0].Value.ToArray());
+            waiter.Settle(late, KafkaDekafOutboxPublisher.Classify(late, isolated: false));
+            return sent;
+        }
+
+        var delivered = await CancelThenReportLateAsync(late: null);
+        var afterDelivered = await CancelThenReportLateAsync(DeliveryTimedOut);
+        Assert.Same(delivered, afterDelivered);
+
+        waiter.Arm(topic, probe: false);
+        Assert.NotSame(afterDelivered, Fill(ref waiter.Headers, Message()));
+    }
+}
+
 /// <summary>The Dekaf publisher under the dispatcher, with rows in PostgreSQL.</summary>
 [Collection(KafkaPublisherFixture.Collection)]
 public sealed class KafkaDekafDispatchTests(TestDbInDockerFixture fixture, KafkaPublisherFixture kafka) : TestDbTestBase(fixture)

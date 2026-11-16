@@ -36,20 +36,29 @@ internal static class Amqp10Messages
     private static readonly ConcurrentDictionary<string, MessageAnnotations> s_annotations = new(StringComparer.Ordinal);
     // Content types and encodings: a handful of distinct strings. A string assigned to a Symbol property makes a new Symbol.
     private static readonly ConcurrentDictionary<string, Symbol> s_symbols = new(StringComparer.Ordinal);
+    // The stored formats' content types and the stored encodings, chosen by a switch so the common case does no text lookup.
+    private static readonly Symbol Json = new(OutboxContentTypes.Json);
+    private static readonly Symbol MessagePack = new(OutboxContentTypes.MessagePack);
+    private static readonly Symbol MemoryPack = new(OutboxContentTypes.MemoryPack);
+    private static readonly Symbol OctetStream = new(OutboxContentTypes.OctetStream);
+    private static readonly Symbol MessagePackNative = new(OutboxContentTypes.MessagePackNative);
+    private static readonly Symbol Lz4BlockArray = new(OutboxContentTypes.MessagePackLz4BlockArrayEncoding);
+    private static readonly Symbol ZstdDictionary = new(OutboxContentTypes.ZstdDictionaryEncoding);
 
     /// <summary>
-    /// The message of <paramref name="message"/>. <paramref name="deliverAtUnixMilliseconds"/> is when the queue may deliver
-    /// it; null means at once.
+    /// The message of <paramref name="message"/>. Its content type is <paramref name="fixedContentType"/>, else the one
+    /// <c>OutboxWireText.ContentType</c> gives for its stored format. <paramref name="deliverAtUnixMilliseconds"/> is when
+    /// the queue may deliver it; null means at once.
     /// </summary>
-    internal static AmqpMessage Create(in OutboxStoredMessage message, string contentType, string? contentEncoding, string typeName,
+    internal static AmqpMessage Create(in OutboxStoredMessage message, string? fixedContentType, IOutboxSerializer? serializer, string typeName,
         RabbitMqAmqp10IdFormat idFormat, long? deliverAtUnixMilliseconds)
     {
-        var properties = new Properties { ContentType = SymbolOf(contentType), Subject = typeName };
+        var properties = new Properties { ContentType = ContentType(fixedContentType, serializer, message.Format), Subject = typeName };
         // An id that is not time ordered has arbitrary bits where the time is, which can be past the last date there is.
         // Such a message goes out without a creation time, so a row is never charged for its id.
         var enqueued = OutboxMessageIds.GetUnixMilliseconds(message.Id);
         if (enqueued <= MaxUnixMilliseconds) properties.CreationTime = DateTime.UnixEpoch.AddMilliseconds(enqueued);
-        if (contentEncoding is not null) properties.ContentEncoding = SymbolOf(contentEncoding);
+        if (ContentEncoding(message.Encoding) is { } contentEncoding) properties.ContentEncoding = contentEncoding;
         if (idFormat == RabbitMqAmqp10IdFormat.Uuid)
         {
             properties.SetMessageId(message.Id);
@@ -78,6 +87,28 @@ internal static class Amqp10Messages
     }
 
     private static Symbol SymbolOf(string text) => s_symbols.GetOrAdd(text, static text => new Symbol(text));
+
+    /// <summary>The content type as a symbol; a stored format's must name what <see cref="OutboxContentTypes.ContentType"/> names.</summary>
+    internal static Symbol ContentType(string? fixedContentType, IOutboxSerializer? serializer, OutboxContentFormat format) =>
+        fixedContentType is null
+            ? format switch
+            {
+                OutboxContentFormat.Json => Json,
+                OutboxContentFormat.MessagePack => MessagePack,
+                OutboxContentFormat.MemoryPack => MemoryPack,
+                OutboxContentFormat.Raw => OctetStream,
+                OutboxContentFormat.MessagePackNative => MessagePackNative,
+                _ => SymbolOf(OutboxWireText.ContentType(null, serializer, format)),
+            }
+            : SymbolOf(fixedContentType);
+
+    /// <summary><see cref="OutboxContentTypes.ContentEncoding"/> as a symbol; null for none.</summary>
+    internal static Symbol? ContentEncoding(OutboxContentEncoding encoding) => encoding switch
+    {
+        OutboxContentEncoding.MessagePackLz4BlockArray => Lz4BlockArray,
+        OutboxContentEncoding.ZstdDictionary => ZstdDictionary,
+        _ => null,
+    };
 
     /// <summary>The client encodes the section inside its publish call, so a slice of the batch's slab is handed over as it is.</summary>
     private static Data Body(ReadOnlyMemory<byte> content) =>

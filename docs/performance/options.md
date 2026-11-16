@@ -8,7 +8,7 @@ These options are explicit choices. They preserve durable initial saves, persist
 services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array);
 ```
 
-Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
+Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. A unit commits once: a second `CommitAsync` while the first runs throws `InvalidOperationException` at once, on the Npgsql and the EF writers alike. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
 
 Modes are `Array` (the default: typed UNNEST), `Batch` (formerly `Compatibility`: one INSERT per message in one pooled `NpgsqlBatch`, one SQL text with every value a parameter) and `Copy` (binary COPY). The `useArrayInsert` and `useBinaryCopy` flags were removed; `OutboxWriterMode` is the only selector.
 

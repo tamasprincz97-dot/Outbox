@@ -66,7 +66,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
-            state.Pending.Add(new PendingMessage(messageType, message, id, OutboxEventId.CurrentTraceParent(), previous: null));
+            state.Pending.Add(new PendingEntry(messageType, message, id, OutboxEventId.CurrentTraceParent()));
         }
     }
 
@@ -196,14 +196,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             for (var node = ambientHead; node is not null; node = node.Previous)
                 capacity++;
             attempt = new SaveAttempt(capacity);
-            foreach (var pending in state.Pending)
-                attempt.Claim(pending);
+            // The bound entries are copied, not referenced: an add during the save may grow the list. They are claimed by
+            // their count, which stays a prefix because only this attempt's end or a new lease removes entries.
+            attempt.Messages.AddRange(state.Pending);
+            attempt.BoundCount = state.Pending.Count;
 
             // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
-            var ambientStart = attempt.Messages.Count;
             for (var node = ambientHead; node is not null; node = node.Previous)
                 attempt.Claim(node);
-            attempt.Messages.Reverse(ambientStart, attempt.Messages.Count - ambientStart);
+            attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
             if (attempt.Messages.Count == 0)
                 return;
             state.Attempt = attempt;
@@ -218,8 +219,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
             foreach (var item in attempt.Messages)
             {
-                // ! A message this attempt claimed keeps its payload until the attempt completes it.
-                var (content, encoding) = _serializer.Serialize(item.Message!, item.MessageType);
+                var (content, encoding) = _serializer.Serialize(item.Message, item.MessageType);
                 var entity = new OutboxMessageEntity
                 {
                     Id = item.Id,
@@ -257,18 +257,18 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return 0;
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
-            foreach (var pending in attempt.Messages)
+            foreach (var node in attempt.Ambient)
             {
                 if (succeeded)
-                    pending.Complete(attempt);
+                    node.Complete(attempt);
                 else
-                    pending.Release(attempt);
+                    node.Release(attempt);
             }
             if (succeeded)
             {
                 // Saved, not necessarily committed: an enclosing transaction may still roll back.
                 OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
-                state.Pending.RemoveAll(static item => item.IsConsumed);
+                state.Pending.RemoveRange(0, attempt.BoundCount);
             }
             else
             {
@@ -291,7 +291,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     private sealed class ContextPendingMessages(DbContextId contextId)
     {
         private DbContextId _contextId = contextId;
-        public List<PendingMessage> Pending { get; } = [];
+        public List<PendingEntry> Pending { get; } = [];
         public SaveAttempt? Attempt { get; set; }
         /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
         public Guid? SavedIn { get; set; }
@@ -305,8 +305,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             // Abandon explicit work from a disposed lease and release any ambient snapshot.
             if (Attempt is { } attempt)
             {
-                foreach (var pending in attempt.Messages)
-                    pending.Release(attempt);
+                foreach (var node in attempt.Ambient)
+                    node.Release(attempt);
             }
 
             Pending.Clear();
@@ -316,21 +316,33 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
+    /// <summary>
+    /// One save's messages: the context's first <see cref="BoundCount"/> entries, then the ambient nodes it claimed, in add
+    /// order, as copies, so the save reads no list another thread may grow.
+    /// </summary>
     private sealed class SaveAttempt(int capacity)
     {
-        public List<PendingMessage> Messages { get; } = new(capacity);
+        public List<PendingEntry> Messages { get; } = new(capacity);
+        public int BoundCount { get; set; }
+        public List<PendingMessage> Ambient { get; } = [];
         public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
 
-        public void Claim(PendingMessage pending)
+        public void Claim(PendingMessage node)
         {
-            if (pending.TryClaim(this))
-                Messages.Add(pending);
+            if (!node.TryClaim(this))
+                return;
+            Ambient.Add(node);
+            // ! A node this attempt claimed keeps its payload until the attempt completes it.
+            Messages.Add(new PendingEntry(node.MessageType, node.Message!, node.Id, node.TraceParent));
         }
     }
 
+    /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
+    private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);
+
     /// <summary>
-    /// A buffered message, one object per message. An ambient one is also a link of the flow's chain (<see cref="Previous"/>);
-    /// a context-bound one has none. TraceParent is the traceparent of the Activity recorded when it was added.
+    /// An ambient message: a link of the flow's chain (<see cref="Previous"/>) that any context's save may claim, so it carries
+    /// its claim state. A context-bound message is a <see cref="PendingEntry"/> in its context's list.
     /// </summary>
     private sealed class PendingMessage(Type messageType, object message, Guid id, string? traceParent, PendingMessage? previous)
     {

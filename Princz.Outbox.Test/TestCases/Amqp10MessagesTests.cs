@@ -13,7 +13,7 @@ public sealed class Amqp10MessagesTests
 
     private static AmqpMessage Create(int typeId, long? deliverAt = null) =>
         Amqp10Messages.Create(new OutboxStoredMessage(OutboxMessageIds.New(), typeId, new byte[] { 1 }, 0, OutboxContentFormat.Json,
-            OutboxContentEncoding.None), OutboxContentTypes.Json, contentEncoding: null, OutboxWireText.TypeName(typeId),
+            OutboxContentEncoding.None), fixedContentType: null, serializer: null, OutboxWireText.TypeName(typeId),
             RabbitMqAmqp10IdFormat.Text, deliverAt);
 
     /// <summary>The header and the annotations of a type never change, so one object of each serves every message of the type.</summary>
@@ -47,5 +47,19 @@ public sealed class Amqp10MessagesTests
         Assert.Same(plainBefore.MessageAnnotations, plainAfter.MessageAnnotations);
         Assert.Null(plainAfter.MessageAnnotations[DeliveryTime]);
         Assert.Single(plainAfter.MessageAnnotations.Map);
+    }
+
+    /// <summary>Pins the switches on the stored format and encoding to <see cref="OutboxContentTypes"/>, for every value and one that is not stored.</summary>
+    [Fact]
+    public void ContentTypeAndEncoding_ForEveryStoredValue_AreWhatOutboxContentTypesNames()
+    {
+        foreach (var format in Enum.GetValues<OutboxContentFormat>().Append((OutboxContentFormat)99))
+        {
+            Assert.Equal(OutboxWireText.ContentType(null, null, format), Amqp10Messages.ContentType(null, null, format).ToString());
+            Assert.Same(Amqp10Messages.ContentType(null, null, format), Amqp10Messages.ContentType(null, null, format));
+        }
+        Assert.Equal("text/plain", Amqp10Messages.ContentType("text/plain", null, OutboxContentFormat.Json).ToString());
+        foreach (var encoding in Enum.GetValues<OutboxContentEncoding>().Append((OutboxContentEncoding)99))
+            Assert.Equal(OutboxContentTypes.ContentEncoding(encoding), Amqp10Messages.ContentEncoding(encoding)?.ToString());
     }
 }

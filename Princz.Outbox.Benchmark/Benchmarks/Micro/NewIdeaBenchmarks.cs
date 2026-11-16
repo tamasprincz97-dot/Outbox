@@ -60,8 +60,9 @@ public class N04_ClassifyRowFetch : MicroBenchmark
 }
 
 /// <summary>
-/// New idea 5: <c>OutboxMessageBatch.CopyFrom</c> grows its payload slab by doubling from 128 bytes. The arm adds the
-/// lengths up first and reserves the slab once. Library members on both sides.
+/// New idea 5: <c>OutboxMessageBatch.CopyFrom</c> grew its payload slab by doubling from 128 bytes. The arm adds the
+/// lengths up first and reserves the slab once, which the library now does. Control is a copy of the old <c>CopyFrom</c>
+/// over the library's batch members.
 /// </summary>
 public class N05_CopyFromPresize : MicroBenchmark
 {
@@ -77,7 +78,18 @@ public class N05_CopyFromPresize : MicroBenchmark
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        using var batch = OutboxMessageBatch.CopyFrom(_messages);
+        ReadOnlySpan<OutboxStoredMessage> messages = _messages;
+        using var batch = new OutboxMessageBatch(messages.Length);
+        foreach (ref readonly var message in messages)
+        {
+            var contentLength = message.Content.Length;
+            var traceParentLength = message.TraceParent.Length;
+            var data = batch.ReservePayload(checked(contentLength + traceParentLength)).Span;
+            message.Content.Span.CopyTo(data);
+            message.TraceParent.Span.CopyTo(data[contentLength..]);
+            batch.Add(message.Id, message.TypeId, contentLength, message.RetryCount, message.Format, message.Encoding,
+                traceParentLength, message.CorrelationId);
+        }
         return batch.Count;
     }
 
@@ -164,7 +176,7 @@ public class N07_TimeOrderedCheck : MicroBenchmark
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        foreach (var id in _ids) OutboxMessageIds.EnsureTimeOrdered(id, Now, Skew, MaxAge);
+        foreach (var id in _ids) EnsureOnDateTimeOffsets(id, Now, Skew, MaxAge);
         return _ids.Length;
     }
 
@@ -173,6 +185,15 @@ public class N07_TimeOrderedCheck : MicroBenchmark
     {
         foreach (var id in _ids) EnsureOnTicks(id, Now, Skew, MaxAge);
         return _ids.Length;
+    }
+
+    // The library's check before it moved to ticks.
+    private static void EnsureOnDateTimeOffsets(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge)
+    {
+        var ms = OutboxMessageIds.GetUnixMilliseconds(id);
+        var floor = OutboxMessageIds.MinTimestamp.ToUnixTimeMilliseconds();
+        if (maxAge is { } age) floor = Math.Max(floor, (now - age).ToUnixTimeMilliseconds());
+        if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds()) throw new ArgumentException("not time-ordered");
     }
 
     private static void EnsureOnTicks(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge)
@@ -220,7 +241,7 @@ public class N08_TypeIdCache : MicroBenchmark
 
     // A writer is generic over the event type and is not inlined into its caller.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int Lookup<T>() => MessageTypeHelper.GetIdFromType<T>();
+    private static int Lookup<T>() => MessageTypeHelper.GetIdFromType(typeof(T)); // the library's GetIdFromType<T> before the field
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int Cached<T>()
@@ -387,7 +408,20 @@ public class N13_NotifierPendingFlag : MicroBenchmark
         }
     }
 
-    private readonly OutboxNotifier _notifier = new();
+    // The library's notifier before the flag.
+    private sealed class Unflagged
+    {
+        private readonly Channel<byte> _channel = Channel.CreateBounded<byte>(new BoundedChannelOptions(1)
+        {
+            FullMode = BoundedChannelFullMode.DropWrite,
+            SingleReader = true,
+            AllowSynchronousContinuations = false,
+        });
+
+        internal void SignalNewMessages() => _channel.Writer.TryWrite(0);
+    }
+
+    private readonly Unflagged _notifier = new();
     private readonly Flagged _flagged = new();
 
     [Benchmark(Baseline = true)]

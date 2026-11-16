@@ -1,4 +1,7 @@
+using System.Runtime.InteropServices;
 using BenchmarkDotNet.Attributes;
+using Npgsql;
+using NpgsqlTypes;
 using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Benchmark.Micro;
@@ -6,12 +9,12 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// <summary>
 /// New idea 19: the Batch writer's pooled buffer clears every insert it has ever cached when it goes back to its pool, so
 /// after one large unit of work every later commit walks up to 1024 of them. Both arms bind one row to the library's
-/// buffer and reset it: control on a buffer that once served 1024 rows, the arm on one that only ever served one, which is
-/// what clearing just the bound inserts would cost. No connection: the bind only stores the references it is given.
+/// buffer and reset it: control on a copy of the old buffer that once served 1024 rows, the arm on the library's buffer
+/// that only ever served one, which is what clearing just the bound inserts costs. No connection: the bind only stores the references it is given.
 /// </summary>
 public class N19_ResetBoundInserts : MicroBenchmark
 {
-    private readonly NpgsqlBatchWriteBuffer _afterLargeUnit = new(OutboxLayoutSql.Single);
+    private readonly WalkAllBuffer _afterLargeUnit = new(OutboxLayoutSql.Single);
     private readonly NpgsqlBatchWriteBuffer _smallUnitsOnly = new(OutboxLayoutSql.Single);
     private readonly ReadOnlyMemory<byte> _content = new byte[1024 * 16];
     private OutboxContentMetadata[] _oneRow = null!;
@@ -41,6 +44,81 @@ public class N19_ResetBoundInserts : MicroBenchmark
     {
         _smallUnitsOnly.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
         return _smallUnitsOnly.TryReset();
+    }
+
+    /// <summary>The library's NpgsqlBatchWriteBuffer before N19: TryReset walks every cached insert.</summary>
+    private sealed class WalkAllBuffer(OutboxLayoutSql sql)
+    {
+        private readonly NpgsqlBatch _batch = new();
+        private readonly List<Insert> _inserts = [];
+        private readonly NpgsqlBatchCommand _commit = new("COMMIT");
+        private const int MaxRetained = 1024;
+
+        [StructLayout(LayoutKind.Auto)]
+        private readonly struct Insert
+        {
+            internal readonly NpgsqlParameter<Guid> Id = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
+            internal readonly NpgsqlParameter<int> Type = new() { NpgsqlDbType = NpgsqlDbType.Integer };
+            internal readonly NpgsqlParameter<short> Format = new() { NpgsqlDbType = NpgsqlDbType.Smallint };
+            internal readonly NpgsqlParameter<short> Encoding = new() { NpgsqlDbType = NpgsqlDbType.Smallint };
+            internal readonly NpgsqlParameter<Guid?> Correlation = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
+            internal readonly NpgsqlParameter<string?> TraceParent = new() { NpgsqlDbType = NpgsqlDbType.Text };
+            internal readonly NpgsqlParameter<ReadOnlyMemory<byte>> Content = new() { NpgsqlDbType = NpgsqlDbType.Bytea };
+            internal readonly NpgsqlBatchCommand Command;
+
+            internal Insert(string text) => Command = new(text)
+            {
+                Parameters = { Id, Type, Format, Encoding, Correlation, TraceParent, Content },
+            };
+        }
+
+        private static NpgsqlBatchCommand Reset(NpgsqlBatchCommand command)
+        {
+#pragma warning disable S1656 // Deliberate: the setter is what drops the prepared statement.
+            command.CommandText = command.CommandText;
+#pragma warning restore S1656
+            return command;
+        }
+
+        internal int Cached => _inserts.Count;
+
+        internal NpgsqlBatch Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlySpan<OutboxContentMetadata> rows,
+            ReadOnlyMemory<byte> content, OutboxContentFormat format, bool end)
+        {
+            var commands = _batch.BatchCommands;
+            while (_inserts.Count < rows.Length) _inserts.Add(new Insert(sql.Insert));
+            var inserts = CollectionsMarshal.AsSpan(_inserts)[..rows.Length];
+            for (var i = 0; i < inserts.Length; i++)
+            {
+                ref readonly var insert = ref inserts[i];
+                ref readonly var row = ref rows[i];
+                insert.Id.TypedValue = row.MessageId;
+                insert.Type.TypedValue = row.TypeId;
+                insert.Format.TypedValue = (short)format;
+                insert.Encoding.TypedValue = (short)row.Encoding;
+                insert.Correlation.TypedValue = row.CorrelationId;
+                insert.TraceParent.TypedValue = row.TraceParent;
+                insert.Content.TypedValue = content.Slice(row.Offset, row.Size);
+                commands.Add(Reset(insert.Command));
+            }
+            if (end) commands.Add(Reset(_commit));
+            _batch.Connection = connection;
+            _batch.Transaction = transaction;
+            return _batch;
+        }
+
+        internal bool TryReset()
+        {
+            _batch.BatchCommands.Clear();
+            _batch.Transaction = null;
+            _batch.Connection = null;
+            foreach (ref readonly var insert in CollectionsMarshal.AsSpan(_inserts))
+            {
+                insert.Content.TypedValue = default;
+                insert.TraceParent.TypedValue = null;
+            }
+            return _inserts.Count <= MaxRetained;
+        }
     }
 }
 

@@ -242,7 +242,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             // The client refuses the call itself when it is disposed: nothing was sent.
             try
             {
-                var filled = FillHeaders(headers, message, out var key);
+                var filled = FillHeaders(ref headers, message, out var key);
                 pending = _produce(_producer, topic.Name, key, message.Content, filled, ct);
             }
             catch (ObjectDisposedException) { return Disposed; }
@@ -363,8 +363,13 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         finally
         {
             // Only after an exception is a record left here: nobody will read its result, so its waiter must not wait for that.
-            for (var left = settled; left < sent; left++) waiters[left]?.Forget();
-            waiters.AsSpan(0, count).Clear();
+            // The slots before settled were nulled when read and those from sent on were never written, so only the sends
+            // still in flight are cleared, none on a normal exit.
+            for (var left = settled; left < sent; left++)
+            {
+                waiters[left]?.Forget();
+                waiters[left] = null;
+            }
             ArrayPool<KafkaDekafDeliveryWaiter?>.Shared.Return(waiters);
         }
     }
@@ -387,7 +392,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         var waiter = Rent(topic, probe);
         try
         {
-            var headers = FillHeaders(waiter.Headers, message, out var key);
+            var headers = FillHeaders(ref waiter.Headers, message, out var key);
             appended = new Appended(_fire(_producer, topic.Name, key, message.Content, headers, waiter.OnReport), default);
             return waiter;
         }
@@ -443,13 +448,9 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         return null;
     }
 
-    private Headers FillHeaders(KafkaDekafRecordHeaders headers, in OutboxStoredMessage message, out byte[]? key)
-    {
-        var encoding = OutboxContentTypes.ContentEncoding(message.Encoding);
-        return headers.Fill(message, _keyByCorrelationId, OutboxWireText.TypeNameUtf8(message.TypeId),
-            OutboxWireText.Utf8(OutboxWireText.ContentType(_contentType, _serializer, message.Format)),
-            encoding is null ? null : OutboxWireText.Utf8(encoding), out key);
-    }
+    private Headers FillHeaders(ref KafkaDekafRecordHeaders headers, in OutboxStoredMessage message, out byte[]? key) =>
+        headers.Fill(message, _keyByCorrelationId, OutboxWireText.TypeNameUtf8(message.TypeId),
+            OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format), OutboxWireText.ContentEncodingUtf8(message.Encoding), out key);
 
     /// <summary>
     /// Seals the client's open batches and waits until the batches it holds now have left it. Only a nudge and a wait: the

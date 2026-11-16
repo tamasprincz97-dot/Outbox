@@ -104,14 +104,8 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     /// connect, or dropped while waiting for the ack), it reports an <see cref="OutboxPublishStatus.Outage"/> instead. A
     /// disposed publisher reports an <see cref="OutboxPublishStatus.Outage"/> and sends nothing.
     /// </remarks>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        if (!TryEnter()) return Disposed;
-        try { return await SendAsync(message, ct); }
-        finally { Leave(); }
-    }
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+        SendAsync(message, counted: true, ct);
 
     /// <summary>
     /// Sends the batch as concurrent requests on the caller's connection, up to <paramref name="maxInFlight"/> waiting for
@@ -154,7 +148,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 if (started < count && started - settled < window && !outage && !ct.IsCancellationRequested)
                 {
 #pragma warning disable CA2012 // kept to be awaited once, below, in starting order
-                    sends[started % window] = SendAsync(messages[started], ct);
+                    sends[started % window] = SendAsync(messages[started], counted: false, ct);
 #pragma warning restore CA2012
                     started++;
                     continue;
@@ -184,36 +178,52 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     /// One request and its PubAck. Throws only <see cref="OperationCanceledException"/> for a canceled <paramref name="ct"/>
     /// while the connection is open; every other failure is classified.
     /// </summary>
+    /// <param name="counted">
+    /// A single publish: checks the token, counts itself in flight and leaves on every exit, in this one state machine. A
+    /// batch send is counted by its batch.
+    /// </param>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, CancellationToken ct)
+    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, bool counted, CancellationToken ct)
     {
-        // The client would hold the publish until it reconnects or the deadline passes, and the batch its row locks with it.
-        if (_connection.ConnectionState is NatsConnectionState.Reconnecting or NatsConnectionState.Failed) return Disconnected;
-        var headers = _headers.TryDequeue(out var reused) ? reused : new NatsHeaders();
+        if (counted)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!TryEnter()) return Disposed;
+        }
         try
         {
-            headers[NatsOutboxHeaders.MessageId] = message.Id.ToString("D");
-            headers[NatsOutboxHeaders.Type] = OutboxWireText.TypeName(message.TypeId);
-            headers[NatsOutboxHeaders.ContentType] = ContentTypeOf(message);
-            if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
-            if (message.CorrelationId is { } correlation) headers[NatsOutboxHeaders.CorrelationId] = correlation.ToString("D");
-            if (!message.TraceParent.IsEmpty) headers[NatsOutboxHeaders.TraceParent] = System.Text.Encoding.ASCII.GetString(message.TraceParent.Span);
-            // The client copies payload and headers before this completes, also when it first waits for a reconnect.
-            var reply = await _connection.RequestAsync(SubjectFor(message.TypeId), message.Content, headers,
-                NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsJSJsonSerializer<PubAckResponse>.Default, requestOpts: null,
-                _replyOpts, ct);
-            return Classify(reply);
-        }
-        // Canceled while the connection is not open is an outage too: waiting for a connect, nothing was written.
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested
-                                   || _connection.ConnectionState != NatsConnectionState.Open)
-        {
-            return Classify(ex);
+            // The client would hold the publish until it reconnects or the deadline passes, and the batch its row locks with it.
+            if (_connection.ConnectionState is NatsConnectionState.Reconnecting or NatsConnectionState.Failed) return Disconnected;
+            var headers = _headers.TryDequeue(out var reused) ? reused : new NatsHeaders();
+            try
+            {
+                headers[NatsOutboxHeaders.MessageId] = message.Id.ToString("D");
+                headers[NatsOutboxHeaders.Type] = OutboxWireText.TypeName(message.TypeId);
+                headers[NatsOutboxHeaders.ContentType] = ContentTypeOf(message);
+                if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
+                if (message.CorrelationId is { } correlation) headers[NatsOutboxHeaders.CorrelationId] = correlation.ToString("D");
+                if (!message.TraceParent.IsEmpty) headers[NatsOutboxHeaders.TraceParent] = System.Text.Encoding.ASCII.GetString(message.TraceParent.Span);
+                // The client copies payload and headers before this completes, also when it first waits for a reconnect.
+                var reply = await _connection.RequestAsync(SubjectFor(message.TypeId), message.Content, headers,
+                    NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsJSJsonSerializer<PubAckResponse>.Default, requestOpts: null,
+                    _replyOpts, ct);
+                return Classify(reply);
+            }
+            // Canceled while the connection is not open is an outage too: waiting for a connect, nothing was written.
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested
+                                       || _connection.ConnectionState != NatsConnectionState.Open)
+            {
+                return Classify(ex);
+            }
+            finally
+            {
+                headers.Clear();
+                _headers.Enqueue(headers);
+            }
         }
         finally
         {
-            headers.Clear();
-            _headers.Enqueue(headers);
+            if (counted) Leave();
         }
     }
 

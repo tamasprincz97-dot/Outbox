@@ -4,7 +4,7 @@ using CommunityToolkit.Diagnostics;
 namespace Princz.Outbox.Persistence.Npgsql;
 
 /// <summary>
-/// A unit of work's state. The Npgsql writers claim the one commit with a compare-and-swap, and a dispose that arrives during
+/// A unit of work's state. The writers (Npgsql and EF Core) claim the one commit with a compare-and-swap, and a dispose that arrives during
 /// the commit waits for its end, so nothing the commit still uses is released under it.
 /// </summary>
 internal sealed class OutboxWriterLifetime
@@ -15,7 +15,8 @@ internal sealed class OutboxWriterLifetime
     private TaskCompletionSource? _commitEnded;
     private SemaphoreSlim? _operation;
 
-    /// <summary>Serialises commit and dispose for the writers that still wait on it (EF Core); created on first use.</summary>
+    /// <summary>The semaphore the EF Core writer serialised commit and dispose with; kept for the N20 benchmark's control arm
+    /// and the producer prototype only. Created on first use.</summary>
     internal SemaphoreSlim Operation => LazyInitializer.EnsureInitialized(ref _operation, static () => new SemaphoreSlim(1, 1));
 
     internal void EnsureActive()
@@ -35,7 +36,7 @@ internal sealed class OutboxWriterLifetime
 
     internal void CommitFailed() => EndCommit(Failed);
 
-    /// <summary>For a writer that holds <see cref="Operation"/>, so that no commit runs beside it.</summary>
+    /// <summary>For a caller that holds <see cref="Operation"/>, so that no commit runs beside it (benchmarks only).</summary>
     internal bool BeginDispose() => Interlocked.Exchange(ref _state, Disposed) != Disposed;
 
     /// <summary>

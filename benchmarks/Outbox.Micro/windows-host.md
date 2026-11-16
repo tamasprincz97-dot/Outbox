@@ -70,13 +70,16 @@ It changes three settings of the **High performance** plan and makes it active:
 - **Core parking off** (`CPMINCORES` 100), so a parked core is not woken in the middle of a run.
 
 It changes the High performance plan and not the active one because BenchmarkDotNet switches every benchmark process
-to High performance and back. The old values go to `%LOCALAPPDATA%\outbox-windows-host-backup.json`, which `restore`
-reads. SMT can only be switched off in the firmware; step 4 makes it irrelevant instead.
+to High performance and back. The old values (AC and DC) and the plan that was active go to
+`%LOCALAPPDATA%\outbox-windows-host-backup.json`, which `restore` reads to put both back. If a value cannot be read,
+`tune` stops before it changes anything. SMT can only be switched off in the firmware; step 4 makes it irrelevant instead.
 
 ## Step 4: reserve two cores (administrator, needs a reboot)
 
-Windows has no `isolcpus`, but its kernel honours a reserved set of processors that the scheduler leaves alone unless
-a process asks for them by affinity. Pick two physical cores away from processor 0, which takes most interrupts, and
+Windows has no `isolcpus`. The `ReservedCpuSets` registry value below asks the scheduler to leave a set of logical
+processors alone unless a process asks for them by affinity. It is undocumented on client Windows (Microsoft documents
+core reservation only through the IoT Enterprise configuration), so the Task Manager check below is required, not
+optional. Pick two physical cores away from processor 0, which takes most interrupts, and
 reserve both logical processors of each, so the SMT sibling stays idle too.
 
 Find the topology first. On Windows each physical core is two adjacent logical processors (0 and 1, 2 and 3, ...);
@@ -94,7 +97,7 @@ Give the measured processes one logical processor on each reserved core, 14 and 
 `81920`. That is the `MICRO_AFFINITY` of step 5. BenchmarkDotNet's own process, the build and everything else stay on
 the other cores, because they ask for no affinity.
 
-While the run goes, Task Manager's Performance tab (Logical processors view) should show load on 14 and 16 only, with
+Required: while the first round runs, Task Manager's Performance tab (Logical processors view) should show load on 14 and 16 only, with
 15 and 17 idle. If 14 and 16 stay idle and the run goes on, the reservation keeps the pinned process out too: delete the
 value, reboot, and measure with `MICRO_AFFINITY` alone.
 

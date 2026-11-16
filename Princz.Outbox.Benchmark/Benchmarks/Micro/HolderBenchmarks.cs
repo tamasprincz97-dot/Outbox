@@ -381,6 +381,9 @@ public class M14_PendingEventEntries : MicroBenchmark
 /// <summary>Audit item 15: one page of dead-letter rows for an administrator, as record objects or as record values.</summary>
 public class M15_DeadLetterRows : MicroBenchmark
 {
+    // The library type before M15, kept so Control still measures the old record class.
+    private sealed record DeadLetterObject(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
+
     private readonly record struct DeadLetterValue(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
 
     private static readonly DateTime FailedOn = new(2026, 11, 16, 0, 0, 0, DateTimeKind.Utc);
@@ -392,8 +395,8 @@ public class M15_DeadLetterRows : MicroBenchmark
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        var rows = new List<OutboxDeadLetter>(Rows);
-        for (var i = 0; i < Rows; i++) rows.Add(new OutboxDeadLetter(_ids[i], i & 7, 5, "broker said no", FailedOn));
+        var rows = new List<DeadLetterObject>(Rows);
+        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterObject(_ids[i], i & 7, 5, "broker said no", FailedOn));
         return rows.Count;
     }
 

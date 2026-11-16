@@ -18,7 +18,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// </remarks>
 internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction,
     OutboxMessageBatch messages, bool[]? external, IOutboxDispatchSession session, NpgsqlOutboxStore store, OutboxReadLane lane)
-    : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>
+    : IOutboxReadBatch, IReadOnlyList<OutboxStoredMessage>, IOutboxBatchIds
 {
     private const int Open = 0, Finished = 1, Disposed = 2;
     private int _state;
@@ -42,6 +42,13 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) == Disposed, this);
             return messages[index];
         }
+    }
+
+    /// <summary>The dispatcher's id read: one call and one check per batch instead of a whole message per row.</summary>
+    public void CopyIdsTo(Span<Guid> destination)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _state) == Disposed, this);
+        messages.CopyIdsTo(destination);
     }
 
     public IEnumerator<OutboxStoredMessage> GetEnumerator()
@@ -173,7 +180,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         for (var i = 0; i < failures.Length; i++) outcomes[confirmed.Length + i] = failures[i].Id;
         outcomes.Sort();
         var owned = scratch.Slice(total, messages.Count);
-        for (var i = 0; i < owned.Length; i++) owned[i] = messages.GetId(i);
+        messages.CopyIdsTo(owned);
         owned.Sort();
         var position = 0;
         for (var i = 0; i < outcomes.Length; i++)

@@ -255,7 +255,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         await using var command = connection.CreateCommand();
         command.CommandText = Sql.DeadLetters;
         command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = limit });
-        var items = new List<OutboxDeadLetter>();
+        // Presized: grown by doubling, the 40-byte value rows would allocate more than the 8-byte references they replace.
+        // ponytail: capped at 256, so a large limit over few rows does not reserve its whole size.
+        var items = new List<OutboxDeadLetter>(Math.Min(limit, 256));
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {

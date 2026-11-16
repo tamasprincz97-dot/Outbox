@@ -93,4 +93,5 @@ public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOut
 /// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
 public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter);
-public sealed record OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
+/// <summary>One dead-lettered row for an administrator. A value: a page of rows is one array, with no object per row.</summary>
+public readonly record struct OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);

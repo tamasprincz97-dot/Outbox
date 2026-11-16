@@ -520,6 +520,69 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
 }
 
 /// <summary>
+/// A single publish counts itself in flight and leaves in one method; these pin that every way out of it leaves, so a
+/// disposal is not kept waiting. No server: the connection is scripted.
+/// </summary>
+public sealed class NatsOutboxPublisherInFlightTests
+{
+    [Fact]
+    public async Task EveryExitOfASinglePublish_Leaves_SoDisposalCompletesAtOnce()
+    {
+        var connection = ScriptedNatsConnection.Create();
+        var publisher = new NatsOutboxPublisher(connection.Connection, new NatsOutboxPublisherOptions { Subject = "orders" });
+
+        connection.Reply = _ => new(new NatsMsg<PubAckResponse>("orders", null, 0, null, new PubAckResponse { Stream = "s", Seq = 1 }, null));
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+        connection.Reply = _ => ValueTask.FromException<NatsMsg<PubAckResponse>>(new InvalidOperationException("simulated"));
+        Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+        using (var deadline = new CancellationTokenSource())
+        {
+            connection.Reply = _ =>
+            {
+                deadline.Cancel();
+                return ValueTask.FromCanceled<NatsMsg<PubAckResponse>>(deadline.Token);
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await publisher.PublishAsync(NatsTestServer.Message(), deadline.Token));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await publisher.PublishAsync(NatsTestServer.Message(), deadline.Token));
+        }
+        connection.State = NatsConnectionState.Reconnecting;
+        Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+        connection.State = NatsConnectionState.Open;
+        var ack = new TaskCompletionSource<NatsMsg<PubAckResponse>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.Reply = _ => new(ack.Task);
+        var held = publisher.PublishAsync(NatsTestServer.Message()).AsTask();
+
+        var disposing = publisher.DisposeAsync().AsTask();
+        Assert.False(disposing.IsCompleted);
+        ack.SetResult(new NatsMsg<PubAckResponse>("orders", null, 0, null, new PubAckResponse { Stream = "s", Seq = 2 }, null));
+        await disposing.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(OutboxPublishStatus.Published, (await held).Status);
+        Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+        Assert.True(publisher.DisposeAsync().IsCompleted);
+    }
+}
+
+/// <summary>A connection with a state the test sets and a PubAck reply the test scripts; it sends nothing.</summary>
+public class ScriptedNatsConnection : DispatchProxy
+{
+    public NatsConnectionState State { get; set; } = NatsConnectionState.Open;
+    public Func<CancellationToken, ValueTask<NatsMsg<PubAckResponse>>> Reply { get; set; } = _ => throw new InvalidOperationException("No reply scripted.");
+
+    public static ScriptedNatsConnection Create() => (ScriptedNatsConnection)(object)Create<INatsConnection, ScriptedNatsConnection>();
+
+    public INatsConnection Connection => (INatsConnection)(object)this;
+
+    protected override object? Invoke(MethodInfo? method, object?[]? args) => method!.Name switch
+    {
+        "get_" + nameof(INatsConnection.ConnectionState) => State,
+        "get_" + nameof(INatsConnection.Opts) => NatsOpts.Default,
+        nameof(INatsConnection.RequestAsync) when method.ReturnType == typeof(ValueTask<NatsMsg<PubAckResponse>>) => Reply((CancellationToken)args![^1]!),
+        _ => throw new NotSupportedException(method.Name),
+    };
+}
+
+/// <summary>
 /// A real connection that counts the publisher's requests and how many are in flight together, and can hold each one
 /// before it is sent until the test lets them go.
 /// </summary>

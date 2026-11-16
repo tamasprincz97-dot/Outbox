@@ -137,8 +137,10 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly TaskCompletionSource _producingStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Replaced under _gate after a fatal error.
     private Generation _generation;
-    // Tracked under _gate from just before Produce until a report, a local refusal or shutdown.
-    private readonly HashSet<KafkaDeliveryWaiter> _inFlight = new();
+    // Tracked under _gate from just before Produce until a report, a local refusal or shutdown. Each waiter holds its index
+    // (KafkaDeliveryWaiter.Slot), so removal swaps the last entry in instead of hashing.
+    private readonly List<KafkaDeliveryWaiter> _inFlight = new();
+    // Counted in under _gate, counted out without it (interlocked); disposal fences its flag before reading this.
     private int _producing;
     private KafkaOutboxPublisher? _isolatedPublisher;
     private bool _disposed;
@@ -231,18 +233,31 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     /// librdkafka copies the content inside the Produce call, so nothing reads the message's memory after this call completes.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
-        ct.ThrowIfCancellationRequested();
+        // A canceled task, not a throw, as the async method this replaced returned.
+        if (ct.IsCancellationRequested) return ValueTask.FromCanceled<OutboxPublishResult>(ct);
+        var waiter = RentWaiter();
+        var outcome = TryProduce(message, waiter, out var failure);
+        // The waiter is the publish: no state machine per message. Its continuations run on the thread pool, never on the
+        // poll thread that reports, and the caller awaits it once, as any ValueTask.
+        if (outcome == Produced) return waiter.WaitAsync(ct);
+        waiter.Disarm();
+        return outcome == NotProduced ? new ValueTask<OutboxPublishResult>(failure) : PublishWhenRoomAsync(message, ct);
+    }
+
+    /// <summary>The rest of <see cref="PublishAsync"/> after librdkafka's queue was full: wait for room and produce again.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxPublishResult> PublishWhenRoomAsync(OutboxStoredMessage message, CancellationToken ct)
+    {
         while (true)
         {
+            if (!await WaitForRoomAsync(ct)) return OutboxPublishResult.NotSent;
             var waiter = RentWaiter();
             var outcome = TryProduce(message, waiter, out var failure);
             if (outcome == Produced) return await waiter.WaitAsync(ct);
             waiter.Disarm();
             if (outcome == NotProduced) return failure;
-            if (!await WaitForRoomAsync(ct)) return OutboxPublishResult.NotSent;
         }
     }
 
@@ -328,7 +343,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         }
         finally
         {
-            waiters.AsSpan(0, count).Clear();
+            // Every slot below settled was nulled when read and none at or above sent was written: only [settled, sent) can
+            // still hold a waiter, and on a normal exit it is empty.
+            waiters.AsSpan(settled, sent - settled).Clear();
             ArrayPool<KafkaDeliveryWaiter?>.Shared.Return(waiters);
         }
     }
@@ -346,10 +363,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         if (producer is null) return NotProduced;
         try
         {
-            var encoding = OutboxContentTypes.ContentEncoding(message.Encoding);
             producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
-                OutboxWireText.TypeNameUtf8(message.TypeId), OutboxWireText.Utf8(ContentTypeOf(message)),
-                encoding is null ? null : OutboxWireText.Utf8(encoding)), waiter.OnReport);
+                OutboxWireText.TypeNameUtf8(message.TypeId), OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format),
+                OutboxWireText.ContentEncodingUtf8(message.Encoding)), waiter.OnReport);
             return Produced;
         }
         catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
@@ -371,8 +387,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         }
         finally
         {
-            lock (_gate)
-                if (--_producing == 0 && _disposed) _producingStopped.TrySetResult();
+            // Off the lock. The interlocked decrement is a full fence before the read of the flag; disposal fences the other way.
+            if (Interlocked.Decrement(ref _producing) == 0 && Volatile.Read(ref _disposed)) _producingStopped.TrySetResult();
         }
     }
 
@@ -395,7 +411,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 }
                 if (_generation.Fatal is { } fatal)
                 {
-                    if (_inFlight.Count != 0 || _producing != 0)
+                    if (_inFlight.Count != 0 || Volatile.Read(ref _producing) != 0)
                     {
                         failure = OutboxPublishResult.Outage(Describe(fatal));
                         return null;
@@ -408,10 +424,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                         return null;
                     }
                 }
-#pragma warning disable SS004 // Reference identity is the point: one waiter object per message in flight.
+                waiter.Slot = _inFlight.Count;
                 _inFlight.Add(waiter);
-#pragma warning restore SS004
-                _producing++;
+                Interlocked.Increment(ref _producing);
                 failure = default;
                 return _generation.Producer;
             }
@@ -425,7 +440,13 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     {
         lock (_gate)
         {
-            _inFlight.Remove(waiter);
+            var slot = waiter.Slot;
+            // Already counted out: a second call must not move another waiter.
+            if (slot < 0) return;
+            var last = _inFlight[^1];
+            _inFlight[last.Slot = slot] = last;
+            _inFlight.RemoveAt(_inFlight.Count - 1);
+            waiter.Slot = -1;
             if (_inFlight.Count == 0 && _disposed) _drained.TrySetResult();
         }
     }
@@ -458,8 +479,6 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     // ! The lambda runs only when _topicForType is set; the first branch takes null.
     private TopicPartition TopicFor(int typeId) => _topicForType is null ? _topic
         : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
-
-    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
     /// <summary>The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for.</summary>
     internal static OutboxPublishResult Classify(Error error, bool reported = false, bool isolated = false)
@@ -514,7 +533,10 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             {
                 _disposed = true;
                 if (_inFlight.Count == 0) _drained.TrySetResult();
-                if (_producing == 0) _producingStopped.TrySetResult();
+                // TryProduce counts itself out without the lock: a full fence between this flag and the read of the count, so
+                // either this read sees zero or that decrement sees the flag.
+                Interlocked.MemoryBarrier();
+                if (Volatile.Read(ref _producing) == 0) _producingStopped.TrySetResult();
                 // Off the lock: disposing the producer waits for its poll thread, which may be about to call Leave.
                 _disposeTask = Task.Run(DisposeCoreAsync);
             }

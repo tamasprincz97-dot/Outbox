@@ -16,7 +16,8 @@ namespace Princz.Outbox.Benchmark.Outbox;
 [MemoryDiagnoser]
 public class KafkaClientMessageBenchmark
 {
-    private readonly KafkaDekafRecordHeaders _dekafHeaders = new();
+    // Not readonly: the headers are a mutable value, and a readonly field would fill a copy.
+    private KafkaDekafRecordHeaders _dekafHeaders = new();
     private OutboxStoredMessage _message;
     private byte[] _type = [];
     private byte[] _contentType = [];

@@ -23,6 +23,11 @@ public static class OutboxMessageIds
     /// <summary>The oldest id time any writer accepts.</summary>
     public static readonly DateTimeOffset MinTimestamp = new(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    private const long MinUnixMilliseconds = 1_577_836_800_000; // MinTimestamp
+    private const long UnixEpochMilliseconds = 62_135_596_800_000; // 1970-01-01 in milliseconds since 0001-01-01
+    private const long MaxUnixMilliseconds = 253_402_300_799_999; // DateTimeOffset.MaxValue
+    private const long MinUnixMillisecondsOfDateTime = -UnixEpochMilliseconds; // DateTimeOffset.MinValue
+
     // The timestamp occupies the first two GUID fields: a 32-bit field followed by a 16-bit field.
     private const int GuidSize = 16;
     private const int LowTimestampBits = 16;
@@ -63,16 +68,22 @@ public static class OutboxMessageIds
     /// <exception cref="ArgumentException">The id's time is outside that range.</exception>
     public static void EnsureTimeOrdered(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge = null)
     {
+        // On ticks rather than DateTimeOffset values: no range checks, and an absurd skew or age widens the range instead of throwing.
         var ms = GetUnixMilliseconds(id);
-        var floor = MinTimestamp.ToUnixTimeMilliseconds();
-        if (maxAge is { } age) floor = Math.Max(floor, (now - age).ToUnixTimeMilliseconds());
-        if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds())
-            Throw(id, ms, floor, now, maxClockSkew);
+        var nowTicks = now.UtcTicks;
+        var floor = MinUnixMilliseconds;
+        if (maxAge is { } age) floor = Math.Max(floor, (nowTicks - age.Ticks) / TimeSpan.TicksPerMillisecond - UnixEpochMilliseconds);
+        // A skew past long.MaxValue ticks would wrap; saturate it.
+        var upperTicks = maxClockSkew.Ticks > long.MaxValue - nowTicks ? long.MaxValue : nowTicks + maxClockSkew.Ticks;
+        var upper = upperTicks / TimeSpan.TicksPerMillisecond - UnixEpochMilliseconds;
+        if (ms < floor || ms > upper)
+            Throw(id, ms, floor, upper);
 
 #pragma warning disable CA2208, S3928 // Every public writer takes the event as its "message" argument, and callers read that name.
-        static void Throw(Guid id, long ms, long floor, DateTimeOffset now, TimeSpan maxClockSkew) => throw new ArgumentException(
-            $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{DateTimeOffset.FromUnixTimeMilliseconds(floor):O}, {now + maxClockSkew:O}]. " +
+        static void Throw(Guid id, long ms, long floor, long upper) => throw new ArgumentException(
+            $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{AsTime(floor):O}, {AsTime(upper):O}]. " +
             "Ids must be time-ordered: a ULID (OutboxMessageIds.New()) or a UUIDv7 (Guid.CreateVersion7()) made now.", "message");
 #pragma warning restore CA2208, S3928
+        static DateTimeOffset AsTime(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(Math.Clamp(ms, MinUnixMillisecondsOfDateTime, MaxUnixMilliseconds));
     }
 }

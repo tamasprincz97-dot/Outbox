@@ -26,6 +26,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
     private readonly OutboxWriterLifetime _lifetime = new();
     private readonly IOutboxNotifier? _notifier = notifier;
     private int _messages;
+    private long _idUpperMs;
 
     public void AddOutboxMessage<TK>(TK message) where TK : IOutboxEvent
     {
@@ -37,7 +38,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
 
     public OutboxMessageEntity CreateOutboxMessageObject<TK>(TK message) where TK : IOutboxEvent
     {
-        var id = OutboxEventId.ForEnqueue(message, _timeProvider.GetUtcNow(), _maxIdClockSkew, _maxIdAge);
+        var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
         var (content, encoding) = _outboxSerializer.Serialize(message);
         return new OutboxMessageEntity()
         {
@@ -51,36 +52,30 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
         };
     }
 
+    /// <summary>
+    /// Saves and commits once. A second commit, concurrent or later, throws at once; a commit canceled before it starts leaves
+    /// the unit open.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask CommitAsync(CancellationToken ct = default)
     {
-        await _lifetime.Operation.WaitAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        _lifetime.BeginCommit();
         try
         {
-            _lifetime.BeginCommit();
-            try
-            {
-                await _context.SaveChangesAsync(ct);
-                await _dbTransaction.CommitAsync(ct);
-                _lifetime.Committed(_notifier, _messages);
-            }
-            catch { _lifetime.CommitFailed(); throw; }
+            await _context.SaveChangesAsync(ct);
+            await _dbTransaction.CommitAsync(ct);
+            _lifetime.Committed(_notifier, _messages);
         }
-        finally { _lifetime.Operation.Release(); }
+        catch { _lifetime.CommitFailed(); throw; }
     }
 
+    /// <summary>Waits for a running commit to end, then releases the transaction and the context once.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     public async ValueTask DisposeAsync()
     {
-        await _lifetime.Operation.WaitAsync();
-        try
-        {
-#pragma warning disable CA1849, S6966, VSTHRD103 // This writer holds Operation, so no commit runs beside it and there is nothing to wait for.
-            if (!_lifetime.BeginDispose()) return;
-#pragma warning restore CA1849, S6966, VSTHRD103
-            try { await _dbTransaction.DisposeAsync(); }
-            finally { await _context.DisposeAsync(); }
-        }
-        finally { _lifetime.Operation.Release(); }
+        if (!await _lifetime.BeginDisposeAsync()) return;
+        try { await _dbTransaction.DisposeAsync(); }
+        finally { await _context.DisposeAsync(); }
     }
 }

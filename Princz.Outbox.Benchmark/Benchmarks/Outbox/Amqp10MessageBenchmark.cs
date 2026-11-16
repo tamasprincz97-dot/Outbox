@@ -41,6 +41,6 @@ public class Amqp10MessageBenchmark
     [Benchmark]
     public int BuildAndEncode() => ((RabbitMQ.AMQP.Client.Impl.AmqpMessage)Create()).NativeMessage.Encode().Length;
 
-    private RabbitMQ.AMQP.Client.IMessage Create() => Amqp10Messages.Create(_message, OutboxContentTypes.Json, null,
+    private RabbitMQ.AMQP.Client.IMessage Create() => Amqp10Messages.Create(_message, fixedContentType: null, serializer: null,
         OutboxWireText.TypeName(_message.TypeId), IdFormat, deliverAtUnixMilliseconds: null);
 }

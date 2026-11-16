@@ -22,7 +22,11 @@ internal sealed class RabbitMqConfirmedChannel
 #pragma warning restore CA1001
 {
     private readonly System.Threading.Lock _gate = new();
-    private readonly Dictionary<ulong, ConfirmWaiter> _pending = new();
+    internal const int InitialPendingSlots = 64;
+    // Unconfirmed sends by the low bits of their sequence number, which are consecutive on a channel. A slot holding another
+    // number is not this one's: every lookup checks the waiter's own number, and Arm grows the ring when a slot is taken.
+    // ponytail: the ring only grows, to the largest window seen; it never shrinks.
+    private ConfirmWaiter?[] _pending = new ConfirmWaiter?[InitialPendingSlots];
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
@@ -186,7 +190,8 @@ internal sealed class RabbitMqConfirmedChannel
             if (_closed is { } reason) throw new OperationInterruptedException(reason);
             var waiter = _free.TryPop(out var reused) ? reused : new ConfirmWaiter(this);
             waiter.Arm(sequence, message, contentType, contentEncoding, type);
-            _pending.Add(sequence, waiter);
+            while (_pending[sequence & (ulong)(_pending.Length - 1)] is not null) _pending = Grown(_pending);
+            _pending[sequence & (ulong)(_pending.Length - 1)] = waiter;
             return waiter;
         }
     }
@@ -195,9 +200,45 @@ internal sealed class RabbitMqConfirmedChannel
     internal void Disarm(ConfirmWaiter waiter)
     {
         bool removed;
-        lock (_gate) removed = _pending.Remove(waiter.Sequence);
+        lock (_gate) removed = TryRemove(waiter.Sequence, out _);
         if (removed) waiter.Release();
         waiter.Release();
+    }
+
+    /// <summary>Takes the waiter of <paramref name="sequence"/> out of the ring, if it is there. Under <see cref="_gate"/>.</summary>
+    private bool TryRemove(ulong sequence, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ConfirmWaiter? waiter)
+    {
+        ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
+        waiter = slot;
+        if (waiter is null || waiter.Sequence != sequence)
+        {
+            waiter = null;
+            return false;
+        }
+        slot = null;
+        return true;
+    }
+
+    /// <summary>A ring twice the size, or larger until every pending number has a slot of its own.</summary>
+    private static ConfirmWaiter?[] Grown(ConfirmWaiter?[] pending)
+    {
+        for (var length = pending.Length * 2; ; length *= 2)
+        {
+            var grown = new ConfirmWaiter?[length];
+            var fits = true;
+            foreach (var waiter in pending)
+            {
+                if (waiter is null) continue;
+                ref var slot = ref grown[waiter.Sequence & (ulong)(length - 1)];
+                if (slot is not null)
+                {
+                    fits = false;
+                    break;
+                }
+                slot = waiter;
+            }
+            if (fits) return grown;
+        }
     }
 
     internal void Recycle(ConfirmWaiter waiter)
@@ -223,7 +264,7 @@ internal sealed class RabbitMqConfirmedChannel
         {
             if (!multiple)
             {
-                if (_pending.Remove(tag, out var single)) Finish(single, nack);
+                if (TryRemove(tag, out var single)) Finish(single, nack);
                 // Keeps the next multiple-ack's walk short after a run of in-order single acks.
                 if (tag == _settledThrough + 1) _settledThrough = tag;
                 return;
@@ -233,7 +274,7 @@ internal sealed class RabbitMqConfirmedChannel
             // visited by one multiple-ack at most; numbers already settled singly or disarmed are simply absent.
             for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
             {
-                if (_pending.Remove(sequence, out var waiter)) Finish(waiter, nack);
+                if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
             }
             if (tag > _settledThrough) _settledThrough = tag;
         }
@@ -251,9 +292,9 @@ internal sealed class RabbitMqConfirmedChannel
         if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
         lock (_gate)
         {
-            foreach (var waiter in _pending.Values)
+            foreach (var waiter in _pending)
             {
-                if (waiter.Id != id) continue;
+                if (waiter is null || waiter.Id != id) continue;
                 waiter.Returned = new PublishReturnException(waiter.Sequence, "The broker returned an unroutable mandatory message.",
                     returned.Exchange, returned.RoutingKey, returned.ReplyCode, returned.ReplyText);
                 break;
@@ -267,12 +308,13 @@ internal sealed class RabbitMqConfirmedChannel
         lock (_gate)
         {
             _closed = reason;
-            foreach (var waiter in _pending.Values)
+            foreach (var waiter in _pending)
             {
+                if (waiter is null) continue;
                 waiter.TrySet(new OperationInterruptedException(reason));
                 waiter.Release();
             }
-            _pending.Clear();
+            Array.Clear(_pending);
         }
         return Task.CompletedTask;
     }

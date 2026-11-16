@@ -1,7 +1,6 @@
 ﻿using System.Buffers;
 using CommunityToolkit.Diagnostics;
 using System.Text.Json;
-using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox;
 
@@ -14,8 +13,8 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
     private readonly JsonSerializerOptions _options = jsonSerializerOptions;
 
     // The writer's options win over the serializer options for escaping and indentation, so they come from them: the buffer
-    // path then writes the same bytes as SerializeToUtf8Bytes. One pool per instance, because each has its own options.
-    private readonly ObjectPool<Utf8JsonWriter> _writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy(new JsonWriterOptions
+    // path then writes the same bytes as SerializeToUtf8Bytes.
+    private readonly JsonWriterOptions _writerOptions = new()
     {
         Encoder = jsonSerializerOptions.Encoder,
         Indented = jsonSerializerOptions.WriteIndented,
@@ -24,7 +23,15 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
         NewLine = jsonSerializerOptions.NewLine,
         MaxDepth = jsonSerializerOptions.MaxDepth,
         SkipValidation = true,
-    }));
+    };
+
+    // One parked writer per thread, with the key of the instance whose options it carries; a call on another instance makes
+    // its own. The key, not the instance, so the slot does not keep a serializer (and its options' converters) alive.
+    // A call takes the writer out of the slot, so a converter that re-enters the serializer gets a writer of its own.
+    // ponytail: one slot per thread, so threads that alternate between instances create a writer per switch.
+    [ThreadStatic] private static Utf8JsonWriter? t_writer;
+    [ThreadStatic] private static object? t_owner;
+    private readonly object _slotKey = new();
 
     public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
     {
@@ -40,15 +47,14 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
 
     public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, IBufferWriter<byte> bufferWriter)
     {
-        var jsonWriter = _writers.Get();
+        var jsonWriter = Rent(bufferWriter);
         try
         {
-            jsonWriter.Reset(bufferWriter);
             JsonSerializer.Serialize(jsonWriter, outboxMessagePayload, _options);
         }
         finally
         {
-            _writers.Return(jsonWriter);
+            Return(jsonWriter);
         }
         return OutboxContentEncoding.None;
     }
@@ -60,36 +66,40 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
 
     public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter)
     {
-        var jsonWriter = _writers.Get();
+        var jsonWriter = Rent(bufferWriter);
         try
         {
-            jsonWriter.Reset(bufferWriter);
             JsonSerializer.Serialize(jsonWriter, message, type, _options);
         }
         finally
         {
-            _writers.Return(jsonWriter);
+            Return(jsonWriter);
         }
         return OutboxContentEncoding.None;
     }
 
-    private sealed class WriterPolicy(JsonWriterOptions options) : PooledObjectPolicy<Utf8JsonWriter>
+    private Utf8JsonWriter Rent(IBufferWriter<byte> destination)
     {
-        public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, options);
+        var writer = t_writer;
+        if (writer is null || !ReferenceEquals(t_owner, _slotKey)) return new Utf8JsonWriter(destination, _writerOptions);
+        t_writer = null;
+        writer.Reset(destination);
+        return writer;
+    }
 
-        public override bool Return(Utf8JsonWriter writer)
+    private void Return(Utf8JsonWriter writer)
+    {
+        // Release the caller's destination and discard any partial converter state; a writer a converter disposed is dropped.
+        try
         {
-            // Release the caller's destination and discard any partial converter state.
-            try
-            {
-                writer.Reset(ParkingBuffer.Instance);
-                return true;
-            }
-            catch (ObjectDisposedException)
-            {
-                return false;
-            }
+            writer.Reset(ParkingBuffer.Instance);
         }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        t_owner = _slotKey;
+        t_writer = writer;
     }
 
     private sealed class ParkingBuffer : IBufferWriter<byte>

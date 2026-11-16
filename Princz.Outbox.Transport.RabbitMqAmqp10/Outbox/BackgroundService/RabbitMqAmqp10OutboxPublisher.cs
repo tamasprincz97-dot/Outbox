@@ -223,55 +223,51 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         // Held back until the deadline and never sent.
         catch (OperationCanceledException) { return OutboxPublishResult.NotSent; }
         catch (ObjectDisposedException) { return Disposed; }
-        try { return await SendAsync(message, alone, ct); }
-        finally { _isolation.Release(); }
-    }
-
-    /// <summary>One send and its outcome. The caller holds <see cref="_isolation"/>.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
-    {
-        // Disposal began while this send waited for the lock, and may have closed the links already.
-        if (_disposed) return Disposed;
-        // First, so a delay that is a configuration error throws before anything is opened or sent.
-        var deliverAt = DeliverAt(message.TypeId);
-        var link = LinkFor(message.TypeId);
-        var sender = Volatile.Read(ref link.Current);
-        if (sender is null)
+        // One state machine for the lock and the send: the release in this finally covers every exit below.
+        try
         {
-            (sender, var failed) = await OpenAsync(link, ct);
+            // Disposal began while this send waited for the lock, and may have closed the links already.
+            if (_disposed) return Disposed;
+            // First, so a delay that is a configuration error throws before anything is opened or sent.
+            var deliverAt = DeliverAt(message.TypeId);
+            var link = LinkFor(message.TypeId);
+            var sender = Volatile.Read(ref link.Current);
             if (sender is null)
-                // ! An open gives a sender or the failure, never neither.
-                return failed!.Result;
-        }
-        if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return Stalled;
-        var outgoing = Amqp10Messages.Create(message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-            OutboxWireText.TypeName(message.TypeId), _idFormat, deliverAt);
-        Task<PublishResult> pending;
-        try { pending = _send(sender.Publisher, outgoing); }
-        catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
-        PublishResult result;
-        try { result = await pending.WaitAsync(ct); }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            // The deadline is ours: the client goes on with the send, and keeps it queued while the broker grants no
-            // credit. Its body is already encoded, so nothing of the batch is read after this. The send counts against
-            // the sender until its outcome arrives. A fault it ends with is read here, so it is not an unobserved task
-            // exception; .NET 10's WaitAsync happens to read it too, which is not documented.
-            Interlocked.Increment(ref sender.Abandoned);
-            _ = pending.ContinueWith(static (task, state) =>
             {
-                _ = task.Exception;
-                // ! The state is the sender given below.
-                Interlocked.Decrement(ref ((Sender)state!).Abandoned);
-            }, sender, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-            throw;
+                (sender, var failed) = await OpenAsync(link, ct);
+                if (sender is null)
+                    // ! An open gives a sender or the failure, never neither.
+                    return failed!.Result;
+            }
+            if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return Stalled;
+            var outgoing = Amqp10Messages.Create(message, _contentType, _serializer, OutboxWireText.TypeName(message.TypeId), _idFormat, deliverAt);
+            Task<PublishResult> pending;
+            try { pending = _send(sender.Publisher, outgoing); }
+            catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
+            PublishResult result;
+            try { result = await pending.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // The deadline is ours: the client goes on with the send, and keeps it queued while the broker grants no
+                // credit. Its body is already encoded, so nothing of the batch is read after this. The send counts against
+                // the sender until its outcome arrives. A fault it ends with is read here, so it is not an unobserved task
+                // exception; .NET 10's WaitAsync happens to read it too, which is not documented.
+                Interlocked.Increment(ref sender.Abandoned);
+                _ = pending.ContinueWith(static (task, state) =>
+                {
+                    _ = task.Exception;
+                    // ! The state is the sender given below.
+                    Interlocked.Decrement(ref ((Sender)state!).Abandoned);
+                }, sender, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                throw;
+            }
+            catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
+            var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget, _queueFullRetryDelay, out var linkDead);
+            // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send opens another.
+            if (linkDead) Drop(link, sender);
+            return outcome;
         }
-        catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
-        var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget, _queueFullRetryDelay, out var linkDead);
-        // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send opens another.
-        if (linkDead) Drop(link, sender);
-        return outcome;
+        finally { _isolation.Release(); }
     }
 
     /// <summary>Whether every message goes to one target, so that without it no message can be sent.</summary>
@@ -422,7 +418,6 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         return (long)delay.TotalMilliseconds;
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
 
     // ! The lambda runs only when _routingKeyForType is set; the first branch takes null.

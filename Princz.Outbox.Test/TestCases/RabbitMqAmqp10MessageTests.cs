@@ -21,7 +21,7 @@ public sealed class RabbitMqAmqp10MessageTests(RabbitMqPublisherFixture fixture)
             traced ? Encoding.ASCII.GetBytes(Trace) : default, correlation);
 
     private static Amqp10.IMessage Create(in OutboxStoredMessage stored, RabbitMqAmqp10IdFormat idFormat = RabbitMqAmqp10IdFormat.Text) =>
-        Amqp10Messages.Create(stored, OutboxContentTypes.Json, OutboxContentTypes.ContentEncoding(stored.Encoding), "42", idFormat,
+        Amqp10Messages.Create(stored, fixedContentType: null, serializer: null, "42", idFormat,
             deliverAtUnixMilliseconds: null);
 
     /// <summary>Declares a durable queue, publishes <paramref name="stored"/> to it over AMQP 1.0 and reads it back over AMQP 0.9.1.</summary>

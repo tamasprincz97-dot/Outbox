@@ -222,15 +222,14 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
     }
 
-    // One object per buffered message (72 B): the message, its id, traceparent and claim state. Before, an
-    // OutboxPendingMessage and a PendingMessage cost 88 B, plus a 32 B chain node for an ambient message.
-    // The absolute bound holds for optimized code only.
+    // A context-bound message is a value entry in its context's list (M14): no object per message once the list has grown.
+    // Before, each was a 72 B node with its claim state. The absolute bound holds for optimized code only.
 #if DEBUG
     [Fact(Skip = "Allocation bound is measured on Release builds only.")]
 #else
     [Fact]
 #endif
-    public async Task ContextBoundMessage_Buffered_AllocatesOneObjectPerMessage()
+    public async Task ContextBoundMessage_Buffered_AllocatesNoObjectPerMessage()
     {
         await ResetAsync();
         using var context = CreateContext();
@@ -245,7 +244,44 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
         var perMessage = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)messages.Length;
 
-        Assert.True(perMessage <= 72, $"Buffering a message allocated {perMessage:F1} B.");
+        Assert.True(perMessage < 8, $"Buffering a message allocated {perMessage:F1} B.");
+    }
+
+    // M14: the save claims the context's entries by their count, so one added while the save runs stays pending for the next
+    // save, and a failed save keeps the claimed ones for its retry, in add order.
+    [Fact]
+    public async Task ContextBoundMessage_AddedDuringSave_StaysForTheNextSave()
+    {
+        await ResetAsync();
+        FirstMicroserviceDbContext? target = null;
+        using var context = CreateContext(new AddDuringFirstCommand(() => target!, Message("during")));
+        target = context;
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("before"));
+
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "before" }, await ReadNamesAsync());
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "before", "during" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public async Task ContextBoundMessages_FailedSaveThenRetry_AreWrittenOnceWithTheAmbientOne()
+    {
+        await ResetAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var context = CreateContext(new CancelFirstCommand(cancellation));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound 1"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound 2"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
+        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound 1", "bound 2" }, await ReadNamesAsync());
     }
 
     // EF runs every modification batch through ExecuteReader, with or without a RETURNING clause.
@@ -259,6 +295,23 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         {
             Commands.Add(command.CommandText);
             return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class AddDuringFirstCommand(Func<DbContext> context, ProductAddedEvent message) : DbCommandInterceptor
+    {
+        private bool _add = true;
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_add)
+            {
+                _add = false;
+                OutboxSaveChangesInterceptor.AddPendingMessage(context(), message);
+            }
+            return ValueTask.FromResult(result);
         }
     }
 

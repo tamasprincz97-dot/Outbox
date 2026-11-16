@@ -10,11 +10,34 @@ public static class MessageTypeHelper
     private static readonly ConcurrentDictionary<Type, int> _typeToIdCache = new();
     private static readonly ConcurrentDictionary<int, Type> _idToTypeCache = new();
 
+    // Raised by ClearCache; a per-type cached id stamped with an older generation is looked up again. Starts at 1 so the
+    // zero a field starts with never matches.
+    private static int s_generation = 1;
+
+    // The id in the low 32 bits, the generation it was read under in the high 32.
+    private static class IdOf<T>
+    {
+        internal static long Packed;
+    }
+
     /// <summary>
-    /// Gets the id inside the lookup table for a type (cached for performance)
+    /// Gets the id inside the lookup table for a type (cached per type in a generic static field)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int GetIdFromType<T>() => GetIdFromType(typeof(T));
+    public static int GetIdFromType<T>()
+    {
+        var packed = Volatile.Read(ref IdOf<T>.Packed);
+        return (int)(packed >> 32) == Volatile.Read(ref s_generation) ? (int)packed : CacheIdFromType<T>();
+    }
+
+    private static int CacheIdFromType<T>()
+    {
+        // The generation is read before the lookup: a clear that lands in between leaves this entry stale, never wrong.
+        long generation = Volatile.Read(ref s_generation);
+        var id = GetIdFromType(typeof(T));
+        Volatile.Write(ref IdOf<T>.Packed, (generation << 32) | (uint)id);
+        return id;
+    }
 
     /// <summary>
     /// Gets the id inside the lookup table for a type (non-generic version, cached for performance)
@@ -54,5 +77,7 @@ public static class MessageTypeHelper
     {
         _typeToIdCache.Clear();
         _idToTypeCache.Clear();
+        // After the clear, so a lookup under the new generation sees the cleared registry.
+        Interlocked.Increment(ref s_generation);
     }
 }

@@ -20,6 +20,8 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private readonly NpgsqlBatch _batch = new();
     private readonly List<Insert> _inserts = [];
     private readonly NpgsqlBatchCommand _commit = new("COMMIT");
+    // The inserts the last Bind filled, set before its loop so a bind that fails midway is still cleared in full.
+    private int _bound;
 
     /// <summary>Beyond this many cached inserts the buffer is not kept.</summary>
     private const int MaxRetained = 1024;
@@ -63,6 +65,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         var commands = _batch.BatchCommands;
         while (_inserts.Count < rows.Length) _inserts.Add(new Insert(sql.Insert));
+        _bound = rows.Length;
         var inserts = CollectionsMarshal.AsSpan(_inserts)[..rows.Length];
         for (var i = 0; i < inserts.Length; i++)
         {
@@ -89,11 +92,13 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _batch.BatchCommands.Clear();
         _batch.Transaction = null;
         _batch.Connection = null;
-        foreach (ref readonly var insert in CollectionsMarshal.AsSpan(_inserts))
+        // Only the inserts the last unit bound hold anything; the rest were cleared when their unit ended.
+        foreach (ref readonly var insert in CollectionsMarshal.AsSpan(_inserts)[.._bound])
         {
             insert.Content.TypedValue = default;
             insert.TraceParent.TypedValue = null;
         }
+        _bound = 0;
         return _inserts.Count <= MaxRetained;
     }
 

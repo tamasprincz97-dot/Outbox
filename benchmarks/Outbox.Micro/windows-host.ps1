@@ -17,16 +17,20 @@ $backup = Join-Path $env:LOCALAPPDATA 'outbox-windows-host-backup.json'
 $counters = '\Processor(_Total)\% Processor Time', '\System\Processor Queue Length', '\Processor(_Total)\% DPC Time',
     '\Processor(_Total)\% Interrupt Time', '\Processor Information(_Total)\% Processor Performance'
 
+# The last two hexadecimal values powercfg prints for a setting are its AC and DC index, in any display language.
 function Get-Setting([string] $alias) {
-    $line = powercfg /qh $highPerformance SUB_PROCESSOR $alias | Select-String 'Current AC Power Setting Index'
-    if (-not $line) { return $null }
-    [Convert]::ToInt32(($line.ToString() -split ':')[1].Trim(), 16)
+    $values = @(powercfg /qh $highPerformance SUB_PROCESSOR $alias | Select-String '0x[0-9a-fA-F]{8}\s*$' |
+        ForEach-Object { [Convert]::ToInt32(($_.ToString().Trim() -split '\s+')[-1], 16) })
+    if ($values.Count -lt 2) { return $null }
+    [pscustomobject]@{ AC = $values[-2]; DC = $values[-1] }
 }
 
-function Set-Setting([string] $alias, [int] $value) {
-    powercfg /setacvalueindex $highPerformance SUB_PROCESSOR $alias $value
-    powercfg /setdcvalueindex $highPerformance SUB_PROCESSOR $alias $value
+function Set-Setting([string] $alias, [int] $ac, [int] $dc) {
+    powercfg /setacvalueindex $highPerformance SUB_PROCESSOR $alias $ac
+    powercfg /setdcvalueindex $highPerformance SUB_PROCESSOR $alias $dc
 }
+
+function Get-ActiveScheme { [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F-]{36}').Value }
 
 function Assert-Administrator {
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -38,12 +42,12 @@ function Show-Check {
     Get-CimInstance Win32_Processor | ForEach-Object { "$($_.Name), $($_.NumberOfCores) cores, $($_.NumberOfLogicalProcessors) logical" }
     "== Power (High performance plan, which BenchmarkDotNet switches to)"
     "active plan: $((powercfg /getactivescheme) -replace '^.*\(|\)$')"
-    "boost mode, PERFBOOSTMODE (want 0): $(Get-Setting PERFBOOSTMODE)"
-    "minimum processor state, PROCTHROTTLEMIN (want 100): $(Get-Setting PROCTHROTTLEMIN)"
-    "unparked cores minimum, CPMINCORES (want 100): $(Get-Setting CPMINCORES)"
-    "== Reserved cores (ReservedCpuSets; empty means none)"
+    "boost mode, PERFBOOSTMODE (want 0): $((Get-Setting PERFBOOSTMODE).AC)"
+    "minimum processor state, PROCTHROTTLEMIN (want 100): $((Get-Setting PROCTHROTTLEMIN).AC)"
+    "unparked cores minimum, CPMINCORES (want 100): $((Get-Setting CPMINCORES).AC)"
+    "== Reserved logical processors (ReservedCpuSets, undocumented on client Windows; empty means none)"
     $reserved = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\kernel' -Name ReservedCpuSets -ErrorAction SilentlyContinue).ReservedCpuSets
-    if ($reserved) { $mask = [BitConverter]::ToUInt64([byte[]]($reserved + (,0 * 8))[0..7], 0); "mask $mask, cores: $((0..63 | Where-Object { $mask -band ([uint64]1 -shl $_) }) -join ',')" }
+    if ($reserved) { $mask = [BitConverter]::ToUInt64([byte[]]($reserved + (,0 * 8))[0..7], 0); "mask $mask, logical processors: $((0..63 | Where-Object { $mask -band ([uint64]1 -shl $_) }) -join ',')" }
     "== Windows Update pause (empty means not paused)"
     (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' -ErrorAction SilentlyContinue).PauseUpdatesExpiryTime
     "== Load over five seconds (want total below 2%, queue 0)"
@@ -60,10 +64,14 @@ switch ($Command) {
     'tune' {
         Assert-Administrator
         if (-not (Test-Path $backup)) {
-            $saved = [ordered]@{}; foreach ($alias in $settings.Keys) { $saved[$alias] = Get-Setting $alias }
+            $saved = [ordered]@{ ActiveScheme = Get-ActiveScheme }
+            foreach ($alias in $settings.Keys) {
+                $saved[$alias] = Get-Setting $alias
+                if ($null -eq $saved[$alias]) { throw "could not read $alias from powercfg; nothing changed" }
+            }
             $saved | ConvertTo-Json | Set-Content $backup -Encoding utf8
         }
-        foreach ($alias in $settings.Keys) { Set-Setting $alias $settings[$alias] }
+        foreach ($alias in $settings.Keys) { Set-Setting $alias $settings[$alias] $settings[$alias] }
         powercfg /setactive $highPerformance
         Show-Check
     }
@@ -71,8 +79,8 @@ switch ($Command) {
         Assert-Administrator
         if (-not (Test-Path $backup)) { throw "no backup at ${backup}: tune was not run, or restore already ran" }
         $saved = Get-Content $backup -Raw | ConvertFrom-Json
-        foreach ($alias in $settings.Keys) { if ($null -ne $saved.$alias) { Set-Setting $alias $saved.$alias } }
-        powercfg /setactive SCHEME_CURRENT
+        foreach ($alias in $settings.Keys) { Set-Setting $alias $saved.$alias.AC $saved.$alias.DC }
+        powercfg /setactive $saved.ActiveScheme
         Remove-Item $backup
         "restored: $($saved | ConvertTo-Json -Compress)"
     }

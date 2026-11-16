@@ -375,6 +375,44 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         finally { first.TrySetResult(Accepted(null!)); }
     }
 
+    /// <summary>
+    /// The lock and the send are one method: each way out of it after the lock was taken (an open that failed, a delay
+    /// that throws, a send that throws, the deadline, an outcome) releases the shared lock, so a publish alone still gets in.
+    /// </summary>
+    [Fact]
+    public async Task EveryExitAfterTheLock_ReleasesIt_SoAPublishAloneStillGetsIn()
+    {
+        var (broker, _, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        options.RoutingKeyForType = typeId => typeId == 2 ? Amqp10TestBroker.NewName() : null;
+        options.DeliveryDelayForType = typeId => typeId == 3 ? TimeSpan.FromSeconds(-1) : null;
+        var held = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mode = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, options, (link, message) =>
+            Volatile.Read(ref mode) switch
+            {
+                1 => throw new InvalidOperationException("simulated"),
+                2 => held.Task,
+                _ => link.PublishAsync(message),
+            });
+        try
+        {
+            AssertStatus(OutboxPublishStatus.Unavailable, await publisher.PublishAsync(Message(typeId: 2)));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () => await publisher.PublishAsync(Message(typeId: 3)));
+            AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+            Volatile.Write(ref mode, 1);
+            Assert.NotEqual(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+            Volatile.Write(ref mode, 2);
+            using (var deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await publisher.PublishAsync(Message(), deadline.Token));
+            Volatile.Write(ref mode, 0);
+
+            using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAloneAsync(Message(), patience.Token));
+        }
+        finally { held.TrySetResult(Accepted(null!)); }
+    }
+
     private static Amqp10.PublishResult RejectedWith(string code) =>
         new(null!, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Rejected, new Amqp10.Error(code, "simulated"),
             new Amqp10.AmqpMessageRejectedException("simulated", null, null)));

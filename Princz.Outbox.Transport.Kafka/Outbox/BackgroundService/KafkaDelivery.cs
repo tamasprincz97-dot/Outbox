@@ -24,6 +24,9 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     private int _owners;
     private int _settled;
 
+    /// <summary>This waiter's index in its publisher's in-flight list, or -1 when not in it. Read and written under the publisher's lock.</summary>
+    internal int Slot = -1;
+
     internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated)
     {
         _owner = owner;

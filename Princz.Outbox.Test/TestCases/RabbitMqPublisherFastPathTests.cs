@@ -161,6 +161,134 @@ public sealed class RabbitMqPublisherFastPathTests
         Assert.Equal(OutboxPublishStatus.Published, (await publish).Status);
     }
 
+    private static async Task UntilAsync(Func<bool> condition)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (!condition()) await Task.Delay(5, deadline.Token);
+    }
+
+    /// <summary>
+    /// More unconfirmed sends than the channel's ring has slots: the ring grows and every send is confirmed as its own. With
+    /// a window of 16 the batch's own ring of waiters is reused twelve times over.
+    /// </summary>
+    [Theory]
+    [InlineData(16)]
+    [InlineData(3 * 64)]
+    public async Task Batch_MoreInFlightThanTheRing_ConfirmsEveryMessageAsItsOwn(int maxInFlight)
+    {
+        const int count = 3 * 64;
+        Assert.Equal(64, RabbitMqConfirmedChannel.InitialPendingSlots);
+        using var connection = new FakeConnection(capacity: count, nack: tag => tag % 7 == 0);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+        var messages = Enumerable.Range(0, count).Select(i => Message((byte)i)).ToArray();
+        var results = new OutboxPublishResult[count];
+
+        var batch = publisher.PublishBatchAsync(messages, results, maxInFlight).AsTask();
+        await UntilAsync(() => channel.Published == maxInFlight);
+        channel.Paused = false;
+        await batch.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // One channel numbers the batch from 1 in message order.
+        for (var i = 0; i < count; i++)
+            Assert.Equal((i + 1) % 7 == 0 ? OutboxPublishStatus.Failed : OutboxPublishStatus.Published, results[i].Status);
+    }
+
+    /// <summary>
+    /// A confirm for a number already settled lands on the ring slot that a later send now holds: the waiter's own number
+    /// does not match, so it settles nothing, and the later send waits for its own confirm.
+    /// </summary>
+    [Fact]
+    public async Task StaleConfirm_OnASlotALaterSendHolds_SettlesNothing()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+        var first = publisher.PublishAsync(Message()).AsTask();
+        await channel.AckAsync(1);
+        Assert.Equal(OutboxPublishStatus.Published, (await first.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+
+        // Numbers 2 to 65; 65 takes the slot that 1 had.
+        var later = Enumerable.Range(0, RabbitMqConfirmedChannel.InitialPendingSlots)
+            .Select(i => publisher.PublishAsync(Message((byte)i)).AsTask()).ToArray();
+        await channel.AckAsync(1);
+        await Task.Delay(100);
+        Assert.All(later, publish => Assert.False(publish.IsCompleted));
+
+        // The fake confirms from 1 again: the stale 1 once more, then each of the later sends.
+        channel.Paused = false;
+        Assert.All(await Task.WhenAll(later).WaitAsync(TimeSpan.FromSeconds(10)),
+            result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+    }
+
+    /// <summary>
+    /// A message republished alone waits for the sends in flight and holds back new ones until it is confirmed; the held-back
+    /// send then goes out.
+    /// </summary>
+    [Fact]
+    public async Task PublishAlone_WaitsForTheSendsInFlight_AndHoldsBackNewOnes()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 2 });
+        var channels = connection.Channels;
+        foreach (var each in channels) each.Paused = true;
+        long Published() => channels.Sum(each => each.Published);
+
+        var inFlight = Enumerable.Range(0, 3).Select(i => publisher.PublishAsync(Message((byte)i)).AsTask()).ToArray();
+        Assert.Equal(3, Published());
+        var alone = publisher.PublishAloneAsync(Message(8)).AsTask();
+        var held = publisher.PublishAsync(Message(9)).AsTask();
+        await Task.Delay(100);
+        Assert.False(alone.IsCompleted);
+        Assert.False(held.IsCompleted);
+        Assert.Equal(3, Published());
+
+        foreach (var each in channels) each.Paused = false;
+        Assert.All(await Task.WhenAll([.. inFlight, alone, held]).WaitAsync(TimeSpan.FromSeconds(10)),
+            result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+        Assert.Equal(5, Published());
+    }
+
+    /// <summary>
+    /// Sends counted in and out without a lock, against isolations and then disposal from other threads: every isolation
+    /// waits for the sends it raced with, disposal waits for every send it did not refuse, and no send goes out after it.
+    /// </summary>
+    [Fact]
+    public async Task ConcurrentSends_AgainstIsolationAndDisposal_KeepBothHandshakes()
+    {
+        using var connection = new FakeConnection(capacity: 1_000);
+        var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 4 });
+        using var stop = new CancellationTokenSource();
+        var outcomes = new System.Collections.Concurrent.ConcurrentBag<OutboxPublishResult>();
+        var senders = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                var result = await publisher.PublishAsync(Message());
+                outcomes.Add(result);
+                if (result.Status != OutboxPublishStatus.Published) return;
+            }
+        })).ToArray();
+
+        for (var i = 0; i < 50; i++)
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAloneAsync(Message()).AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Status);
+        await publisher.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        var afterDispose = connection.Channels.Sum(each => each.Published);
+        await stop.CancelAsync();
+        await Task.WhenAll(senders).WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(afterDispose, connection.Channels.Sum(each => each.Published));
+        Assert.All(outcomes, result => Assert.True(result.Status == OutboxPublishStatus.Published
+            || result is { Status: OutboxPublishStatus.Outage, Error: "The publisher is disposed." }, result.Status + ": " + result.Error));
+        Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(Message())).Status);
+    }
+
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
     private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
     {
@@ -250,6 +378,9 @@ public sealed class RabbitMqPublisherFastPathTests
         internal volatile bool Paused;
 
         internal long Published => Volatile.Read(ref _published);
+
+        /// <summary>Confirms <paramref name="tag"/> as the broker would, whatever the confirming thread does.</summary>
+        internal Task AckAsync(ulong tag, bool multiple = false) => BasicAcksAsync!(this, new BasicAckEventArgs(tag, multiple));
 
         internal async Task ShutDownAsync(ShutdownEventArgs reason)
         {

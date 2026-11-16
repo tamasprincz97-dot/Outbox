@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
@@ -70,8 +71,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
-    // Sends in flight, counted under _gate.
+    // Sends in flight, counted with interlocked operations. A sender counts itself in, then reads _gated; whoever sets
+    // _gated (under _gate) then reads _active. Both steps are full fences, so at least one side sees the other: either the
+    // sender backs out, or the isolation or disposal counts it and its Leave completes _quiet or _drained.
     private int _active;
+    // 1 while a message is republished alone or once the publisher is disposed; written under _gate.
+    private int _gated;
     // Set while a message is republished alone: new sends wait for it, and _quiet completes once those in flight end.
     private TaskCompletionSource? _isolation;
     private TaskCompletionSource? _quiet;
@@ -183,25 +188,36 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// </summary>
     private bool TryEnter(out Task? isolation)
     {
-        lock (_gate)
+        while (true)
         {
-            isolation = _disposed ? null : _isolation?.Task;
-            if (_disposed || isolation is not null) return false;
-            _active++;
-            return true;
+            Interlocked.Increment(ref _active);
+            if (Volatile.Read(ref _gated) == 0)
+            {
+                isolation = null;
+                return true;
+            }
+            // Gated: back out, which may complete what the gate waits for.
+            Leave();
+            lock (_gate)
+            {
+                isolation = _disposed ? null : _isolation?.Task;
+                if (_disposed || isolation is not null) return false;
+            }
+            // The isolation ended in between: try again.
         }
     }
 
     /// <summary>Ends what <see cref="TryEnter"/> counted.</summary>
     internal void Leave()
     {
+        // Nobody waits for the count while the gate is open, so the last send takes the lock only when it is closed.
+        if (Interlocked.Decrement(ref _active) != 0 || Volatile.Read(ref _gated) == 0) return;
         lock (_gate)
         {
-            if (--_active == 0)
-            {
-                if (_disposed) _drained.TrySetResult();
-                _quiet?.TrySetResult();
-            }
+            // A sender may have counted itself in meanwhile; it backs out or leaves through here too.
+            if (Volatile.Read(ref _active) != 0) return;
+            if (_disposed) _drained.TrySetResult();
+            _quiet?.TrySetResult();
         }
     }
 
@@ -250,8 +266,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         var channel = slot.Current;
         // A closed channel is replaced once everything sent on it has been read, and the batch goes on with the new one.
         var broken = channel is not { IsOpen: true };
-        // A null entry is a message whose send failed: its result is already written and nothing waits for it.
-        var waiters = ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Rent(count);
+        // The waiters of the messages in flight, message i at i & mask: at most maxInFlight are, so a ring of that size holds
+        // them. A null entry is a message whose send failed: its result is already written and nothing waits for it. A slot is
+        // nulled when its waiter is read, so it never holds a waiter that belongs to an earlier message.
+        var ring = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Min(count, maxInFlight));
+        var mask = ring - 1;
+        var waiters = ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Rent(ring);
         // Messages [settled, sent) are in flight. Sending stops for good at the deadline, an outage or a failure nobody can name.
         int sent = 0, settled = 0, replacedAt = -1;
         var stopped = false;
@@ -281,7 +301,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 if (!stopped && !broken && sent < count && sent - settled < maxInFlight)
                 {
                     // ! Not stopped, so there is a channel: a replacement that failed stopped the batch.
-                    (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, sent,
+                    (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, mask, sent,
                         Math.Min(count - sent, maxInFlight - (sent - settled)), ct);
                     broken |= run == RunChannelClosed;
                     stopped |= run == RunStop;
@@ -296,7 +316,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 var draining = stopped || broken || sent == count;
                 do
                 {
-                    if (waiters[settled] is not { } waiter)
+                    var waiter = waiters[settled & mask];
+                    waiters[settled & mask] = null;
+                    if (waiter is null)
                     {
                         settled++;
                         continue;
@@ -315,12 +337,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     if (result.Status == OutboxPublishStatus.Outage) stopped = draining = true;
                     results.Span[settled++] = result;
                 }
-                while (settled < sent && (draining || waiters[settled] is not { IsSettled: false }));
+                while (settled < sent && (draining || waiters[settled & mask] is not { IsSettled: false }));
             }
         }
         finally
         {
-            waiters.AsSpan(0, count).Clear();
+            // Empty on a normal exit; an exception leaves the messages in flight in it.
+            waiters.AsSpan(0, ring).Clear();
             ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Return(waiters);
         }
     }
@@ -331,11 +354,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// <summary>
     /// Sends up to <paramref name="room"/> messages from index <paramref name="next"/> under one hold of the channel's send lock.
     /// Returns the index after the last message handled and how the run ended. A message whose send failed gets its result
-    /// here and a null waiter.
+    /// here and a null waiter. <paramref name="waiters"/> is the batch's ring: message i is at i &amp; <paramref name="mask"/>.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(int Next, int Run)> SendRunAsync(RabbitMqConfirmedChannel channel, IReadOnlyList<OutboxStoredMessage> messages,
-        Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int next, int room, CancellationToken ct)
+        Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int mask, int next, int room, CancellationToken ct)
     {
         var sending = false;
         try
@@ -357,7 +380,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         channel.Disarm(waiter);
                         throw;
                     }
-                    waiters[next] = waiter;
+                    waiters[next & mask] = waiter;
                     sending = false;
                 }
                 return (next, RunSent);
@@ -373,7 +396,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 var result = canceled ? OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex))
                     : TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
                 results.Span[next] = result;
-                waiters[next++] = null;
+                waiters[next++ & mask] = null;
                 if (result.Status == OutboxPublishStatus.Outage) return (next, RunStop);
             }
             if (canceled) return (next, RunStop);
@@ -408,7 +431,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 {
                     _isolation = isolation;
                     _quiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    if (_active == 0) _quiet.TrySetResult();
+                    Interlocked.Exchange(ref _gated, 1);
+                    if (Volatile.Read(ref _active) == 0) _quiet.TrySetResult();
                     quiet = _quiet.Task;
                     break;
                 }
@@ -423,7 +447,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 // Disposal may have started while nothing was in flight.
                 if (_disposed) return Disposed;
-                _active++;
+                // The gate is closed, so no other send counts itself in for good.
+                Interlocked.Increment(ref _active);
             }
             return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
         }
@@ -433,6 +458,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 _isolation = null;
                 _quiet = null;
+                Volatile.Write(ref _gated, _disposed ? 1 : 0);
             }
             isolation.TrySetResult();
         }
@@ -552,7 +578,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private async Task DisposeCoreAsync()
     {
         _disposed = true;
-        if (_active == 0) _drained.TrySetResult();
+        Interlocked.Exchange(ref _gated, 1);
+        if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
         await _drained.Task;
         List<Exception>? errors = null;
         foreach (var slot in _slots)
