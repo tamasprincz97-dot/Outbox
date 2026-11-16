@@ -1,0 +1,87 @@
+name: Micro-optimization benchmarks
+
+# Measures every item of docs/performance/micro-optimization-audit.md as control against candidate in one process
+# (Princz.Outbox.Benchmark/Benchmarks/Micro) and reports, per item, whether the rounds showed a difference
+# (benchmarks/Outbox.Micro/README.md). It runs on a pull request whose commits carry the marker [benchmark-micro], or
+# that changes the benchmarks, their report script or this workflow. Latchkey CI cannot read labels, so the marker goes
+# in a commit message of the pull request; or start the workflow by hand.
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Rounds of every case (at least 5; a verdict needs 5 that measured both arms)
+        default: '5'
+
+latchkey:
+  schema: 1
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  # shared (5%), dedicated (3%) or bare-metal (1%): the least difference the report trusts. Latchkey runners are VMs.
+  HOST_CLASS: shared
+  # One lock for everything that builds or measures, so the two never overlap.
+  BENCHMARK_LOCK: /tmp/outbox-benchmarks.lock
+  # The commit before the audit's changes (43abd2c): the base of the dispatcher session. Empty skips that session.
+  MICRO_BASE_COMMIT: 6c89de58addd0efd2371798043db7cecc3b31193
+
+jobs:
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the micro benchmarks
+        run: bash ci/micro-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+
+  micro:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 120
+    steps:
+      - name: Check the report script
+        run: python3 benchmarks/Outbox.Micro/test_micro.py
+
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      # The worktree of the base commit needs it; a pull request's clone is shallow.
+      - name: Fetch the history
+        run: bash ci/base-commit.sh
+
+      - name: Build, then measure every case in rounds
+        run: bash ci/micro-measure.sh
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+
+      # The report goes to the job log (Latchkey CI has no step summary) and into the artifact.
+      - name: Report
+        run: |
+          status=0
+          python3 benchmarks/Outbox.Micro/micro.py report results/micro results/micro-report.md --host-class "$HOST_CLASS" --session results/session || status=$?
+          cat results/micro-report.md
+          exit "$status"
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: micro-optimization-benchmarks
+          from: ci-artifacts
+          path: .
