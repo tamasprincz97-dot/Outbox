@@ -55,6 +55,7 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/storage-layouts.md`: the two table layouts, the schema and partitioning.
 - `docs/superpowers/plans/`: the newest file is the current plan with its gates.
 - `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
+- `docs/handover-2026-11-16-micro-results.md`: the first CI run of the micro-optimization benchmarks (33 of 44 items faster, 3 slower), the action per item, the next steps. Start here to resume that work.
 - `docs/handover-2026-11-16-micro-benchmarks.md`: the review of the micro-optimization audit, its A/B benchmarks and the CI workflow that decides them; what is not measured and the next steps.
 - `docs/handover-2026-11-16.md`: the review of 2026-11-16 and the cleanup pass as applied, the Dekaf Kafka publisher and its benchmarks, the review of that commit (section 8), what is still open.
 - `docs/handover-2026-11-15.md`: the RabbitMQ.Client 7.3 and AMQP 1.0 publisher plans as implemented, what is still open, and where to resume.

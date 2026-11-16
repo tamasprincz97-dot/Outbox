@@ -65,7 +65,7 @@ together (4, 6, 7 and 10). Its launches are not paired, so its ranges are judged
 - By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run micro.yml --ref <branch>`
   (input `rounds`, default 5).
 
-Five rounds of 101 cases take about an hour on the hosted runner (not timed yet). The tests workflow's
+Five rounds of 101 cases took 58 minutes on the hosted runner and the dispatcher session 9 more (first run, 2026-11-16). The tests workflow's
 `benchmarks-dry` job also executes every case once, so a broken benchmark fails there.
 
 ## Run it on a quiet host

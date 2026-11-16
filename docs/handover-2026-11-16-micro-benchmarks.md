@@ -1,6 +1,6 @@
 # Handover 2026-11-16: micro-optimization benchmarks
 
-The review of `docs/performance/micro-optimization-audit.md` and the benchmarks that decide it on CI. Nothing is measured yet, and no library source changed.
+The review of `docs/performance/micro-optimization-audit.md` and the benchmarks that decide it on CI. Nothing was measured when this was written, and no library source changed. The first CI run, its results and the actions that follow are in `docs/handover-2026-11-16-micro-results.md`.
 
 ## What exists now
 

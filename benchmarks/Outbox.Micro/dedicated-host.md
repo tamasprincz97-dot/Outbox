@@ -118,7 +118,7 @@ BENCHMARK_LOCK=/tmp/outbox-benchmarks.lock OUTBOX_MICRO_ROUNDS=10 MICRO_BASE_COM
 
 - It builds, prints the host check, runs every case for every round into `results/micro`, then runs the dispatcher as it
   was before the audit and as it is now into `results/session`.
-- Five rounds were estimated at about an hour on the hosted runner, so plan two hours for ten. Neither is timed yet.
+- Five rounds took 58 minutes on the hosted runner (2026-11-16), so plan two hours for ten. Ten rounds are not timed yet.
 - Leave `MICRO_BASE_COMMIT` out to skip the dispatcher session.
 - The logs are `results/micro.log` and `results/session.log`.
 
