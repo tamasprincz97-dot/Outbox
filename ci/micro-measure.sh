@@ -17,8 +17,10 @@ iteration_time=${MICRO_ITERATION_TIME:-250}
 mkdir -p results/micro
 
 # One lock for everything that builds or measures. Git Bash on Windows has no flock; there the command runs unlocked.
+# -o keeps the lock in flock itself: MSBuild nodes and build servers outlive the build, and if they inherited the lock
+# they would hold it until they exit.
 locked() {
-  if command -v flock > /dev/null 2>&1; then flock "$BENCHMARK_LOCK" "$@"; else "$@"; fi
+  if command -v flock > /dev/null 2>&1; then flock -o "$BENCHMARK_LOCK" "$@"; else "$@"; fi
 }
 
 # Every build finishes before the first measurement starts.
