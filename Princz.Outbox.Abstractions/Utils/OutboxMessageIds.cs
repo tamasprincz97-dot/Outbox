@@ -52,7 +52,8 @@ public static class OutboxMessageIds
     /// <summary>The Unix time in milliseconds in <paramref name="id"/>'s first 48 bits. Allocation-free; never throws.</summary>
     public static long GetUnixMilliseconds(Guid id)
     {
-        GuidBytes buffer = default;
+        // TryWriteBytes writes all 16 bytes before anything reads them, so zeroing the buffer first is wasted.
+        Unsafe.SkipInit(out GuidBytes buffer);
         Span<byte> bytes = buffer;
         id.TryWriteBytes(bytes);
         // The default GUID byte representation writes its first two fields in little-endian order.

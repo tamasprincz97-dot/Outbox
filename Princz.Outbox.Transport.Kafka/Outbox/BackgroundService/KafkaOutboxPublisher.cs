@@ -343,9 +343,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         }
         finally
         {
-            // Every slot below settled was nulled when read and none at or above sent was written: only [settled, sent) can
-            // still hold a waiter, and on a normal exit it is empty.
-            waiters.AsSpan(settled, sent - settled).Clear();
+            waiters.AsSpan(0, count).Clear();
             ArrayPool<KafkaDeliveryWaiter?>.Shared.Return(waiters);
         }
     }

@@ -168,8 +168,8 @@ public sealed class RabbitMqPublisherFastPathTests
     }
 
     /// <summary>
-    /// More unconfirmed sends than the channel's ring has slots: the ring grows and every send is confirmed as its own. With
-    /// a window of 16 the batch's own ring of waiters is reused twelve times over.
+    /// More unconfirmed sends than the channel's ring has slots: the ring grows and every send is confirmed as its own, with
+    /// a window smaller than the batch and one as large.
     /// </summary>
     [Theory]
     [InlineData(16)]

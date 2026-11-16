@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 using NpgsqlTypes;
@@ -207,25 +209,55 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
         return batch.Bind(connection, transaction);
     }
 
-    // The dispatcher confirms in batch order, so the message after the last one routed is usually the next; otherwise search.
+    // 4 KB of stack, as the ownership check uses: a batch above that rents its scratch space on the first miss.
+    private const int StackScratchGuids = 256;
+
+    // The dispatcher confirms in batch order, so the message after the last one routed is usually the next. On a miss the ids
+    // are copied once into scratch space and searched there as a span, from that message on, then from the start.
+    [SkipLocalsInit]
     private void Route(ReadOnlySpan<Guid> confirmed, OutboxMessageBatch messages, ReadOnlySpan<bool> external)
     {
-        for (int i = 0, next = 0; i < confirmed.Length; i++)
+        var count = messages.Count;
+        Guid[]? rented = null;
+        // Not read before CopyIdsTo fills it, so it needs no zeroing.
+        var ids = count <= StackScratchGuids ? stackalloc Guid[count] : default;
+        var copied = false;
+        try
         {
-            var id = confirmed[i];
-            var index = IndexOf(messages, id, next);
-            (external[index] ? _marked : _completed).Add(id);
-            next = index + 1;
+            for (int i = 0, next = 0; i < confirmed.Length; i++)
+            {
+                var id = confirmed[i];
+                int index;
+                if (next < count && messages.GetId(next) == id)
+                {
+                    index = next;
+                }
+                else
+                {
+                    if (!copied)
+                    {
+                        if (count > StackScratchGuids) ids = (rented = ArrayPool<Guid>.Shared.Rent(count)).AsSpan(0, count);
+                        messages.CopyIdsTo(ids);
+                        copied = true;
+                    }
+                    index = IndexOf(ids, id, next);
+                }
+                (external[index] ? _marked : _completed).Add(id);
+                next = index + 1;
+            }
+        }
+        finally
+        {
+            if (rented is not null) ArrayPool<Guid>.Shared.Return(rented);
         }
     }
 
-    private static int IndexOf(OutboxMessageBatch messages, Guid id, int next)
+    private static int IndexOf(ReadOnlySpan<Guid> ids, Guid id, int next)
     {
-        for (var i = next; i < messages.Count; i++)
-            if (messages.GetId(i) == id) return i;
-        for (var i = 0; i < next; i++)
-            if (messages.GetId(i) == id) return i;
-        return ThrowHelper.ThrowInvalidOperationException<int>("An outbox outcome does not belong to this batch.");
+        var index = ids[next..].IndexOf(id);
+        if (index >= 0) return next + index;
+        index = ids[..next].IndexOf(id);
+        return index >= 0 ? index : ThrowHelper.ThrowInvalidOperationException<int>("An outbox outcome does not belong to this batch.");
     }
 
     /// <summary>Prepares the bound batch on its connection, unless it is already prepared there.</summary>

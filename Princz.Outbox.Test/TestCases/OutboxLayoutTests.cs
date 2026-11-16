@@ -94,6 +94,34 @@ public sealed partial class OutboxLayoutSqlTests
             command.TextOf(complete: false, retry: false, chained: true, mark: true));
     }
 
+    /// <summary>DeleteInline routes each confirmed id by its message's flag, in batch order or not, with the batch's ids in
+    /// stack scratch space (small batch) or rented (above 256), and rejects an id of another batch.</summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(300)]
+    public void DeleteInline_RoutesOutOfOrderConfirms_AndRejectsAForeignId(int size)
+    {
+        var messages = Enumerable.Range(0, size).Select(i => new OutboxStoredMessage(OutboxMessageIds.New(), 1, new byte[4], 0,
+            OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        using var batch = OutboxMessageBatch.CopyFrom(messages);
+        var external = Enumerable.Range(0, size).Select(i => i % 2 == 1).ToArray();
+        var sql = OutboxLayoutSql.For(OutboxStorageLayout.SingleTable);
+        using var command = new NpgsqlOutboxSaveCommand(sql, OutboxCompletion.DeleteInline);
+        // In order first (the fast path), then backwards from the end, then the start again: every lookup but the first misses.
+        Guid[] confirmed = [messages[0].Id, messages[1].Id, messages[size - 1].Id, messages[size - 2].Id, messages[2].Id];
+        var bound = command.Bind(null!, null!, confirmed, [], messages: batch, external: external);
+        Assert.Equal(confirmed.Where((_, i) => !external[Array.FindIndex(messages, m => m.Id == confirmed[i])]), Ids(bound, sql.DeleteMessage));
+        Assert.Equal(confirmed.Where((_, i) => external[Array.FindIndex(messages, m => m.Id == confirmed[i])]), Ids(bound, sql.Complete));
+        command.TryReset();
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            command.Bind(null!, null!, [messages[0].Id, messages[1].Id, Guid.CreateVersion7()], [], messages: batch, external: external));
+        Assert.Equal("An outbox outcome does not belong to this batch.", error.Message);
+
+        static List<Guid> Ids(NpgsqlBatch batch, string statement) =>
+            (List<Guid>)BoundParameters(batch, statement).Single().Value!;
+    }
+
     [Theory]
     [MemberData(nameof(Layouts))]
     public void CopyTargets_MatchTheirColumnLists_InOrder_AndTheFirstTargetIsTheFirstTable(OutboxStorageLayout layout)

@@ -412,6 +412,46 @@ public abstract class OutboxStoreContractTests(LayoutDatabases databases, Outbox
         Assert.Equal((1, 1, 1), await CountRowsAsync());
     }
 
+    /// <summary>The ownership check: the walk in batch order passes the dispatcher's order, and any other order, a duplicate or
+    /// a foreign id goes on to the sorted check, which passes or throws as it did alone.</summary>
+    [Fact]
+    public async Task Save_ChecksOwnership_InBatchOrderOrNot_AndRejectsDuplicatesAndForeignIds()
+    {
+        await SeedAsync(6);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = CreateStore(source);
+        var later = TimeSpan.FromMinutes(1);
+
+        async Task<string> RejectedAsync(Func<Guid[], (Guid[] Confirmed, OutboxRetry[] Failures)> outcomes)
+        {
+            await using var batch = await store.ReadBatchAsync(6);
+            var (confirmed, failures) = outcomes([.. batch.Messages.Select(m => m.Id)]);
+            return (await Assert.ThrowsAsync<InvalidOperationException>(async () => await batch.SaveAsync(confirmed, failures))).Message;
+        }
+
+        const string Duplicate = "An outbox message has more than one outcome.";
+        const string Foreign = "An outbox outcome does not belong to this batch.";
+        Assert.Equal(Duplicate, await RejectedAsync(ids => ([ids[0], ids[0], ids[1]], [])));
+        Assert.Equal(Duplicate, await RejectedAsync(ids => ([ids[0], ids[1]], [new(ids[1], 0, "x", later)])));
+        Assert.Equal(Foreign, await RejectedAsync(ids => ([ids[0], ids[1], Guid.CreateVersion7()], [])));
+        Assert.Equal(Foreign, await RejectedAsync(ids => ([ids[0]], [new(ids[2], 0, "x", later), new(Guid.CreateVersion7(), 0, "x", later)])));
+        // Shuffled but owned: the walk gives up and the sorted check passes.
+        await using (var batch = await store.ReadBatchAsync(6))
+        {
+            var ids = batch.Messages.Select(m => m.Id).ToArray();
+            Assert.Equal(new OutboxSavedOutcomes(2, 1, 3),
+                await batch.SaveAsync(new[] { ids[4], ids[1] }, new OutboxRetry[] { new(ids[3], 0, "x", later) }));
+        }
+        // In batch order, as the dispatcher sends them: the three rows left.
+        await using (var batch = await store.ReadBatchAsync(6))
+        {
+            var ids = batch.Messages.Select(m => m.Id).ToArray();
+            Assert.Equal(3, ids.Length);
+            Assert.Equal(new OutboxSavedOutcomes(2, 1, 0),
+                await batch.SaveAsync(new[] { ids[0], ids[2] }, new OutboxRetry[] { new(ids[1], 0, "x", later) }));
+        }
+    }
+
     public static TheoryData<string> UnstorableErrors => new()
     {
         new string('x', 3999) + "\U0001F600 split by truncation",

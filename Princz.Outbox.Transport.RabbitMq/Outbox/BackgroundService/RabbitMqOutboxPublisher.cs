@@ -1,7 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
@@ -266,12 +265,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         var channel = slot.Current;
         // A closed channel is replaced once everything sent on it has been read, and the batch goes on with the new one.
         var broken = channel is not { IsOpen: true };
-        // The waiters of the messages in flight, message i at i & mask: at most maxInFlight are, so a ring of that size holds
-        // them. A null entry is a message whose send failed: its result is already written and nothing waits for it. A slot is
-        // nulled when its waiter is read, so it never holds a waiter that belongs to an earlier message.
-        var ring = (int)BitOperations.RoundUpToPowerOf2((uint)Math.Min(count, maxInFlight));
-        var mask = ring - 1;
-        var waiters = ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Rent(ring);
+        // A null entry is a message whose send failed: its result is already written and nothing waits for it.
+        var waiters = ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Rent(count);
         // Messages [settled, sent) are in flight. Sending stops for good at the deadline, an outage or a failure nobody can name.
         int sent = 0, settled = 0, replacedAt = -1;
         var stopped = false;
@@ -301,7 +296,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 if (!stopped && !broken && sent < count && sent - settled < maxInFlight)
                 {
                     // ! Not stopped, so there is a channel: a replacement that failed stopped the batch.
-                    (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, mask, sent,
+                    (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, sent,
                         Math.Min(count - sent, maxInFlight - (sent - settled)), ct);
                     broken |= run == RunChannelClosed;
                     stopped |= run == RunStop;
@@ -316,9 +311,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 var draining = stopped || broken || sent == count;
                 do
                 {
-                    var waiter = waiters[settled & mask];
-                    waiters[settled & mask] = null;
-                    if (waiter is null)
+                    if (waiters[settled] is not { } waiter)
                     {
                         settled++;
                         continue;
@@ -337,13 +330,12 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     if (result.Status == OutboxPublishStatus.Outage) stopped = draining = true;
                     results.Span[settled++] = result;
                 }
-                while (settled < sent && (draining || waiters[settled & mask] is not { IsSettled: false }));
+                while (settled < sent && (draining || waiters[settled] is not { IsSettled: false }));
             }
         }
         finally
         {
-            // Empty on a normal exit; an exception leaves the messages in flight in it.
-            waiters.AsSpan(0, ring).Clear();
+            waiters.AsSpan(0, count).Clear();
             ArrayPool<RabbitMqConfirmedChannel.ConfirmWaiter?>.Shared.Return(waiters);
         }
     }
@@ -354,11 +346,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// <summary>
     /// Sends up to <paramref name="room"/> messages from index <paramref name="next"/> under one hold of the channel's send lock.
     /// Returns the index after the last message handled and how the run ended. A message whose send failed gets its result
-    /// here and a null waiter. <paramref name="waiters"/> is the batch's ring: message i is at i &amp; <paramref name="mask"/>.
+    /// here and a null waiter.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(int Next, int Run)> SendRunAsync(RabbitMqConfirmedChannel channel, IReadOnlyList<OutboxStoredMessage> messages,
-        Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int mask, int next, int room, CancellationToken ct)
+        Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int next, int room, CancellationToken ct)
     {
         var sending = false;
         try
@@ -380,7 +372,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         channel.Disarm(waiter);
                         throw;
                     }
-                    waiters[next & mask] = waiter;
+                    waiters[next] = waiter;
                     sending = false;
                 }
                 return (next, RunSent);
@@ -396,7 +388,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 var result = canceled ? OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex))
                     : TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
                 results.Span[next] = result;
-                waiters[next++ & mask] = null;
+                waiters[next++] = null;
                 if (result.Status == OutboxPublishStatus.Outage) return (next, RunStop);
             }
             if (canceled) return (next, RunStop);

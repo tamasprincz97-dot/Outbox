@@ -348,10 +348,10 @@ Each class is in `Princz.Outbox.Benchmark/Benchmarks/Micro`. "Library" means the
 | 15 | `M15_DeadLetterRows` | `OutboxDeadLetter` objects | `ValueRows`, `Presized` (the library's current code) | library type against a copy; the saving needs the store's presized list |
 | 16 | `M16_PartitionPairs` | objects changed in place | `ValuesWithWriteBack` | copy, no SQL |
 | 17 | `M17_TypeNameUtf8` | string, then bytes | `DirectUtf8` | copy |
-| 18 | `M18_SkipInit` | zeroed inline buffer | `SkipInit` | copy |
+| 18 | `M18_SkipInit` | zeroed inline buffer, as the library had it | `SkipInit`, as the library has it now | copy |
 | 19 | `M19_ForcedInlining` | the library's reader | `Forced`, `Blocked` | copy |
-| 20 | `M20_NullableDurationRetry` | `OutboxRetry`, 48 bytes | `Packed`, 40 bytes | library type against a copy |
-| 21 | `M21_IdSearch` | scalar loop | `SpanIndexOf`, `Vector128Compare` | copy |
+| 20 | `M20_NullableDurationRetry` | `WideRetry`, a copy of the old 48-byte `OutboxRetry` | `Packed`: the library's `OutboxRetry`, 40 bytes since it was applied | library type against a copy |
+| 21 | `M21_IdSearch` | scalar loop | `SpanIndexOf`, `Vector128Compare`, `CopyThenIndexOf` (the library's routing on a miss: copy the batch's ids once, then search) | copy |
 | 22 | `M22_UlidGeneration` | `OutboxMessageIds.New()` | `MonotonicIncrement`, `MonotonicRandom` | library; one thread only |
 | 23 | `M23_DispatcherIdRead` | `batch[i].Id` through the real read-batch wrapper | `IdPerRow`, `BulkIds` | copy of the wrapper with the proposed interface |
 | 24 | `M24_SplitAppendResult` | 48-byte result returned | `OutValues` | copy |

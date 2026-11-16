@@ -92,6 +92,23 @@ public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOut
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
 /// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
-public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter)
+{
+    // Ticks and a flag instead of TimeSpan?: 40 bytes instead of 48. A null delay always stores zero ticks, so equality holds.
+    private readonly long _retryAfterTicks = RetryAfter.GetValueOrDefault().Ticks;
+    private readonly bool _hasRetryAfter = RetryAfter.HasValue;
+
+    /// <summary>How long after the save the row is due again; null dead-letters it.</summary>
+    public TimeSpan? RetryAfter
+    {
+        get => _hasRetryAfter ? TimeSpan.FromTicks(_retryAfterTicks) : null;
+        init
+        {
+            _retryAfterTicks = value.GetValueOrDefault().Ticks;
+            _hasRetryAfter = value.HasValue;
+        }
+    }
+}
 /// <summary>One dead-lettered row for an administrator. A value: a page of rows is one array, with no object per row.</summary>
 public readonly record struct OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);

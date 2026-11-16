@@ -55,14 +55,14 @@ ITEMS = {
     "M15": ("Return dead-letter rows as values", "follow-up"),
     "M16": ("Store partition catalog pairs as values", "follow-up"),
     "M17": ("Format a type id straight to UTF-8", "follow-up"),
-    "M18": ("Unsafe.SkipInit on the timestamp buffer", "left out"),
+    "M18": ("Unsafe.SkipInit on the timestamp buffer", "applied"),
     "M19": ("Force inlining of the timestamp reader", "left out"),
-    "M20": ("Repack the public retry row's nullable delay", "left out"),
-    "M21": ("Hand-vectorize the id search", "left out"),
+    "M20": ("Repack the public retry row's nullable delay", "applied"),
+    "M21": ("Search the batch's ids as a span on a routing miss", "applied"),
     "M22": ("Monotonic ULIDs", "left out"),
     "M23": ("Read ids, not rows, in the dispatcher", "follow-up"),
     "M24": ("Split the Dekaf append result into out values", "left out"),
-    "N01": ("Ownership check: one merge walk instead of two sorts", "new"),
+    "N01": ("Ownership check: one merge walk in batch order, sorts as the fallback", "applied"),
     "N02": ("Copy a batch's ids with one liveness check", "new"),
     "N03": ("Clear only the outcome slots a batch used", "new"),
     "N04": ("Fetch the row in Classify only when it is read", "new"),
@@ -84,7 +84,7 @@ ITEMS = {
     "N21": ("One clock reading per unit of work", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
-REFINEMENTS = {("M02", "DirectRead")}
+REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"

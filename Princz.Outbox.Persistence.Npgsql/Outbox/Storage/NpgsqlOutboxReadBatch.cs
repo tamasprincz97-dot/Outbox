@@ -165,12 +165,39 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     // 4 KB of stack: a 100-message batch with an outcome per message needs 200 slots.
     private const int StackScratchGuids = 256;
 
-    /// <summary>Sorted comparison, so validating a batch uses scratch space instead of allocating a set.</summary>
-    [SkipLocalsInit]
+    /// <summary>The walk in batch order when it matches every outcome, otherwise the sorted check, which also words the error.</summary>
     private void RequireOwned(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
     {
+        if (confirmed.Length + failures.Length == 0 || OwnedInBatchOrder(confirmed, failures)) return;
+        RequireOwnedSorted(confirmed, failures);
+    }
+
+    /// <summary>
+    /// The dispatcher reports successes and failures each in batch order, so one walk over the batch matches them all. A row
+    /// takes at most one outcome, so a walk that consumes both lists has proved every outcome owned and single. A foreign id,
+    /// a duplicate or another order leaves an outcome unmatched; the walk stops once the rows left cannot match the outcomes
+    /// left, and returns false.
+    /// </summary>
+    private bool OwnedInBatchOrder(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
+    {
+        int c = 0, f = 0;
+        var count = messages.Count;
+        for (var i = 0; i < count; i++)
+        {
+            if (count - i < confirmed.Length - c + failures.Length - f) return false;
+            var id = messages.GetId(i);
+            if (c < confirmed.Length && confirmed[c] == id) c++;
+            else if (f < failures.Length && failures[f].Id == id) f++;
+            if (c == confirmed.Length && f == failures.Length) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Sorted comparison, so validating a batch uses scratch space instead of allocating a set.</summary>
+    [SkipLocalsInit]
+    private void RequireOwnedSorted(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
+    {
         var total = confirmed.Length + failures.Length;
-        if (total == 0) return;
         var size = total + messages.Count;
         // Both slices are filled before either is read, including when the scratch space comes from the pool.
         using var rental = size <= StackScratchGuids ? new SpanOwner<Guid>(stackalloc Guid[size]) : new SpanOwner<Guid>(size);

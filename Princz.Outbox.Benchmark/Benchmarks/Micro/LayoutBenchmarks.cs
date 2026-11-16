@@ -228,33 +228,25 @@ public class M10_FailedRowFetch : MicroBenchmark
 }
 
 /// <summary>
-/// Audit item 20: the public retry row with its nullable delay (48 bytes) against ticks and a flag (40 bytes), written,
-/// read and cleared as the dispatcher's failure array is.
+/// Audit item 20: the retry row with its nullable delay (48 bytes) against ticks and a flag (40 bytes), written, read and
+/// cleared as the dispatcher's failure array is. The library's <see cref="OutboxRetry"/> now has the packed layout, so
+/// Control keeps a copy of the old one.
 /// </summary>
 public class M20_NullableDurationRetry : MicroBenchmark
 {
-    [StructLayout(LayoutKind.Auto)]
-    private readonly struct PackedRetry(Guid id, int retryCount, string error, TimeSpan? retryAfter)
-    {
-        private readonly long _retryTicks = retryAfter.GetValueOrDefault().Ticks;
-        private readonly bool _hasRetryAfter = retryAfter.HasValue;
-
-        internal Guid Id { get; } = id;
-        internal int RetryCount { get; } = retryCount;
-        internal string Error { get; } = error;
-        internal TimeSpan? RetryAfter => _hasRetryAfter ? TimeSpan.FromTicks(_retryTicks) : null;
-    }
+    // The layout OutboxRetry had before it was packed.
+    private readonly record struct WideRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter);
 
     private static readonly TimeSpan Delay = TimeSpan.FromSeconds(5);
     private Guid[] _ids = null!;
-    private readonly OutboxRetry[] _wide = new OutboxRetry[Rows];
-    private readonly PackedRetry[] _packed = new PackedRetry[Rows];
+    private readonly WideRetry[] _wide = new WideRetry[Rows];
+    private readonly OutboxRetry[] _packed = new OutboxRetry[Rows];
 
     [GlobalSetup]
     public void Setup()
     {
-        Layout.Require<OutboxRetry>(48);
-        Layout.Require<PackedRetry>(40);
+        Layout.Require<WideRetry>(48);
+        Layout.Require<OutboxRetry>(40);
         _ids = Ids(Rows);
     }
 
@@ -263,7 +255,7 @@ public class M20_NullableDurationRetry : MicroBenchmark
     {
         var failures = _wide;
         for (var i = 0; i < failures.Length; i++)
-            failures[i] = new OutboxRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
+            failures[i] = new WideRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
         long sum = 0;
         foreach (ref readonly var failure in failures.AsSpan())
             sum += failure.RetryCount + failure.Error.Length + (failure.RetryAfter is { } delay ? delay.Ticks : 0);
@@ -277,7 +269,7 @@ public class M20_NullableDurationRetry : MicroBenchmark
     {
         var failures = _wide;
         for (var i = 0; i < failures.Length; i++)
-            failures[i] = new OutboxRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
+            failures[i] = new WideRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
         long sum = 0;
         foreach (ref readonly var failure in failures.AsSpan())
             sum += failure.RetryCount + failure.Error.Length + (failure.RetryAfter is { } delay ? delay.Ticks : 0);
@@ -290,7 +282,7 @@ public class M20_NullableDurationRetry : MicroBenchmark
     {
         var failures = _packed;
         for (var i = 0; i < failures.Length; i++)
-            failures[i] = new PackedRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
+            failures[i] = new OutboxRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
         long sum = 0;
         foreach (ref readonly var failure in failures.AsSpan())
             sum += failure.RetryCount + failure.Error.Length + (failure.RetryAfter is { } delay ? delay.Ticks : 0);

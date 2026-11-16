@@ -363,13 +363,8 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         finally
         {
             // Only after an exception is a record left here: nobody will read its result, so its waiter must not wait for that.
-            // The slots before settled were nulled when read and those from sent on were never written, so only the sends
-            // still in flight are cleared, none on a normal exit.
-            for (var left = settled; left < sent; left++)
-            {
-                waiters[left]?.Forget();
-                waiters[left] = null;
-            }
+            for (var left = settled; left < sent; left++) waiters[left]?.Forget();
+            waiters.AsSpan(0, count).Clear();
             ArrayPool<KafkaDekafDeliveryWaiter?>.Shared.Return(waiters);
         }
     }

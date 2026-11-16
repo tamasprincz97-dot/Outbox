@@ -139,7 +139,8 @@ public class M08_PurgeUuidOrder : MicroBenchmark
     }
 }
 
-/// <summary>Audit item 18: the inline buffer of item 2 with and without zeroing. Control zeroes it, as the library does.</summary>
+/// <summary>Audit item 18: the inline buffer of item 2 with and without zeroing. Control zeroes it, as the library did before
+/// it took the SkipInit arm.</summary>
 public class M18_SkipInit : MicroBenchmark
 {
     [InlineArray(16)]
@@ -250,20 +251,27 @@ public class M19_ForcedInlining : MicroBenchmark
 
 /// <summary>
 /// Audit item 21: hand-vectorizing a search. The save looks an outcome's id up in its batch; control is the scalar loop,
-/// the arms are the span search and an explicit 128-bit compare.
+/// the arms are the span search and an explicit 128-bit compare. <c>CopyThenIndexOf</c> is what the library does on a miss:
+/// the batch keeps its ids in descriptors, so they are copied once into stack scratch space and searched there.
 /// </summary>
 public class M21_IdSearch : MicroBenchmark
 {
     private const int Batch = 128;
     private Guid[] _ids = null!;
     private Guid[] _targets = null!;
+    private OutboxMessageBatch _batch = null!;
 
     [GlobalSetup]
     public void Setup()
     {
-        _ids = Ids(Batch);
+        var messages = Messages(Batch);
+        _ids = [.. messages.Select(m => m.Id)];
         _targets = [.. Enumerable.Range(0, 16).Select(i => _ids[Batch - 1 - i * 8])];
+        _batch = OutboxMessageBatch.CopyFrom(messages);
     }
+
+    [GlobalCleanup]
+    public void Cleanup() => _batch.Dispose();
 
     [Benchmark(Baseline = true)]
     public int Control()
@@ -286,6 +294,17 @@ public class M21_IdSearch : MicroBenchmark
     {
         var sum = 0;
         foreach (var target in _targets) sum += _ids.AsSpan().IndexOf(target);
+        return sum;
+    }
+
+    [Benchmark]
+    [SkipLocalsInit]
+    public int CopyThenIndexOf()
+    {
+        Span<Guid> ids = stackalloc Guid[Batch];
+        _batch.CopyIdsTo(ids);
+        var sum = 0;
+        foreach (var target in _targets) sum += ids.IndexOf(target);
         return sum;
     }
 

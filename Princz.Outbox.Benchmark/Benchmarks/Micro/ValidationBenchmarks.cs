@@ -86,6 +86,29 @@ internal static class Ownership
         }
         if (c != confirmed.Length || f != failures.Length) SortedSkipInit(confirmed, failures, messages);
     }
+
+    /// <summary>A copy of the library's check (NpgsqlOutboxReadBatch.RequireOwned): the walk, stopped as soon as the rows left
+    /// cannot match the outcomes left, then the sorted check.</summary>
+    internal static void GuardedMergeWalk(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures, OutboxMessageBatch messages)
+    {
+        if (confirmed.Length + failures.Length == 0 || OwnedInBatchOrder(confirmed, failures, messages)) return;
+        SortedSkipInit(confirmed, failures, messages);
+    }
+
+    private static bool OwnedInBatchOrder(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures, OutboxMessageBatch messages)
+    {
+        int c = 0, f = 0;
+        var count = messages.Count;
+        for (var i = 0; i < count; i++)
+        {
+            if (count - i < confirmed.Length - c + failures.Length - f) return false;
+            var id = messages.GetId(i);
+            if (c < confirmed.Length && confirmed[c] == id) c++;
+            else if (f < failures.Length && failures[f].Id == id) f++;
+            if (c == confirmed.Length && f == failures.Length) return true;
+        }
+        return false;
+    }
 }
 
 /// <summary>Audit item 9: the ownership check of a 100-row batch, with its 3.2 KB of stack scratch zeroed or not.</summary>
@@ -152,6 +175,7 @@ public class N01_OwnershipWithoutSort : MicroBenchmark
         _failures = [.. messages.Where((_, i) => i % 20 == 19).Select(m => new OutboxRetry(m.Id, m.RetryCount, "broker said no", TimeSpan.FromSeconds(5)))];
         if (Order == "Shuffled") new Random(5).Shuffle(_confirmed);
         Ownership.MergeWalk(_confirmed, _failures, _batch);
+        Ownership.GuardedMergeWalk(_confirmed, _failures, _batch);
     }
 
     [GlobalCleanup]
@@ -168,6 +192,13 @@ public class N01_OwnershipWithoutSort : MicroBenchmark
     public int MergeWalk()
     {
         Ownership.MergeWalk(_confirmed, _failures, _batch);
+        return _confirmed.Length;
+    }
+
+    [Benchmark]
+    public int GuardedMergeWalk()
+    {
+        Ownership.GuardedMergeWalk(_confirmed, _failures, _batch);
         return _confirmed.Length;
     }
 }
