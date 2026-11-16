@@ -184,6 +184,58 @@ public sealed class KafkaDekafOutboxPublisherTests(KafkaPublisherFixture fixture
         Assert.Null(read.Single(record => record.Message.Value.SequenceEqual(new byte[] { 3 })).Message.Key);
     }
 
+    /// <summary>
+    /// A host that moves from the Confluent publisher to this one on a topic with several partitions keeps each correlation
+    /// id on its partition: librdkafka places a key by CRC32 and Dekaf by Murmur2 unless it is told otherwise.
+    /// </summary>
+    [Fact]
+    public async Task KeyByCorrelationId_PlacesAKeyOnThePartitionTheConfluentPublisherPlacesItOn()
+    {
+        const int Partitions = 6;
+        var topic = $"outbox-{Guid.NewGuid():N}";
+        using (var admin = new Confluent.Kafka.AdminClientBuilder(new Confluent.Kafka.AdminClientConfig { BootstrapServers = fixture.BootstrapServers }).Build())
+            await admin.CreateTopicsAsync([new Confluent.Kafka.Admin.TopicSpecification { Name = topic, NumPartitions = Partitions, ReplicationFactor = 1 }]);
+        var correlations = Enumerable.Range(0, 48).Select(_ => Guid.NewGuid()).ToArray();
+        await using (var confluent = new KafkaOutboxPublisher(fixture.Producer(), new KafkaOutboxPublisherOptions { Topic = topic, KeyByCorrelationId = true }))
+            foreach (var correlation in correlations) AssertStatus(OutboxPublishStatus.Published, await confluent.PublishAsync(Message([1], correlationId: correlation)));
+        await using (var dekaf = fixture.Publisher(topic, options => options.KeyByCorrelationId = true))
+        {
+            // Half through each path: the single publish and the batch hand records to the client by different calls.
+            foreach (var correlation in correlations[..24]) AssertStatus(OutboxPublishStatus.Published, await dekaf.PublishAsync(Message([2], correlationId: correlation)));
+            var results = KafkaPublisherFixture.Unset(24);
+            await dekaf.PublishBatchAsync(correlations[24..].Select(correlation => Message([2], correlationId: correlation)).ToArray(), results, maxInFlight: 8);
+            Assert.All(results, result => AssertStatus(OutboxPublishStatus.Published, result));
+        }
+
+        var partitionsByKey = new Dictionary<string, HashSet<int>>(StringComparer.Ordinal);
+        using var consumer = new Confluent.Kafka.ConsumerBuilder<byte[]?, byte[]>(new Confluent.Kafka.ConsumerConfig
+        {
+            BootstrapServers = fixture.BootstrapServers, GroupId = $"outbox-test-{Guid.NewGuid():N}", EnableAutoCommit = false, EnablePartitionEof = true,
+        }).Build();
+        consumer.Assign(Enumerable.Range(0, Partitions).Select(partition => new Confluent.Kafka.TopicPartitionOffset(topic, partition, Confluent.Kafka.Offset.Beginning)));
+        var ended = new HashSet<int>();
+        var patience = Stopwatch.StartNew();
+        while (ended.Count < Partitions)
+        {
+            Assert.True(patience.Elapsed < TimeSpan.FromSeconds(30), "The topic was not read to its end.");
+            if (consumer.Consume(TimeSpan.FromMilliseconds(500)) is not { } read) continue;
+            if (read.IsPartitionEOF)
+            {
+                ended.Add(read.Partition.Value);
+                continue;
+            }
+            // ! Every message of this test has a key.
+            var key = System.Text.Encoding.ASCII.GetString(read.Message.Key!);
+            if (!partitionsByKey.TryGetValue(key, out var seen)) partitionsByKey[key] = seen = [];
+            seen.Add(read.Partition.Value);
+        }
+        Assert.Equal(correlations.Length, partitionsByKey.Count);
+        // 48 keys over 6 partitions: a test that passed by every key landing on one partition would prove nothing.
+        Assert.True(partitionsByKey.Values.SelectMany(partitions => partitions).Distinct().Count() > 1, "Every key landed on one partition.");
+        Assert.All(partitionsByKey, placed => Assert.True(placed.Value.Count == 1,
+            $"{placed.Key} is on partitions {string.Join(", ", placed.Value)}: the two publishers placed it differently."));
+    }
+
     /// <summary>Each record in flight has its own header arrays: a publish that reused another's would send a wrong id.</summary>
     [Fact]
     public async Task ConcurrentPublishes_AreAllPublished_WithExactBodiesAndTheirOwnIds()
@@ -771,6 +823,73 @@ public sealed class KafkaDekafHandOverTests(KafkaPublisherFixture fixture)
         await batch.WaitAsync(TimeSpan.FromSeconds(30));
         Assert.All(results, result => AssertStatus(OutboxPublishStatus.Unavailable, result));
         Assert.Equal(0, publisher.InFlight);
+    }
+
+    private static string? Unroutable(int typeId) => typeId == 9 ? throw new InvalidOperationException("No topic is known for type 9.") : null;
+
+    /// <summary>
+    /// A TopicForType that throws fails its own message, as on the Confluent publisher. It must not keep the isolated
+    /// producer's turn, which would hold back every later retry, nor take the other results of a batch with it.
+    /// </summary>
+    [Fact]
+    public async Task TopicForTypeThatThrows_FailsItsOwnMessage_OnEveryPath_AndTheRecordsAfterItStillGo()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var client = new HeldClient();
+        await using var publisher = fixture.Publisher(topic, options => options.TopicForType = Unroutable, fire: client.Fire,
+            produce: static (_, _, _, _, _, _) => ValueTask.FromResult(Delivered));
+
+        var single = await publisher.PublishAsync(Message(typeId: 9));
+        AssertStatus(OutboxPublishStatus.Failed, single);
+        Assert.Contains("No topic is known for type 9.", single.Error, StringComparison.Ordinal);
+        AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
+
+        AssertStatus(OutboxPublishStatus.Failed, await publisher.PublishAloneAsync(Message(typeId: 9)));
+        var alone = publisher.PublishAloneAsync(Message()).AsTask();
+        await client.WaitForAsync(1);
+        client.Report();
+        AssertStatus(OutboxPublishStatus.Published, await alone);
+
+        var results = KafkaPublisherFixture.Unset(3);
+        var batch = publisher.PublishBatchAsync([Message(), Message(typeId: 9), Message()], results, maxInFlight: 4).AsTask();
+        await client.WaitForAsync(2);
+        client.Report();
+        client.Report();
+        await batch;
+        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Failed, OutboxPublishStatus.Published], results.Select(result => result.Status));
+        Assert.Equal(0, publisher.InFlight);
+    }
+
+    /// <summary>A message list whose second read throws, as a caller's bug would.</summary>
+    private sealed class BrokenList(OutboxStoredMessage first) : IReadOnlyList<OutboxStoredMessage>
+    {
+        public int Count => 2;
+        public OutboxStoredMessage this[int index] => index == 0 ? first : throw new InvalidOperationException("The list is broken.");
+        public IEnumerator<OutboxStoredMessage> GetEnumerator() => throw new NotSupportedException();
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => throw new NotSupportedException();
+    }
+
+    /// <summary>A batch that ends in an exception gives up its wait for the records it handed over, so their waiters are used again.</summary>
+    [Fact]
+    public async Task BatchThatThrows_LetsGoOfTheRecordsItHandedOver()
+    {
+        var topic = await fixture.CreateTopicAsync();
+        var client = new HeldClient();
+        await using var publisher = fixture.Publisher(topic, fire: client.Fire);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            publisher.PublishBatchAsync(new BrokenList(Message()), KafkaPublisherFixture.Unset(2), maxInFlight: 4).AsTask());
+        Assert.True(client.Records.TryPeek(out var abandoned));
+        client.Report();
+        Assert.Equal(0, publisher.InFlight);
+
+        var next = HandOverAsync(publisher);
+        await client.WaitForAsync(1);
+        Assert.True(client.Records.TryPeek(out var reused));
+        client.Report();
+        AssertStatus(OutboxPublishStatus.Published, await next);
+        // A delivered record's waiter comes back with its header arrays, so the same headers mean the same waiter.
+        Assert.Same(abandoned.Headers, reused.Headers);
     }
 
     [Fact]

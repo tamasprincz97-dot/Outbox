@@ -59,14 +59,18 @@ Read from source at tag `v1.29.0` (commit `c03199d`); the items marked *run* wer
 ## Benchmarks
 
 - **Publishers lane** (`benchmarks/Outbox.Comparisons`, `publishers`): `Dekaf-confirmed-raw-p16`, `-batch-p16`, `-p64`,
-  `-linger5-p16`, `-linger5-batch-p16`, `-fsync-batch-p16`, beside the `Confluent.Kafka-confirmed-raw-*` rows. Dekaf's
-  default linger is 0 and librdkafka's is 5 ms, so compare `Dekaf-*` with `Confluent.Kafka-*-linger0-*`, and
-  `Dekaf-*-linger5-*` with the plain Confluent rows.
-- **Broker lane** (`brokers`): `PrinczDispatcher-kafkadekaf-p16` and `-p16-batch`, stored rows to consumer arrival.
+  `-linger5-p16`, `-linger5-batch-p16`, `-linger5-fsync-batch-p16`, beside the `Confluent.Kafka-confirmed-raw-*` rows.
+  Dekaf's default linger is 0 and librdkafka's is 5 ms, so compare `Dekaf-*` with `Confluent.Kafka-*-linger0-*`, and
+  `Dekaf-*-linger5-*` with the plain Confluent rows (the `-fsync` pair both linger 5 ms).
+- **Broker lane** (`brokers`): `PrinczDispatcher-kafkadekaf-p16` and `-p16-batch`, stored rows to consumer arrival;
+  their pairs are `PrinczDispatcher-kafka-linger0-p16` and `-linger0-p16-batch`.
 - **Probe E17** (`benchmarks/Experiments/e17-kafka-clients`): both publishers against one broker and topic settings,
   arms alternating per round, per payload size and parallelism, single and batch path: messages per second, processor
-  time per message, allocated bytes per message and collections; with `--arm` one client alone, for working set and
-  thread count.
+  time per message, allocated bytes per message and collections, and the time of one batch or message at p50, p95 and
+  p99; with `--arm` one client alone, for memory (working set, private bytes, GC committed; idle, peak, drained) and
+  thread count. `--lanes` runs several callers at once, the `window` path publishes a batch as awaited sends, and
+  `--slow-neighbour` keeps a second, flushed topic busy through the same publisher. `--traced` adds a stored
+  traceparent and a listener on Dekaf's activity source.
 - **BenchmarkDotNet** (`KafkaClientMessageBenchmark`): what each publisher does to a stored row before the client takes
   it (Confluent: fill the scratch message and copy the payload; Dekaf: fill the waiter's headers), per payload size.
 
@@ -75,9 +79,14 @@ Read from source at tag `v1.29.0` (commit `c03199d`); the items marked *run* wer
 1. Publishers lane, 10 samples: the `Dekaf-*` rows against their Confluent pairs for msg/s, p95 and B/op.
 2. E17 with `--rounds 10`: processor time and allocation per message, per cell; then each arm alone for footprint.
 3. The whole suite on both layouts with the new tests.
-4. A decision whether the Dekaf package ships, and whether it stays opt-in. Not decided here.
+4. E17 with `--paths batch,window --lanes 1,4 --rounds 10`, once plain and once with `--slow-neighbour`: whether
+   `PublishBatchAsync` keeps the delivery handler and the flush, or becomes a window of awaited sends. The flush waits
+   for everything the producer holds, so several lanes wait for each other (review of `74d5d20`). What the handler path
+   gives up if it goes: no allocation per record, and no second `traceparent` on batch-published records.
+5. A decision whether the Dekaf package ships, and whether it stays opt-in. Not decided here.
 
 ## Not covered
 
 Kafka 3.x and other brokers than `apache/kafka:4.4.0`, TLS and SASL, more than one broker, Dekaf's open issues, and a
-soak run. Dekaf states that it is tested against Kafka 4.0 to 4.4 only.
+soak run. A cell with mixed payload sizes, the dispatcher's PostgreSQL transaction time under several lanes (E17 measures
+the publish part of it), and how consumers treat two `traceparent` headers. Dekaf states that it is tested against Kafka 4.0 to 4.4 only.

@@ -8,6 +8,7 @@ public sealed class KafkaDekafOutboxPublisherOptions
     /// <summary>
     /// Optional topic per message type id. The result is cached. Concurrent first sends can call the selector more than
     /// once for the same type, so it must be deterministic and free of side effects. Null (or no map) means <see cref="Topic"/>.
+    /// An exception from it fails that message (<see cref="OutboxPublishStatus.Failed"/>) and is not cached.
     /// </summary>
     public Func<int, string?>? TopicForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
@@ -21,6 +22,12 @@ public sealed class KafkaDekafOutboxPublisherOptions
     /// A row without one keeps a null key. Off by default. Publishes run concurrently and a retry comes later, so a shared
     /// partition does not by itself order the rows.
     /// </summary>
+    /// <remarks>
+    /// When this is set the publisher asks Dekaf for librdkafka's default placement (<c>PartitionerType.ConsistentRandom</c>:
+    /// CRC32 of the key, a random partition for a record without a key), so a key lands on the partition the Confluent
+    /// publisher puts it on. Dekaf's own default hashes with Murmur2, as the Java client does; a host whose other producers
+    /// are Java clients sets that back in its configuration with <c>WithPartitioner(PartitionerType.Default)</c>.
+    /// </remarks>
     public bool KeyByCorrelationId { get; set; }
     /// <summary>16 KiB below the 1 MiB that Dekaf 1.29.0 allows for a whole produce request: the request also holds the
     /// record's headers and key and the batch's framing.</summary>

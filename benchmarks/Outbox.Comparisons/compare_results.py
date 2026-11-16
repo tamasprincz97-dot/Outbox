@@ -33,6 +33,8 @@ ALLOCATION_LIMIT_RATIO = 0.10
 ALLOCATION_LIMIT_BYTES = 2048.0
 RETIRED_LEASE_ROWS = {
     ("read", "Princz-single"), ("complete", "Princz-single"), ("endtoend", "PrinczDispatcher-p64-single"),
+    # Renamed to Dekaf-confirmed-raw-linger5-fsync-batch-p16 when it got the linger of its Confluent pair.
+    ("publishers", "Dekaf-confirmed-raw-fsync-batch-p16"),
 }
 
 

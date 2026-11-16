@@ -61,7 +61,7 @@ internal sealed class KafkaDekafRecordHeaders
 /// </remarks>
 internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishResult>
 {
-    private static readonly OutboxPublishResult Canceled =
+    internal static readonly OutboxPublishResult Canceled =
         OutboxPublishResult.Unavailable("The publish was canceled before Kafka reported the delivery; the message may still arrive.");
     private static readonly OutboxPublishResult Shutdown =
         OutboxPublishResult.Unavailable("The producer shut down before Kafka reported the delivery; the message may still arrive.");
@@ -136,6 +136,9 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
         TrySet(result);
         Release();
     }
+
+    /// <summary>The sender will not read the result: gives back its share, so the client's report alone returns the waiter.</summary>
+    internal void Forget() => Release();
 
     /// <summary>After the producer is disposed: a record it never reported gets its result here, and the client's share of the waiter.</summary>
     internal void AbandonIfInFlight()

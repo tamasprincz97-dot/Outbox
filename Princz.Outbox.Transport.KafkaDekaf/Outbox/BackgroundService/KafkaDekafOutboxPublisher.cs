@@ -18,9 +18,10 @@ namespace Princz.Outbox.Transport.KafkaDekaf;
 /// <remarks>
 /// The publisher owns its producer, built by Dekaf's <see cref="ProducerBuilder{TKey,TValue}"/> with the caller's
 /// configuration. Before that configuration it sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a
-/// buffer of 64 MiB and no topic auto-creation; after it, <c>acks=all</c> and idempotence, which the caller cannot turn
-/// off. Nothing connects in the constructor: the first publish starts the producer, and until a broker answers every
-/// publish is an <see cref="OutboxPublishStatus.Outage"/>.
+/// buffer of 64 MiB, no topic auto-creation and, with <see cref="KafkaDekafOutboxPublisherOptions.KeyByCorrelationId"/>,
+/// librdkafka's placement of keys; after it, <c>acks=all</c> and idempotence, which the caller cannot turn off. Nothing
+/// connects in the constructor: the first publish starts the producer, and until a broker answers every publish is an
+/// <see cref="OutboxPublishStatus.Outage"/>.
 /// <para>
 /// Each message goes to its topic with a null key, unless <see cref="KafkaDekafOutboxPublisherOptions.KeyByCorrelationId"/>
 /// is set. The value is the stored content, which the client copies into its batch before the publish call returns, and
@@ -85,8 +86,6 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
-    private static readonly OutboxPublishResult Canceled =
-        OutboxPublishResult.Unavailable("The publish was canceled before Kafka reported the delivery; the message may still arrive.");
     // Bounds disposal while records are in flight: their reports come within the delivery timeout, which the caller sets.
     private static readonly TimeSpan DefaultDrainTimeout = TimeSpan.FromSeconds(30);
     // Below the default PublishBatchTimeout (30 s) and at least the client's request timeout (15 s). Dekaf's own default is
@@ -120,6 +119,8 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     private readonly Stack<KafkaDekafDeliveryWaiter> _free = new();
     private readonly Stack<KafkaDekafRecordHeaders> _freeHeaders = new();
     // Every waiter this publisher made, so disposal can settle one the client never reported.
+    // ponytail: never shrinks. It holds as many waiters as were ever in flight at once, about 600 B each with their
+    // header arrays; cap the idle ones if a host shows a burst whose leftovers matter.
     private readonly List<KafkaDekafDeliveryWaiter> _waiters = [];
 #pragma warning disable CA2213 // Never waited through a handle, so they hold nothing to release, and a caller may still wait on one at disposal.
     private readonly SemaphoreSlim _starting = new(1, 1);
@@ -175,6 +176,10 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             .WithBufferMemory(DefaultBufferMemory)
             // A typo in a topic name must not create a topic with the broker's defaults.
             .WithAllowAutoCreateTopics(false);
+        // librdkafka's default placement (CRC32 of the key), so a correlation id stays on the partition the Confluent
+        // publisher put it on; Dekaf's own default is Murmur2. Only with keys: for records without one this partitioner
+        // picks a partition per record, where Dekaf's default stays on one until its batch is full.
+        if (options.KeyByCorrelationId) builder.WithPartitioner(PartitionerType.ConsistentRandom);
         configure(builder);
         // A published message is on every in-sync replica, and the client's retries neither duplicate nor reorder it.
         _producer = builder.WithAcks(Acks.All).WithIdempotence(true).Build();
@@ -248,7 +253,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             ReturnHeaders(headers);
         }
         // The record may be with the client already, and its header arrays with it: they are not used again.
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { result = Canceled; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { result = KafkaDekafDeliveryWaiter.Canceled; }
         catch (Exception ex)
         {
             answered = true;
@@ -357,6 +362,8 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         }
         finally
         {
+            // Only after an exception is a record left here: nobody will read its result, so its waiter must not wait for that.
+            for (var left = settled; left < sent; left++) waiters[left]?.Forget();
             waiters.AsSpan(0, count).Clear();
             ArrayPool<KafkaDekafDeliveryWaiter?>.Shared.Return(waiters);
         }
@@ -400,10 +407,22 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// </summary>
     private OutboxPublishResult? Admit(in OutboxStoredMessage message, out Topic topic, out bool probe)
     {
-        topic = TopicFor(message.TypeId);
         // Counted before the check, so disposal either sees this send or this send sees disposal.
         Interlocked.Increment(ref _inFlight);
-        var refused = Refusal(message, topic, out probe);
+        OutboxPublishResult? refused;
+        try
+        {
+            topic = TopicFor(message.TypeId);
+            refused = Refusal(message, topic, out probe);
+        }
+        // The host's TopicForType threw. That is this message's own failure: counted out like any message that is not
+        // sent, so the isolated producer's turn is given back and a batch goes on with its other messages.
+        catch (Exception ex)
+        {
+            topic = _topic;
+            probe = false;
+            refused = OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+        }
         if (refused is not null) Left(topic, probe: false, reachedClient: false);
         return refused;
     }
@@ -434,14 +453,25 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     /// <summary>
     /// Seals the client's open batches and waits until the batches it holds now have left it. Only a nudge and a wait: the
-    /// outcomes come through the waiters, so a cancellation or a disposed client ends it quietly.
+    /// outcomes come through the waiters, so a cancellation, a disposed client or any other failure of the flush ends it
+    /// quietly.
     /// </summary>
+    /// <remarks>
+    /// ponytail: the flush is the producer's, not this batch's. Before it seals, the client waits until every record batch
+    /// it holds has left it, on any partition and from any caller (Dekaf 1.29.0,
+    /// <c>RecordAccumulator.WaitForPipelineBeforeSealAsync</c>). With several dispatch lanes on one publisher a batch
+    /// therefore waits for the other lanes' sends, and a slow partition holds back batches for the others. Not measured:
+    /// E17's <c>--lanes</c> and <c>--slow-neighbour</c> compare this path with a window of awaited sends. If the window
+    /// wins, <see cref="PublishBatchAsync"/> becomes that window.
+    /// </remarks>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FlushAsync(CancellationToken ct)
     {
         try { await _producer.FlushAsync(ct); }
-        catch (OperationCanceledException) { }
-        catch (ObjectDisposedException) { }
+        catch (Exception)
+        {
+            // Nothing to report here: each record's outcome comes through its waiter.
+        }
     }
 
     private static KafkaDekafDeliveryWaiter? NotFired(OutboxPublishResult result, out Appended appended)
