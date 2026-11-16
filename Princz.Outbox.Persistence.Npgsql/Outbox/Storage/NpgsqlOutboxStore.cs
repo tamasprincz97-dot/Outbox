@@ -468,9 +468,9 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                     while (await reader.ReadAsync(ct))
                     {
                         deleted++;
-                        // Guid's CompareTo is not PostgreSQL's uuid order (byte order), so compare as the database does.
+                        // Guid.CompareTo compares the fields unsigned, matching PostgreSQL's UUID byte order.
                         var id = reader.GetGuid(0);
-                        if (UuidOrder(id, last) > 0) last = id;
+                        if (id.CompareTo(last) > 0) last = id;
                     }
                 }
 
@@ -480,15 +480,6 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
         }
         while (deleted == batchSize && !ct.IsCancellationRequested);
         return total;
-    }
-
-    /// <summary>PostgreSQL's uuid order: the 16 bytes in RFC 4122 (big-endian) order, compared unsigned.</summary>
-    internal static int UuidOrder(Guid a, Guid b)
-    {
-        Span<byte> x = stackalloc byte[16], y = stackalloc byte[16];
-        a.TryWriteBytes(x, bigEndian: true, out _);
-        b.TryWriteBytes(y, bigEndian: true, out _);
-        return x.SequenceCompareTo(y);
     }
 
     /// <summary>Disposes the retained message batches and whatever the mode retains. Ones rented by running batches are disposed when they come back.</summary>

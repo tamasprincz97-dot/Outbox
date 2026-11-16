@@ -180,7 +180,7 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
             // ! Flags of both kinds come only with the read batch they describe.
             Route(confirmed, messages!, external);
         }
-        foreach (var failure in failures)
+        foreach (ref readonly var failure in failures)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
             ArgumentNullException.ThrowIfNull(failure.Error);
@@ -222,9 +222,9 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
     private static int IndexOf(OutboxMessageBatch messages, Guid id, int next)
     {
         for (var i = next; i < messages.Count; i++)
-            if (messages[i].Id == id) return i;
+            if (messages.GetId(i) == id) return i;
         for (var i = 0; i < next; i++)
-            if (messages[i].Id == id) return i;
+            if (messages.GetId(i) == id) return i;
         return ThrowHelper.ThrowInvalidOperationException<int>("An outbox outcome does not belong to this batch.");
     }
 

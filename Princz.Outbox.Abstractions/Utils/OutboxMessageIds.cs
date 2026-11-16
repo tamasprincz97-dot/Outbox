@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using ByteAether.Ulid;
 using Ulid = ByteAether.Ulid.Ulid;
 
@@ -21,9 +23,16 @@ public static class OutboxMessageIds
     /// <summary>The oldest id time any writer accepts.</summary>
     public static readonly DateTimeOffset MinTimestamp = new(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
-    // A uuid is 16 bytes; its first 48 bits are the time, so the first 8 bytes shifted right by 16 give it.
+    // The timestamp occupies the first two GUID fields: a 32-bit field followed by a 16-bit field.
     private const int GuidSize = 16;
-    private const int BitsBelowTimestamp = 16;
+    private const int LowTimestampBits = 16;
+    [InlineArray(GuidSize)]
+    private struct GuidBytes
+    {
+#pragma warning disable S1144 // This field defines the inline array's element type.
+        private byte _first;
+#pragma warning restore S1144
+    }
 
     /// <summary>A new ULID for the current time.</summary>
     public static Guid New() => Ulid.New(Options);
@@ -38,9 +47,12 @@ public static class OutboxMessageIds
     /// <summary>The Unix time in milliseconds in <paramref name="id"/>'s first 48 bits. Allocation-free; never throws.</summary>
     public static long GetUnixMilliseconds(Guid id)
     {
-        Span<byte> bytes = stackalloc byte[GuidSize];
-        id.TryWriteBytes(bytes, bigEndian: true, out _); // the uuid's text order, which is PostgreSQL's byte order
-        return (long)(System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(bytes) >> BitsBelowTimestamp); // the first 48 bits
+        GuidBytes buffer = default;
+        Span<byte> bytes = buffer;
+        id.TryWriteBytes(bytes);
+        // The default GUID byte representation writes its first two fields in little-endian order.
+        return ((long)BinaryPrimitives.ReadUInt32LittleEndian(bytes) << LowTimestampBits)
+            | BinaryPrimitives.ReadUInt16LittleEndian(bytes[sizeof(uint)..]);
     }
 
     /// <summary>

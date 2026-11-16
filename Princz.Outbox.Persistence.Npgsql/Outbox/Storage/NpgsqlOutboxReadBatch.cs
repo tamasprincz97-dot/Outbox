@@ -159,11 +159,13 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     private const int StackScratchGuids = 256;
 
     /// <summary>Sorted comparison, so validating a batch uses scratch space instead of allocating a set.</summary>
+    [SkipLocalsInit]
     private void RequireOwned(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures)
     {
         var total = confirmed.Length + failures.Length;
         if (total == 0) return;
         var size = total + messages.Count;
+        // Both slices are filled before either is read, including when the scratch space comes from the pool.
         using var rental = size <= StackScratchGuids ? new SpanOwner<Guid>(stackalloc Guid[size]) : new SpanOwner<Guid>(size);
         var scratch = rental.Span;
         var outcomes = scratch[..total];
@@ -171,14 +173,15 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         for (var i = 0; i < failures.Length; i++) outcomes[confirmed.Length + i] = failures[i].Id;
         outcomes.Sort();
         var owned = scratch.Slice(total, messages.Count);
-        for (var i = 0; i < owned.Length; i++) owned[i] = messages[i].Id;
+        for (var i = 0; i < owned.Length; i++) owned[i] = messages.GetId(i);
         owned.Sort();
         var position = 0;
         for (var i = 0; i < outcomes.Length; i++)
         {
-            if (i > 0 && outcomes[i] == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
-            while (position < owned.Length && owned[position].CompareTo(outcomes[i]) < 0) position++;
-            if (position == owned.Length || owned[position] != outcomes[i]) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
+            ref readonly var outcome = ref outcomes[i];
+            if (i > 0 && outcome == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
+            while (position < owned.Length && owned[position].CompareTo(outcome) < 0) position++;
+            if (position == owned.Length || owned[position] != outcome) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
         }
     }
 

@@ -42,7 +42,16 @@ public sealed class OutboxDispatcher(
     private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType }
     // Type ids already logged as unknown, each with its boxed id (UnknownTypeTag).
     private static readonly ConcurrentDictionary<int, object> s_unknownTypes = new();
-    private readonly record struct PublishResult(PublishState State, string? Error, TimeSpan? RetryAfter = null);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+    private readonly struct PublishResult(PublishState state, string? error, TimeSpan? retryAfter = null)
+    {
+        private readonly long _retryTicks = retryAfter.GetValueOrDefault().Ticks;
+        private readonly bool _hasRetryAfter = retryAfter.HasValue;
+
+        internal PublishState State { get; } = state;
+        internal string? Error { get; } = error;
+        internal TimeSpan? RetryAfter => _hasRetryAfter ? TimeSpan.FromTicks(_retryTicks) : null;
+    }
 
     /// <summary>Dispatches one batch of fresh rows. Await the returned value exactly once.</summary>
     public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, null, ct);
@@ -146,7 +155,8 @@ public sealed class OutboxDispatcher(
             var unknownTypes = 0;
             for (var i = 0; i < count; i++)
             {
-                switch (outcomes[i].State)
+                ref readonly var publishOutcome = ref outcomes[i];
+                switch (publishOutcome.State)
                 {
                     case PublishState.Published:
                         successes[successful++] = batch[i].Id;
@@ -154,14 +164,17 @@ public sealed class OutboxDispatcher(
                     case PublishState.Failed:
                     case PublishState.Rejected:
                     case PublishState.Unavailable when brokerReachable:
+                    {
+                        var message = batch[i];
                         // A rejection dead-letters now; a publisher's hint replaces the configured delay but adds no attempt.
-                        TimeSpan? retryAfter = outcomes[i].State == PublishState.Rejected ? null
-                            : RetryAfter(batch[i].RetryCount, _options.RetryIntervals) is { } delay
-                                ? (outcomes[i].RetryAfter is { } hint && hint >= TimeSpan.Zero ? hint : delay) : null;
+                        TimeSpan? retryAfter = publishOutcome.State == PublishState.Rejected ? null
+                            : RetryAfter(message.RetryCount, _options.RetryIntervals) is { } delay
+                                ? (publishOutcome.RetryAfter is { } hint && hint >= TimeSpan.Zero ? hint : delay) : null;
                         // ! A failed, rejected or unavailable outcome always carries its error text.
-                        failures[failedCount++] = new OutboxRetry(batch[i].Id, batch[i].RetryCount, outcomes[i].Error!, retryAfter);
+                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount, publishOutcome.Error!, retryAfter);
                         if (retryAfter is null) deadLettered++;
                         break;
+                    }
                     case PublishState.Unavailable:
                     case PublishState.Outage:
                         publisherUnavailable = true;
@@ -358,8 +371,9 @@ public sealed class OutboxDispatcher(
             for (var i = 0; i < count; i++)
             {
                 // A host stop: a send it cut short is discarded and stays Unfinished, as in PublishAtAsync.
-                if (abandoned && reported[i].Status == OutboxPublishStatus.Unavailable) continue;
-                results[i] = Classify(reported[i], batch[i], alone: false, abandonToken);
+                ref readonly var outcome = ref reported[i];
+                if (abandoned && outcome.Status == OutboxPublishStatus.Unavailable) continue;
+                results[i] = Classify(outcome, batch[i], alone: false, abandonToken);
             }
         }
         finally

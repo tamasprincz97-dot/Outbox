@@ -16,11 +16,11 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
-    // ponytail: the same for descriptors (about 72 bytes each, so 72 KB): a batch above 1024 messages rents a fresh array each time.
+    // ponytail: the same for descriptors (60 bytes each on .NET 10 x64): a batch above 1024 messages rents a fresh array each time.
     private const int RetainedDescriptors = 1024;
 
     // The traceparent follows the payload. Offsets stay valid if the slab grows.
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
     private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int TraceParentLength,
         int RetryCount, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId);
 
@@ -50,7 +50,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         var batch = new OutboxMessageBatch(messages.Length);
         try
         {
-            foreach (var message in messages)
+            foreach (ref readonly var message in messages)
             {
                 var contentLength = message.Content.Length;
                 var traceParentLength = message.TraceParent.Length;
@@ -77,13 +77,21 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     {
         get
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != 0, this);
-            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
-            var message = _messages[index];
+            ref readonly var message = ref GetDescriptor(index);
             return new OutboxStoredMessage(message.Id, message.TypeId, _slab.AsMemory(message.Offset, message.Length),
                 message.RetryCount, message.Format, message.Encoding,
                 _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId, this);
         }
+    }
+
+    /// <summary>Reads the id without building payload or traceparent slices.</summary>
+    internal Guid GetId(int index) => GetDescriptor(index).Id;
+
+    private ref readonly Descriptor GetDescriptor(int index)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
+        return ref _messages[index];
     }
 
     /// <summary>

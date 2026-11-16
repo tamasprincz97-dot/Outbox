@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -23,7 +24,8 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// <summary>Beyond this many cached inserts the buffer is not kept.</summary>
     private const int MaxRetained = 1024;
 
-    private sealed class Insert
+    [StructLayout(LayoutKind.Auto)]
+    private readonly struct Insert
     {
         internal readonly NpgsqlParameter<Guid> Id = new() { NpgsqlDbType = NpgsqlDbType.Uuid };
         internal readonly NpgsqlParameter<int> Type = new() { NpgsqlDbType = NpgsqlDbType.Integer };
@@ -60,11 +62,12 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         ReadOnlyMemory<byte> content, OutboxContentFormat format, bool end)
     {
         var commands = _batch.BatchCommands;
-        for (var i = 0; i < rows.Length; i++)
+        while (_inserts.Count < rows.Length) _inserts.Add(new Insert(sql.Insert));
+        var inserts = CollectionsMarshal.AsSpan(_inserts)[..rows.Length];
+        for (var i = 0; i < inserts.Length; i++)
         {
-            if (i == _inserts.Count) _inserts.Add(new Insert(sql.Insert));
-            var insert = _inserts[i];
-            var row = rows[i];
+            ref readonly var insert = ref inserts[i];
+            ref readonly var row = ref rows[i];
             insert.Id.TypedValue = row.MessageId;
             insert.Type.TypedValue = row.TypeId;
             insert.Format.TypedValue = (short)format;
@@ -86,7 +89,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _batch.BatchCommands.Clear();
         _batch.Transaction = null;
         _batch.Connection = null;
-        foreach (var insert in _inserts)
+        foreach (ref readonly var insert in CollectionsMarshal.AsSpan(_inserts))
         {
             insert.Content.TypedValue = default;
             insert.TraceParent.TypedValue = null;
