@@ -198,7 +198,9 @@ internal static class Program
             var end = DateTime.UtcNow;
             if (!response.IsSuccessStatusCode)
                 return new Req(phase, round, op, known ?? [], scheduled, start, end, (int)response.StatusCode, Guid.Empty, text.Length > 200 ? text[..200] : text);
-            var (orders, message) = parse(JsonDocument.Parse(text).RootElement);
+            // The parsers copy the ids out, so the document's pooled buffers go back here.
+            using var document = JsonDocument.Parse(text);
+            var (orders, message) = parse(document.RootElement);
             return new Req(phase, round, op, known ?? orders, scheduled, start, end, (int)response.StatusCode, message, null);
         }
         catch (Exception e)
@@ -319,7 +321,8 @@ internal static class Program
                 if (!rows.TryGetValue((order, type), out var row)) { missing++; continue; }
                 var ship = shipping.TryGetValue(row.Id, out var s) ? s : (DateTime?)null;
                 var bill = type == 1 ? billing.TryGetValue(row.Id, out var b) ? b : (DateTime?)null : null;
-                if (ship is null || (type == 1 && bill is null)) missing++;
+                // A row the consumers received but whose outcome was not saved by the deadline has no publish sample.
+                if (ship is null || (type == 1 && bill is null) || row.Published is null) missing++;
                 Messages.Add(new Msg(phase, round, type == 1 ? "OrderPlaced" : "OrderCancelled", row.Id, order, req.Scheduled, req.Start,
                     V7(row.Id), row.Published, ship, bill));
             }

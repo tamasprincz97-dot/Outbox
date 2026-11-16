@@ -52,8 +52,6 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private const int ServiceUnavailable = 503;
     // The longest wait Task.WaitAsync accepts, which the client's reply timeout uses.
     private static readonly TimeSpan MaxAckTimeout = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
-    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
-    private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
 
     private readonly INatsConnection _connection;
     private readonly string _subject;
@@ -195,7 +193,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         try
         {
             headers[NatsOutboxHeaders.MessageId] = message.Id.ToString("D");
-            headers[NatsOutboxHeaders.Type] = TypeName(message.TypeId);
+            headers[NatsOutboxHeaders.Type] = OutboxWireText.TypeName(message.TypeId);
             headers[NatsOutboxHeaders.ContentType] = ContentTypeOf(message);
             if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
             if (message.CorrelationId is { } correlation) headers[NatsOutboxHeaders.CorrelationId] = correlation.ToString("D");
@@ -262,15 +260,12 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         };
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
-        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
     // ! The lambda runs only when _subjectForType is set; the first branch takes null.
     private string SubjectFor(int typeId) => _subjectForType is null ? _subject
         : _subjects.GetOrAdd(typeId, static (id, self) => self._subjectForType!(id) ?? self._subject, this);
 
-    /// <summary>The <see cref="NatsOutboxHeaders.Type"/> value: the type id as invariant text, made once per type id.</summary>
-    internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
     /// <summary>Counts one publish, or one batch, as in flight. False once the publisher is disposed.</summary>
     private bool TryEnter()

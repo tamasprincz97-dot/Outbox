@@ -7,9 +7,15 @@ using Amqp10 = RabbitMQ.AMQP.Client;
 
 namespace Princz.Outbox.Test.TestUtils;
 
-/// <summary>One RabbitMQ 4.4 broker that the tests reach over AMQP 1.0 (to publish) and over AMQP 0.9.1 (for topology and to read back).</summary>
-public sealed class RabbitMqAmqp10Fixture : IAsyncLifetime
+/// <summary>
+/// One RabbitMQ 4.4 broker for a test class. It speaks both protocols on the same port: AMQP 0.9.1 for the direct
+/// publisher, for topology and for reading back, and AMQP 1.0 for the AMQP 1.0 publisher.
+/// </summary>
+public sealed class RabbitMqPublisherFixture : IAsyncLifetime
 {
+    /// <summary>Above the broker's default 16 MiB max_message_size.</summary>
+    public const int OversizedBytes = 17 * 1024 * 1024;
+
     private readonly RabbitMqContainer _container = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
 
     /// <summary><c>amqp://user:password@host:port/</c>; both protocols use the same port.</summary>
@@ -18,20 +24,29 @@ public sealed class RabbitMqAmqp10Fixture : IAsyncLifetime
     public Task InitializeAsync() => _container.StartAsync();
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();
 
-    /// <summary>A new AMQP 1.0 connection each call; the test closes it.</summary>
-    public Task<Amqp10.IConnection> ConnectAmqp10Async() => ConnectAmqp10Async(ConnectionString);
-
-    /// <summary>A new AMQP 1.0 connection to any broker, with the user and password of its URI.</summary>
+    /// <summary>A new AMQP 1.0 connection to any broker, with the user and password of its URI; the test closes it.</summary>
     public static Task<Amqp10.IConnection> ConnectAmqp10Async(string connectionString) => AmqpConnection.CreateAsync(
         Amqp10.ConnectionSettingsBuilder.Create().Uri(new Uri(connectionString))
             // The builder's default is ANONYMOUS, which the broker maps to a guest user this container does not have.
             .SaslMechanism(Amqp10.SaslMechanism.Plain)
             .ContainerId("outbox-test-" + Guid.NewGuid().ToString("N")).Build());
 
-    /// <summary>A new AMQP 0.9.1 connection, for topology and for reading back.</summary>
+    /// <summary>A new AMQP 0.9.1 connection each call, for the direct publisher, for topology and for reading back.</summary>
     public Task<Amqp091.IConnection> ConnectAmqp091Async() =>
         new Amqp091.ConnectionFactory { Uri = new Uri(ConnectionString) }.CreateConnectionAsync();
 
     /// <summary>Runs a command inside the broker's container, e.g. <c>rabbitmqctl</c>.</summary>
     public Task<ExecResult> ExecAsync(params string[] command) => _container.ExecAsync(command);
+
+    /// <summary>The next message of the queue, waited for: a publish that has completed can still race its delivery to a reader.</summary>
+    public static async Task<Amqp091.BasicGetResult> GetAsync(Amqp091.IChannel channel, string queue, TimeSpan patience)
+    {
+        var deadline = DateTime.UtcNow + patience;
+        while (true)
+        {
+            if (await channel.BasicGetAsync(queue, autoAck: true) is { } got) return got;
+            Assert.True(DateTime.UtcNow < deadline, $"No message arrived in {queue} within {patience}.");
+            await Task.Delay(20);
+        }
+    }
 }

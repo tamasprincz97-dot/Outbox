@@ -36,6 +36,9 @@ internal static class PublisherComparison
             (Route.Amqp10, 16, false, false), (Route.Amqp10, 64, false, false),
         })
         {
+            var name = route switch { Route.Amqp091 => "RabbitMQ.Client-confirmed-raw", Route.Amqp10 => "RabbitMQ.AMQP.Client-confirmed-raw", _ => "MassTransit-confirmed-envelope" }
+                + (zeroCopy ? "-zerocopy" : "") + (batch ? "-batch" : "") + $"-p{parallelism}";
+            if (!Selected(name)) continue;
             var receiver = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
             IBusControl? bus = null;
             IConnection? connection = null;
@@ -44,8 +47,6 @@ internal static class PublisherComparison
             Amqp10.IConnection? amqp10 = null;
             RabbitMqAmqp10OutboxPublisher? amqp10Publisher = null;
             IOutboxPublisher publisher;
-            var name = route switch { Route.Amqp091 => "RabbitMQ.Client-confirmed-raw", Route.Amqp10 => "RabbitMQ.AMQP.Client-confirmed-raw", _ => "MassTransit-confirmed-envelope" }
-                + (zeroCopy ? "-zerocopy" : "") + (batch ? "-batch" : "") + $"-p{parallelism}";
             try
             {
                 if (route != Route.MassTransit)
@@ -109,6 +110,7 @@ internal static class PublisherComparison
         // The library's Kafka and NATS publishers, each with its own topic or stream and raw consumer, started for the row.
         foreach (var (name, endpointFor, parallelism, batch) in EndpointRows)
         {
+            if (!Selected(name)) continue;
             var receiver = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
             await using var endpoint = endpointFor(name, receiver.Writer, expected);
             await endpoint.StartAsync();
@@ -124,7 +126,15 @@ internal static class PublisherComparison
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
-    // -linger0: linger.ms 0 instead of librdkafka's 5 ms. -fsync: a topic with flush.messages=1, so an ack waits for a disk flush.
+    // OUTBOX_COMPARISON_PUBLISHERS selects rows by the start of their name, comma-separated ("Confluent.Kafka,Dekaf" for the
+    // two Kafka clients alone); unset, every row runs. A selection needs only the brokers of its rows.
+    private static readonly string[] SelectedPrefixes =
+        Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_PUBLISHERS")?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
+
+    private static bool Selected(string name) =>
+        SelectedPrefixes.Length == 0 || SelectedPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
+
+    // Confluent rows, -linger0: linger.ms 0 instead of librdkafka's 5 ms. -fsync: a topic with flush.messages=1, so an ack waits for a disk flush.
     private static readonly (string Name, Func<string, ChannelWriter<Delivery>, ExpectedData, IComparisonEndpoint> EndpointFor, int Parallelism, bool Batch)[] EndpointRows =
     [
         ("Confluent.Kafka-confirmed-raw-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected), 16, false),
@@ -133,6 +143,14 @@ internal static class PublisherComparison
         ("Confluent.Kafka-confirmed-raw-linger0-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 0), 16, false),
         ("Confluent.Kafka-confirmed-raw-linger0-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 0), 16, true),
         ("Confluent.Kafka-confirmed-raw-fsync-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, fsync: true), 16, true),
+        // The Dekaf publisher. Its client lingers 0 ms by default, so these pair with the Confluent -linger0 rows, and the
+        // -linger5 rows with the plain Confluent rows.
+        ("Dekaf-confirmed-raw-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 16, false),
+        ("Dekaf-confirmed-raw-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 16, true),
+        ("Dekaf-confirmed-raw-p64", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 64, false),
+        ("Dekaf-confirmed-raw-linger5-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 5, dekaf: true), 16, false),
+        ("Dekaf-confirmed-raw-linger5-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 5, dekaf: true), 16, true),
+        ("Dekaf-confirmed-raw-fsync-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, fsync: true, dekaf: true), 16, true),
         ("NATS.JetStream-confirmed-raw-p4", (name, received, expected) => new NatsEndpoint(name, received, expected), 4, false),
         ("NATS.JetStream-confirmed-raw-p16", (name, received, expected) => new NatsEndpoint(name, received, expected), 16, false),
         ("NATS.JetStream-confirmed-raw-batch-p16", (name, received, expected) => new NatsEndpoint(name, received, expected), 16, true),

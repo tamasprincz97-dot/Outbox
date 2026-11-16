@@ -12,7 +12,7 @@ Transactional outbox/inbox library for .NET on PostgreSQL, with at-least-once pu
 
 ## Packages
 
-The library is twelve packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is thirteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -23,7 +23,8 @@ The library is twelve packages, named by what they do and then by the technology
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
-| `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka |
+| `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
+| `Princz.Outbox.Transport.KafkaDekaf` | `KafkaDekafOutboxPublisher`, the same records through a Kafka client written in C# | Dekaf |
 | `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher` | NATS.Client.JetStream |
 | `Princz.Outbox.Serialization.MemoryPack` | `AddMemoryPackSerializer` | MemoryPack |
 | `Princz.Outbox.Serialization.MessagePack` | `AddRabbitMqOutboxSerializer`, `AddMessagePackOutboxSerializer` | MessagePack |
@@ -35,7 +36,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 
 ## Projects
 
-- The twelve package projects above, each in a folder named after its package
+- The thirteen package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
@@ -439,8 +440,9 @@ publisher sent a message. A message with a delivery delay also carries the heade
   type is `Unavailable` instead: its rows are charged while other types publish, and do not block them.
 - A link that cannot be opened is tried again after one second, not for every waiting message.
 - A send that passes its deadline stays with the client, which has no way to withdraw it, and may still be delivered later. The
-  publisher allows 128 such sends per link; further publishes there are an outage until the broker answers. So a broker alarm
-  costs at most 128 held messages per link, and the same number of duplicates when it ends.
+  publisher hands a link no further send once 128 of its sends are like that; publishes there are then an outage until the
+  broker answers. The sends already with the client at that moment stay there, so a broker alarm holds up to 127 messages plus
+  the sends in flight when the limit is reached, per link, and can deliver as many duplicates when it ends.
 - After a connection recovery the client gives up on a sender whose target was missing at that moment. The publisher replaces
   such a sender after 30 seconds.
 - Two things the client's public surface does not let the publisher repair: a link open that the broker never answered leaves a
@@ -475,6 +477,36 @@ services.AddSingleton<IOutboxPublisher>(sp => new NatsOutboxPublisher(
 ```
 
 Register the host-owned `INatsConnection` and provision a JetStream stream that captures the subject. The publisher waits for a PubAck and sends the row id as `Nats-Msg-Id`, which enables stream deduplication within its configured window. Dispose the publisher before closing the connection. [Transport options](docs/performance/options.md#kafka-and-nats-jetstream-publishers)
+
+### Publishing to Kafka over Dekaf
+
+`Princz.Outbox.Transport.KafkaDekaf` holds a second Kafka publisher, on [Dekaf](https://github.com/thomhurst/Dekaf) 1.29.0, a Kafka client written in C#. It is opt-in and new: the Confluent publisher above stays the default choice, and nothing about it changed. Choose this one when a native library is unwelcome, and measure it for your load first ([what is measured and what is not](docs/performance/options.md#kafka-over-dekaf)).
+
+```csharp
+using Dekaf;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Princz.Outbox;
+using Princz.Outbox.Transport.KafkaDekaf;
+
+services.AddSingleton<IOutboxPublisher>(sp => new KafkaDekafOutboxPublisher(
+    builder => builder.WithBootstrapServers("localhost:9092").WithLoggerFactory(sp.GetRequiredService<ILoggerFactory>()),
+    new KafkaDekafOutboxPublisherOptions { Topic = "outbox-events" }));
+```
+
+- **The same records.** Topic, null key or `KeyByCorrelationId`, the stored bytes as the value, the send time as the timestamp, and the headers of `KafkaDekafOutboxHeaders`, which are the names and values of `KafkaOutboxHeaders`. A consumer cannot tell the two publishers apart, with one exception below.
+- **Configuration.** The delegate configures Dekaf's `ProducerBuilder`: servers, TLS and SASL, compression, linger, a logger factory. It runs once per producer the publisher builds (two at most), so it must not depend on running once. The publisher sets a delivery timeout of 20 seconds, a maximum block of 10 seconds, a buffer of 64 MiB and no topic auto-creation before your delegate, and `acks=all` with idempotence after it. Keep the delivery timeout below `OutboxOptions.PublishBatchTimeout`. Dekaf has no error event; its errors go to the logger factory.
+- **Start.** The constructor connects to nothing. The first publish starts the producer; until a broker answers, every publish is an outage, which spends no retry.
+- **Outcomes.** A record over a size limit is dead-lettered alone; the client splits the batch it was in. A batch the broker rejects for another reason interrupts its records, and the dispatcher retries each alone on a second producer that sends one record at a time. A missing topic, a delivery timeout and replica or leader trouble charge a row only when another row of the batch was published. Authentication and cluster authorization failures are outages.
+- **A missing topic** is reported after the maximum block, because the client keeps asking for its metadata that long. The publisher remembers it: for a second every publish to that topic gets the same result at once, then one publish asks again.
+
+Limits to know before choosing it:
+
+- Dekaf is tested against Kafka 4.0 to 4.4 only, and so is this publisher (4.4.0).
+- A message over `MaxMessageBytes` (1 MiB less 16 KiB by default) is dead-lettered without being sent. Dekaf 1.29.0's builder cannot raise the client's request size of 1 MiB, so a topic that allows more does not help; use the Confluent publisher for larger messages.
+- When the host listens to the `Dekaf` activity source, a message published singly carries two `traceparent` headers: the stored one first, then one for Dekaf's own send span. A batch-published message carries only the stored one. A consumer that continues the stored trace should read the first header, or the host should not listen to that source.
+- In the batch path and the isolated retry, a send that waits for topic metadata or for room in the client's buffer cannot be canceled, because the client may still read the message: it can pass its deadline by up to the maximum block.
+- A `transactional.id` is not supported, and the publisher cannot see one in the configuration.
 
 ## Performance choices and evidence
 

@@ -1,76 +1,20 @@
 using System.Collections.Concurrent;
 using System.Reflection;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Princz.Outbox.Transport.RabbitMqAmqp10;
 using RabbitMQ.Client;
 using Xunit;
+using static Princz.Outbox.Test.TestUtils.Polling;
 using Amqp10 = RabbitMQ.AMQP.Client;
 
 namespace Princz.Outbox.Test.TestCases;
 
-/// <summary>
-/// One test's connections to the broker: AMQP 1.0 for the publisher under test, AMQP 0.9.1 for its topology and for
-/// reading back what arrived.
-/// </summary>
-internal sealed class Amqp10TestBroker : IAsyncDisposable
+public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
 {
-    private readonly RabbitMQ.Client.IConnection _amqp091;
-
-    private Amqp10TestBroker(RabbitMQ.Client.IConnection amqp091, IChannel channel, Amqp10.IConnection amqp10)
-    {
-        _amqp091 = amqp091;
-        Channel = channel;
-        Connection = amqp10;
-    }
-
-    internal IChannel Channel { get; }
-    internal Amqp10.IConnection Connection { get; }
-
-    internal static async Task<Amqp10TestBroker> OpenAsync(string connectionString)
-    {
-        var amqp091 = await new ConnectionFactory { Uri = new Uri(connectionString) }.CreateConnectionAsync();
-        return new Amqp10TestBroker(amqp091, await amqp091.CreateChannelAsync(), await RabbitMqAmqp10Fixture.ConnectAmqp10Async(connectionString));
-    }
-
-    internal static string NewName() => "outbox-amqp10-" + Guid.NewGuid().ToString("N");
-
-    internal async Task<string> DeclareExchangeAsync()
-    {
-        var exchange = NewName();
-        await Channel.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: true, autoDelete: false);
-        return exchange;
-    }
-
-    /// <summary>A durable queue; with an exchange, bound to it by <paramref name="routingKey"/>.</summary>
-    internal async Task<string> DeclareQueueAsync(string? exchange = null, string routingKey = "", IDictionary<string, object?>? arguments = null)
-    {
-        var queue = await RabbitMqAmqp10MessageTests.DeclareQueueAsync(Channel, arguments);
-        if (exchange is not null) await Channel.QueueBindAsync(queue, exchange, routingKey);
-        return queue;
-    }
-
-    internal Task<BasicGetResult> GetAsync(string queue) => RabbitMqAmqp10MessageTests.GetAsync(Channel, queue);
-
-    public async ValueTask DisposeAsync()
-    {
-        await Connection.CloseAsync();
-        await Channel.DisposeAsync();
-        await _amqp091.DisposeAsync();
-    }
-}
-
-public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fixture) : IClassFixture<RabbitMqAmqp10Fixture>
-{
-    // Above the broker's default 16 MiB max_message_size, which closes the link.
-    private const int OversizedBytes = 17 * 1024 * 1024;
-
     private static OutboxStoredMessage Message(int typeId = 1, byte[]? content = null) =>
         new(OutboxMessageIds.New(), typeId, content ?? [1, 2, 3], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
@@ -156,6 +100,22 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         }
         Assert.Fail("The queue refused none of ten messages.");
         return default;
+    }
+
+    /// <summary>Publishes what <paramref name="next"/> makes until one is published; returns the results that came before it.</summary>
+    private static async Task<List<OutboxPublishResult>> PublishUntilPublishedAsync(RabbitMqAmqp10OutboxPublisher publisher,
+        Func<OutboxStoredMessage> next, int seconds, int delayMilliseconds)
+    {
+        var earlier = new List<OutboxPublishResult>();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(seconds);
+        while (true)
+        {
+            var result = await publisher.PublishAsync(next());
+            if (result.Status == OutboxPublishStatus.Published) return earlier;
+            earlier.Add(result);
+            Assert.True(DateTime.UtcNow < deadline, $"No publish worked within {seconds} seconds of the queue being declared again: " + result);
+            await Task.Delay(delayMilliseconds);
+        }
     }
 
     [Fact]
@@ -483,7 +443,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         var (broker, queue, options) = await OpenWithQueueAsync();
         await using var _1 = broker;
         await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, options);
-        var big = Message(content: new byte[OversizedBytes]);
+        var big = Message(content: new byte[RabbitMqPublisherFixture.OversizedBytes]);
         var smalls = Enumerable.Range(0, 5).Select(i => Message(content: [(byte)i])).ToArray();
 
         var bigPublish = publisher.PublishAsync(big).AsTask();
@@ -491,7 +451,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
 
         // Dead-lettered here, so the broker never sees a message it would answer by ending the session.
         Assert.Equal(OutboxPublishResult.Rejected(
-            $"The message has {OversizedBytes} bytes; MaxMessageBytes is {RabbitMqAmqp10OutboxPublisherOptions.DefaultMaxMessageBytes}."), await bigPublish);
+            $"The message has {RabbitMqPublisherFixture.OversizedBytes} bytes; MaxMessageBytes is {RabbitMqAmqp10OutboxPublisherOptions.DefaultMaxMessageBytes}."), await bigPublish);
         Assert.All(together, result => AssertStatus(OutboxPublishStatus.Published, result));
         Assert.Equal(1, publisher.LinkCount);
         var arrived = new List<string>();
@@ -513,7 +473,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         await using var _1 = broker;
         options.MaxMessageBytes = null;
         await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, options);
-        var big = Message(content: new byte[OversizedBytes]);
+        var big = Message(content: new byte[RabbitMqPublisherFixture.OversizedBytes]);
 
         var interrupted = await publisher.PublishAsync(big);
 
@@ -801,15 +761,7 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         }
         await broker.Channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false);
         var last = Message(content: [7]);
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
-        while (true)
-        {
-            var result = await publisher.PublishAsync(last);
-            if (result.Status == OutboxPublishStatus.Published) break;
-            results.Add(result);
-            Assert.True(DateTime.UtcNow < deadline, "No publish worked within 10 seconds of the queue being declared again: " + result);
-            await Task.Delay(50);
-        }
+        results.AddRange(await PublishUntilPublishedAsync(publisher, () => last, seconds: 10, delayMilliseconds: 50));
 
         // The publisher has this one target, so while it is missing no message can be sent.
         Assert.All(results, result => AssertStatus(OutboxPublishStatus.Outage, result));
@@ -877,6 +829,40 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         // The failure is remembered for a moment, so a batch of such rows costs one attempt and not one per row.
         Assert.Equal(failed, atOnce);
         AssertStatus(OutboxPublishStatus.Published, later);
+    }
+
+    /// <summary>
+    /// The limit is where the publisher stops handing sends over, not a cap: sends that are already with the client when it
+    /// is reached stay there. This pins what the README says a broker alarm can hold.
+    /// </summary>
+    [Fact]
+    public async Task SendsThatPassTheDeadlineTogether_AllStayWithTheClient_AndFurtherPublishesAreAnOutage()
+    {
+        var (broker, _, options) = await OpenWithQueueAsync();
+        await using var _1 = broker;
+        var held = new ConcurrentQueue<TaskCompletionSource<Amqp10.PublishResult>>();
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, options, (_, _) =>
+        {
+            var send = new TaskCompletionSource<Amqp10.PublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+            held.Enqueue(send);
+            return send.Task;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource();
+            var wave = Enumerable.Range(0, RabbitMqAmqp10OutboxPublisher.MaxAbandonedSends + 16)
+                .Select(_ => publisher.PublishAsync(Message(), deadline.Token).AsTask()).ToArray();
+            await WaitUntil(() => held.Count == wave.Length, "every send of the wave reaches the client");
+            await deadline.CancelAsync();
+            foreach (var publish in wave) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => publish);
+
+            AssertStatus(OutboxPublishStatus.Outage, await publisher.PublishAsync(Message()));
+            Assert.Equal(wave.Length, held.Count);
+        }
+        finally
+        {
+            foreach (var send in held) send.TrySetResult(Accepted(null!));
+        }
     }
 
     /// <summary>
@@ -961,19 +947,10 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
         await using var amqp091 = await fixture.ConnectAmqp091Async();
         await using var channel = await amqp091.CreateChannelAsync();
         await channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false);
-        var results = new List<OutboxPublishResult>();
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
-        while (true)
-        {
-            var result = await publisher.PublishAsync(Message(content: [9]));
-            if (result.Status == OutboxPublishStatus.Published) break;
-            results.Add(result);
-            Assert.True(DateTime.UtcNow < deadline, "No publish worked within 15 seconds of the queue being declared again: " + result);
-            await Task.Delay(100);
-        }
+        var results = await PublishUntilPublishedAsync(publisher, () => Message(content: [9]), seconds: 15, delayMilliseconds: 100);
 
         Assert.All(results, result => AssertStatus(OutboxPublishStatus.Outage, result));
-        Assert.Equal(new byte[] { 9 }, (await RabbitMqAmqp10MessageTests.GetAsync(channel, queue)).Body.ToArray());
+        Assert.Equal(new byte[] { 9 }, (await RabbitMqPublisherFixture.GetAsync(channel, queue, Amqp10TestBroker.Patience)).Body.ToArray());
     }
 
     /// <summary>Asserts the status, and shows the whole result (the error text too) when it differs.</summary>
@@ -982,51 +959,15 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqAmqp10Fixture fix
 
     internal static Amqp10.PublishResult Accepted(Amqp10.IMessage message) =>
         new(message, new Amqp10.PublishOutcome(Amqp10.OutcomeState.Accepted, null));
-
-    /// <summary>Polls until <paramref name="condition"/> holds, and fails the test when it does not within the deadline.</summary>
-    internal static async Task WaitUntil(Func<bool> condition, string what = "the condition holds", int seconds = 30)
-    {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(seconds);
-        while (!condition())
-        {
-            Assert.True(DateTime.UtcNow < deadline, "Not in time: " + what);
-            await Task.Delay(10);
-        }
-    }
 }
 
 /// <summary>The AMQP 1.0 publisher under a real dispatcher and a real store.</summary>
-public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, RabbitMqAmqp10Fixture broker)
-    : TestDbTestBase(database), IClassFixture<RabbitMqAmqp10Fixture>
+public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, RabbitMqPublisherFixture broker)
+    : TestDbTestBase(database), IClassFixture<RabbitMqPublisherFixture>
 {
-    // Above the broker's default 16 MiB max_message_size.
-    private const int OversizedBytes = 17 * 1024 * 1024;
-
-    /// <summary>Replaces the table's rows; returns their ids in dispatch order.</summary>
-    private async Task<Guid[]> SeedAsync(params byte[][] contents)
-    {
-        await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
-        var now = DateTimeOffset.UtcNow;
-        var ids = new Guid[contents.Length];
-        for (var i = 0; i < contents.Length; i++)
-        {
-            ids[i] = OutboxMessageIds.New(now.AddMilliseconds(i));
-            db.OutboxMessages.Add(new OutboxMessageEntity
-            {
-                Id = ids[i], TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = contents[i]
-            });
-        }
-        await db.SaveChangesAsync();
-        return ids;
-    }
-
-    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher) =>
-        new(store, publisher, Options.Create(new OutboxOptions
-        {
-            BatchSize = 100, PublishParallelism = 16,
-            PublishBatchTimeout = TimeSpan.FromSeconds(60), RetryIntervals = [TimeSpan.FromMinutes(1)]
-        }), NullLogger<OutboxDispatcher>.Instance);
+    // What this suite passes to the shared seeding and dispatcher: ids a millisecond apart, a minute to publish a batch.
+    private static readonly TimeSpan IdSpacing = TimeSpan.FromMilliseconds(1);
+    private static readonly TimeSpan PublishTimeout = TimeSpan.FromSeconds(60);
 
     /// <summary>Dispatches until a round acquires nothing, at most <paramref name="rounds"/> times.</summary>
     private static async Task<List<OutboxDispatchResult>> DispatchAllAsync(OutboxDispatcher dispatcher, int rounds)
@@ -1055,11 +996,11 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
             Random.Shared.NextBytes(content);
             return content;
         }).ToArray();
-        var ids = await SeedAsync(contents);
+        var ids = await SeedAsync(IdSpacing, contents);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
-        var results = await DispatchAllAsync(Dispatcher(store, publisher), rounds: 10);
+        var results = await DispatchAllAsync(Dispatcher(store, publisher, PublishTimeout), rounds: 10);
 
         Assert.Equal(Rows, results.Sum(result => result.Acknowledged));
         Assert.Equal(0, results.Sum(result => result.Retried + result.Released));
@@ -1076,42 +1017,35 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
         Assert.Null(await session.Channel.BasicGetAsync(queue, autoAck: true));
     }
 
+    /// <summary>Twenty rows, the eighth above the broker's size limit: nineteen are completed and that one is a dead letter after its first attempt.</summary>
     [Fact]
     public async Task Dispatch_WithOneOversizedRow_DeadLettersItAtOnce_AndCompletesTheRest()
     {
+        const int Rows = 20, Oversized = 7;
         await using var session = await Amqp10TestBroker.OpenAsync(broker.ConnectionString);
         var queue = await session.DeclareQueueAsync();
         await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(session.Connection,
             new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = queue });
-
-        // The default MaxMessageBytes refuses the row before it is sent.
-        await DispatchTwentyRowsWithOneOversizedAsync(publisher,
-            expectedError: $"MaxMessageBytes is {RabbitMqAmqp10OutboxPublisherOptions.DefaultMaxMessageBytes}.");
-
-        for (var i = 0; i < 19; i++) await session.GetAsync(queue);
-        Assert.Null(await session.Channel.BasicGetAsync(queue, autoAck: true));
-        // Nothing reached the broker that could close a link.
-        Assert.Equal(1, publisher.LinkCount);
-    }
-
-    /// <summary>Twenty rows, the eighth above the broker's size limit: nineteen are completed and that one is a dead letter after its first attempt.</summary>
-    private async Task DispatchTwentyRowsWithOneOversizedAsync(RabbitMqAmqp10OutboxPublisher publisher, string expectedError)
-    {
-        const int Rows = 20, Oversized = 7;
-        var ids = await SeedAsync(Enumerable.Range(0, Rows).Select(i => i == Oversized ? new byte[OversizedBytes] : new[] { (byte)i }).ToArray());
+        var ids = await SeedAsync(IdSpacing, Enumerable.Range(0, Rows)
+            .Select(i => i == Oversized ? new byte[RabbitMqPublisherFixture.OversizedBytes] : new[] { (byte)i }).ToArray());
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
-        var results = await DispatchAllAsync(Dispatcher(store, publisher), rounds: 5);
+        var results = await DispatchAllAsync(Dispatcher(store, publisher, PublishTimeout), rounds: 5);
 
         Assert.True(results.Sum(result => result.Acknowledged) == Rows - 1, "Dispatched: " + string.Join("; ", results));
         var dead = Assert.Single(await store.GetDeadLettersAsync(10));
         Assert.Equal(ids[Oversized], dead.Id);
         // Dead-lettered by its first attempt: the row's count as it was read, and nothing waits for a retry.
         Assert.Equal(1, dead.RetryCount);
-        Assert.Contains(expectedError, dead.Error, StringComparison.Ordinal);
-        await using var db = TestDbContextFactory.CreateDbContext();
-        Assert.Equal(Rows - 1, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
+        // The default MaxMessageBytes refuses the row before it is sent.
+        Assert.Contains($"MaxMessageBytes is {RabbitMqAmqp10OutboxPublisherOptions.DefaultMaxMessageBytes}.", dead.Error, StringComparison.Ordinal);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            Assert.Equal(Rows - 1, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
+        for (var i = 0; i < Rows - 1; i++) await session.GetAsync(queue);
+        Assert.Null(await session.Channel.BasicGetAsync(queue, autoAck: true));
+        // Nothing reached the broker that could close a link.
+        Assert.Equal(1, publisher.LinkCount);
     }
 
     [Fact]
@@ -1122,11 +1056,11 @@ public sealed class RabbitMqAmqp10DispatchTests(TestDbInDockerFixture database, 
         var exchange = await session.DeclareExchangeAsync();
         await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(session.Connection,
             new RabbitMqAmqp10OutboxPublisherOptions { Exchange = exchange, RoutingKey = "bound-to-nothing" });
-        await SeedAsync(Enumerable.Range(0, Rows).Select(i => new[] { (byte)i }).ToArray());
+        await SeedAsync(IdSpacing, Enumerable.Range(0, Rows).Select(i => new[] { (byte)i }).ToArray());
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
-        var result = await Dispatcher(store, publisher).DispatchAsync();
+        var result = await Dispatcher(store, publisher, PublishTimeout).DispatchAsync();
 
         // A batch in which nothing was confirmed is an outage.
         Assert.True(result.PublisherUnavailable, result.ToString());

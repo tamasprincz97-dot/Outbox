@@ -10,11 +10,10 @@ using Amqp10 = RabbitMQ.AMQP.Client;
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>What a stored row looks like when it arrives: over AMQP 0.9.1 as from the direct publisher, and over AMQP 1.0.</summary>
-public sealed class RabbitMqAmqp10MessageTests(RabbitMqAmqp10Fixture fixture) : IClassFixture<RabbitMqAmqp10Fixture>
+public sealed class RabbitMqAmqp10MessageTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
 {
     private const string Trace = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     private const string Json = "{\"a\":1}";
-    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
 
     private static OutboxStoredMessage Stored(ReadOnlyMemory<byte> content, Guid? id = null, bool traced = false, Guid? correlation = null,
         OutboxContentEncoding encoding = OutboxContentEncoding.None) =>
@@ -28,37 +27,12 @@ public sealed class RabbitMqAmqp10MessageTests(RabbitMqAmqp10Fixture fixture) : 
     /// <summary>Declares a durable queue, publishes <paramref name="stored"/> to it over AMQP 1.0 and reads it back over AMQP 0.9.1.</summary>
     private async Task<BasicGetResult> RoundTripAsync(OutboxStoredMessage stored, RabbitMqAmqp10IdFormat idFormat = RabbitMqAmqp10IdFormat.Text)
     {
-        await using var amqp091 = await fixture.ConnectAmqp091Async();
-        await using var channel = await amqp091.CreateChannelAsync();
-        var queue = await DeclareQueueAsync(channel);
-        var amqp10 = await fixture.ConnectAmqp10Async();
-        try
-        {
-            var publisher = await amqp10.PublisherBuilder().Queue(queue).BuildAsync();
-            var result = await publisher.PublishAsync(Create(stored, idFormat));
-            Assert.Equal(Amqp10.OutcomeState.Accepted, result.Outcome.State);
-            return await GetAsync(channel, queue);
-        }
-        finally { await amqp10.CloseAsync(); }
-    }
-
-    internal static async Task<string> DeclareQueueAsync(IChannel channel, IDictionary<string, object?>? arguments = null)
-    {
-        var queue = "outbox-amqp10-" + Guid.NewGuid().ToString("N");
-        await channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false, arguments: arguments);
-        return queue;
-    }
-
-    /// <summary>The next message of the queue, waited for: an accepted publish is in the queue, but a get may still race its delivery to the reader.</summary>
-    internal static async Task<BasicGetResult> GetAsync(IChannel channel, string queue)
-    {
-        var deadline = DateTime.UtcNow + Patience;
-        while (true)
-        {
-            if (await channel.BasicGetAsync(queue, autoAck: true) is { } got) return got;
-            Assert.True(DateTime.UtcNow < deadline, $"No message arrived in {queue}.");
-            await Task.Delay(20);
-        }
+        await using var broker = await Amqp10TestBroker.OpenAsync(fixture.ConnectionString);
+        var queue = await broker.DeclareQueueAsync();
+        var publisher = await broker.Connection.PublisherBuilder().Queue(queue).BuildAsync();
+        var result = await publisher.PublishAsync(Create(stored, idFormat));
+        Assert.Equal(Amqp10.OutcomeState.Accepted, result.Outcome.State);
+        return await broker.GetAsync(queue);
     }
 
     /// <summary>
@@ -180,51 +154,39 @@ public sealed class RabbitMqAmqp10MessageTests(RabbitMqAmqp10Fixture fixture) : 
     [Fact]
     public async Task Content_ChangedRightAfterPublishReturnedItsTask_DoesNotChangeWhatArrives()
     {
-        await using var amqp091 = await fixture.ConnectAmqp091Async();
-        await using var channel = await amqp091.CreateChannelAsync();
-        var queue = await DeclareQueueAsync(channel);
-        var amqp10 = await fixture.ConnectAmqp10Async();
-        try
-        {
-            var publisher = await amqp10.PublisherBuilder().Queue(queue).BuildAsync();
-            // Large enough to span several frames, so a body read after the call would show.
-            var source = new byte[256 * 1024];
-            Array.Fill(source, (byte)'A');
+        await using var broker = await Amqp10TestBroker.OpenAsync(fixture.ConnectionString);
+        var queue = await broker.DeclareQueueAsync();
+        var publisher = await broker.Connection.PublisherBuilder().Queue(queue).BuildAsync();
+        // Large enough to span several frames, so a body read after the call would show.
+        var source = new byte[256 * 1024];
+        Array.Fill(source, (byte)'A');
 
-            var pending = publisher.PublishAsync(Create(Stored(source)));
-            Array.Fill(source, (byte)'Z');
-            Assert.Equal(Amqp10.OutcomeState.Accepted, (await pending).Outcome.State);
+        var pending = publisher.PublishAsync(Create(Stored(source)));
+        Array.Fill(source, (byte)'Z');
+        Assert.Equal(Amqp10.OutcomeState.Accepted, (await pending).Outcome.State);
 
-            var got = await GetAsync(channel, queue);
-            Assert.Equal(source.Length, got.Body.Length);
-            Assert.Equal(-1, got.Body.Span.IndexOfAnyExcept((byte)'A'));
-        }
-        finally { await amqp10.CloseAsync(); }
+        var got = await broker.GetAsync(queue);
+        Assert.Equal(source.Length, got.Body.Length);
+        Assert.Equal(-1, got.Body.Span.IndexOfAnyExcept((byte)'A'));
     }
 
     /// <summary>Publishes over AMQP 1.0 and reads over AMQP 1.0, so the typed properties are seen as they were sent.</summary>
     private async Task<Amqp10.IMessage> ReadOverAmqp10Async(OutboxStoredMessage stored, RabbitMqAmqp10IdFormat idFormat = RabbitMqAmqp10IdFormat.Text)
     {
-        await using var amqp091 = await fixture.ConnectAmqp091Async();
-        await using var channel = await amqp091.CreateChannelAsync();
-        var queue = await DeclareQueueAsync(channel);
-        var amqp10 = await fixture.ConnectAmqp10Async();
-        try
+        await using var broker = await Amqp10TestBroker.OpenAsync(fixture.ConnectionString);
+        var queue = await broker.DeclareQueueAsync();
+        var publisher = await broker.Connection.PublisherBuilder().Queue(queue).BuildAsync();
+        var result = await publisher.PublishAsync(Create(stored, idFormat));
+        Assert.Equal(Amqp10.OutcomeState.Accepted, result.Outcome.State);
+        var received = new TaskCompletionSource<Amqp10.IMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var consumer = await broker.Connection.ConsumerBuilder().Queue(queue).MessageHandler((context, message) =>
         {
-            var publisher = await amqp10.PublisherBuilder().Queue(queue).BuildAsync();
-            var result = await publisher.PublishAsync(Create(stored, idFormat));
-            Assert.Equal(Amqp10.OutcomeState.Accepted, result.Outcome.State);
-            var received = new TaskCompletionSource<Amqp10.IMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var consumer = await amqp10.ConsumerBuilder().Queue(queue).MessageHandler((context, message) =>
-            {
-                received.TrySetResult(message);
-                context.Accept();
-                return Task.CompletedTask;
-            }).BuildAndStartAsync();
-            try { return await received.Task.WaitAsync(Patience); }
-            finally { await consumer.CloseAsync(); }
-        }
-        finally { await amqp10.CloseAsync(); }
+            received.TrySetResult(message);
+            context.Accept();
+            return Task.CompletedTask;
+        }).BuildAndStartAsync();
+        try { return await received.Task.WaitAsync(Amqp10TestBroker.Patience); }
+        finally { await consumer.CloseAsync(); }
     }
 
     /// <summary>Payload memory that reports no array, as a store with native buffers hands out.</summary>

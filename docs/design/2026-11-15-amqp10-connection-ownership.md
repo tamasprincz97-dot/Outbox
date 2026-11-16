@@ -117,6 +117,31 @@ If the owner prefers to ship the package before deciding, A with its documented 
   (an oversized message with `MaxMessageBytes = null` does it).
 - To revisit: drop the text matching when a client version exposes the session's state or error.
 
+## Two findings to decide together with this (cleanup review, 2026-11-16)
+
+Both were read from the client's source at `v1.4.1` and from AMQPNetLite `v2.5.4`; neither was built or run. They change
+behaviour, so they were not applied in the cleanup pass. Each is easier under Option B, where the publisher already owns
+the connection object.
+
+1. **Hold the client's publisher object instead of finding it by text.** `PublisherBuilder().BuildAsync()` is only
+   `new AmqpPublisher(connection, address, metricsReporter)` followed by `OpenAsync()` (`Impl/AmqpPublisherBuilder.cs`
+   lines 66 to 81), and all of it is public. The publisher could construct it directly and keep the reference before the
+   open can fail. That removes `LeftBehind` and its parsing of `id=<guid>` out of an exception message. It also allows
+   reopening the same instance after a failed open that `CloseAsync` could not unregister (it returns before
+   `RemovePublisher` when the link was never set, `Impl/AmqpPublisher.cs` lines 213 to 216). Today each retry on an ended
+   session, once per second per link while rows are due, registers one more entry that cannot be removed, and the
+   client's next recovery walks all of them one after another before it reaches the host's consumers.
+   Cost: a downcast to `AmqpConnection` or a change of `CreateAsync`'s parameter type; the connection's metrics reporter
+   is a private field, so the outbox links would report no client metrics unless it becomes an option; a reopened
+   instance reuses its link name, which AMQPNetLite refuses after an attach that was never answered on a live session.
+2. **Make the publisher the only owner of link recovery.** The 30-second grace (`SenderRecoveryGrace`) exists because
+   the client reattaches links after a recovery and raises no event when it gives up. The publisher could subscribe to
+   `IConnection.ChangeState`, close every sender when the connection leaves `Open` (the close unregisters it, so the
+   client has nothing of the outbox's to reattach), and reopen lazily through the existing `OpenAsync` path. That removes
+   `NotOpenSince`, the grace, the timer inside `IsOpen` and its ponytail, and takes the outbox's links out of the client's
+   serial reattach chain. Cost: a handler on the client's callback thread; the first publish per link after a recovery
+   pays an attach; one test and one README sentence change.
+
 ## Action items (if B is chosen)
 
 1. [ ] Test first: `ASessionTheBrokerEnded_IsReplaced_AndPublishingWorksAgain` (oversized message with no local limit,

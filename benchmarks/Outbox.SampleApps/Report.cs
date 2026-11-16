@@ -142,7 +142,7 @@ internal static class Report
         }
 
         var missing = measured.Sum(p => p.Missing);
-        md.AppendLine($"\nEvents not delivered by the end of their phase's drain: {missing}. Scheduler max lag (open loop): " +
+        md.AppendLine($"\nEvents not delivered, or delivered with no saved publish outcome, by the end of their phase's drain: {missing}. Scheduler max lag (open loop): " +
                       $"{measured.Max(p => p.SchedulerMaxLagMs):F0} ms.");
         File.WriteAllText(Path.Combine(run, "results.md"), md.ToString());
         Console.WriteLine(Path.Combine(run, "results.md"));

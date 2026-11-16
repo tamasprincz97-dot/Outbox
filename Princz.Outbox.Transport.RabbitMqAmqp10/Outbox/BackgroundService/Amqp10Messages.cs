@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
 using Amqp;
@@ -15,6 +16,12 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// <c>Impl/AmqpPublisher.cs</c> line 188) calls <c>SenderLink.Send</c> synchronously, and <c>SenderLink.SendInternal</c>
 /// (AMQPNetLite 2.5.4, <c>src/SenderLink.cs</c> line 174) encodes as its first statement, before the credit check at
 /// line 207 that queues the encoded delivery. Check both again when either package is updated.
+/// <para>
+/// The header, the annotations of a type and the content type symbols are shared between messages. That is safe because
+/// the client only reads a message's sections when it encodes them (AMQPNetLite 2.5.4, <c>Described.Encode</c>,
+/// <c>DescribedMap.EncodeValue</c>, <c>DescribedList.EncodeValue</c>), and <c>AmqpPublisher.PublishAsync</c> writes to none;
+/// only the <c>AmqpMessage</c> setters do, which nothing here calls. Check that again with the packages too.
+/// </para>
 /// </remarks>
 internal static class Amqp10Messages
 {
@@ -24,6 +31,11 @@ internal static class Amqp10Messages
     private static readonly Symbol DeliveryTime = new("x-opt-delivery-time");
     // The last whole millisecond a DateTime holds, counted from the Unix epoch.
     private static readonly long MaxUnixMilliseconds = (long)(DateTime.MaxValue - DateTime.UnixEpoch).TotalMilliseconds;
+    private static readonly Header DurableHeader = new() { Durable = true };
+    // The annotations of a message with no delivery time, one per type name: the type is all they hold.
+    private static readonly ConcurrentDictionary<string, MessageAnnotations> s_annotations = new(StringComparer.Ordinal);
+    // Content types and encodings: a handful of distinct strings. A string assigned to a Symbol property makes a new Symbol.
+    private static readonly ConcurrentDictionary<string, Symbol> s_symbols = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The message of <paramref name="message"/>. <paramref name="deliverAtUnixMilliseconds"/> is when the queue may deliver
@@ -32,12 +44,12 @@ internal static class Amqp10Messages
     internal static AmqpMessage Create(in OutboxStoredMessage message, string contentType, string? contentEncoding, string typeName,
         RabbitMqAmqp10IdFormat idFormat, long? deliverAtUnixMilliseconds)
     {
-        var properties = new Properties { ContentType = contentType, Subject = typeName };
+        var properties = new Properties { ContentType = SymbolOf(contentType), Subject = typeName };
         // An id that is not time ordered has arbitrary bits where the time is, which can be past the last date there is.
         // Such a message goes out without a creation time, so a row is never charged for its id.
         var enqueued = OutboxMessageIds.GetUnixMilliseconds(message.Id);
         if (enqueued <= MaxUnixMilliseconds) properties.CreationTime = DateTime.UnixEpoch.AddMilliseconds(enqueued);
-        if (contentEncoding is not null) properties.ContentEncoding = contentEncoding;
+        if (contentEncoding is not null) properties.ContentEncoding = SymbolOf(contentEncoding);
         if (idFormat == RabbitMqAmqp10IdFormat.Uuid)
         {
             properties.SetMessageId(message.Id);
@@ -48,14 +60,15 @@ internal static class Amqp10Messages
             properties.MessageId = message.Id.ToString("D");
             if (message.CorrelationId is { } correlation) properties.CorrelationId = correlation.ToString("D");
         }
-        var annotations = new MessageAnnotations { [BasicType] = typeName };
-        // A long, in Unix milliseconds: the broker ignores an AMQP timestamp here.
-        if (deliverAtUnixMilliseconds is { } at) annotations[DeliveryTime] = at;
         var native = new Message
         {
-            Header = new Header { Durable = true },
+            Header = DurableHeader,
             Properties = properties,
-            MessageAnnotations = annotations,
+            // A delivery time is this message's own, so it never goes into the shared annotations.
+            // A long, in Unix milliseconds: the broker ignores an AMQP timestamp here.
+            MessageAnnotations = deliverAtUnixMilliseconds is { } at
+                ? new MessageAnnotations { [BasicType] = typeName, [DeliveryTime] = at }
+                : s_annotations.GetOrAdd(typeName, static name => new MessageAnnotations { [BasicType] = name }),
             BodySection = Body(message.Content),
         };
         // No section at all for a row without a trace, so an AMQP 0.9.1 reader gets no headers table.
@@ -63,6 +76,8 @@ internal static class Amqp10Messages
             native.ApplicationProperties = new ApplicationProperties { [TraceParent] = Encoding.ASCII.GetString(message.TraceParent.Span) };
         return new AmqpMessage(native);
     }
+
+    private static Symbol SymbolOf(string text) => s_symbols.GetOrAdd(text, static text => new Symbol(text));
 
     /// <summary>The client encodes the section inside its publish call, so a slice of the batch's slab is handed over as it is.</summary>
     private static Data Body(ReadOnlyMemory<byte> content) =>

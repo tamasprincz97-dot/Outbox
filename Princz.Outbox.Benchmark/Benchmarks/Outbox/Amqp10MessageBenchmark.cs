@@ -6,9 +6,11 @@ namespace Princz.Outbox.Benchmark.Outbox;
 /// <summary>
 /// What one message of the AMQP 1.0 publisher costs before it reaches the socket, split into the part this library owns
 /// (<see cref="Build"/>: the message object of a stored row) and the part the client adds inside its publish call
-/// (<see cref="BuildAndEncode"/>). The client's connection has no buffer manager, so <c>SenderLink.Send</c> encodes with
-/// <c>Message.Encode(reservedBytes)</c>, which starts at 128 bytes and doubles as it writes; the public
-/// <c>Message.Encode()</c> used here is that same path with no reserved bytes (AMQPNetLite 2.5.4, <c>src/Message.cs</c>).
+/// (<see cref="BuildAndEncode"/>). In a real send <c>SenderLink.SendInternal</c> encodes with
+/// <c>Message.Encode(bufferManager, reservedBytes)</c>, which allocates one buffer of the estimated message size (the
+/// client sets no buffer manager; AMQPNetLite 2.5.4, <c>src/Message.cs</c>). That overload is internal, so this benchmark
+/// calls the public <c>Message.Encode()</c>, which starts at 128 bytes and grows as it writes: it overstates the client's
+/// share by those growth steps, up to about a kilobyte for a small message, and comes close for a large one.
 /// It explains the publishers lane's lead of about 4 KB plus the payload per message, or shows that it is elsewhere.
 /// </summary>
 [MemoryDiagnoser]
@@ -39,6 +41,6 @@ public class Amqp10MessageBenchmark
     [Benchmark]
     public int BuildAndEncode() => ((RabbitMQ.AMQP.Client.Impl.AmqpMessage)Create()).NativeMessage.Encode().Length;
 
-    private RabbitMQ.AMQP.Client.IMessage Create() => Amqp10Messages.Create(_message, "application/json", null,
-        RabbitMqAmqp10OutboxPublisher.TypeName(_message.TypeId), IdFormat, deliverAtUnixMilliseconds: null);
+    private RabbitMQ.AMQP.Client.IMessage Create() => Amqp10Messages.Create(_message, OutboxContentTypes.Json, null,
+        OutboxWireText.TypeName(_message.TypeId), IdFormat, deliverAtUnixMilliseconds: null);
 }

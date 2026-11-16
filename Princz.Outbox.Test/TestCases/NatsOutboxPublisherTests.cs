@@ -511,9 +511,9 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         CultureInfo.CurrentCulture = culture;
         try
         {
-            Assert.Equal("4321", NatsOutboxPublisher.TypeName(4321));
-            Assert.Same(NatsOutboxPublisher.TypeName(4321), NatsOutboxPublisher.TypeName(4321));
-            Assert.Equal("-8", NatsOutboxPublisher.TypeName(-8));
+            Assert.Equal("4321", OutboxWireText.TypeName(4321));
+            Assert.Same(OutboxWireText.TypeName(4321), OutboxWireText.TypeName(4321));
+            Assert.Equal("-8", OutboxWireText.TypeName(-8));
         }
         finally { CultureInfo.CurrentCulture = previous; }
     }

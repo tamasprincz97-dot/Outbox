@@ -12,8 +12,9 @@ public sealed class RabbitMqOutboxPublisherOptions
     public string Exchange { get; set; } = string.Empty;
     public string RoutingKey { get; set; } = string.Empty;
     /// <summary>
-    /// Optional routing key per message type id. Called once per type id, the first time a message of that type is published;
-    /// the result is cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
+    /// Optional routing key per message type id. Called the first time a message of that type is published, more than once
+    /// when two publishes see the type first together, so it must give the same answer for the same type id; the result is
+    /// cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
     /// </summary>
     public Func<int, string?>? RoutingKeyForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
@@ -62,8 +63,6 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly Func<int, string?>? _routingKeyForType;
     // Resolved once per type id; a hit allocates nothing.
     private readonly ConcurrentDictionary<int, CachedString> _routingKeys = new();
-    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
-    private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
     // Every channel of this publisher is opened with it, the replacements too.
@@ -139,7 +138,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         try
         {
             waiter = channel.TrySend(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message),
-                OutboxContentTypes.ContentEncoding(message.Encoding), TypeName(message.TypeId), message, ct, out rest);
+                OutboxContentTypes.ContentEncoding(message.Encoding), OutboxWireText.TypeName(message.TypeId), message, ct, out rest);
         }
         catch (Exception ex)
         {
@@ -351,7 +350,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     var message = messages[next];
                     sending = true;
                     var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        TypeName(message.TypeId));
+                        OutboxWireText.TypeName(message.TypeId));
                     try { await channel.PublishAsync(_exchange, RoutingKeyFor(message.TypeId), waiter, message, ct); }
                     catch
                     {
@@ -473,15 +472,14 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // Faults on broker nacks and mandatory returns, both classified below. The dispatch batch owns the memory until this
             // await completes; with ZeroCopyBody the client's hold on the batch's lease keeps it alive until the body is written.
             await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                TypeName(message.TypeId), message, ct);
+                OutboxWireText.TypeName(message.TypeId), message, ct);
             return OutboxPublishResult.Published;
         }
         catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
         finally { Leave(); }
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
-        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
     /// <summary>The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are the caller's.</summary>
     internal bool TryClassify(Exception ex, out OutboxPublishResult result)
@@ -516,11 +514,6 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         }
     }
 
-    /// <summary>
-    /// The AMQP <c>type</c> property of a message: its type id as invariant text, made once per type id, so a publish
-    /// allocates none. The same string goes out with every message of the type, which is safe to share because it never changes.
-    /// </summary>
-    internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
     // ! The lambda runs only when _routingKeyForType is set; the first branch takes null.
     private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey

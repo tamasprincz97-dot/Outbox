@@ -16,7 +16,8 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// Each routing key has a sender link of its own, so a target that grants no credit does not hold back the others.
 /// ponytail: a working link is never closed while the publisher lives, and the client's one session has 1024 link handles,
 /// which the host's consumers on the connection share; switch to one anonymous link with a per-message <c>to</c> address
-/// for a host with hundreds of routing keys.
+/// for a host with hundreds of routing keys. That link would also get a missing exchange as a typed outcome per message,
+/// where an open that fails gives only text; it gives up the separate credit of each target.
 /// <para>
 /// Each message is durable and carries message-id (the row id), subject and the annotation <c>x-basic-type</c> (the type id),
 /// creation-time (the time in the id), content-type and content-encoding from the row's stored format and encoding,
@@ -43,7 +44,8 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// </para>
 /// <para>
 /// A send that passed its deadline stays with the client until the broker answers it. With <c>128</c> of them on a link,
-/// further publishes there are an <see cref="OutboxPublishStatus.Outage"/> and are not handed to the client.
+/// further publishes there are an <see cref="OutboxPublishStatus.Outage"/> and are not handed to the client. The sends in
+/// flight at that moment can pass their deadline too, so the client can hold 127 plus that many.
 /// </para>
 /// <para>
 /// A link error (a message over the broker's size limit, for one) cannot name its culprit and reaches every message in
@@ -104,8 +106,6 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
     private static readonly OutboxPublishResult Stalled = OutboxPublishResult.Outage(
         $"The broker has not answered {MaxAbandonedSends} sends that passed their deadline; nothing more is sent on this link until it does.");
-    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
-    private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
 
     private readonly IConnection _connection;
     private readonly Func<IPublisher, IMessage, Task<PublishResult>> _send;
@@ -178,9 +178,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         if (options.QueueFullRetryDelay is { } queueFullRetryDelay) ArgumentOutOfRangeException.ThrowIfLessThan(queueFullRetryDelay, TimeSpan.Zero);
         var publisher = new RabbitMqAmqp10OutboxPublisher(connection, options, send);
         var link = publisher._defaultLink;
-        // An open that returns no sender has recorded its failure.
-        if ((await publisher.OpenAsync(link, ct)).Sender is null && Volatile.Read(ref link.Failed) is { } failed)
-            ExceptionDispatchInfo.Throw(failed.Error);
+        if ((await publisher.OpenAsync(link, ct)).Failed is { } failed) ExceptionDispatchInfo.Throw(failed.Error);
         return publisher;
     }
 
@@ -196,20 +194,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// content bytes than <c>MaxMessageBytes</c> is <see cref="OutboxPublishStatus.Rejected"/> and not sent.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException"><c>DeliveryDelayForType</c> gave a negative delay for the message's type id.</exception>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
-    {
-        // The client ignores a canceled token and would send the message anyway.
-        ct.ThrowIfCancellationRequested();
-        if (_disposed) return Disposed;
-        if (message.Content.Length > _maxMessageBytes) return TooLarge(message);
-        try { await _isolation.EnterReadLockAsync(ct); }
-        // Held back until the deadline and never sent.
-        catch (OperationCanceledException) { return OutboxPublishResult.NotSent; }
-        catch (ObjectDisposedException) { return Disposed; }
-        try { return await SendAsync(message, alone: false, ct); }
-        finally { _isolation.Release(); }
-    }
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+        PublishCoreAsync(message, alone: false, ct);
 
     /// <summary>Sends one message while nothing else of this publisher sends, on a link no other message can break.</summary>
     /// <remarks>
@@ -221,17 +207,23 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// those then retries alone, one after another, each waiting for all other sends to finish, so throughput drops to
     /// about one outcome round trip per interrupted message until they are done. Isolate per link if that shows up.
     /// </remarks>
+    public ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+        PublishCoreAsync(message, alone: true, ct);
+
+    /// <summary>Both publish paths: they differ only in the lock they take, shared or alone.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    private async ValueTask<OutboxPublishResult> PublishCoreAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
     {
+        // The client ignores a canceled token and would send the message anyway.
         ct.ThrowIfCancellationRequested();
         if (_disposed) return Disposed;
         if (message.Content.Length > _maxMessageBytes) return TooLarge(message);
-        // Callers are served in arrival order: a publish that arrives while this one waits is held back behind it.
-        try { await _isolation.EnterWriteLockAsync(ct); }
+        // Alone, callers are served in arrival order: a publish that arrives while this one waits is held back behind it.
+        try { await (alone ? _isolation.EnterWriteLockAsync(ct) : _isolation.EnterReadLockAsync(ct)); }
+        // Held back until the deadline and never sent.
         catch (OperationCanceledException) { return OutboxPublishResult.NotSent; }
         catch (ObjectDisposedException) { return Disposed; }
-        try { return await SendAsync(message, alone: true, ct); }
+        try { return await SendAsync(message, alone, ct); }
         finally { _isolation.Release(); }
     }
 
@@ -247,12 +239,14 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         var sender = Volatile.Read(ref link.Current);
         if (sender is null)
         {
-            (sender, var failure) = await OpenAsync(link, ct);
-            if (sender is null) return failure;
+            (sender, var failed) = await OpenAsync(link, ct);
+            if (sender is null)
+                // ! An open gives a sender or the failure, never neither.
+                return failed!.Result;
         }
         if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return Stalled;
         var outgoing = Amqp10Messages.Create(message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-            TypeName(message.TypeId), _idFormat, deliverAt);
+            OutboxWireText.TypeName(message.TypeId), _idFormat, deliverAt);
         Task<PublishResult> pending;
         try { pending = _send(sender.Publisher, outgoing); }
         catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
@@ -296,15 +290,12 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// </remarks>
     private bool IsOpen(Link link, Sender sender)
     {
-        if (_connection.State != State.Open)
+        var connectionOpen = _connection.State == State.Open;
+        // The grace counts only while the sender is not open under an open connection.
+        if (!connectionOpen || sender.Publisher.State == State.Open)
         {
             if (Volatile.Read(ref sender.NotOpenSince) != 0) Volatile.Write(ref sender.NotOpenSince, 0);
-            return false;
-        }
-        if (sender.Publisher.State == State.Open)
-        {
-            if (Volatile.Read(ref sender.NotOpenSince) != 0) Volatile.Write(ref sender.NotOpenSince, 0);
-            return true;
+            return connectionOpen;
         }
         if (Volatile.Read(ref link.Current) != sender) return true;
         var now = Environment.TickCount64;
@@ -324,14 +315,14 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// <see cref="RetryOpenAfter"/>, so the sends that wait behind a failed open share its result and do not each try again.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<(Sender? Sender, OutboxPublishResult Failure)> OpenAsync(Link link, CancellationToken ct)
+    private async ValueTask<(Sender? Sender, FailedOpen? Failed)> OpenAsync(Link link, CancellationToken ct)
     {
-        if (RecentFailure(link) is { } recent) return (null, recent.Result);
+        if (RecentFailure(link) is { } recent) return (null, recent);
         await link.Opening.WaitAsync(ct);
         try
         {
-            if (Volatile.Read(ref link.Current) is { } opened) return (opened, default);
-            if (RecentFailure(link) is { } failed) return (null, failed.Result);
+            if (Volatile.Read(ref link.Current) is { } opened) return (opened, null);
+            if (RecentFailure(link) is { } failed) return (null, failed);
             var builder = _connection.PublisherBuilder();
             // With no exchange the routing key is a queue name, and the message goes straight to that queue.
             builder = _exchange.Length == 0 ? builder.Queue(link.RoutingKey)
@@ -342,7 +333,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 var sender = new Sender(await builder.BuildAsync(ct));
                 Volatile.Write(ref link.Failed, null);
                 Volatile.Write(ref link.Current, sender);
-                return (sender, default);
+                return (sender, null);
             }
             // No message was involved: the target is gone, the session has ended or the connection is down.
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -350,7 +341,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 if (LeftBehind(ex) is { } leftBehind) await CloseQuietlyAsync(leftBehind);
                 var failure = new FailedOpen(OpenFailed(link, ex), ex);
                 Volatile.Write(ref link.Failed, failure);
-                return (null, failure.Result);
+                return (null, failure);
             }
         }
         finally { link.Opening.Release(); }
@@ -373,7 +364,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             var line = message.AsSpan(at + "error: ".Length);
             if (line.IndexOfAny('\r', '\n') is >= 0 and var end) line = line[..end];
             text = $"Failed to create sender link to exchange '{_exchange}', routing key '{link.RoutingKey}': {line}";
-            if (text.Length > OutboxErrorText.MaxLength) text = text[..OutboxErrorText.MaxLength];
+            text = OutboxErrorText.Cap(text);
         }
         return _connection.State == State.Open && Amqp10Outcomes.SaysTargetGone(message)
             ? Amqp10Outcomes.TargetGone(text, OnlyTarget)
@@ -431,11 +422,8 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         return (long)delay.TotalMilliseconds;
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
-        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
-    /// <summary>The subject and <c>x-basic-type</c> of a message: its type id as invariant text, made once per type id.</summary>
-    internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
     // ! The lambda runs only when _routingKeyForType is set; the first branch takes null.
     private Link LinkFor(int typeId) => _routingKeyForType is null ? _defaultLink

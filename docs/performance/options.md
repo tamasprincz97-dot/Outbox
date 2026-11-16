@@ -154,7 +154,7 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 | Option | Default | What it does | Measurement |
 |---|---|---|---|
 | `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text, which is what the AMQP 0.9.1 publisher sends. `Uuid` sends AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
-| `DeliveryDelayForType` | none | A delay per type id, asked once per type id and counted from the publish. A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
+| `DeliveryDelayForType` | none | A delay per type id, counted from the publish. The delegate is asked when a type id is first published and its answer is kept, so it must give the same answer for the same type id (two first publishes at once can both ask). A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
 | `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
 | `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more content bytes is dead-lettered without being sent. Null sends everything | none |
 
@@ -167,7 +167,7 @@ What the publisher does about a link that stops working. These are fixed, not op
 | The target was deleted (`amqp:not-found`, `amqp:resource-deleted`) or is closed to the user (`amqp:unauthorized-access`) | `Outage` when the publisher has one target; `Unavailable` when `RoutingKeyForType` is set, so the rows of that target are charged while the others publish | The link is dropped. A publish opens a new one once the target exists |
 | The client refuses a send itself with the link's old error (the broker detached the link, and client 1.4.1 goes on reporting it open) | `Interrupted`, so the dispatcher republishes the message alone; `Unavailable` when it was sent alone | The link is dropped and the next send opens a new one |
 | A link cannot be opened | As the first row for a missing target, otherwise `Outage` | The failure is kept for one second, so the sends waiting for that link share it. The publisher closes the publisher object the client leaves registered in the connection |
-| A send passed its deadline | The publish throws `OperationCanceledException` | The client keeps the send. With 128 of them unanswered on a link, further publishes there are an `Outage` and are not handed to the client |
+| A send passed its deadline | The publish throws `OperationCanceledException` | The client keeps the send. With 128 of them unanswered on a link, further publishes there are an `Outage` and are not handed to the client. Sends already with the client then can pass their deadline too, so a link holds up to 127 plus the sends in flight at that moment |
 | After a connection recovery the client gave up reattaching a sender (it tries twice) | `Outage` | After 30 seconds like that the link is dropped and the next send opens a new one |
 
 Leads, not measurements: a probe on 2026-11-14 (16 publishes in flight, 512-byte bodies, one link) showed about 9,100 messages per second and about 3.2 KB allocated per message, and a smoke run of the publishers lane on 2026-11-15 showed about 4 KB plus the payload size per message. Both were one run on a shared VM. The `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` rows of the publishers lane measure it against `RabbitMQ.Client-confirmed-raw-p16` and `-p64`. The owner decides from them whether the package ships and whether it needs a batch path first.
@@ -181,6 +181,52 @@ Kafka defaults to `acks=all` and idempotence. With `acks=1`, explicitly turn off
 NATS uses a host-owned connection and a subject captured by a provisioned JetStream stream. `AckTimeout` defaults to the connection's request timeout and should fit within the dispatch deadline. A PubAck with the stream and stored sequence confirms delivery, including a duplicate within JetStream's deduplication window. After cancellation during an open-connection request, the client may already have sent it. In the single-publish API this cancellation propagates. In the batch API the outcome is `Unavailable`. A store the stream refused (err_code 10077: a stream or per-subject limit with `DiscardNew`) and a duplicate id still being stored (10158) are `Unavailable` too, so they are charged only when another message of the batch was published.
 
 See the [comparison harness](../../benchmarks/Outbox.Comparisons/README.md) for the publishing and end-to-end workloads.
+
+## Kafka over Dekaf
+
+`KafkaDekafOutboxPublisher` in `Princz.Outbox.Transport.KafkaDekaf`, on Dekaf 1.29.0, a Kafka client written in C#. It sends the records `KafkaOutboxPublisher` sends and is opt-in; the Confluent publisher is unchanged. Register it as `IOutboxPublisher` with a delegate that configures Dekaf's `ProducerBuilder`. The README section "Publishing to Kafka over Dekaf" has the limits to know first; the [plan](../superpowers/plans/2026-11-16-kafka-dekaf-transport.md) has the reasons and the [evaluation](../reviews/2026-11-15-dekaf-evaluation.md) the background.
+
+**Not measured.** Nothing here is decided by a measurement yet. The ways to measure it: the `Dekaf-confirmed-raw-*` rows of the publishers lane beside the `Confluent.Kafka-confirmed-raw-*` rows (set `OUTBOX_COMPARISON_PUBLISHERS=Confluent.Kafka,Dekaf` to run only those), the `PrinczDispatcher-kafkadekaf-*` rows of the broker lane, the probe `benchmarks/Experiments/e17-kafka-clients` (both publishers alternating per cell: messages per second, processor time, allocated bytes and collections per message; with `--arm` one client alone for working set and threads), and `KafkaClientMessageBenchmark` for what each publisher does to a row before its client takes it. On the shared development VM both clients published every cell of the lane and of E17 without a failure; the numbers there are leads only.
+
+| Option | Default | What it does | Measurement |
+|---|---|---|---|
+| `Topic`, `TopicForType`, `ContentType`, `Serializer`, `KeyByCorrelationId` | as the Confluent publisher's | The same meaning as in `KafkaOutboxPublisherOptions` | none |
+| `MaxMessageBytes` | 1,032,192 (1 MiB less 16 KiB) | A message with more content bytes is dead-lettered without being sent. Dekaf 1.29.0 cannot send a request over 1 MiB and its builder cannot raise that; lower the limit to the topic's `max.message.bytes` to spare the round trip. Null sends everything, and the client then answers an oversized value with an `ArgumentOutOfRangeException`, which is charged like any failure | none |
+
+What the publisher sets on the builder, and when:
+
+| Setting | Value | Why | Can the delegate change it |
+|---|---|---|---|
+| Delivery timeout | 20 s (Dekaf: 120 s) | Below the default `PublishBatchTimeout` of 30 s, so a stalled broker is a timed-out delivery before the deadline, and the client does not keep a record long after the dispatcher sent the row again | yes; it must be at least the request timeout (15 s) plus the linger |
+| Maximum block | 10 s (Dekaf: 60 s) | How long a send waits for topic metadata or buffer room, and the start for a broker | yes |
+| Buffer memory | 64 MiB (Dekaf: sized from the process's memory, at least 32 MiB) | A known footprint | yes; it must exceed the largest message |
+| Topic auto-creation | off (Dekaf: on) | A typo in a topic name must not create a topic with the broker's defaults | yes |
+| `acks`, idempotence | all, on | A published message is on every in-sync replica, and the client's retries neither duplicate nor reorder it | no: set after the delegate |
+| Linger | not set (Dekaf: 0 ms) | | yes |
+
+How a send is made, and why the paths differ:
+
+| Path | Dekaf call | Why |
+|---|---|---|
+| `PublishAsync` | The awaited `ProduceAsync`, with the caller's token | The client sends an awaited record at once. It honours the deadline: a canceled publish is `Unavailable` and returns |
+| `PublishBatchAsync` | `FireAsync` with a delivery handler for each record, then `FlushAsync` for each run of `maxInFlight` | No allocation per record when warm. The flush is needed: with a linger of 0 the client leaves a partial batch open while an earlier batch is in flight and sends it on a periodic pass only. On the bare client that held 16 concurrent callers at about 400 to 800 messages per second where the awaited call reached 20,000 to 50,000 (shared VM, a lead) |
+| `PublishAloneAsync` | The same call and flush, on a second producer, one record at a time | Kafka has no setting for one record per batch. The next record is handed over when the client has reported the one before it, also when that one's caller stopped waiting |
+
+Outcomes (the client reports an exception per record; the broker's per-record errors are not read, so a broker error reaches every record of its batch):
+
+| What happened | Outcome |
+|---|---|
+| The broker acknowledged the record | `Published` |
+| The record is over the topic's size limit (the client split its batch and failed it alone) or over the client's own request or buffer size (`MessageTooLarge`) | `Rejected` |
+| The broker rejected the batch: `InvalidRecord`, `CorruptMessage`, `RecordListTooLarge` | `Interrupted`, so the dispatcher republishes each record alone; `Rejected` when it was sent alone |
+| A timeout of the client (delivery, maximum block, metadata), a topic that has no partitions or was not found, a record in flight when the publisher was disposed, a purge | `Unavailable` |
+| `RequestTimedOut`, `NetworkException`, `NotEnoughReplicas`, `NotEnoughReplicasAfterAppend`, `LeaderNotAvailable`, `NotLeaderOrFollower`, `KafkaStorageError`, `ThrottlingQuotaExceeded`, `UnknownTopicOrPartition`, `InvalidTopicException`, `TopicAuthorizationFailed` | `Unavailable` |
+| Authentication failed, `ClusterAuthorizationFailed`, `SaslAuthenticationFailed`, `InvalidRequiredAcks`, `UnsupportedVersion`, `UnsupportedForMessageFormat`, `UnsupportedCompressionType`, the idempotent producer's sequence and epoch errors, no memory for a batch, the producer could not start, the publisher is disposed | `Outage` |
+| Anything else (`InvalidTimestamp`, `PolicyViolation`, an exception that is not Dekaf's) | `Failed` |
+
+The retriable broker errors and the sequence errors normally never arrive as themselves: the client retries them and reports a delivery timeout when its time is up, with the last error in the text. A topic that was not found is kept for one second, during which every publish to it gets the same result without waiting, and after which one publish at a time asks again.
+
+Differences from the Confluent publisher that a host can notice: no `OnError` (use the logger factory); the start needs a broker and is lazy; a missing topic takes the maximum block to report the first time; no replacement of a producer after a fatal error, because Dekaf has no such state for a producer without transactions; messages over 1 MiB cannot be sent; a second `traceparent` on singly published records when the host listens to the `Dekaf` activity source.
 
 ## Payload reads and allocation work
 

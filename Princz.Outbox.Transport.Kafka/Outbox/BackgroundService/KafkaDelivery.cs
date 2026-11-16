@@ -138,8 +138,6 @@ internal sealed class KafkaMessageScratch
 
     internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
 
-    internal static byte[] Utf8(int typeId) => System.Text.Encoding.UTF8.GetBytes(typeId.ToString(CultureInfo.InvariantCulture));
-
     /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
     internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding)
     {

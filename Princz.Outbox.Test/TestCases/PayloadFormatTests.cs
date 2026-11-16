@@ -6,6 +6,7 @@ using MemoryPack;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Test.TestUtils;
 using RabbitMQ.Client;
 using Xunit;
 using Princz.Outbox.Compression.Zstd;

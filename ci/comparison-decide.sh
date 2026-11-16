@@ -7,7 +7,8 @@ run=true
 case "${LATCHKEY_CI_EVENT_CLASS:-}" in
   pr_update|branch_push)
     files=$(bash ci/changed-files.sh | grep -vE '^benchmarks/Outbox\.Comparisons/results/' || true)
-    pattern='^(Princz\.Outbox|Princz\.Outbox\.Persistence\.(Npgsql|EFCore)|Princz\.Outbox\.Transport\.(RabbitMq|MassTransit|Kafka|Nats)|Princz\.Outbox\.Serialization\.MemoryPack|benchmarks/Outbox\.Comparisons|ci)/'
+    # Every transport: the harness has rows for each of them, and a new one gets its rows there.
+    pattern='^(Princz\.Outbox|Princz\.Outbox\.Abstractions|Princz\.Outbox\.Persistence\.(Npgsql|EFCore)|Princz\.Outbox\.Transport\.[^/]+|Princz\.Outbox\.Serialization\.MemoryPack|benchmarks/Outbox\.Comparisons|ci)/'
     pattern+='|^Directory\.Packages\.props$|^\.latchkey/workflows/benchmarks\.yml$'
     grep -qE "$pattern" <<< "$files" || run=false ;;
 esac

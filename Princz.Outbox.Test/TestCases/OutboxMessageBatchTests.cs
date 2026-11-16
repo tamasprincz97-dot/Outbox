@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.InteropServices;
 using Xunit;
+using static Princz.Outbox.Test.TestUtils.TestBatches;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -87,12 +88,6 @@ public sealed class OutboxMessageBatchTests
         });
     }
 
-    private static void Fill(OutboxMessageBatch batch, int length, byte value)
-    {
-        batch.ReservePayload(length).Span.Fill(value);
-        batch.Add(Guid.NewGuid(), 1, length, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
-    }
-
     [Fact]
     public void Message_FromABatch_CarriesTheBatchsContentLease()
     {
@@ -131,6 +126,25 @@ public sealed class OutboxMessageBatchTests
         Assert.False(((OutboxPayloadHold)owner).IsReleased);
         owner.Dispose();
         Assert.True(((OutboxPayloadHold)owner).IsReleased);
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    /// <summary>Without it the next batch starts from an empty slab and copies its payloads once more while it doubles back up.</summary>
+    [Fact]
+    public void ReusedBatch_EndedWithAHoldOutstanding_StartsTheNextSlabAtTheSizeItHandedOver()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 8, reusable: true);
+        batch.Lease(8);
+        for (var i = 0; i < 8; i++) Fill(batch, length: 4096, value: (byte)'A');
+        var handedOver = batch.PayloadCapacity;
+        using var owner = batch[0].ContentLease!.Retain();
+
+        Assert.True(((IPooledResettable)batch).TryReset());
+        Assert.Equal(0, batch.PayloadCapacity);
+        batch.Lease(8);
+        Fill(batch, length: 16, value: (byte)'B');
+
+        Assert.True(batch.PayloadCapacity >= handedOver, $"The next slab holds {batch.PayloadCapacity} bytes; the one handed over held {handedOver}.");
         ((IPooledResettable)batch).TryReset();
     }
 

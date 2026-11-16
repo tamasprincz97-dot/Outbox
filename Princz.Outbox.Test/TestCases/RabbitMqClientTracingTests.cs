@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.RabbitMq;
 using RabbitMQ.Client;
 using Xunit;

@@ -7,6 +7,7 @@ using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
 using Princz.Outbox;
 using Princz.Outbox.Transport.Kafka;
+using Princz.Outbox.Transport.KafkaDekaf;
 using Princz.Outbox.Transport.Nats;
 
 namespace Outbox.Comparisons;
@@ -23,15 +24,18 @@ internal interface IComparisonEndpoint : IAsyncDisposable
 }
 
 /// <summary>A fresh one-partition topic per row (an fsync per message with <paramref name="fsync"/>), the library's
-/// publisher at its defaults except <paramref name="lingerMs"/>, and a consumer assigned to the partition.</summary>
-internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected, double? lingerMs = null, bool fsync = false)
+/// publisher at its defaults except <paramref name="lingerMs"/>, and a consumer assigned to the partition. With
+/// <paramref name="dekaf"/> the publisher is the one of <c>Princz.Outbox.Transport.KafkaDekaf</c>; the topic and the
+/// consumer (Confluent's) are the same for both, so the rows differ in the producing client only.</summary>
+internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected, double? lingerMs = null, bool fsync = false,
+    bool dekaf = false)
     : IComparisonEndpoint
 {
     internal static string Bootstrap => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_KAFKA") ?? "127.0.0.1:39092";
     // A new topic per row: no row reads another's messages, and nothing waits for a deletion to finish.
     private readonly string _topic = $"outbox-comparison-{name}-{Guid.NewGuid():N}";
     private readonly CancellationTokenSource _stop = new();
-    private KafkaOutboxPublisher? _publisher;
+    private IOutboxPublisher? _publisher;
     private IConsumer<Ignore, byte[]>? _consumer;
     private Thread? _reader;
 
@@ -65,13 +69,19 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> receive
             catch (Exception ex) { received.TryComplete(ex); }
         }) { IsBackground = true, Name = $"{name} consumer" };
         _reader.Start();
-        _publisher = new KafkaOutboxPublisher(new ProducerConfig { BootstrapServers = Bootstrap, LingerMs = lingerMs },
-            new KafkaOutboxPublisherOptions { Topic = _topic });
+        _publisher = dekaf
+            ? new KafkaDekafOutboxPublisher(builder =>
+            {
+                builder.WithBootstrapServers(Bootstrap);
+                if (lingerMs is { } linger) builder.WithLinger(TimeSpan.FromMilliseconds(linger));
+            }, new KafkaDekafOutboxPublisherOptions { Topic = _topic })
+            : new KafkaOutboxPublisher(new ProducerConfig { BootstrapServers = Bootstrap, LingerMs = lingerMs },
+                new KafkaOutboxPublisherOptions { Topic = _topic });
     }
 
     public async ValueTask DisposeAsync()
     {
-        if (_publisher is not null) await _publisher.DisposeAsync();
+        if (_publisher is IAsyncDisposable publisher) await publisher.DisposeAsync();
         await _stop.CancelAsync();
         _reader?.Join();
         _consumer?.Close();

@@ -19,6 +19,9 @@ internal static class OutboxErrorText
         return room >= 0 ? string.Concat(type.AsSpan(), ": ", message.AsSpan(0, room)) : (type + ": ")[..MaxLength];
     }
 
+    /// <summary>A transport's own error text, cut to <see cref="MaxLength"/>.</summary>
+    internal static string Cap(string text) => text.Length > MaxLength ? text[..MaxLength] : text;
+
     /// <summary>
     /// PostgreSQL text rejects NUL and Npgsql rejects unpaired surrogates, which truncation can create.
     /// A rejected error would lose the failure outcome, so the message would never reach its retry limit.

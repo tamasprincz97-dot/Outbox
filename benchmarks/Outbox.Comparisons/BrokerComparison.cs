@@ -72,6 +72,9 @@ internal static class BrokerComparison
         var kafka = new KafkaEndpoint("PrinczDispatcher-kafka-p16", received.Writer, expected);
         var kafkaBatch = new KafkaEndpoint("PrinczDispatcher-kafka-p16-batch", received.Writer, expected);
         var kafkaLinger0 = new KafkaEndpoint("PrinczDispatcher-kafka-linger0-p16-batch", received.Writer, expected, lingerMs: 0);
+        // The Dekaf publisher lingers 0 ms by default: its pair is the -linger0 row above.
+        var kafkaDekaf = new KafkaEndpoint("PrinczDispatcher-kafkadekaf-p16", received.Writer, expected, dekaf: true);
+        var kafkaDekafBatch = new KafkaEndpoint("PrinczDispatcher-kafkadekaf-p16-batch", received.Writer, expected, dekaf: true);
         var nats = new NatsEndpoint("PrinczDispatcher-nats-p16", received.Writer, expected);
         var natsBatch = new NatsEndpoint("PrinczDispatcher-nats-p16-batch", received.Writer, expected);
         const string KafkaBoundary = "stored-rows-read-confirmed-kafka-acks-all-and-consumer", NatsBoundary = "stored-rows-read-confirmed-jetstream-puback-and-consumer";
@@ -88,6 +91,8 @@ internal static class BrokerComparison
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafka-p16", endpoint: kafka, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, publisher: kafka.Publisher)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafka-p16-batch", endpoint: kafkaBatch, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true, publisher: kafkaBatch.Publisher)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafka-linger0-p16-batch", endpoint: kafkaLinger0, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true, publisher: kafkaLinger0.Publisher)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafkadekaf-p16", endpoint: kafkaDekaf, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, publisher: kafkaDekaf.Publisher)),
+            new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafkadekaf-p16-batch", endpoint: kafkaDekafBatch, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true, publisher: kafkaDekafBatch.Publisher)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-nats-p16", endpoint: nats, brokerBoundary: NatsBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, publisher: nats.Publisher)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-nats-p16-batch", endpoint: natsBatch, brokerBoundary: NatsBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true, publisher: natsBatch.Publisher)),
             new PrinczAdapter(db), new EricksonAdapter(db), new SlimAdapter(db), new WolverineAdapter(db, true), new MassTransitAdapter(db, true),

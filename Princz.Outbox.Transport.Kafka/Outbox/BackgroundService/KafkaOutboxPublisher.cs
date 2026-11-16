@@ -115,10 +115,6 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private const string DefaultMessageTimeoutMs = "20000";
     // ponytail: a fixed short sleep while librdkafka's queue is full; wake on this publisher's next report if it shows up in measurements.
     private static readonly TimeSpan QueueFullDelay = TimeSpan.FromMilliseconds(5);
-    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
-    private static readonly ConcurrentDictionary<int, byte[]> s_typeBytes = new();
-    // Content types and encodings: a handful of distinct strings.
-    private static readonly ConcurrentDictionary<string, byte[]> s_textBytes = new(StringComparer.Ordinal);
 
 #pragma warning disable ZA0101 // Only enumerated, once per producer built; freezing it would cost more than it saves.
     private readonly Dictionary<string, string> _config;
@@ -352,8 +348,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         {
             var encoding = OutboxContentTypes.ContentEncoding(message.Encoding);
             producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
-                s_typeBytes.GetOrAdd(message.TypeId, static id => KafkaMessageScratch.Utf8(id)), Utf8(ContentTypeOf(message)),
-                encoding is null ? null : Utf8(encoding)), waiter.OnReport);
+                OutboxWireText.TypeNameUtf8(message.TypeId), OutboxWireText.Utf8(ContentTypeOf(message)),
+                encoding is null ? null : OutboxWireText.Utf8(encoding)), waiter.OnReport);
             return Produced;
         }
         catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
@@ -463,10 +459,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private TopicPartition TopicFor(int typeId) => _topicForType is null ? _topic
         : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
-        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
-
-    private static byte[] Utf8(string text) => s_textBytes.GetOrAdd(text, static text => System.Text.Encoding.UTF8.GetBytes(text));
+    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
     /// <summary>The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for.</summary>
     internal static OutboxPublishResult Classify(Error error, bool reported = false, bool isolated = false)
@@ -506,11 +499,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     }
 
     /// <summary>What a failed delivery stores: <c>"Kafka error {code}: {reason}"</c>, capped like every stored error.</summary>
-    internal static string Describe(Error error)
-    {
-        var text = $"Kafka error {error.Code}: {error.Reason}";
-        return text.Length > OutboxErrorText.MaxLength ? text[..OutboxErrorText.MaxLength] : text;
-    }
+    internal static string Describe(Error error) => OutboxErrorText.Cap($"Kafka error {error.Code}: {error.Reason}");
 
     /// <summary>
     /// Reports <see cref="OutboxPublishStatus.Outage"/> for every later call, waits until every message in flight has its report

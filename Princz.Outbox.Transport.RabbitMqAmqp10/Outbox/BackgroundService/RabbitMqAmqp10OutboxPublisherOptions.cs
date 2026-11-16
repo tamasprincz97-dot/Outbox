@@ -20,8 +20,9 @@ public sealed class RabbitMqAmqp10OutboxPublisherOptions
     /// </summary>
     public string RoutingKey { get; set; } = string.Empty;
     /// <summary>
-    /// Optional routing key per message type id, asked once per type id; the result is cached for the publisher's lifetime.
-    /// Null (or no map) means <see cref="RoutingKey"/>. Each distinct key gets its own sender link.
+    /// Optional routing key per message type id; the result is cached for the publisher's lifetime. It is asked when a type
+    /// id is first published, more than once when two publishes see it first together, so it must give the same answer for
+    /// the same type id. Null (or no map) means <see cref="RoutingKey"/>. Each distinct key gets its own sender link.
     /// </summary>
     public Func<int, string?>? RoutingKeyForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
@@ -33,7 +34,8 @@ public sealed class RabbitMqAmqp10OutboxPublisherOptions
     /// "D" text the AMQP 0.9.1 publisher sends, so every reader sees the same id. <see cref="RabbitMqAmqp10IdFormat.Uuid"/> sends
     /// AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, and an AMQP 0.9.1 reader gets "urn:uuid:" followed by the id.</summary>
     public RabbitMqAmqp10IdFormat IdFormat { get; set; }
-    /// <summary>A delivery delay per message type id, asked once per type id; null means none. The queue holds the message back
+    /// <summary>A delivery delay per message type id; null means none. It is asked when a type id is first published, more than
+    /// once when two publishes see it first together, so it must give the same answer for the same type id. The queue holds the message back
     /// until the delay has passed, counted from the publish, not from the enqueue. Needs a quorum queue on RabbitMQ 4.4 or later;
     /// a classic queue ignores the delay and delivers the message at once. A negative delay is not kept: the delegate is
     /// asked again on every publish of its type id, and each of them throws <see cref="ArgumentOutOfRangeException"/>.</summary>

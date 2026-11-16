@@ -27,6 +27,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     private Descriptor[] _messages;
     // A plain pooled slab: a buffer-writer object would cost about 184 B for every CopyFrom.
     private byte[] _slab = [];
+    // The size of a slab that was left to a send's hold, for the first rent of the next batch; 0 otherwise.
+    private int _slabHint;
     private int _written;
     private readonly bool _reusable;
     // Live while 0. Any other value ends reads: Ended for a single-use instance, Pooled between a reused instance's
@@ -108,6 +110,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         // No send starts at the end of a batch, so the count can only fall while this runs: a reading that has gone
         // stale costs one slab that could have been reused, and is still correct.
         if (_hold is not { IsIdle: false } hold) return;
+        // The next batch is likely as large, so its slab starts at this size and does not double back up from nothing.
+        _slabHint = Math.Min(_slab.Length, RetainedPayloadBytes);
         hold.EndWith(_slab);
         _slab = [];
         _hold = null;
@@ -133,7 +137,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         var required = checked(_written + length);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(required, Array.MaxLength);
         var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(Array.MaxLength,
-            Math.Max(required, Math.Max(128L, 2L * _slab.Length))));
+            Math.Max(required, Math.Max(Math.Max(128L, _slabHint), 2L * _slab.Length))));
+        _slabHint = 0;
         _slab.AsSpan(0, _written + pending).CopyTo(grown);
         ReturnSlab();
         _slab = grown;

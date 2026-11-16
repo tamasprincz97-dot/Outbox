@@ -1,17 +1,15 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Options;
 using Npgsql;
-using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Princz.Outbox.Transport.RabbitMq;
 using RabbitMQ.Client;
-using Testcontainers.RabbitMq;
 using Xunit;
+using static Princz.Outbox.Test.TestUtils.Polling;
+using static Princz.Outbox.Test.TestUtils.TestBatches;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -37,21 +35,9 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
         public void Dispose() => Interlocked.Increment(ref _released);
     }
 
-    private Task<IConnection> ConnectAsync() => new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
-
     private static OutboxStoredMessage[] Messages(int count, int bytes, IOutboxContentLease? lease) => Enumerable.Range(0, count)
         .Select(_ => new OutboxStoredMessage(OutboxMessageIds.New(), 1, RandomNumberGenerator.GetBytes(bytes), 0, OutboxContentFormat.Raw,
             OutboxContentEncoding.None, ContentLease: lease)).ToArray();
-
-    private static async Task WaitUntilAsync(Func<bool> condition, string what)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!condition())
-        {
-            Assert.True(DateTime.UtcNow < deadline, what);
-            await Task.Delay(10);
-        }
-    }
 
     /// <summary>Reads until every expected message has arrived, by message id.</summary>
     private static async Task<Dictionary<Guid, byte[]>> ConsumeAsync(IChannel reader, string queue, int expected)
@@ -75,72 +61,52 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
     {
         var half = messages.Length / 2;
         var single = await Task.WhenAll(messages[..half].Select(message => publisher.PublishAsync(message).AsTask()));
-        var batch = new OutboxPublishResult[messages.Length - half];
-        batch.AsSpan().Fill(OutboxPublishResult.NotSent);
+        var batch = Unset(messages.Length - half);
         await publisher.PublishBatchAsync(messages[half..], batch, maxInFlight: 8);
         return [.. single, .. batch];
     }
 
-    [Fact]
-    public async Task ZeroCopyBody_On_TheSingleAndTheBatchPath_DeliverTheStoredBytes_AndReleaseEveryHold()
+    /// <summary>
+    /// Publishes <paramref name="count"/> messages of <paramref name="bytes"/> bytes on the single and the batch path. Each
+    /// must arrive with its stored bytes, and a lease must have been asked for exactly <paramref name="retained"/> holds.
+    /// </summary>
+    private async Task PublishBothWays_DeliversTheStoredBytesAsync(bool zeroCopy, CountingLease? lease, int count, int bytes, int retained)
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
-            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ZeroCopyBody = true });
-        var lease = new CountingLease();
-        // Larger than one frame, so the client writes each body in several pieces.
-        var messages = Messages(50, 200 * 1024, lease);
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ZeroCopyBody = zeroCopy });
+        var messages = Messages(count, bytes, lease);
 
         var results = await PublishBothWaysAsync(publisher, messages);
 
         Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
         var delivered = await ConsumeAsync(reader, queue, messages.Length);
         Assert.All(messages, message => Assert.True(message.Content.Span.SequenceEqual(delivered[message.Id])));
-        Assert.Equal(50, lease.Retained);
-        await WaitUntilAsync(() => lease.Released == 50, "The client did not release every hold.");
+        if (lease is null) return;
+        Assert.Equal(retained, lease.Retained);
+        // Only a hold that was taken is given back, by the client's write loop, which can run just after the publish.
+        if (retained > 0) await WaitUntil(() => lease.Released == retained, "the client releases every hold", seconds: 10);
     }
+
+    // 200 KiB is larger than one frame, so the client writes each body in several pieces.
+    [Fact]
+    public Task ZeroCopyBody_On_TheSingleAndTheBatchPath_DeliverTheStoredBytes_AndReleaseEveryHold() =>
+        PublishBothWays_DeliversTheStoredBytesAsync(zeroCopy: true, lease: new CountingLease(), count: 50, bytes: 200 * 1024, retained: 50);
 
     [Fact]
-    public async Task ZeroCopyBody_Off_NeverRetains()
-    {
-        await using var connection = await ConnectAsync();
-        await using var reader = await connection.CreateChannelAsync();
-        var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
-        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue });
-        var lease = new CountingLease();
-        var messages = Messages(10, 4096, lease);
-
-        var results = await PublishBothWaysAsync(publisher, messages);
-
-        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
-        var delivered = await ConsumeAsync(reader, queue, messages.Length);
-        Assert.All(messages, message => Assert.True(message.Content.Span.SequenceEqual(delivered[message.Id])));
-        Assert.Equal(0, lease.Retained);
-    }
+    public Task ZeroCopyBody_Off_NeverRetains() =>
+        PublishBothWays_DeliversTheStoredBytesAsync(zeroCopy: false, lease: new CountingLease(), count: 10, bytes: 4096, retained: 0);
 
     [Fact]
-    public async Task ZeroCopyBody_On_AMessageWithoutALease_IsPublishedThroughTheCopy()
-    {
-        await using var connection = await ConnectAsync();
-        await using var reader = await connection.CreateChannelAsync();
-        var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
-        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
-            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ZeroCopyBody = true });
-        var messages = Messages(10, 4096, lease: null);
-
-        var results = await PublishBothWaysAsync(publisher, messages);
-
-        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
-        var delivered = await ConsumeAsync(reader, queue, messages.Length);
-        Assert.All(messages, message => Assert.True(message.Content.Span.SequenceEqual(delivered[message.Id])));
-    }
+    public Task ZeroCopyBody_On_AMessageWithoutALease_IsPublishedThroughTheCopy() =>
+        PublishBothWays_DeliversTheStoredBytesAsync(zeroCopy: true, lease: null, count: 10, bytes: 4096, retained: 0);
 
     [Fact]
     public async Task ZeroCopyBody_AnUnroutableMessage_ReleasesItsHold()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { RoutingKey = "zero-copy-no-such-queue-" + Guid.NewGuid().ToString("N"), ZeroCopyBody = true });
         var lease = new CountingLease();
@@ -149,13 +115,13 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
 
         Assert.Equal(OutboxPublishStatus.Unavailable, result.Status);
         Assert.Equal(1, lease.Retained);
-        await WaitUntilAsync(() => lease.Released == 1, "The client did not release the hold of a returned message.");
+        await WaitUntil(() => lease.Released == 1, "the client releases the hold of a returned message", seconds: 10);
     }
 
     [Fact]
     public async Task ZeroCopyBody_APublishOnAChannelThatClosed_ReleasesItsHold()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var admin = await connection.CreateChannelAsync();
         var exchange = "zero-copy-" + Guid.NewGuid().ToString("N");
         await admin.ExchangeDeclareAsync(exchange, ExchangeType.Direct, durable: false, autoDelete: false);
@@ -173,13 +139,13 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
         Assert.Equal(OutboxPublishStatus.Outage, first.Status);
         Assert.Equal(OutboxPublishStatus.Outage, second.Status);
         Assert.Equal(2, lease.Retained);
-        await WaitUntilAsync(() => lease.Released == 2, "The client did not release the holds of a closed channel.");
+        await WaitUntil(() => lease.Released == 2, "the client releases the holds of a closed channel", seconds: 10);
     }
 
     [Fact]
     public async Task ZeroCopyBody_ACanceledPublish_TakesNoHold()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
@@ -208,7 +174,7 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
         const int count = 32, bytes = 1 << 20;
         var broker = new Uri(fixture.ConnectionString);
         await using var proxy = PausableTcpProxy.Start(broker.Host, broker.Port);
-        await using var direct = await ConnectAsync();
+        await using var direct = await fixture.ConnectAmqp091Async();
         await using var reader = await direct.CreateChannelAsync();
         // Declared on the direct connection, so reading it does not depend on the stalled one.
         var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
@@ -226,8 +192,7 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
             hold.Dispose();
 
             proxy.Pause();
-            var results = new OutboxPublishResult[count];
-            results.AsSpan().Fill(OutboxPublishResult.NotSent);
+            var results = Unset(count);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             var clock = Stopwatch.StartNew();
             try { await publisher.PublishBatchAsync(batch, results, maxInFlight: count, deadline.Token); }
@@ -244,12 +209,7 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
             for (var i = 0; i < count; i++) Fill(batch, bytes, (byte)'B');
 
             proxy.Resume();
-            var released = DateTime.UtcNow.AddSeconds(30);
-            while (!hold.IsReleased)
-            {
-                Assert.True(DateTime.UtcNow < released, "The client never released the first batch's payload.");
-                await Task.Delay(20);
-            }
+            await WaitUntil(() => hold.IsReleased, "the client releases the first batch's payload", seconds: 30);
             // Every body the client wrote is confirmed before the queue is read: the publisher's channel settles in order.
             await publisher.DisposeAsync();
             await stalled.CloseAsync();
@@ -276,16 +236,11 @@ public sealed class RabbitMqZeroCopyTests(RabbitMqPublisherFixture fixture) : IC
             ((IPooledResettable)batch).TryReset();
         }
     }
-
-    private static void Fill(OutboxMessageBatch batch, int length, byte value)
-    {
-        batch.ReservePayload(length).Span.Fill(value);
-        batch.Add(OutboxMessageIds.New(), 1, length, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
-    }
 }
 
 /// <summary>The zero-copy path under a real dispatcher and the Npgsql store, whose pooled batches hand out the lease.</summary>
-public sealed class RabbitMqZeroCopyDispatchTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+public sealed class RabbitMqZeroCopyDispatchTests(TestDbInDockerFixture fixture, RabbitMqPublisherFixture broker)
+    : TestDbTestBase(fixture), IClassFixture<RabbitMqPublisherFixture>
 {
     [Theory]
     [InlineData(false)]
@@ -293,51 +248,29 @@ public sealed class RabbitMqZeroCopyDispatchTests(TestDbInDockerFixture fixture)
     public async Task Dispatch_WithZeroCopyBody_CompletesEveryRow_WithItsOwnBytes(bool batchPublish)
     {
         const int count = 300;
-        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
-        await broker.StartAsync();
-        try
-        {
-            await using var connection = await new ConnectionFactory { Uri = new Uri(broker.GetConnectionString()) }.CreateConnectionAsync();
-            await using var reader = await connection.CreateChannelAsync();
-            var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
-            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
-                new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ZeroCopyBody = true });
-            var contents = new Dictionary<Guid, byte[]>();
-            await using (var db = TestDbContextFactory.CreateDbContext())
-            {
-                await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
-                for (var i = 0; i < count; i++)
-                {
-                    var id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMilliseconds(i));
-                    // From less than a frame to several frames.
-                    contents[id] = RandomNumberGenerator.GetBytes(Random.Shared.Next(1024, 64 * 1024));
-                    db.OutboxMessages.Add(new OutboxMessageEntity
-                    {
-                        Id = id, TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = contents[id],
-                    });
-                }
-                await db.SaveChangesAsync();
-            }
-            await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
-            var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions
-            {
-                BatchSize = 100, PublishParallelism = 16, BatchPublish = batchPublish,
-                PublishBatchTimeout = TimeSpan.FromSeconds(30), RetryIntervals = [TimeSpan.FromMinutes(1)],
-            }), NullLogger<OutboxDispatcher>.Instance);
+        await using var connection = await broker.ConnectAmqp091Async();
+        await using var reader = await connection.CreateChannelAsync();
+        var queue = (await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ZeroCopyBody = true });
+        // From less than a frame to several frames.
+        var contents = Enumerable.Range(0, count).Select(_ => RandomNumberGenerator.GetBytes(Random.Shared.Next(1024, 64 * 1024))).ToArray();
+        // Stated here because the suites differ in them: ids a millisecond apart, 30 seconds to publish a batch.
+        var ids = await SeedAsync(TimeSpan.FromMilliseconds(1), contents);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        var dispatcher = Dispatcher(store, publisher, TimeSpan.FromSeconds(30), options => options.BatchPublish = batchPublish);
 
-            var acknowledged = 0;
-            for (var round = 0; round < 10 && acknowledged < count; round++) acknowledged += (await dispatcher.DispatchAsync()).Acknowledged;
+        var acknowledged = 0;
+        for (var round = 0; round < 10 && acknowledged < count; round++) acknowledged += (await dispatcher.DispatchAsync()).Acknowledged;
 
-            Assert.Equal(count, acknowledged);
-            await using (var db = TestDbContextFactory.CreateDbContext())
-                Assert.Equal(count, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
-            var delivered = new Dictionary<Guid, byte[]>();
-            while (await reader.BasicGetAsync(queue, autoAck: true) is { } message)
-                delivered.Add(Guid.Parse(message.BasicProperties.MessageId!), message.Body.ToArray());
-            Assert.Equal(count, delivered.Count);
-            Assert.All(contents, row => Assert.True(row.Value.AsSpan().SequenceEqual(delivered[row.Key])));
-        }
-        finally { await broker.DisposeAsync(); }
+        Assert.Equal(count, acknowledged);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            Assert.Equal(count, await db.OutboxMessages.CountAsync(message => message.ProcessedOnUtc != null && message.RetryCount == 0));
+        var delivered = new Dictionary<Guid, byte[]>();
+        while (await reader.BasicGetAsync(queue, autoAck: true) is { } message)
+            delivered.Add(Guid.Parse(message.BasicProperties.MessageId!), message.Body.ToArray());
+        Assert.Equal(count, delivered.Count);
+        Assert.All(ids.Zip(contents), row => Assert.True(row.Second.AsSpan().SequenceEqual(delivered[row.First])));
     }
 }

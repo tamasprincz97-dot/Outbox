@@ -33,7 +33,7 @@ internal sealed class RabbitMqConfirmedChannel
     // Fixed for the publisher that owns this channel: its ZeroCopyBody option.
     private readonly bool _zeroCopy;
 
-    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy = false)
+    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy)
     {
         Channel = channel;
         _zeroCopy = zeroCopy;

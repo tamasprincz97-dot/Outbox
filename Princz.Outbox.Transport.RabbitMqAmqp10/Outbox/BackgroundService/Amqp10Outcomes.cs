@@ -107,6 +107,6 @@ internal static class Amqp10Outcomes
     {
         if (error is null) return "The broker rejected the message.";
         var text = string.IsNullOrEmpty(error.Description) ? error.ErrorCode ?? string.Empty : $"{error.ErrorCode}: {error.Description}";
-        return text.Length > OutboxErrorText.MaxLength ? text[..OutboxErrorText.MaxLength] : text;
+        return OutboxErrorText.Cap(text);
     }
 }

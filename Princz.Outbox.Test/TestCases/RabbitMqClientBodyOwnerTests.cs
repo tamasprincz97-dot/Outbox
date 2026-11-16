@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Princz.Outbox.Test.TestUtils;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Xunit;
@@ -34,7 +35,8 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
 
     private static readonly BasicProperties Persistent = new() { Persistent = true };
 
-    private Task<IConnection> ConnectAsync() => new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
+    // With tracking off the publish completes before the broker has the message, so a read waits this long for it.
+    private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
 
     /// <summary>The client releases the owner on its write loop, which can run just after the publish has completed.</summary>
     private static async Task<int> SettledCountAsync(CountingOwner owner)
@@ -52,7 +54,7 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
     [InlineData(false)]
     public async Task BodyOwner_AfterAConfirmedPublish_IsDisposedOnce(bool tracking)
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync(new CreateChannelOptions(publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: tracking));
         var queue = (await channel.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
@@ -62,14 +64,14 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
         await channel.BasicPublishAsync(string.Empty, queue, mandatory: true, Persistent, body, owner);
 
         Assert.Equal(1, await SettledCountAsync(owner));
-        var delivered = await GetAsync(channel, queue);
+        var delivered = await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience);
         Assert.Equal(body, delivered.Body.ToArray());
     }
 
     [Fact]
     public async Task BodyOwner_WithAnEmptyBody_IsDisposedOnce()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync(new CreateChannelOptions(publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true));
         var queue = (await channel.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
@@ -78,14 +80,14 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
         await channel.BasicPublishAsync(string.Empty, queue, mandatory: true, Persistent, ReadOnlyMemory<byte>.Empty, owner);
 
         Assert.Equal(1, await SettledCountAsync(owner));
-        var delivered = await GetAsync(channel, queue);
+        var delivered = await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience);
         Assert.Equal(0, delivered.Body.Length);
     }
 
     [Fact]
     public async Task BodyOwner_WhenTheTokenIsAlreadyCanceled_IsDisposedOnce_AndNothingArrives()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync(new CreateChannelOptions(publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true));
         var queue = (await channel.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
@@ -103,7 +105,7 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
     [InlineData(false)]
     public async Task BodyOwner_OnAClosedChannel_IsDisposedOnce(bool tracking)
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync(new CreateChannelOptions(publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: tracking));
         await channel.CloseAsync();
@@ -118,7 +120,7 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
     [Fact]
     public async Task BodyOwner_ASliceOfSeveralFrames_ArrivesByteForByte()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var channel = await connection.CreateChannelAsync(new CreateChannelOptions(publisherConfirmationsEnabled: true,
             publisherConfirmationTrackingEnabled: true));
         var queue = (await channel.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true)).QueueName;
@@ -130,19 +132,7 @@ public sealed class RabbitMqClientBodyOwnerTests(RabbitMqPublisherFixture fixtur
         await channel.BasicPublishAsync(string.Empty, queue, mandatory: true, Persistent, slab.AsMemory(offset, length), owner);
 
         Assert.Equal(1, await SettledCountAsync(owner));
-        var delivered = await GetAsync(channel, queue);
+        var delivered = await RabbitMqPublisherFixture.GetAsync(channel, queue, Patience);
         Assert.True(delivered.Body.Span.SequenceEqual(slab.AsSpan(offset, length)));
-    }
-
-    /// <summary>With tracking off the publish completes before the broker has the message, so the read polls.</summary>
-    private static async Task<BasicGetResult> GetAsync(IChannel channel, string queue)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (true)
-        {
-            if (await channel.BasicGetAsync(queue, autoAck: true) is { } delivered) return delivered;
-            Assert.True(DateTime.UtcNow < deadline, "The message did not arrive.");
-            await Task.Delay(20);
-        }
     }
 }
