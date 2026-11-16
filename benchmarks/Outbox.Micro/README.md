@@ -72,7 +72,8 @@ Five rounds of 101 cases took 58 minutes on the hosted runner and the dispatcher
 
 A Linux machine with dedicated cores can show 3%, and tuned bare metal 1%, where the hosted runner shows 5%.
 [dedicated-host.md](dedicated-host.md) is the step-by-step guide: quiet the machine, check it, run
-`ci/micro-measure.sh`, report with the host class it earned.
+`ci/micro-measure.sh`, report with the host class it earned. On a Windows workstation,
+[windows-host.md](windows-host.md) runs the same script and earns at most 3%.
 
 ## Run it locally
 
@@ -112,3 +113,5 @@ describes code someone might return to; delete it with its `ITEMS` line otherwis
 - `micro.py`: `report`. `ITEMS` at its top names every benchmark class.
 - `test_micro.py`: `python benchmarks/Outbox.Micro/test_micro.py`.
 - `dedicated-host.md`: the run on a machine with dedicated cores.
+- `windows-host.md` and `windows-host.ps1`: the run on a Windows workstation, and its host check, tuning and load
+  recording.
