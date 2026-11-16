@@ -161,7 +161,9 @@ public class N06_ContentTypeBytes : MicroBenchmark
 
 /// <summary>
 /// New idea 7: every writer checks each id's time with <c>OutboxMessageIds.EnsureTimeOrdered</c>, which builds two
-/// validated <see cref="DateTimeOffset"/> values per call. The arm does the same arithmetic on ticks.
+/// validated <see cref="DateTimeOffset"/> values per call. The arm does the same arithmetic on ticks. With one
+/// <c>now</c> for the batch, as the EF interceptor's loop has it, the JIT can hoist the bounds out of the loop;
+/// <see cref="NowPerId"/> gives every id its own <c>now</c>, as a unit of work's call per message has it.
 /// </summary>
 public class N07_TimeOrderedCheck : MicroBenchmark
 {
@@ -169,21 +171,35 @@ public class N07_TimeOrderedCheck : MicroBenchmark
     private static readonly TimeSpan Skew = TimeSpan.FromMinutes(1), MaxAge = TimeSpan.FromDays(7);
     private static readonly DateTimeOffset Now = new(2026, 11, 16, 0, 0, 5, TimeSpan.Zero);
     private Guid[] _ids = null!;
+    private DateTimeOffset[] _nows = null!;
+
+    [Params(false, true)]
+    public bool NowPerId { get; set; }
 
     [GlobalSetup]
-    public void Setup() => _ids = Ids(Rows);
+    public void Setup()
+    {
+        _ids = Ids(Rows);
+        _nows = [.. Enumerable.Range(0, Rows).Select(i => Now.AddMilliseconds(i))];
+    }
 
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        foreach (var id in _ids) EnsureOnDateTimeOffsets(id, Now, Skew, MaxAge);
+        if (NowPerId)
+            for (var i = 0; i < _ids.Length; i++) EnsureOnDateTimeOffsets(_ids[i], _nows[i], Skew, MaxAge);
+        else
+            foreach (var id in _ids) EnsureOnDateTimeOffsets(id, Now, Skew, MaxAge);
         return _ids.Length;
     }
 
     [Benchmark]
     public int TickArithmetic()
     {
-        foreach (var id in _ids) EnsureOnTicks(id, Now, Skew, MaxAge);
+        if (NowPerId)
+            for (var i = 0; i < _ids.Length; i++) EnsureOnTicks(_ids[i], _nows[i], Skew, MaxAge);
+        else
+            foreach (var id in _ids) EnsureOnTicks(id, Now, Skew, MaxAge);
         return _ids.Length;
     }
 
@@ -255,20 +271,58 @@ public class N08_TypeIdCache : MicroBenchmark
 }
 
 /// <summary>
-/// New idea 9: the JSON serializer takes its writer from an object pool, which costs two compare-exchanges on a field
-/// every producer thread shares. The arm keeps one writer per thread. One thread here, so the sharing itself is not shown.
+/// New idea 9: the JSON serializer took its writer from an object pool, which costs two compare-exchanges on a field
+/// every producer thread shares. The arm keeps one parked writer per thread, keyed to the serializer instance whose options
+/// it carries. Both are copies of SystemTextJsonOutboxSerializer's writer handling, before and after the change: the
+/// library's writer options and the parking reset on return. One thread here, so the sharing itself is not shown.
 /// </summary>
 public class N09_JsonWriterSlot : MicroBenchmark
 {
     private sealed record Order(Guid Id, string Customer, int Quantity, decimal Total);
 
+    private static readonly JsonSerializerOptions Options = JsonSerializerOptions.Default;
+
+    private static readonly JsonWriterOptions WriterOptions = new()
+    {
+        Encoder = Options.Encoder,
+        Indented = Options.WriteIndented,
+        IndentCharacter = Options.IndentCharacter,
+        IndentSize = Options.IndentSize,
+        NewLine = Options.NewLine,
+        MaxDepth = Options.MaxDepth,
+        SkipValidation = true,
+    };
+
+    // The library's policy before N09.
     private sealed class WriterPolicy : PooledObjectPolicy<Utf8JsonWriter>
     {
-        public override Utf8JsonWriter Create() => new(Stream.Null);
-        public override bool Return(Utf8JsonWriter writer) => true;
+        public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, WriterOptions);
+
+        public override bool Return(Utf8JsonWriter writer)
+        {
+            try
+            {
+                writer.Reset(ParkingBuffer.Instance);
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+    }
+
+    private sealed class ParkingBuffer : System.Buffers.IBufferWriter<byte>
+    {
+        public static readonly ParkingBuffer Instance = new();
+        public void Advance(int count) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
+        public Memory<byte> GetMemory(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
+        public Span<byte> GetSpan(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
     }
 
     [ThreadStatic] private static Utf8JsonWriter? t_writer;
+    [ThreadStatic] private static object? t_owner;
+    private readonly object _slotKey = new();
     private readonly ObjectPool<Utf8JsonWriter> _writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy());
     private readonly System.Buffers.ArrayBufferWriter<byte> _buffer = new(1024);
     private readonly Order _order = new(Guid.CreateVersion7(), "Contoso", 3, 129.90m);
@@ -281,7 +335,7 @@ public class N09_JsonWriterSlot : MicroBenchmark
         try
         {
             writer.Reset(_buffer);
-            JsonSerializer.Serialize(writer, _order);
+            JsonSerializer.Serialize(writer, _order, Options);
         }
         finally { _writers.Return(writer); }
         return _buffer.WrittenCount;
@@ -291,15 +345,37 @@ public class N09_JsonWriterSlot : MicroBenchmark
     public int ThreadSlot()
     {
         _buffer.ResetWrittenCount();
-        var writer = t_writer ?? new Utf8JsonWriter(Stream.Null);
-        t_writer = null;
+        var writer = Rent(_buffer);
         try
         {
-            writer.Reset(_buffer);
-            JsonSerializer.Serialize(writer, _order);
+            JsonSerializer.Serialize(writer, _order, Options);
         }
-        finally { t_writer = writer; }
+        finally { Return(writer); }
         return _buffer.WrittenCount;
+    }
+
+    // The library's Rent and Return after N09.
+    private Utf8JsonWriter Rent(System.Buffers.IBufferWriter<byte> destination)
+    {
+        var writer = t_writer;
+        if (writer is null || !ReferenceEquals(t_owner, _slotKey)) return new Utf8JsonWriter(destination, WriterOptions);
+        t_writer = null;
+        writer.Reset(destination);
+        return writer;
+    }
+
+    private void Return(Utf8JsonWriter writer)
+    {
+        try
+        {
+            writer.Reset(ParkingBuffer.Instance);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+        t_owner = _slotKey;
+        t_writer = writer;
     }
 }
 
@@ -342,11 +418,15 @@ public class N11_CountHoist : MicroBenchmark
 }
 
 /// <summary>
-/// New idea 12: a batch reads the clock eight times for its phase durations; five instants cover the same phases when a
-/// phase's end is the next one's start. One operation is 64 batches' worth of readings.
+/// New idea 12: a committed batch read the clock eight times for its phase durations, a rolled-back one nine; five instants
+/// cover the same phases when a phase's end is the next one's start. One operation is 64 committed batches' worth of
+/// readings: Control's rollback reading sits behind the saved flag, as in OutboxDispatcher before the change. The arm
+/// keeps the same flag over its rollback duration, as the library now does.
 /// </summary>
 public class N12_PhaseTimestamps : MicroBenchmark
 {
+    private bool _saved = true;
+
     [Benchmark(Baseline = true)]
     public double Control()
     {
@@ -360,7 +440,8 @@ public class N12_PhaseTimestamps : MicroBenchmark
             var save = Stopwatch.GetTimestamp();
             total += Stopwatch.GetElapsedTime(save).TotalMilliseconds;
             var dispose = Stopwatch.GetTimestamp();
-            total += Stopwatch.GetElapsedTime(dispose).TotalMilliseconds + Stopwatch.GetElapsedTime(transaction).TotalMilliseconds;
+            if (!_saved) total += Stopwatch.GetElapsedTime(dispose).TotalMilliseconds;
+            total += Stopwatch.GetElapsedTime(transaction).TotalMilliseconds;
         }
         return total;
     }
@@ -379,7 +460,8 @@ public class N12_PhaseTimestamps : MicroBenchmark
             var saveEnd = Stopwatch.GetTimestamp();
             total += Stopwatch.GetElapsedTime(publishEnd, saveEnd).TotalMilliseconds;
             var end = Stopwatch.GetTimestamp();
-            total += Stopwatch.GetElapsedTime(saveEnd, end).TotalMilliseconds + Stopwatch.GetElapsedTime(transaction, end).TotalMilliseconds;
+            if (!_saved) total += Stopwatch.GetElapsedTime(saveEnd, end).TotalMilliseconds;
+            total += Stopwatch.GetElapsedTime(transaction, end).TotalMilliseconds;
         }
         return total;
     }

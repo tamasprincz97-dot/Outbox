@@ -1,7 +1,7 @@
 name: Micro-optimization benchmarks
 
-# Measures every item of docs/performance/micro-optimization-audit.md as control against candidate in one process
-# (Princz.Outbox.Benchmark/Benchmarks/Micro) and reports, per item, whether the rounds showed a difference
+# Measures every item of docs/performance/micro-optimization-audit.md as control against candidate, each case in its own
+# process, the arms of one round next to each other (Princz.Outbox.Benchmark/Benchmarks/Micro), and reports, per item, whether the rounds showed a difference
 # (benchmarks/Outbox.Micro/README.md). It runs on a pull request whose commits carry the marker [benchmark-micro], or
 # that changes the benchmarks, their report script or this workflow. Latchkey CI cannot read labels, so the marker goes
 # in a commit message of the pull request; or start the workflow by hand.
@@ -10,7 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       rounds:
-        description: Rounds of every case (at least 5; a verdict needs 5 that measured both arms)
+        description: Rounds of every case (at least 5; a verdict needs 5 that measured both arms, and keep or reconsider
+          needs 10). Ten rounds take about 2h40m on the hosted runner (estimated, not measured), which the job's fixed
+          timeout of 180 minutes fits; more than ten do not fit
         default: '5'
 
 latchkey:
@@ -39,7 +41,10 @@ jobs:
     needs: decide
     if: needs.decide.outputs.run == 'true'
     runs-on: small
-    timeout-minutes: 120
+    # Fixed, because no Latchkey workflow here takes an expression in timeout-minutes. Estimated, not measured: about
+    # 15 minutes of setup and tests, 12.5 per round of about 109 cases (58 min for 5 rounds of 101), and about 18 for the
+    # dispatcher session at one launch per round, so 10 rounds take about 158 minutes and fit; 11 do not.
+    timeout-minutes: 180
     steps:
       - name: Check the report script
         run: python3 benchmarks/Outbox.Micro/test_micro.py

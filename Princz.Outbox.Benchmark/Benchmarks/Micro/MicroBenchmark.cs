@@ -17,14 +17,28 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// <remarks>
 /// <see cref="Round"/> repeats every case OUTBOX_MICRO_ROUNDS times (default 1). BenchmarkDotNet runs the cases of one
 /// parameter set next to each other, each in its own process, so a round measures control and candidates within seconds of
-/// each other and a slow minute of the host lands on all of them. The report judges the per-round ratio, as gates.py does.
+/// each other and cancels drift of the host that is slower than a round. It does not cancel the process itself: each case
+/// is its own process, and a process can land in its own speed mode (code layout, tiering) that the other arms of the round
+/// do not share. The report judges the per-round ratio, as gates.py does, and flags arms whose rounds disagree.
 /// Most cases loop over <see cref="Rows"/> elements, so one operation is one batch and takes microseconds, not a nanosecond.
+/// An arm named <c>ControlAgain</c> runs the same code as <c>Control</c>: micro.py reads it as an A/A calibration of the
+/// host, not as a candidate.
 /// </remarks>
 [Config(typeof(MicroConfig))]
 public abstract class MicroBenchmark
 {
-    /// <summary>The batch size the dispatcher's defaults reach, and the size the audit's memory figures use.</summary>
+    /// <summary>
+    /// The large-batch case, and the size the audit's memory figures use. The dispatcher's default BatchSize is 100 and its
+    /// MaxBatchSize 1000, so a layout item whose decision may depend on the size needs a <c>Count</c> parameter of 100 and
+    /// 1024 to show that its ratio holds at the default.
+    /// </summary>
     protected const int Rows = 1024;
+
+    /// <summary>
+    /// How often a case of a few nanoseconds repeats its body in one invocation, with <c>OperationsPerInvoke</c> set to it,
+    /// so one invocation takes microseconds while the reported time stays per operation.
+    /// </summary>
+    protected const int Repeats = 64;
 
     public static IEnumerable<int> Rounds =>
         Enumerable.Range(1, int.Parse(Environment.GetEnvironmentVariable("OUTBOX_MICRO_ROUNDS") ?? "1", CultureInfo.InvariantCulture));

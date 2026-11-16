@@ -22,7 +22,7 @@ class above.
 
 ## What the machine needs
 
-- Linux on x86-64 with at least 4 cores. The script uses `flock`, `vmstat` and `/proc`, so Windows and macOS do not work.
+- Linux on x86-64 with at least 4 cores. The host check and tuning use `vmstat` and `/proc`, so Windows and macOS do not work here; Windows has its own guide, [windows-host.md](windows-host.md).
 - The .NET 10 SDK, `git`, `python3` (standard library only), `util-linux` and `procps`. `sysstat` adds `mpstat` to the host check.
 - No Docker, database or broker: every benchmark here runs in memory.
 
@@ -116,9 +116,12 @@ on a host with isolated cores:
 BENCHMARK_LOCK=/tmp/outbox-benchmarks.lock OUTBOX_MICRO_ROUNDS=10 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
 ```
 
-- It builds, prints the host check, runs every case for every round into `results/micro`, then runs the dispatcher as it
-  was before the audit and as it is now into `results/session`.
-- Five rounds took 58 minutes on the hosted runner (2026-11-16), so plan two hours for ten. Ten rounds are not timed yet.
+- It builds, prints the host check, writes the inherited `DOTNET_` and `COMPlus_` variables to
+  `results/micro/environment.txt`, runs every case for every round into `results/micro`, then runs the dispatcher as it
+  was before the audit and as it is now into `results/session`, in the same number of rounds, base and head next to each
+  other in each round.
+- Five rounds of 101 cases took 58 minutes on the hosted runner (2026-11-16). A round now has about 109 cases, so plan
+  about 2h40m for ten there. Ten rounds are not timed yet.
 - Leave `MICRO_BASE_COMMIT` out to skip the dispatcher session.
 - The logs are `results/micro.log` and `results/session.log`.
 
@@ -141,16 +144,20 @@ names it. `benchmarks/Outbox.Micro/README.md` explains the verdicts and the Reco
 
 ## Step 7: check that the host was as quiet as you claimed
 
-The report cannot see this for you. In the table "Every arm", the Control column shows the median over the rounds and
-its lowest and highest round, for example `12.4 µs (12.3 to 12.6, n=10)`.
+The report's Calibration section lists the A/A arms (`ControlAgain`): a second copy of the control, so its per-round
+ratio to the control shows what the host does to two identical arms.
 
-- **Spread of a control** is `(highest - lowest) / median`. Read it for a handful of items.
-- **Below the threshold of your class** on most items: the class holds.
-- **Above it on many items**: the host was noisier than the class. Report again with the class above, or find what ran
+- **Spread of an A/A arm** is the range of its per-round ratios, printed beside it. Its verdict must be "no difference
+  shown".
+- **Below the threshold of your class** on every A/A arm, with no verdict other than "no difference shown": the class
+  holds.
+- **Above it on any**: the host was noisier than the class. Report again with the class above, or find what ran
   (`journalctl --since`, the steal column) and measure again.
 
-The verdicts use the ratio of the two arms within a round, so a spread in the absolute times does not by itself make a
-verdict wrong. It tells you how much the host moved, and the threshold should not be smaller than that.
+The Control column of "Every arm" shows the median over the rounds and its lowest and highest round, for example
+`12.4 µs (12.3 to 12.6, n=10)`. Its spread, `(highest - lowest) / median`, no longer decides the class: it mostly
+measures whole processes landing in different speed modes (launch modes), which the report flags per arm. Read it as
+the diagnostic for those modes.
 
 ## Afterwards
 

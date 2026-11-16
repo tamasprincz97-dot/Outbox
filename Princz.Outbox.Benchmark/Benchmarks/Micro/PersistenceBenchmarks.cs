@@ -32,18 +32,28 @@ public class N19_ResetBoundInserts : MicroBenchmark
         if (_afterLargeUnit.Cached != 1024) throw new InvalidOperationException("The large unit was not cached.");
     }
 
-    [Benchmark(Baseline = true)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public bool Control()
     {
-        _afterLargeUnit.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
-        return _afterLargeUnit.TryReset();
+        var retained = true;
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            _afterLargeUnit.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
+            retained &= _afterLargeUnit.TryReset();
+        }
+        return retained;
     }
 
-    [Benchmark]
+    [Benchmark(OperationsPerInvoke = Repeats)]
     public bool BoundOnly()
     {
-        _smallUnitsOnly.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
-        return _smallUnitsOnly.TryReset();
+        var retained = true;
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            _smallUnitsOnly.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
+            retained &= _smallUnitsOnly.TryReset();
+        }
+        return retained;
     }
 
     /// <summary>The library's NpgsqlBatchWriteBuffer before N19: TryReset walks every cached insert.</summary>
@@ -128,36 +138,48 @@ public class N19_ResetBoundInserts : MicroBenchmark
 /// </summary>
 public class N20_WriterLifetimeGate : MicroBenchmark
 {
-    [Benchmark(Baseline = true)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public async Task<bool> Control()
     {
-        var lifetime = new OutboxWriterLifetime();
-        await lifetime.Operation.WaitAsync();
-        try
+        var disposed = true;
+        for (var repeat = 0; repeat < Repeats; repeat++)
         {
-            lifetime.BeginCommit();
-            lifetime.CommitFailed();
+            var lifetime = new OutboxWriterLifetime();
+            await lifetime.Operation.WaitAsync();
+            try
+            {
+                lifetime.BeginCommit();
+                lifetime.CommitFailed();
+            }
+            finally { lifetime.Operation.Release(); }
+            await lifetime.Operation.WaitAsync();
+            try { disposed &= lifetime.BeginDispose(); }
+            finally { lifetime.Operation.Release(); }
         }
-        finally { lifetime.Operation.Release(); }
-        await lifetime.Operation.WaitAsync();
-        try { return lifetime.BeginDispose(); }
-        finally { lifetime.Operation.Release(); }
+        return disposed;
     }
 
-    [Benchmark]
+    [Benchmark(OperationsPerInvoke = Repeats)]
     public async Task<bool> CompareExchange()
     {
-        var lifetime = new OutboxWriterLifetime();
-        lifetime.BeginCommit();
-        lifetime.CommitFailed();
-        return await lifetime.BeginDisposeAsync();
+        var disposed = true;
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            var lifetime = new OutboxWriterLifetime();
+            lifetime.BeginCommit();
+            lifetime.CommitFailed();
+            disposed &= await lifetime.BeginDisposeAsync();
+        }
+        return disposed;
     }
 }
 
 /// <summary>
 /// New idea 21: every writer reads the clock for each message it adds, to check the id's time. The clock only moves
 /// forward, so an id under an earlier reading's upper bound is under the current one; the arm reads the clock once and
-/// again only for an id above the bound it kept. No maximum age, as by default.
+/// again only for an id above the bound it kept. No maximum age, as by default. <see cref="Count"/> is the ids of one unit
+/// of work; one operation is 128 messages in units of that size, so divide by 128 for the time per message. At one id per
+/// unit the arm reads the clock as often as control and adds a compare.
 /// </summary>
 public class N21_ClockPerMessage : MicroBenchmark
 {
@@ -166,27 +188,36 @@ public class N21_ClockPerMessage : MicroBenchmark
     private readonly TimeProvider _time = TimeProvider.System;
     private Guid[] _ids = null!;
 
+    private const int MessageCount = 128;
+
+    [Params(1, 128)]
+    public int Count { get; set; }
+
     [GlobalSetup]
-    public void Setup() => _ids = [.. Enumerable.Range(0, 128).Select(_ => OutboxMessageIds.New())];
+    public void Setup() => _ids = [.. Enumerable.Range(0, MessageCount).Select(_ => OutboxMessageIds.New())];
 
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        foreach (var id in _ids) OutboxMessageIds.EnsureTimeOrdered(id, _time.GetUtcNow(), Skew);
+        for (var unit = 0; unit < MessageCount; unit += Count)
+            foreach (var id in _ids.AsSpan(unit, Count)) OutboxMessageIds.EnsureTimeOrdered(id, _time.GetUtcNow(), Skew);
         return _ids.Length;
     }
 
     [Benchmark]
     public int KeptUpperBound()
     {
-        var upperMs = long.MinValue;
-        foreach (var id in _ids)
+        for (var unit = 0; unit < MessageCount; unit += Count)
         {
-            var ms = OutboxMessageIds.GetUnixMilliseconds(id);
-            if (ms <= upperMs && ms >= FloorMs) continue;
-            var now = _time.GetUtcNow();
-            OutboxMessageIds.EnsureTimeOrdered(id, now, Skew);
-            upperMs = (now + Skew).ToUnixTimeMilliseconds();
+            var upperMs = long.MinValue;
+            foreach (var id in _ids.AsSpan(unit, Count))
+            {
+                var ms = OutboxMessageIds.GetUnixMilliseconds(id);
+                if (ms <= upperMs && ms >= FloorMs) continue;
+                var now = _time.GetUtcNow();
+                OutboxMessageIds.EnsureTimeOrdered(id, now, Skew);
+                upperMs = (now + Skew).ToUnixTimeMilliseconds();
+            }
         }
         return _ids.Length;
     }

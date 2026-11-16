@@ -24,7 +24,7 @@ The rank combines expected impact and strength of evidence. Timing figures are l
 | 12 | Cap Dekaf free storage and track live waiters | Follow-up | Potentially less GC scanning after bursts. Synchronization and pool misses can offset it. | Idle retention becomes bounded by policy. Size depends on observed peak and cap. |
 | 13 | Use value slots in RabbitMQ's channel array | Follow-up | Negligible steady-state gain expected. Keep replacement synchronization. | About 24 B per initialized slot on x64. Channels and semaphores remain. |
 | 14 | Use value entries for bound-context EF pending events | Follow-up | Can remove one allocation during enqueue. Copying, list growth, and attempt bookkeeping need measurement. | One wrapper allocation per bound event is the target. The ambient path retains reference nodes. |
-| 15 | Return dead-letter rows as values | Follow-up | Potentially helps unusually large admin scans. Source/binary consumers need review. | Approximately 24 B per dense row on x64, excluding error strings and spare capacity. |
+| 15 | Return dead-letter rows as values | Follow-up | Potentially helps unusually large admin scans. Source/binary consumers need review. | Approximately 24 B per dense row on x64, excluding error strings and spare capacity. The saving needs a presized list in `GetDeadLettersAsync`, which the store now has (at most 256 rows): with a list that grows by doubling, the 40-byte values allocate about 11% more than the references (methodology review, F3). |
 | 16 | Store partition catalog pairs as values | Follow-up | DDL and queries dominate. Explicit write-back can absorb any CPU gain. | Removes a wrapper per pair. A traversal snapshot adds references. |
 | 17 | Format numeric type IDs directly as UTF-8 | Follow-up | Small cache-miss gain. Repeated sends use the existing cache. | Removes one short UTF-16 string per initial byte-cache entry. |
 | 18 | Add `Unsafe.SkipInit` to the inline GUID buffer | Left out | The combined variant removes two zero stores, but timings overlap and the result is sensitive to codegen and noise. | No heap or stack reservation gain. Native method body can shrink 50 → 38 B in the probe. |
@@ -345,7 +345,7 @@ Each class is in `Princz.Outbox.Benchmark/Benchmarks/Micro`. "Library" means the
 | 12 | `M12_IdleCapBookkeeping` | lock and stack | `CappedAndTracked` | copy; prices the policy, expected slower |
 | 13 | `M13_ChannelSlots` | object per slot | `ValueSlots` | copy |
 | 14 | `M14_PendingEventEntries` | node object per event | `ValueEntries` | copy |
-| 15 | `M15_DeadLetterRows` | `OutboxDeadLetter` objects | `ValueRows` | library type against a copy |
+| 15 | `M15_DeadLetterRows` | `OutboxDeadLetter` objects | `ValueRows`, `Presized` (the library's current code) | library type against a copy; the saving needs the store's presized list |
 | 16 | `M16_PartitionPairs` | objects changed in place | `ValuesWithWriteBack` | copy, no SQL |
 | 17 | `M17_TypeNameUtf8` | string, then bytes | `DirectUtf8` | copy |
 | 18 | `M18_SkipInit` | zeroed inline buffer | `SkipInit` | copy |
@@ -392,7 +392,7 @@ None is in the library. Sizes are estimates from reading.
 | N20 | Compare-exchange instead of a semaphore | `EFCoreOutboxUnitOfWork` | two objects and about 100 ns per unit | a second concurrent commit throws at once instead of waiting first |
 | N21 | One clock reading per unit of work | the three writers' `AddOutboxMessage` | 25–50 ns per message | a clock stepped backwards accepts an id by the size of the step |
 
-N14 to N18 and N20 are models: the benchmark holds the two shapes, not the publisher. N17 and N18 run on one thread, so the lock they remove is priced without the contention that is its real cost.
+N14 to N18 and N20 are models: the benchmark holds the two shapes, not the publisher. M12, N13, N16, N17 and N18 run on one thread, so the lock they remove or add is priced without the contention that is its real cost. Contention would widen the gap for M12, N13 and N17; N16 stays open, because its candidate moves an interlocked operation inside the lock.
 
 ### Leads without a benchmark
 

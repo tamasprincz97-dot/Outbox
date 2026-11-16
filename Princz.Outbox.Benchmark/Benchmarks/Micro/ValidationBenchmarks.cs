@@ -8,7 +8,9 @@ namespace Princz.Outbox.Benchmark.Micro;
 
 /// <summary>
 /// The save's ownership check (NpgsqlOutboxReadBatch.RequireOwned), which is private: every outcome must belong to the
-/// batch and no message may have two. Copies of it over a real batch, for audit item 9 and new idea 1.
+/// batch and no message may have two. Copies of its algorithm over a real batch, for audit item 9 and new idea 1, not of
+/// its code: the library rents through SpanOwner, throws through ThrowHelper and copies the ids with CopyIdsTo, where
+/// these rent by hand, throw inline and read the ids one by one. Every arm shares these sites, so no ratio moves.
 /// </summary>
 internal static class Ownership
 {
@@ -40,7 +42,7 @@ internal static class Ownership
         if (rented is not null) ArrayPool<Guid>.Shared.Return(rented);
     }
 
-    /// <summary>The check as the library has it: the same, without zeroing the scratch space first.</summary>
+    /// <summary>The check after audit item 9: the same, without zeroing the scratch space first.</summary>
     [SkipLocalsInit]
     internal static void SortedSkipInit(ReadOnlySpan<Guid> confirmed, ReadOnlySpan<OutboxRetry> failures, OutboxMessageBatch messages)
     {
@@ -106,6 +108,14 @@ public class M09_SkipLocalsInit : MicroBenchmark
 
     [Benchmark(Baseline = true)]
     public int Control()
+    {
+        Ownership.Sorted(_confirmed, default, _batch);
+        return _confirmed.Length;
+    }
+
+    /// <summary>A second copy of Control: the A/A arm that calibrates what the host can show.</summary>
+    [Benchmark]
+    public int ControlAgain()
     {
         Ownership.Sorted(_confirmed, default, _batch);
         return _confirmed.Length;

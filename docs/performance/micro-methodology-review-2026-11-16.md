@@ -229,6 +229,8 @@ None of these flips a current decision, but each distorts a reported size.
 
 ## 4. Fixes in order
 
+Status (2026-11-16): fixes 1 to 20 are applied in the harness, the report script and the docs, with no measurement yet. Two parts wait for one: fix 11's switch to the shorter schedule (the knobs `MICRO_WARMUP`, `MICRO_ITERATIONS` and `MICRO_ITERATION_TIME` exist for its A/B; the defaults are unchanged), and fix 10's derivation of the host thresholds from the A/A arms (the classes keep 5%, 3% and 1% until then).
+
 1. Correct the "slow round lands on both" sentences in MicroBenchmark.cs:18-21, the micro.py docstring and handover line 45, and the "one process" header at micro.yml:3.
 2. In micro.py, flag launch modes: the max/min of the round medians above about 1.15, or a round more than the threshold from the arm's median, while every within-process CV is below 2%. Print "launch modes: owner decides" with the round medians, and keep flagged arms out of `recommend()`.
 3. Require 10 or more rounds for "keep, record as measured" and "reconsider". Re-open the CI-based M10 and M24 decisions (handover lines 137 and 142).

@@ -42,7 +42,7 @@ For each of the 101 cases, the gap between its slowest and fastest round as a sh
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Cases | 31 | 31 | 9 | 13 | 17 |
 
-30 cases moved more than the 5% threshold. The worst: M20 `Packed` (one round at 15.1 µs against a median of 3.4 µs), M03 `WindowSized` (46%), N21 `KeptUpperBound` (30%), M20 `Control` (28%), M23 `Control` (23%), both arms of M07 (16% and 22%). A verdict compares the two arms inside one round, so a slow round lands on both; the table shows why the threshold cannot be smaller on this host.
+30 cases moved more than the 5% threshold. The worst: M20 `Packed` (one round at 15.1 µs against a median of 3.4 µs), M03 `WindowSized` (46%), N21 `KeptUpperBound` (30%), M20 `Control` (28%), M23 `Control` (23%), both arms of M07 (16% and 22%). A verdict compares the two arms inside one round, but each arm runs in its own process, and a slow process belongs to one arm, not to the round: on the workstation, M24 `OutValues` ran about 14% slower in five of ten rounds while its control held steady (methodology review, F1). Pairing by round cancels drift of the host, not such launch modes. The table shows how far the host moved, which is a diagnostic for those modes; whether a host holds its class is now read from the spread of the A/A arms' per-round ratios (the Calibration section of the report), not from this table.
 
 ### Every arm
 
@@ -117,14 +117,14 @@ Eight arms change what one operation allocates:
 | M17 DirectUtf8 | 4,504 B | 2,048 B |
 | N15 Merged | 552,008 B | 279,624 B |
 | M11 Embedded | 4,096 B | 2,560 B |
-| M15 ValueRows | 65,592 B | 41,016 B |
+| M15 ValueRows (presized list) | 65,592 B | 41,016 B |
 | M16 ValuesWithWriteBack | 816 B | 808 B |
 
 ## What the results say
 
 - **Nothing applied needs reverting.** No applied item is slower. M06 and M09 were ahead in all five rounds by a steady 4.5% and 4.1%, under the threshold. M07 is noise (−24% to +19%).
 - **Two follow-ups lose.** M12 is 2.1 times slower. M16 is 1.7 times slower and saves 8 bytes.
-- **Three left-out items are faster.** M21 `SpanIndexOf` (+20.0%), M24 (+10.8%) and M22 `MonotonicIncrement` (+6.1%). The other left-out arms stay out: M18 is slower, M19 `Forced` shows nothing, M22 `MonotonicRandom` is slower.
+- **Three left-out items are faster.** M21 `SpanIndexOf` (+20.0%), M24 (+10.8%, re-opened: see the actions) and M22 `MonotonicIncrement` (+6.1%). The other left-out arms stay out: M18 is slower, M19 `Forced` shows nothing, M22 `MonotonicRandom` is slower.
 - **N01 depends on the order.** The merge walk is 30 times faster on ids in batch order and 5.3% slower on shuffled ids.
 - **M02 `DirectRead` is not an improvement.** The report says "apply" because it beats the control (+85.9%), but the `InlineArray` arm the library already has is faster (964 ns against 1,052 ns).
 - **Four arms are steady and under 5%.** M06 (+4.5%), M09 (+4.1%), M21 `Vector128Compare` (+3.9%) and M13 (−4.8%, behind in every round). A host of class `dedicated` (3%) would decide them.
@@ -134,12 +134,13 @@ Eight arms change what one operation allocates:
 
 | Action | Items | Note |
 | --- | --- | --- |
-| Keep, and record as measured | M01, M02, M04, M05, M08, M10 | Move their release-notes entry out of "not measured" with the numbers |
+| Keep, and record as measured | M01, M02, M04, M05, M08 | Move their release-notes entry out of "not measured" with the numbers |
+| Re-opened, pending 10 rounds | M10, M24 | Their 5/5 here may come from launch modes (methodology review, F1): M10's range is wide (+13.4 to +30.8%) and the workstation's 10 rounds showed -29.0% to +18.6% (5/10); M24 was -7.0% (3/10) there. Keep or reconsider needs 10 rounds |
 | Keep, or settle on a quieter host | M06, M09, M07 | M06 and M09 are steady gains under 5%; M07 is noise here |
-| Apply in the library | M11, M14, M15, M17, M23 | M23: `BulkIds` and `IdPerRow` are level (8.5 and 8.4 times), take the simpler one |
+| Apply in the library | M11, M14, M15, M17, M23 | M23: `BulkIds` and `IdPerRow` are level (8.5 and 8.4 times), take the simpler one. M15: the saving needs a presized list in `GetDeadLettersAsync`, which the store now has (at most 256 rows); with a list that grows by doubling the values allocate about 11% more (methodology review, F3) |
 | Drop and record | M12, M16 | A rejected item goes into `docs/performance/remaining-ideas.md` with its reason |
 | Drop, or settle on a quieter host | M03, M13, N09 | M13 lost in every round by 4.8%; M03 and N09 are within noise |
-| Reconsider | M21 `SpanIndexOf`, M22 `MonotonicIncrement`, M24 | Read why the audit left each one out before applying it |
+| Reconsider | M21 `SpanIndexOf`, M22 `MonotonicIncrement` | Read why the audit left each one out before applying it |
 | Stay left out | M18, M19, M20, M21 `Vector128Compare`, M22 `MonotonicRandom` | |
 | Apply in the library | N02 to N08, N11 to N21 | Prototypes: each needs its implementation and the tests the audit's risk column names |
 | Decide by the production case | N01 | Apply if the ids of a save arrive in batch order; the shuffled case loses 5.3% |

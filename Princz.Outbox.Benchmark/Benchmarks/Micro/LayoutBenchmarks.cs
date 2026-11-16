@@ -111,6 +111,16 @@ public class M06_RefReadonlyEnumeration : MicroBenchmark
         return sum;
     }
 
+    /// <summary>A second copy of Control: the A/A arm that calibrates what the host can show.</summary>
+    [Benchmark]
+    public long ControlAgain()
+    {
+        long sum = 0;
+        foreach (var message in _messages.AsSpan())
+            sum += message.Content.Length + message.TraceParent.Length + message.RetryCount + message.TypeId;
+        return sum;
+    }
+
     [Benchmark]
     public long RefReadonly()
     {
@@ -261,6 +271,20 @@ public class M20_NullableDurationRetry : MicroBenchmark
         return sum;
     }
 
+    /// <summary>A second copy of Control: the A/A arm that calibrates what the host can show.</summary>
+    [Benchmark]
+    public long ControlAgain()
+    {
+        var failures = _wide;
+        for (var i = 0; i < failures.Length; i++)
+            failures[i] = new OutboxRetry(_ids[i], i & 3, "broker said no", i % 4 == 3 ? null : Delay);
+        long sum = 0;
+        foreach (ref readonly var failure in failures.AsSpan())
+            sum += failure.RetryCount + failure.Error.Length + (failure.RetryAfter is { } delay ? delay.Ticks : 0);
+        failures.AsSpan().Clear();
+        return sum;
+    }
+
     [Benchmark]
     public long Packed()
     {
@@ -370,19 +394,20 @@ public class N02_BulkIdCopy : MicroBenchmark
     public void Setup() => _batch = new Batch([.. Ids(BatchSize).Select(id =>
         new SequentialDescriptor(id, 1, 0, 64, 0, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None, null))]);
 
-    [Benchmark(Baseline = true)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public Guid Control()
     {
         var owned = _owned.AsSpan();
-        for (var i = 0; i < owned.Length; i++) owned[i] = _batch.GetId(i);
+        for (var repeat = 0; repeat < Repeats; repeat++)
+            for (var i = 0; i < owned.Length; i++) owned[i] = _batch.GetId(i);
         return owned[^1];
     }
 
-    [Benchmark]
+    [Benchmark(OperationsPerInvoke = Repeats)]
     public Guid BulkCopy()
     {
         var owned = _owned.AsSpan();
-        _batch.CopyIdsTo(owned);
+        for (var repeat = 0; repeat < Repeats; repeat++) _batch.CopyIdsTo(owned);
         return owned[^1];
     }
 }
@@ -396,24 +421,32 @@ public class N03_ClearUsedOutcomes : MicroBenchmark
     [Params(1, 100)]
     public int Count { get; set; }
 
-    [Benchmark(Baseline = true)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public int Control()
     {
-        var outcomes = ArrayPool<PackedOutcome>.Shared.Rent(Count);
-        for (var i = 0; i < Count; i++) outcomes[i] = new PackedOutcome(2, "broker said no");
-        var length = outcomes.Length;
-        ArrayPool<PackedOutcome>.Shared.Return(outcomes, clearArray: true);
+        var length = 0;
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            var outcomes = ArrayPool<PackedOutcome>.Shared.Rent(Count);
+            for (var i = 0; i < Count; i++) outcomes[i] = new PackedOutcome(2, "broker said no");
+            length += outcomes.Length;
+            ArrayPool<PackedOutcome>.Shared.Return(outcomes, clearArray: true);
+        }
         return length;
     }
 
-    [Benchmark]
+    [Benchmark(OperationsPerInvoke = Repeats)]
     public int ClearUsed()
     {
-        var outcomes = ArrayPool<PackedOutcome>.Shared.Rent(Count);
-        for (var i = 0; i < Count; i++) outcomes[i] = new PackedOutcome(2, "broker said no");
-        var length = outcomes.Length;
-        outcomes.AsSpan(0, Count).Clear();
-        ArrayPool<PackedOutcome>.Shared.Return(outcomes);
+        var length = 0;
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            var outcomes = ArrayPool<PackedOutcome>.Shared.Rent(Count);
+            for (var i = 0; i < Count; i++) outcomes[i] = new PackedOutcome(2, "broker said no");
+            length += outcomes.Length;
+            outcomes.AsSpan(0, Count).Clear();
+            ArrayPool<PackedOutcome>.Shared.Return(outcomes);
+        }
         return length;
     }
 }

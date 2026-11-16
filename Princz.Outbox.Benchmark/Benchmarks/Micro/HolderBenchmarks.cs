@@ -86,7 +86,8 @@ public class M03_WaiterArrayWindow : MicroBenchmark
 
 /// <summary>
 /// Audit item 5: binding one producer batch to its cached insert commands. Control keeps a holder object per command, the
-/// arm keeps the holder's references inline in the list. Real Npgsql parameters, no connection.
+/// arm keeps the holder's references inline in the list. Real Npgsql parameters, no connection. Both arms keep the
+/// buffer's growth check, which the cached batch never takes.
 /// </summary>
 public class M05_InsertHolders : MicroBenchmark
 {
@@ -141,6 +142,7 @@ public class M05_InsertHolders : MicroBenchmark
     public int Control()
     {
         ReadOnlySpan<Row> rows = _rows;
+        while (_objects.Count < rows.Length) _objects.Add(new InsertObject());
         for (var i = 0; i < rows.Length; i++)
         {
             var insert = _objects[i];
@@ -160,6 +162,7 @@ public class M05_InsertHolders : MicroBenchmark
     public int InlineHolders()
     {
         ReadOnlySpan<Row> rows = _rows;
+        while (_values.Count < rows.Length) _values.Add(new InsertValue());
         var inserts = CollectionsMarshal.AsSpan(_values)[..rows.Length];
         for (var i = 0; i < inserts.Length; i++)
         {
@@ -357,28 +360,38 @@ public class M14_PendingEventEntries : MicroBenchmark
     [GlobalSetup]
     public void Setup() => _ids = Ids(Events);
 
-    [Benchmark(Baseline = true)]
+    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public int Control()
     {
-        for (var i = 0; i < Events; i++) _objects.Add(new PendingObject(typeof(object), _event, _ids[i], null));
         var claimed = 0;
-        foreach (var pending in _objects) claimed += pending.Id == _ids[0] ? 1 : 0;
-        _objects.Clear();
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            for (var i = 0; i < Events; i++) _objects.Add(new PendingObject(typeof(object), _event, _ids[i], null));
+            foreach (var pending in _objects) claimed += pending.Id == _ids[0] ? 1 : 0;
+            _objects.Clear();
+        }
         return claimed;
     }
 
-    [Benchmark]
+    [Benchmark(OperationsPerInvoke = Repeats)]
     public int ValueEntries()
     {
-        for (var i = 0; i < Events; i++) _values.Add(new PendingValue(typeof(object), _event, _ids[i], null));
         var claimed = 0;
-        foreach (ref readonly var pending in CollectionsMarshal.AsSpan(_values)) claimed += pending.Id == _ids[0] ? 1 : 0;
-        _values.Clear();
+        for (var repeat = 0; repeat < Repeats; repeat++)
+        {
+            for (var i = 0; i < Events; i++) _values.Add(new PendingValue(typeof(object), _event, _ids[i], null));
+            foreach (ref readonly var pending in CollectionsMarshal.AsSpan(_values)) claimed += pending.Id == _ids[0] ? 1 : 0;
+            _values.Clear();
+        }
         return claimed;
     }
 }
 
-/// <summary>Audit item 15: one page of dead-letter rows for an administrator, as record objects or as record values.</summary>
+/// <summary>
+/// Audit item 15: one page of dead-letter rows for an administrator, as record objects or as record values. The store reads
+/// a new error string for every row, so every arm allocates one. Control and <c>ValueRows</c> grow the list by doubling,
+/// as GetDeadLettersAsync did before M15; <c>Presized</c> reserves <c>Math.Min(limit, 256)</c> rows first, as it does now.
+/// </summary>
 public class M15_DeadLetterRows : MicroBenchmark
 {
     // The library type before M15, kept so Control still measures the old record class.
@@ -387,6 +400,7 @@ public class M15_DeadLetterRows : MicroBenchmark
     private readonly record struct DeadLetterValue(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
 
     private static readonly DateTime FailedOn = new(2026, 11, 16, 0, 0, 0, DateTimeKind.Utc);
+    private static readonly char[] Error = "broker said no".ToCharArray();
     private Guid[] _ids = null!;
 
     [GlobalSetup]
@@ -395,16 +409,24 @@ public class M15_DeadLetterRows : MicroBenchmark
     [Benchmark(Baseline = true)]
     public int Control()
     {
-        var rows = new List<DeadLetterObject>(Rows);
-        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterObject(_ids[i], i & 7, 5, "broker said no", FailedOn));
+        var rows = new List<DeadLetterObject>();
+        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterObject(_ids[i], i & 7, 5, new string(Error), FailedOn));
         return rows.Count;
     }
 
     [Benchmark]
     public int ValueRows()
     {
-        var rows = new List<DeadLetterValue>(Rows);
-        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterValue(_ids[i], i & 7, 5, "broker said no", FailedOn));
+        var rows = new List<DeadLetterValue>();
+        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterValue(_ids[i], i & 7, 5, new string(Error), FailedOn));
+        return rows.Count;
+    }
+
+    [Benchmark]
+    public int Presized()
+    {
+        var rows = new List<DeadLetterValue>(Math.Min(Rows, 256));
+        for (var i = 0; i < Rows; i++) rows.Add(new DeadLetterValue(_ids[i], i & 7, 5, new string(Error), FailedOn));
         return rows.Count;
     }
 }

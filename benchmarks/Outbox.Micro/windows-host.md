@@ -7,7 +7,9 @@ and only when step 7 shows the host held it. Without the steps below it is `shar
 
 Status (2026-11-16): one run of ten rounds, untuned, with the usual applications open, on a Ryzen 9 9900X. It earned
 `shared`: the median control moved 2.5% between its fastest and slowest round, but 14 of 47 moved 5% or more. The
-tuned steps (3 and 4) have not been run yet; `windows-host.ps1 tune` and `restore` have not been run either.
+tuned steps (3 and 4) have not been run yet; `windows-host.ps1 tune` and `restore` have not been run either. That
+class was read from the control spread, before the A/A arms, the interleaved dispatcher session and the recorded
+environment existed; no run on this machine has used them yet.
 
 ## What the machine needs
 
@@ -105,9 +107,8 @@ Without this step `MICRO_AFFINITY=81920` still pins the measured processes, but 
 
 ## Step 5: measure
 
-From Git Bash, in the repository folder. The script takes a lock with `flock`, which Git Bash lacks, so a function that
-runs the command without a lock stands in for it. The host check of `host.sh` prints "not exposed" on Windows; that is
-expected.
+From Git Bash, in the repository folder. The script takes a lock with `flock` where it exists; Git Bash has none, so
+there it runs without a lock. The host check of `host.sh` prints "not exposed" on Windows; that is expected.
 
 In a second window, record the machine's load for the whole run:
 
@@ -118,13 +119,17 @@ powershell -File benchmarks/Outbox.Micro/windows-host.ps1 record results-host.cs
 Then, in Git Bash:
 
 ```bash
-flock() { shift; "$@"; }; export -f flock
-BENCHMARK_LOCK=unused OUTBOX_MICRO_ROUNDS=10 MICRO_AFFINITY=81920 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
+OUTBOX_MICRO_ROUNDS=10 MICRO_AFFINITY=81920 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
 ```
 
 - Leave `MICRO_AFFINITY` out if you skipped steps 3 and 4.
-- Ten rounds took 1 hour 52 minutes for the micro cases and 7 minutes for the dispatcher session (untuned, 2026-11-16).
-  With boost off, expect longer.
+- Before measuring, the script writes the inherited `DOTNET_` and `COMPlus_` variables to
+  `results/micro/environment.txt`; the report prints them. A variable set in your user environment reaches every
+  measured process, so check that file is what you expect.
+- The dispatcher session now runs `OUTBOX_MICRO_ROUNDS` interleaved rounds: in each round base and head run next to each
+  other, one launch each, and the report pairs them by round.
+- Ten rounds took 1 hour 52 minutes for the micro cases and 7 minutes for the dispatcher session (untuned, 2026-11-16,
+  when the session ran five launches per job). With boost off, and with ten session rounds, expect longer.
 - The logs are `results/micro.log` and `results/session.log`.
 
 When it ends, stop the recording with Ctrl+C.
@@ -165,14 +170,19 @@ $from = [datetime]'2026-11-16 17:37'; $to = [datetime]'2026-11-16 19:38'
 About a thousand `UserModePowerService` events are BenchmarkDotNet switching the power plan once per benchmark
 process; they are not noise.
 
-**What the measurement saw.** As in step 7 of the Linux guide: for each item, the spread of its control is
-`(highest round - lowest round) / median`, read from the Control column of "Every arm".
+**What the measurement saw.** As in step 7 of the Linux guide: the report's Calibration section lists the A/A arms
+(`ControlAgain`, a second copy of the control) with the range of their per-round ratios and their verdict.
 
-- Below 3% on most items: `dedicated` holds.
-- Below 5% on most items: `shared`.
-- The untuned run of 2026-11-16, for comparison: median 2.5%, three quarters below 8.1%, 14 of 47 at 5% or more,
-  the worst 66%. Its slow rounds lay further from the median (1.4%) than its fast ones (0.6%): stalls from other work,
-  not a clock that drifted both ways.
+- Every A/A arm within 3% and "no difference shown": `dedicated` holds.
+- Within 5%: `shared`.
+- Wider, or any A/A verdict other than "no difference shown": the machine was noisier than `shared`; find what ran and
+  measure again.
+
+The spread of a control, `(highest round - lowest round) / median` from the Control column of "Every arm", no longer
+decides the class. It mostly shows processes that landed in different speed modes (launch modes), which the report
+flags per arm; read it as the diagnostic for those. The untuned run of 2026-11-16 had no A/A arms; its control spread,
+for comparison: median 2.5%, three quarters below 8.1%, 14 of 47 at 5% or more, the worst 66%. Its slow rounds lay
+further from the median (1.4%) than its fast ones (0.6%): stalls from other work, not a clock that drifted both ways.
 
 ## Afterwards
 
@@ -190,7 +200,6 @@ Keep `results/micro-report.md` with the CPU model, the class, the round count an
 
 | What you see | Cause | What to do |
 | --- | --- | --- |
-| `flock: command not found` | The function of step 5 was not defined in this shell | Define it again; `export -f` is needed because the script runs in a child bash |
 | `fatal: '.../outbox-micro-base' already exists` | A worktree from an earlier run | The `git worktree remove` command of step 5 |
 | Two projects with one name | A git worktree inside the repository folder | Step 1 |
 | `tune needs an administrator prompt` | A normal PowerShell | Start PowerShell as administrator |

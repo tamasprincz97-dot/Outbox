@@ -13,11 +13,21 @@ import micro  # noqa: E402
 REPOSITORY = Path(__file__).resolve().parent.parent.parent
 
 
-def benchmark(type_name, method, median, round_number, parameters="", allocated=0):
-    # BenchmarkDotNet's full JSON joins parameters with an ampersand.
+def benchmark(type_name, method, median, round_number, parameters="", allocated=0, cv=None):
+    # BenchmarkDotNet's full JSON joins parameters with an ampersand. cv: the within-process CV, written as StdDev and Mean.
     text = "&".join(filter(None, [parameters, f"Round={round_number}"]))
-    return {"Type": type_name, "Method": method, "Parameters": text, "Statistics": {"Median": median},
+    statistics = {"Median": median} if cv is None else {"Median": median, "Mean": median, "StandardDeviation": median * cv}
+    return {"Type": type_name, "Method": method, "Parameters": text, "Statistics": statistics,
             "Memory": {"BytesAllocatedPerOperation": allocated}}
+
+
+def session_benchmark(method, job, launches, round_number=None):
+    """One entry of an Outbox.Gates full JSON: launches maps a launch to its ns per operation."""
+    parameters = "PayloadBytes=512" + (f"&Round={round_number}" if round_number else "")
+    measurements = [{"IterationMode": "Workload", "IterationStage": "Result", "LaunchIndex": launch, "Operations": 10, "Nanoseconds": ns * 10}
+                    for launch, ns in launches.items() for _ in range(3)]
+    return {"DisplayInfo": f"DispatchBenchmarks.{method}: {job}(LaunchCount={len(launches)}) [{parameters.replace('&', ', ')}]",
+            "Method": method, "Parameters": parameters, "Statistics": {"Median": 0}, "Measurements": measurements}
 
 
 def write(directory, benchmarks):
@@ -96,14 +106,112 @@ class MicroTests(unittest.TestCase):
                 ("new", micro.FASTER, 0, 64, ""),
                 ("applied", micro.SLOWER, 64, 0, ""),
                 ("new", micro.MISSING, None, None, "measure again")):
-            self.assertEqual(micro.recommend(decision, speed, before, after), expected, (decision, speed, before, after))
+            self.assertEqual(micro.recommend(decision, speed, before, after, 10), expected, (decision, speed, before, after))
+        # Five rounds need every round on one side, so one process in another speed mode decides them.
+        self.assertEqual(micro.recommend('applied', micro.FASTER, 0, 0, 5), 'keep pending 10 rounds')
+        self.assertEqual(micro.recommend('left out', micro.FASTER, 0, 0, 9), 'reconsider pending 10 rounds')
+        self.assertEqual(micro.recommend('applied', micro.SLOWER, 0, 0, 5), 'revert')
 
     def test_an_arm_the_library_does_not_have_is_a_candidate_of_its_applied_item(self):
         rows, failures = self.rows([benchmark("M02_UuidTimestamp", m, v, r)
-                                    for r in range(1, 6) for m, v in (("Control", 1000), ("InlineArray", 400), ("DirectRead", 300))])
+                                    for r in range(1, 11) for m, v in (("Control", 1000), ("InlineArray", 400), ("DirectRead", 300))])
         text = micro.render(rows, [], failures, "shared")
         self.assertRegex(text, r"\| M02 \| one case \| DirectRead \|.*\| apply \|")
         self.assertRegex(text, r"\| M02 \| one case \| InlineArray \|.*\| keep \|")
+
+    def test_ten_rounds_allow_one_behind_for_faster(self):
+        rows, _ = self.rows([benchmark("M02_UuidTimestamp", m, v, r)
+                             for r in range(1, 11) for m, v in (("Control", 1000), ("InlineArray", 1010 if r == 4 else 900))])
+        self.assertEqual(rows[0].state, micro.FASTER)
+        self.assertIn("ahead in 9 of 10 rounds", rows[0].text)
+
+    def test_ten_rounds_allow_one_ahead_for_slower_and_an_applied_item_is_reverted(self):
+        rows, failures = self.rows([benchmark("M04_PackedPublishResult", m, v, r)
+                                    for r in range(1, 11) for m, v in (("Control", 1000), ("Packed", 900 if r == 3 else 1200))])
+        self.assertEqual(rows[0].state, micro.SLOWER)
+        self.assertRegex(micro.render(rows, [], failures, "shared"), r"\| M04 \| one case \| Packed \|.*\| revert \|")
+
+    def test_a_round_the_candidate_missed_leaves_the_shared_rounds_to_judge(self):
+        rows, _ = self.rows([benchmark("M02_UuidTimestamp", "Control", 1000, r) for r in range(1, 11)]
+                            + [benchmark("M02_UuidTimestamp", "InlineArray", 900, r) for r in range(1, 10)])
+        self.assertEqual(rows[0].state, micro.FASTER)
+        self.assertIn("ahead in 9 of 9 rounds", rows[0].text)
+
+    def test_the_session_without_rounds_judges_the_ranges_of_its_launches(self):
+        # The Windows session of 2026-11-16: every head launch beat every base launch, the nearest by 5.9%.
+        base = dict(enumerate((6540, 6542, 5802, 5797, 5818), 1))
+        head = dict(enumerate((5377, 5264, 5291, 5473, 5361), 1))
+        with tempfile.TemporaryDirectory() as directory:
+            rows, failures = micro.judge_session(write(directory, [session_benchmark("SynchronousPublish", "base", base),
+                                                                   session_benchmark("SynchronousPublish", "head", head)]), 0.05)
+        self.assertEqual(failures, [])
+        self.assertEqual([(row.arm, row.state, row.paired) for row in rows], [("SynchronousPublish", micro.FASTER, False)])
+        self.assertIn("ranges 5.9% apart", rows[0].text)
+        self.assertIn("ranges are judged", micro.render([], rows, [], "shared"))
+
+    def test_the_session_with_rounds_is_judged_paired(self):
+        # The host slows down round by round, so the ranges overlap, but head is 8% ahead in every round.
+        benchmarks = [session_benchmark("SynchronousPublish", job, {1: ns * (1 + r / 10)}, r)
+                      for r in range(1, 6) for job, ns in (("base", 6000), ("head", 5520))]
+        with tempfile.TemporaryDirectory() as directory:
+            rows, failures = micro.judge_session(write(directory, benchmarks), 0.05)
+        self.assertEqual(failures, [])
+        self.assertEqual([(row.state, row.paired, len(row.candidate)) for row in rows], [(micro.FASTER, True, 5)])
+        self.assertIn("ahead in every round", rows[0].text)
+        self.assertIn("per-round ratios are judged", micro.render([], rows, [], "shared"))
+
+    def test_launch_modes_are_left_to_the_owner(self):
+        # M24 on the workstation: OutValues ran at about 1281 ns in five rounds and 1125 ns in the others, each process steady.
+        modes = [benchmark("M24_DekafAppendResult", m, v, r, cv=0.005)
+                 for r in range(1, 11) for m, v in (("Control", 1125), ("OutValues", 1281 if r in (1, 5, 6, 8, 9) else 1125))]
+        rows, failures = self.rows(modes)
+        self.assertEqual(rows[0].modes, ("OutValues",))
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| M24 \| one case \| OutValues \|.*\| launch modes: owner decides \|")
+        self.assertIn("## Launch modes", text)
+        self.assertIn("| M24 | one case | OutValues | 1: 1,281.0, 2: 1,125.0", text)
+        # A Control in modes holds its candidate's recommendation back too.
+        rows, _ = self.rows([benchmark("M18_TimestampSkipInit", m, v, r, cv=0.005)
+                             for r in range(1, 11) for m, v in (("Control", 440 if r == 6 else 375), ("SkipInit", 373))])
+        self.assertEqual(rows[0].modes, ("Control",))
+        # A noisy process is noise, not a mode.
+        rows, _ = self.rows([benchmark("M24_DekafAppendResult", m, v, r, cv=0.05)
+                             for r in range(1, 11) for m, v in (("Control", 1125), ("OutValues", 1281 if r in (1, 5) else 1125))])
+        self.assertEqual(rows[0].modes, ())
+        # Modes that cannot move the verdict are not flagged: every round clears the threshold (M02 drifting 333 to 360 ns).
+        rows, _ = self.rows([benchmark("M02_UuidTimestamp", m, v, r, cv=0.005)
+                             for r in range(1, 11) for m, v in (("Control", 4000), ("InlineArray", 360 if r in (2, 7) else 333))])
+        self.assertEqual(rows[0].modes, ())
+
+    def test_the_a_a_arm_is_a_calibration_not_a_candidate(self):
+        benchmarks = [benchmark("M06_RefReadonlyEnumeration", m, v, r)
+                      for r in range(1, 11) for m, v in (("Control", 1000), ("ControlAgain", 1030 if r % 2 else 990), ("RefReadonly", 900))]
+        with tempfile.TemporaryDirectory() as directory:
+            cells, failures = micro.load(write(directory, benchmarks))
+        rows, calibration = micro.judge(cells, 0.05), micro.judge(cells, 0.05, calibration=True)
+        self.assertEqual([row.arm for row in rows], ["RefReadonly"])
+        self.assertEqual([row.arm for row in calibration], ["ControlAgain"])
+        text = micro.render(rows, [], failures, "shared", calibration)
+        self.assertNotRegex(text, r"\| ControlAgain \|")
+        self.assertIn("| M06 | one case | 0.990 to 1.030 | -1.0% | 5 of 10 |", text)
+        self.assertIn("Suggested threshold for this host: 5.0%", text)
+        worse = {**cells, micro.Arm("M06", "", "ControlAgain"): {"ns": {r: 1040 for r in range(1, 11)}, "alloc": {}}}
+        text = micro.render(rows, [], failures, "shared", micro.judge(worse, 0.05, calibration=True))
+        self.assertIn("Suggested threshold for this host: 8.0%", text)
+
+    def test_the_header_names_the_runtime_the_gc_and_the_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write(directory, [benchmark("M02_UuidTimestamp", "Control", 1000, 1)])
+            full = Path(directory) / "results" / "x-report-full.json"
+            report = json.loads(full.read_text(encoding="utf-8"))
+            report["HostEnvironmentInfo"] = {"RuntimeVersion": ".NET 10.0.15", "ProcessorName": "AMD Ryzen 9 9900X"}
+            full.write_text(json.dumps(report), encoding="utf-8")
+            (Path(directory) / "BenchmarkRun.log").write_text("// Runtime=.NET 10.0.15\n// GC=Concurrent Workstation\n", encoding="utf-8")
+            self.assertIn("DOTNET_ and COMPlus_ variables of the run: not recorded", micro.host_context(directory))
+            (Path(directory) / "environment.txt").write_text("DOTNET_TieredPGO=0\n", encoding="utf-8")
+            context = micro.host_context(directory)
+        self.assertEqual(context, "Runtime: .NET 10.0.15. GC: Concurrent Workstation. CPU: AMD Ryzen 9 9900X. "
+                                  "DOTNET_ and COMPlus_ variables of the run: `DOTNET_TieredPGO=0`.")
 
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")

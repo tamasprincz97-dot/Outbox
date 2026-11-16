@@ -67,10 +67,10 @@ Both arms of a lane check are measured in the same rounds, so each round gives o
 - **A check can allow one round in ten behind** (`ahead_share` 0.9; nine of ten rounds, and still every round of five). On the hosted runner B1's process lane lost one or two rounds in most runs while its median gain was 7% to 19%. The median must still reach the threshold.
 - **At least five rounds** that measured both arms. Ten by default.
 - **Ratios, not absolute times.** The report prints the median of the per-round changes, their range, and in how many rounds B was ahead.
-- **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) with a noise floor on top: the larger spread of the two arms, `(max - min) / median`. That is the BenchmarkDotNet session, which runs every launch of one job before the other's.
+- **Arms that are not measured in pairs** keep the repository rule (ranges that do not overlap) and are decided on the gap between the nearest samples of the two arms (`min(base)/max(head) - 1` for times), which must reach at least `max(threshold, min_gain)`; the width of the ranges is not counted again as a floor. That is the BenchmarkDotNet session with `OUTBOX_GATES_ROUNDS` at 1, which runs every launch of one job before the other's. With more rounds the session runs one launch per case and puts base and head of one benchmark and round next to each other, base first in odd rounds and head first in even ones, and the report judges its per-round ratios like a lane's.
 - **Allocation** compares the lowest sample of each arm, with 1% tolerance: a one-off buffer only ever pushes a sample up.
 
-Results per check: **met**; **not shown** (B not ahead in enough rounds, or ahead but by less than is needed); **worse** (B behind in every round by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in every round); **not measured**.
+Results per check: **met**; **not shown** (B not ahead in enough rounds, or ahead but by less than is needed); **worse** (B behind in enough rounds, every round or nine of ten where the check allows it, by more than the host class calls level); **unclear** (a "not slower" check where B is behind by more than that, but not in enough rounds); **not measured**.
 
 Verdict per item: **gate met** when every required check is met; **worse** when a required check lost; **gate not met** otherwise; **not measured** when a required measurement is missing or failed. Only "not measured" fails the workflow: a gate that is not met is a result.
 
@@ -95,7 +95,7 @@ The report lists every run's count and in how many runs retries were charged, so
 | Hardware | Runs on a Latchkey `small` runner (2 vCPU VM, host class `shared`). Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | A larger or custom Latchkey runner in `runs-on:` and `HOST_CLASS` = `dedicated` or `bare-metal` in `.latchkey/workflows/gates.yml`. Latchkey CI has no repository variables |
 | Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
 | Bare-metal tuning | `gates.py` pins the harness with `taskset` when `BENCHMARK_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
-| Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, five launches, `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |
+| Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, interleaved rounds (`OUTBOX_GATES_ROUNDS`, one launch per case) or launches (`OUTBOX_GATES_LAUNCHES`), `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |
 | CI gate | Base and pull request measured in turns on one machine; `gates.py report` compares their per-round ratios at the threshold of the host class | Nothing. `gates.py` does here what ResultsComparer does for BenchmarkDotNet files: the lane harnesses do not write that format |
 | Instruction counts | Every harness process runs under `perf stat -e instructions:u` when the host exposes the counter, and the report lists the counts | Bare metal or a VM with a virtual PMU; `perf` installed |
 
@@ -115,14 +115,14 @@ python3 benchmarks/Outbox.Gates/gates.py run artifacts/gates/results --rounds 10
   --head-tuning artifacts/gates/tuning/bin/Outbox.Tuning/release/Outbox.Tuning.dll
 
 cd benchmarks/Outbox.Gates
-OUTBOX_GATES_BASE_ROOT=../../../outbox-base OUTBOX_GATES_LAUNCHES=5 dotnet run -c Release -- --filter '*' --artifacts ../../artifacts/gates/results/bdn
+OUTBOX_GATES_BASE_ROOT=../../../outbox-base OUTBOX_GATES_ROUNDS=5 dotnet run -c Release -- --filter '*' --artifacts ../../artifacts/gates/results/bdn
 cd ../..
 python3 benchmarks/Outbox.Gates/gates.py report artifacts/gates/results artifacts/gates/results/report.md --host-class shared --bdn artifacts/gates/results/bdn
 ```
 
 With no step in `STEPS`, `run` measures nothing and `report` says that nothing waits. The steps of O-3 measure only this build, but `run` still takes `--base-comparisons`. One round runs twelve harness processes (not timed yet); `--steps storage,inbox` runs a part. `--rounds 1` proves the plumbing and decides nothing. A developer workstation decides nothing either. `--read-split 500` adds the read-split probe (`Outbox.Tuning --read-split`) after the rounds.
 
-`OUTBOX_GATES_JOB=dry` (or `short`) makes the BenchmarkDotNet session a dry run; `--job Dry` on the command line would add a third job instead of changing the two.
+`OUTBOX_GATES_JOB=dry` (or `short`) makes the BenchmarkDotNet session a dry run; `--job Dry` on the command line would add a third job instead of changing the two. `OUTBOX_GATES_ROUNDS` (default 1) repeats every case as the `Round` parameter; above 1 and with `OUTBOX_GATES_BASE_ROOT` set, each case runs one launch, `OUTBOX_GATES_LAUNCHES` is ignored, and the log's `// Benchmark:` lines show base and head alternating within each round.
 
 The stall comparison, with the same PostgreSQL (E3 starts its own RabbitMQ):
 
