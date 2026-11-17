@@ -14,12 +14,14 @@ pending: says whether STEPS and CHECKS hold anything, so the workflow can skip a
 
 The rule: A and B interleaved, at least five rounds, and the ratio of B to A judged round by round. A difference is
 shown when B is ahead in every round and the median of the per-round ratios is at least what the host class can show:
-5% on shared vCPUs, 3% on dedicated cores, 1% on tuned bare metal. A slow minute of the host lands on both arms of a
-round and leaves their ratio alone. A check can allow a share of the rounds behind (ahead_share; 0.9 is nine of ten,
+5% on shared vCPUs, 3% on dedicated cores, 1% on tuned bare metal. Pairing cancels what the host does over time: a slow
+minute lands on both arms of a round and leaves their ratio alone. It does not cancel a process that lands in a speed mode
+of its own (each arm runs in its own process, and the mode belongs to that process), so such a round moves the ratio as
+much as a real difference would. A check can allow a share of the rounds behind (ahead_share; 0.9 is nine of ten,
 and still every round of five): on the hosted runner one lane lost one or two rounds of ten in most runs to a single
 slow or fast sample while its median gain was 7% to 19%. Arms that are not measured in pairs (BenchmarkDotNet
-launches) keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a difference above the noise
-floor, the larger spread ((max - min) / median) of the two arms. Absolute times are never judged: a plan's absolute
+launches) keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a gap between the ranges (between
+the nearest samples of the two arms) of at least the threshold. Absolute times are never judged: a plan's absolute
 targets were read on another machine. Standard library only.
 """
 import argparse
@@ -39,7 +41,8 @@ from pathlib import Path
 HOST_CLASSES = {"shared": 0.05, "dedicated": 0.03, "bare-metal": 0.01}
 MIN_SAMPLES = 5
 ALLOCATION_TOLERANCE = 0.01
-PLAN = "docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md"
+# The items below come from decision O-3, recorded in that README section; the items of 2026-11-11 were decided on 2026-11-12.
+PLAN = "benchmarks/Outbox.Comparisons/README.md, What counts as overtaken (decision O-3)"
 DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare"
 
 # ---- What one round runs. An arm is one process: a build ("base" or "head") and, where the lane can filter, one row.
@@ -48,7 +51,17 @@ DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username
 # step through delay_proxy.py.
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
-STEPS = []
+# Decision O-3: each default Princz row against each Wolverine target of its lane, all on this build, one row per process.
+# The by-design rows (*-asynccommit, Wolverine-native-store-batch, end to end at batch 1 against Wolverine-native,
+# -native-asynccommit and -native-confirmed) are not targets, so they are not measured here.
+STEPS = [
+    Step("producer", "comparisons", ["--iterations", "20"], "producer",
+         [Arm("head", "PrinczArray"), Arm("head", "Princz"), Arm("head", "Wolverine"), Arm("head", "Wolverine-native-publish"),
+          Arm("head", "Wolverine-native-publish-batched")]),
+    Step("storage", "comparisons", ["--storage", "--iterations", "10"], "", [Arm("head", "Princz"), Arm("head", "Princz-deleteinline"), Arm("head", "Princz-readbuffer"), Arm("head", "Wolverine")]),
+    Step("endtoend", "comparisons", ["--broker", "--iterations", "10"], "endtoend", [Arm("head", "PrinczDispatcher-p16"), Arm("head", "Wolverine-native-pass")]),
+    Step("inbox", "comparisons", ["--inbox", "--iterations", "20"], "", [Arm("head", "Princz-repository"), Arm("head", "Wolverine-store")], delayed=True),
+]
 
 # ---- What decides an item. A cell is (step, build, lane, row, payload bytes, batch); payload None takes the lane's only one.
 # A BenchmarkDotNet cell is ("bdn", job, method).
@@ -58,11 +71,45 @@ STEPS = []
 # ahead_share: the share of rounds a faster check needs B ahead in; 1.0 is every round.
 Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_share", defaults=(True, 0.0, 1.0))
 
-# Nothing waits for a decision. The items of PLAN (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12:
-# docs/performance/decision-gates-2026-11-12.md has the runs and the decisions, and this file's history has their
-# steps and checks. An undecided change adds its item here, its arms to STEPS and its checks to CHECKS.
-ITEMS = {}
-CHECKS = []
+# The items of plan 2026-11-11 (B1, C1, C2, E1, A1, A2) were decided on 2026-11-12: docs/performance/decision-gates-2026-11-12.md
+# has the runs and the decisions, and this file's history has their steps and checks. An undecided change adds its item here,
+# its arms to STEPS and its checks to CHECKS.
+ITEMS = {
+    "O3-producer": "Saving: PrinczArray (the default writer) past Wolverine, Wolverine-native-publish and -publish-batched",
+    "O3-read": "Reading: Princz past Wolverine",
+    "O3-complete": "Completing: Princz past Wolverine",
+    "O3-endtoend": "End to end: PrinczDispatcher-p16 past Wolverine-native-pass",
+    "O3-inbox": "Inbox, delayed database: Princz-repository past Wolverine-store",
+    "O1": "Opt-in DeleteInline completion past Wolverine",
+    "R3": "Read Buffer Size 64 KiB on the dispatch source (decision O-5)",
+}
+_CELLS = [(payload, batch) for payload in (512, 8192) for batch in (1, 100)]
+
+
+def _past(item, step, lane, target, row, payload, batch, required=True):
+    """B (head's Princz row) faster than A (head's Wolverine target) in the same rounds, nine rounds of ten."""
+    where = f"{payload} B x {batch}" if payload else lane
+    return Check(item, f"{where}: {row} past {target}", "rate", "faster", (step, "head", lane, target, payload, batch),
+                 (step, "head", lane, row, payload, batch), required, ahead_share=0.9)
+
+
+CHECKS = (
+    [_past("O3-producer", "producer", "producer", target, "PrinczArray", p, b)
+     for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched") for p, b in _CELLS]
+    + [_past("O3-producer", "producer", "producer", "Wolverine", "Princz", p, b, required=False) for p, b in _CELLS]
+    + [_past(f"O3-{lane}", "storage", lane, "Wolverine", "Princz", p, b) for lane in ("read", "complete") for p, b in _CELLS]
+    + [_past("O1", "storage", "complete", "Wolverine", "Princz-deleteinline", p, b) for p, b in _CELLS]
+    + [_past("O3-read", "storage", "read", "Wolverine", "Princz-readbuffer", 8192, b, required=False) for b in (1, 100)]
+    + [_past("O3-endtoend", "endtoend", "endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", p, b) for p, b in _CELLS]
+    + [_past("O3-inbox", "inbox", lane, "Wolverine-store", "Princz-repository", None, 1) for lane in ("inbox-first", "inbox-duplicate")]
+    # The larger buffer must earn its place where a payload outgrows the default 8 KiB buffer, and cost nothing at 512 B.
+    + [Check("R3", f"Read 8192 B x {b}: Princz-readbuffer faster than Princz", "rate", "faster", ("storage", "head", "read", "Princz", 8192, b),
+             ("storage", "head", "read", "Princz-readbuffer", 8192, b), ahead_share=0.9) for b in (1, 100)]
+    + [Check("R3", f"Read 512 B x {b}: Princz-readbuffer not slower than Princz", "rate", "not_slower", ("storage", "head", "read", "Princz", 512, b),
+             ("storage", "head", "read", "Princz-readbuffer", 512, b)) for b in (1, 100)]
+    + [Check("R3", f"Read 8192 B x {b}: allocation not above Princz", "alloc", "alloc_not_above", ("storage", "head", "read", "Princz", 8192, b),
+             ("storage", "head", "read", "Princz-readbuffer", 8192, b), required=False) for b in (1, 100)]
+)
 
 MET, NOT_SHOWN, WORSE, UNCLEAR, MISSING = "met", "not shown", "worse", "unclear", "not measured"
 HIGHER_IS_BETTER = {"rate": True, "time": False, "alloc": False, "ns": False}
@@ -81,7 +128,8 @@ def judge(check, a, b, threshold, paired=True):
     """a and b map a round (or launch) to one value. Returns a Verdict.
 
     paired: both arms were measured in the same rounds, so each round gives one ratio of B to A and the ratios are judged.
-    A slow minute of the host lands on both arms of a round and leaves their ratio alone, where it widens both ranges.
+    A slow minute of the host lands on both arms of a round and leaves their ratio alone, where it widens both ranges. A
+    process that lands in a speed mode of its own is not cancelled: only its arm carries it, so it moves that round's ratio.
     Not paired (BenchmarkDotNet launches, E12 repetitions): the arms' ranges are judged.
     """
     if check.rule == "alloc_not_above":
@@ -96,8 +144,9 @@ def judge(check, a, b, threshold, paired=True):
 def _judge_rounds(check, a, b, threshold):
     """The rule for arms measured in the same rounds: every round's ratio on one side, and their median large enough."""
     rounds = sorted(a.keys() & b.keys())
-    if len(rounds) < MIN_SAMPLES:
-        return Verdict(MISSING, f"{len(rounds)} rounds measured both arms, {MIN_SAMPLES} are needed", a, b)
+    minimum = 10 if check.item == "O1" else MIN_SAMPLES
+    if len(rounds) < minimum:
+        return Verdict(MISSING, f"{len(rounds)} rounds measured both arms, {minimum} are needed", a, b)
     sign = 1 if HIGHER_IS_BETTER[check.metric] else -1
     # Per round, how much better B was than A: more messages per second, or less time.
     gains = [(b[r] / a[r] - 1) * sign for r in rounds]
@@ -105,15 +154,17 @@ def _judge_rounds(check, a, b, threshold):
     need = max(threshold, check.min_gain)
     facts = (f"B {'better' if middle >= 0 else 'worse'} by {abs(middle):.1%} (median of the rounds, {min(gains):+.1%} to {max(gains):+.1%}), "
              f"ahead in {ahead} of {len(gains)} rounds, needs {need:.1%}")
-    if behind == len(gains) and -middle >= threshold:
-        return Verdict(WORSE, f"B is behind in every round: {facts}", a, b)
+    # 0.9 of ten rounds is nine; of five it is still five. The same share decides a loss, so one round in which a fast
+    # process put B ahead does not keep a loss.
+    rounds_needed = math.ceil(check.ahead_share * len(gains) - 1e-9)
+    if behind >= rounds_needed and -middle >= threshold:
+        often = "every round" if behind == len(gains) else f"enough rounds ({rounds_needed} are needed)"
+        return Verdict(WORSE, f"B is behind in {often}: {facts}", a, b)
     if check.rule == "not_slower":
         # Level means within what the host can tell apart. A larger loss that not every round shows is neither level nor lost.
         if -middle >= threshold:
             return Verdict(UNCLEAR, f"B is behind by more than this host calls level, but not in every round: {facts}", a, b)
         return Verdict(MET, f"{'ahead in every round' if ahead == len(gains) and middle >= threshold else 'ahead' if middle >= threshold else 'level'}: {facts}", a, b)
-    # 0.9 of ten rounds is nine; of five it is still five.
-    rounds_needed = math.ceil(check.ahead_share * len(gains) - 1e-9)
     often = "ahead in every round" if ahead == len(gains) else f"ahead in enough rounds ({rounds_needed} are needed)"
     if ahead >= rounds_needed and middle >= need:
         return Verdict(MET, f"{often}: {facts}", a, b)
@@ -125,7 +176,11 @@ def _judge_rounds(check, a, b, threshold):
 
 
 def _judge_ranges(check, a, b, threshold):
-    """The rule for arms not measured in pairs: ranges that do not overlap, and a difference above the noise floor."""
+    """The rule for arms not measured in pairs: ranges that do not overlap, and a gap between them of at least the threshold.
+
+    The gap lies between the nearest samples of the two arms, so the width of the ranges counts once, in that gap, and not
+    again as a floor that the median gain must also clear.
+    """
     if len(a) < MIN_SAMPLES or len(b) < MIN_SAMPLES:
         return Verdict(MISSING, f"{len(a)} and {len(b)} samples, {MIN_SAMPLES} each are needed", a, b)
     av, bv = list(a.values()), list(b.values())
@@ -134,20 +189,29 @@ def _judge_ranges(check, a, b, threshold):
     gain = change if higher else -change
     ahead = min(bv) > max(av) if higher else max(bv) < min(av)
     behind = max(bv) < min(av) if higher else min(bv) > max(av)
-    noise = max(spread(av), spread(bv))
-    floor = max(threshold, noise)
-    need = max(floor, check.min_gain)
-    facts = f"B {'better' if gain >= 0 else 'worse'} by {abs(gain):.1%} (medians), noise floor {noise:.1%}, needs {need:.1%}"
-    if behind and -gain >= floor:
+    # How much better B's worst sample is than A's best one (ahead), or how much worse B's best is than A's worst (behind).
+    if ahead:
+        gap = (min(bv) / max(av) if higher else min(av) / max(bv)) - 1
+    elif behind:
+        gap = (min(av) / max(bv) if higher else min(bv) / max(av)) - 1
+    else:
+        gap = 0.0
+    need = max(threshold, check.min_gain)
+    apart = f", ranges {gap:.1%} apart" if ahead or behind else ""
+    facts = f"B {'better' if gain >= 0 else 'worse'} by {abs(gain):.1%} (medians){apart}, needs {need:.1%}"
+    if behind and gap >= threshold:
         return Verdict(WORSE, f"B is behind, ranges apart: {facts}", a, b)
     if check.rule == "not_slower":
         if -gain >= threshold:
-            return Verdict(UNCLEAR, f"B is behind by more than this host calls level, but the ranges overlap: {facts}", a, b)
-        return Verdict(MET, f"{'ahead, ranges apart' if ahead and gain >= floor else 'ahead' if gain >= threshold else 'level'}: {facts}", a, b)
-    if ahead and gain >= need:
+            why = "the ranges are apart by less than the threshold" if behind else "the ranges overlap"
+            return Verdict(UNCLEAR, f"B is behind by more than this host calls level, but {why}: {facts}", a, b)
+        return Verdict(MET, f"{'ahead, ranges apart' if ahead and gap >= threshold else 'ahead' if gain >= threshold else 'level'}: {facts}", a, b)
+    if ahead and gap >= need:
         return Verdict(MET, f"ahead, ranges apart: {facts}", a, b)
     if ahead:
         return Verdict(NOT_SHOWN, f"ahead, ranges apart, but the gain is below what is needed: {facts}", a, b)
+    if behind:
+        return Verdict(NOT_SHOWN, f"behind, ranges apart, but by less than the threshold: {facts}", a, b)
     return Verdict(NOT_SHOWN, f"ranges overlap: {facts}", a, b)
 
 
@@ -192,7 +256,12 @@ def load_rounds(root):
 
 
 def load_bdn(directory):
-    """Returns ({("bdn", job, method): {"ns": {launch: median ns per operation}}}, [failed benchmarks])."""
+    """Returns ({("bdn", job, method): {"ns": {sample: median ns per operation}, "paired": bool}}, [failed benchmarks]).
+
+    A benchmark whose parameters carry Round=N (OUTBOX_GATES_ROUNDS) is round N of its job: its samples are keyed by the
+    round and gathered across the benchmark entries of the same job and method, and "paired" is True. Otherwise a sample
+    is a launch (LaunchIndex) and "paired" is False.
+    """
     cells, failures = {}, []
     # BenchmarkDotNet keeps the benchmark process's output in its own log; the first crash line says what failed.
     logs = sorted(Path(directory).glob("*.log")) + [Path(str(directory).rstrip("/") + ".log")] if directory else []
@@ -200,16 +269,22 @@ def load_bdn(directory):
     crash = next((line.strip()[:400] for log in logs for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if "Unhandled exception" in line), "")
     for report in sorted(Path(directory).glob("**/*-report-full.json")) if directory else []:
         for benchmark in json.loads(report.read_text(encoding="utf-8"))["Benchmarks"]:
-            job = re.search(r": (\w+)\(", benchmark["DisplayInfo"])
+            job = re.search(r": (\w+)", benchmark["DisplayInfo"])
             key = ("bdn", job.group(1) if job else "?", benchmark["Method"])
+            round_number = re.search(r"(?:^|[&,])\s*Round=(\d+)", benchmark.get("Parameters") or "")
             if not benchmark.get("Statistics"):
-                failures.append(f"BenchmarkDotNet {key[2]} ({key[1]}) produced no result: its process failed. {crash}".strip())
+                where = f" round {round_number.group(1)}" if round_number else ""
+                failures.append(f"BenchmarkDotNet {key[2]} ({key[1]}){where} produced no result: its process failed. {crash}".strip())
                 continue
             launches = {}
             for m in benchmark["Measurements"]:
                 if m["IterationMode"] == "Workload" and m["IterationStage"] == "Result":
                     launches.setdefault(m["LaunchIndex"], []).append(m["Nanoseconds"] / m["Operations"])
-            cells[key] = {"ns": {launch: statistics.median(values) for launch, values in launches.items()}}
+            if round_number:
+                cell = cells.setdefault(key, {"ns": {}, "paired": True})
+                cell["ns"][int(round_number.group(1))] = statistics.median(v for values in launches.values() for v in values)
+            else:
+                cells[key] = {"ns": {launch: statistics.median(values) for launch, values in launches.items()}, "paired": False}
     return cells, failures
 
 
@@ -241,7 +316,7 @@ def render(results, failures, host, bdn_table, read_split, noise):
              f"Plan: `{PLAN}`. Host class `{host['class']}`: a difference below {threshold:.0%} is not trusted here. "
              f"Rounds: {host.get('rounds', '?')}, base and pull request measured in turns. {host.get('cpu', '')}".strip(), "",
              "Read B against A round by round, not the absolute numbers. **gate met**: every required check passed, the change earned its place. "
-             "**worse**: a required check lost in every round. **gate not met**: no harm shown and no gain shown, on this host. "
+             "**worse**: a required check lost in every round (or nine of ten, where the check allows it).**gate not met**: no harm shown and no gain shown, on this host. "
              "**not measured**: a measurement is missing or failed.", ""]
     if not ITEMS:
         lines += ["Nothing waits for a decision: `ITEMS` and `CHECKS` in `gates.py` are empty.", ""]
@@ -310,8 +385,12 @@ def report(args):
     failures += bdn_failures
     host = json.loads((root / "host.json").read_text(encoding="utf-8")) if (root / "host.json").is_file() else {}
     host["class"] = args.host_class
-    # BenchmarkDotNet runs every launch of one job before the other's, so its launches are not pairs.
-    results = [(c, judge(c, samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric), HOST_CLASSES[args.host_class], paired=c.a[0] != "bdn"))
+    # BenchmarkDotNet runs every launch of one job before the other's, so its launches are not pairs; its rounds
+    # (OUTBOX_GATES_ROUNDS) run base and head next to each other, so they are.
+    def paired(c):
+        return c.a[0] != "bdn" or all(cells.get(cell, {}).get("paired") for cell in (c.a, c.b))
+
+    results = [(c, judge(c, samples_of(cells, c.a, c.metric), samples_of(cells, c.b, c.metric), HOST_CLASSES[args.host_class], paired=paired(c)))
                for c in CHECKS]
     tables = sorted(Path(args.bdn).glob("**/*-report-github.md")) if args.bdn else []
     read_split = [(p.parent.name, p.read_text(encoding="utf-8")) for p in sorted(root.glob("read-split/*/read-split.md"))]

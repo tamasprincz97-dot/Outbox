@@ -13,8 +13,23 @@ public sealed class OutboxNotifier : IOutboxNotifier
         AllowSynchronousContinuations = false
     });
 
-    public void SignalNewMessages() => _channel.Writer.TryWrite(0);
+    // 1 from the signal that writes the wake until the reader takes it: later signals skip the channel's lock, which every
+    // producer commit would otherwise take. A producer preempted between the flag and the write delays one wake; the poll
+    // bounds that.
+    private int _pending;
+
+    public void SignalNewMessages()
+    {
+        if (Volatile.Read(ref _pending) != 0 || Interlocked.Exchange(ref _pending, 1) != 0) return;
+        _channel.Writer.TryWrite(0);
+    }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    public async ValueTask WaitAsync(CancellationToken ct) => await _channel.Reader.ReadAsync(ct);
+    public async ValueTask WaitAsync(CancellationToken ct)
+    {
+        await _channel.Reader.ReadAsync(ct);
+        // After the read and before the caller reads the store (a full fence): a signal skipped before this point is covered
+        // by that read, and one after it writes the next wake.
+        Interlocked.Exchange(ref _pending, 0);
+    }
 }

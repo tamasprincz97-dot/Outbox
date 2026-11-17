@@ -46,7 +46,10 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
         _created.Add(connectionString);
         await using (var context = OutboxContentColumnsTests.CreateContext(layout, connectionString))
         {
-            if (migrate) await context.Database.MigrateAsync();
+            if (migrate)
+            {
+                await context.Database.MigrateAsync();
+            }
             else
             {
                 await context.Database.EnsureCreatedAsync();
@@ -119,16 +122,21 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
                 await ScalarAsync<string>(db, "SELECT indexdef FROM pg_indexes WHERE schemaname = 'outbox' AND indexname = $1", prefix + "_fresh"));
             // fillfactor=100 on every outbox message PK.
             foreach (var table in OutboxLayoutSql.For(layout).Tables)
+            {
                 Assert.Equal(["fillfactor=100"], await ScalarAsync<string[]>(db,
                     "SELECT i.reloptions FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid WHERE x.indrelid = $1::regclass AND x.indisprimary",
                     "outbox." + table));
+            }
             // The churn table's storage parameters; records only vacuum_truncate.
             var options = (await ScalarAsync<string[]>(db, "SELECT reloptions FROM pg_class WHERE oid = $1::regclass", "outbox." + churn))
                 .Select(o => o.Replace("=false", "=off", StringComparison.Ordinal)).Order(StringComparer.Ordinal);
             Assert.Equal(OutboxSchema.ChurnStorageParameters.Select(p => $"{p.Name}={(p.Value is false ? "off" : p.Value)}").Order(StringComparer.Ordinal), options);
             if (split)
+            {
                 Assert.Equal(["vacuum_truncate=false"], await ScalarAsync<string[]>(db,
                     "SELECT reloptions FROM pg_class WHERE oid = 'outbox.outbox_message_records'::regclass"));
+            }
+
             Assert.Equal(2L, await ScalarAsync<long>(db,
                 "SELECT count(*) FROM pg_proc WHERE pronamespace = 'outbox'::regnamespace AND proname IN ('message_time', 'id_upper_bound')"));
         }
@@ -167,22 +175,32 @@ public sealed class OutboxPhysicalSchemaTests(TestDbInDockerFixture fixture) : T
             INSERT INTO outbox.{records} (id, type_id, content_format, content_encoding, content)
             SELECT {id}, {TestDataFactory.ProductAddedEventTypeId}, 1, 0, '\x7b7d'::bytea FROM generate_series(1, 6000) g
             """))
+        {
             await command.ExecuteNonQueryAsync();
+        }
+
         var state = layout == OutboxStorageLayout.Split ? "outbox_message_state" : "outbox_messages";
         if (layout == OutboxStorageLayout.Split)
+        {
             await using (var command = db.CreateCommand("INSERT INTO outbox.outbox_message_state (id) SELECT id FROM outbox.outbox_message_records"))
                 await command.ExecuteNonQueryAsync();
+        }
+
         await using (var command = db.CreateCommand($"""
             UPDATE outbox.{state} s SET processed_on_utc = now() - interval '1 hour' FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM outbox.{state}) o
             WHERE s.id = o.id AND o.n % 3 = 0;
             UPDATE outbox.{state} s SET failed_permanently_on_utc = now() - interval '1 hour', retry_count = 5 FROM (SELECT id, row_number() OVER (ORDER BY id) n FROM outbox.{state}) o
             WHERE s.id = o.id AND o.n % 3 = 1;
             """))
+        {
             await command.ExecuteNonQueryAsync();
+        }
         // VACUUM cannot run in the implicit transaction of a multi-statement command.
         foreach (var table in OutboxLayoutSql.For(layout).Tables)
+        {
             await using (var command = db.CreateCommand($"VACUUM ANALYZE outbox.{table}"))
                 await command.ExecuteNonQueryAsync();
+        }
     }
 
     private static readonly Regex IdRange = new(@"Index Cond: \(\(id > .+\) AND \(id < .+\)\)", RegexOptions.CultureInvariant);

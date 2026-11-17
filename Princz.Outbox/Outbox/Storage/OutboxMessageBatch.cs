@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Collections;
-using DotNext.Buffers;
 
 namespace Princz.Outbox;
 
@@ -9,27 +8,35 @@ namespace Princz.Outbox;
 /// A store can reuse the same instance, with its arrays, for later batches; it then hands out a per-batch owner instead,
 /// so a reference kept past its batch never reads the next one.
 /// </summary>
-public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDisposable, IPooledResettable
+/// <remarks>
+/// It is the <see cref="OutboxStoredMessage.ContentLease"/> of its messages. A transport that still reads a payload when
+/// the batch ends takes a hold through it; the slab then stays with those holds, and the batch goes on with a new one.
+/// </remarks>
+public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPooledResettable, IOutboxContentLease, IOutboxBatchIds
 {
     // ponytail: a slab above this is given back after its batch, so one oversized batch does not stay pinned in a pool.
     private const int RetainedPayloadBytes = 1 << 20;
-    // ponytail: the same for descriptors (about 72 bytes each, so 72 KB): a batch above 1024 messages rents a fresh array each time.
+    // ponytail: the same for descriptors (60 bytes each on .NET 10 x64): a batch above 1024 messages rents a fresh array each time.
     private const int RetainedDescriptors = 1024;
 
-    // Offsets instead of Memory, so growing the slab leaves every descriptor valid. The traceparent is the one reference: null
-    // unless the producer was traced, and cleared when the batch ends so a pooled array does not keep it alive.
-    private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int RetryCount,
-        OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent, Guid? CorrelationId);
+    // The traceparent follows the payload. Offsets stay valid if the slab grows.
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private readonly record struct Descriptor(Guid Id, int TypeId, int Offset, int Length, int TraceParentLength,
+        int RetryCount, OutboxContentFormat Format, OutboxContentEncoding Encoding, Guid? CorrelationId);
 
     private Descriptor[] _messages;
-    private readonly PoolingArrayBufferWriter<byte> _payload = new();
+    // A plain pooled slab: a buffer-writer object would cost about 184 B for every CopyFrom.
+    private byte[] _slab = [];
+    // The size of a slab that was left to a send's hold, for the first rent of the next batch; 0 otherwise.
+    private int _slabHint;
+    private int _written;
     private readonly bool _reusable;
     // Live while 0. Any other value ends reads: Ended for a single-use instance, Pooled between a reused instance's
     // batches, and Dropped once its pool lets it go.
     private const int Live = 0, Ended = 1, Pooled = 2, Dropped = 3;
     private int _released;
-    // Whether a descriptor of the current batch holds a traceparent, so an untraced batch skips the clear.
-    private bool _traced;
+    // Made by the first hold, so a batch nobody holds costs no object. It lasts while only the batch has a share.
+    private OutboxPayloadHold? _hold;
 
     internal OutboxMessageBatch(int capacity, bool reusable = false)
     {
@@ -43,11 +50,19 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
         var batch = new OutboxMessageBatch(messages.Length);
         try
         {
-            foreach (var message in messages)
+            // One slab for the whole copy, instead of doubling up from 128 bytes.
+            long total = 0;
+            foreach (ref readonly var message in messages) total += (long)message.Content.Length + message.TraceParent.Length;
+            if (total > 0) batch.ReservePayload(checked((int)total));
+            foreach (ref readonly var message in messages)
             {
-                message.Content.Span.CopyTo(batch.ReservePayload(message.Content.Length).Span);
-                batch.Add(message.Id, message.TypeId, message.Content.Length, message.RetryCount, message.Format, message.Encoding,
-                    message.TraceParent, message.CorrelationId);
+                var contentLength = message.Content.Length;
+                var traceParentLength = message.TraceParent.Length;
+                var data = batch.ReservePayload(checked(contentLength + traceParentLength)).Span;
+                message.Content.Span.CopyTo(data);
+                message.TraceParent.Span.CopyTo(data[contentLength..]);
+                batch.Add(message.Id, message.TypeId, contentLength, message.RetryCount, message.Format, message.Encoding,
+                    traceParentLength, message.CorrelationId);
             }
             return batch;
         }
@@ -59,28 +74,111 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     /// <summary>How many descriptors the current array holds; for tests of the retention limit.</summary>
     internal int DescriptorCapacity => _messages.Length;
 
+    /// <summary>How many payload bytes the current slab holds; for tests of the retention limit.</summary>
+    internal int PayloadCapacity => _slab.Length;
+
     public OutboxStoredMessage this[int index]
     {
         get
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != 0, this);
-            ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
-            var message = _messages[index];
-            return new OutboxStoredMessage(message.Id, message.TypeId, _payload.WrittenMemory.Slice(message.Offset, message.Length),
-                message.RetryCount, message.Format, message.Encoding, message.TraceParent, message.CorrelationId);
+            ref readonly var message = ref GetDescriptor(index);
+            return new OutboxStoredMessage(message.Id, message.TypeId, _slab.AsMemory(message.Offset, message.Length),
+                message.RetryCount, message.Format, message.Encoding,
+                _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId, this);
         }
     }
 
+    /// <summary>Reads the id without building payload or traceparent slices.</summary>
+    internal Guid GetId(int index) => GetDescriptor(index).Id;
+
+    /// <summary>Copies every id, in order, into the start of <paramref name="destination"/>, with one liveness check.</summary>
+    internal void CopyIdsTo(Span<Guid> destination)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        var source = _messages.AsSpan(0, Count);
+        destination = destination[..source.Length];
+        for (var i = 0; i < source.Length; i++) destination[i] = source[i].Id;
+    }
+
+    void IOutboxBatchIds.CopyIdsTo(Span<Guid> destination) => CopyIdsTo(destination);
+
+    private ref readonly Descriptor GetDescriptor(int index)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual((uint)index, (uint)Count);
+        return ref _messages[index];
+    }
+
+    /// <summary>
+    /// Holds the payload slab of the current batch. Every hold of one batch is the same object, and the instance keeps it
+    /// for its next batch unless a batch ended with a hold outstanding. So a hold allocates the first time, and the first
+    /// time after such an end.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The batch has ended, so its slab may already be someone else's.</exception>
+    IDisposable IOutboxContentLease.Retain()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        var hold = Volatile.Read(ref _hold);
+        if (hold is null)
+        {
+            var created = new OutboxPayloadHold();
+            hold = Interlocked.CompareExchange(ref _hold, created, null) ?? created;
+        }
+        return hold.Retain();
+    }
+
+    /// <summary>A send that still reads the slab keeps it; this batch then starts over with a new slab and a new hold.</summary>
+    private void EndPayload()
+    {
+        // No send starts at the end of a batch, so the count can only fall while this runs: a reading that has gone
+        // stale costs one slab that could have been reused, and is still correct.
+        if (_hold is not { IsIdle: false } hold) return;
+        // The next batch is likely as large, so its slab starts at this size and does not double back up from nothing.
+        _slabHint = Math.Min(_slab.Length, RetainedPayloadBytes);
+        hold.EndWith(_slab);
+        _slab = [];
+        _hold = null;
+    }
+
     /// <summary>The space for the next payload, at the end of the slab. <see cref="Add"/> commits it.</summary>
-    internal Memory<byte> ReservePayload(int length) => _payload.GetMemory(length)[..length];
+    internal Memory<byte> ReservePayload(int length)
+    {
+        if (length > _slab.Length - _written) GrowSlab(length, pending: 0);
+        return _slab.AsMemory(_written, length);
+    }
+
+    /// <summary>Reserves the traceparent after a payload already read into the slab.</summary>
+    internal Memory<byte> ReserveTraceParent(int payloadLength, int traceParentLength)
+    {
+        var length = checked(payloadLength + traceParentLength);
+        if (length > _slab.Length - _written) GrowSlab(length, pending: payloadLength);
+        return _slab.AsMemory(_written + payloadLength, traceParentLength);
+    }
+
+    private void GrowSlab(int length, int pending)
+    {
+        var required = checked(_written + length);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(required, Array.MaxLength);
+        var grown = ArrayPool<byte>.Shared.Rent((int)Math.Min(Array.MaxLength,
+            Math.Max(required, Math.Max(Math.Max(128L, _slabHint), 2L * _slab.Length))));
+        _slabHint = 0;
+        _slab.AsSpan(0, _written + pending).CopyTo(grown);
+        ReturnSlab();
+        _slab = grown;
+    }
+
+    private void ReturnSlab()
+    {
+        if (_slab.Length > 0) ArrayPool<byte>.Shared.Return(_slab);
+        _slab = [];
+    }
 
     /// <summary>Count moves only after the payload is in place, so a failed read never exposes a partial message.</summary>
     internal void Add(Guid id, int typeId, int length, int retryCount, OutboxContentFormat format, OutboxContentEncoding encoding,
-        string? traceParent = null, Guid? correlationId = null)
+        int traceParentLength = 0, Guid? correlationId = null)
     {
-        _messages[Count] = new Descriptor(id, typeId, _payload.WrittenCount, length, retryCount, format, encoding, traceParent, correlationId);
-        _traced |= traceParent is not null;
-        _payload.Advance(length);
+        _messages[Count] = new Descriptor(id, typeId, _written, length, traceParentLength, retryCount, format, encoding, correlationId);
+        _written += length + traceParentLength;
         Count++;
     }
 
@@ -99,10 +197,11 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
     bool IPooledResettable.TryReset()
     {
         Volatile.Write(ref _released, Pooled);
-        ClearTraceParents();
+        EndPayload();
         Count = 0;
         // An oversized slab goes back to the shared pool; the next batch rents a fresh one.
-        _payload.Clear(reuseBuffer: _payload.Capacity <= RetainedPayloadBytes);
+        _written = 0;
+        if (_slab.Length > RetainedPayloadBytes) ReturnSlab();
         if (_messages.Length > RetainedDescriptors)
         {
             ArrayPool<Descriptor>.Shared.Return(_messages);
@@ -126,25 +225,50 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IDi
         ReleaseArrays();
     }
 
-    private void ClearTraceParents()
-    {
-        if (!_traced) return;
-        _messages.AsSpan(0, Count).Clear();
-        _traced = false;
-    }
 
     private void ReleaseArrays()
     {
-        ClearTraceParents();
-        _payload.Clear(reuseBuffer: false);
+        EndPayload();
+        _written = 0;
+        ReturnSlab();
         if (_messages.Length > 0) ArrayPool<Descriptor>.Shared.Return(_messages);
         _messages = [];
     }
 
-    public IEnumerator<OutboxStoredMessage> GetEnumerator()
-    {
-        for (var i = 0; i < Count; i++) yield return this[i];
-    }
+    /// <summary>Enumerates without allocating when the batch is typed as itself; through an interface the enumerator is boxed.</summary>
+    public Enumerator GetEnumerator() => new(this);
+
+    IEnumerator<OutboxStoredMessage> IEnumerable<OutboxStoredMessage>.GetEnumerator() => GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    /// <summary>Reads the batch by index, so a disposed batch throws as its indexer does.</summary>
+    public struct Enumerator : IEnumerator<OutboxStoredMessage>
+    {
+        private readonly OutboxMessageBatch _batch;
+        private int _index;
+
+        internal Enumerator(OutboxMessageBatch batch)
+        {
+            _batch = batch;
+            _index = -1;
+        }
+
+        public readonly OutboxStoredMessage Current => _batch[_index];
+
+        readonly object IEnumerator.Current => Current;
+
+        public bool MoveNext() => ++_index < _batch.Count;
+
+        public void Reset() => _index = -1;
+
+        public readonly void Dispose() { }
+    }
+}
+
+/// <summary>A message list that copies its ids in one call, so the dispatcher reads no whole message for an id.</summary>
+internal interface IOutboxBatchIds
+{
+    /// <summary>Copies every id, in order, into the start of <paramref name="destination"/>.</summary>
+    void CopyIdsTo(Span<Guid> destination);
 }

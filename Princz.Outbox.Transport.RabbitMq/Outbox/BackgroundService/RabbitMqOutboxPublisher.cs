@@ -12,8 +12,9 @@ public sealed class RabbitMqOutboxPublisherOptions
     public string Exchange { get; set; } = string.Empty;
     public string RoutingKey { get; set; } = string.Empty;
     /// <summary>
-    /// Optional routing key per message type id. Called once per type id, the first time a message of that type is published;
-    /// the result is cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
+    /// Optional routing key per message type id. Called the first time a message of that type is published, more than once
+    /// when two publishes see the type first together, so it must give the same answer for the same type id; the result is
+    /// cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
     /// </summary>
     public Func<int, string?>? RoutingKeyForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
@@ -22,6 +23,12 @@ public sealed class RabbitMqOutboxPublisherOptions
     /// without it; an unmapped format is sent as application/octet-stream.</summary>
     public IOutboxSerializer? Serializer { get; set; }
     public int ChannelCount { get; set; } = 4;
+    /// <summary>
+    /// Sends each payload from the batch's own memory instead of letting the client copy it (RabbitMQ.Client 7.3).
+    /// Needs a store whose messages carry a <see cref="OutboxStoredMessage.ContentLease"/>, which the built-in stores do; a
+    /// message without one is copied as before. Off by default. Not measured: see docs/performance/options.md.
+    /// </summary>
+    public bool ZeroCopyBody { get; set; }
 }
 
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
@@ -40,7 +47,11 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
 {
+    private const int MaxChannelCount = 64;
+
+#pragma warning disable CA1001 // The semaphore is never waited through a handle, so it holds nothing to release.
     private sealed class ChannelSlot(RabbitMqConfirmedChannel channel)
+#pragma warning restore CA1001
     {
         internal volatile RabbitMqConfirmedChannel? Current = channel;
         internal readonly SemaphoreSlim Replacing = new(1, 1);
@@ -52,15 +63,19 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly Func<int, string?>? _routingKeyForType;
     // Resolved once per type id; a hit allocates nothing.
     private readonly ConcurrentDictionary<int, CachedString> _routingKeys = new();
-    // One entry per type id this process has published, for every publisher: the text depends on the id alone.
-    private static readonly ConcurrentDictionary<int, string> s_typeNames = new();
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
+    // Every channel of this publisher is opened with it, the replacements too.
+    private readonly bool _zeroCopy;
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
-    // Sends in flight, counted under _gate.
+    // Sends in flight, counted with interlocked operations. A sender counts itself in, then reads _gated; whoever sets
+    // _gated (under _gate) then reads _active. Both steps are full fences, so at least one side sees the other: either the
+    // sender backs out, or the isolation or disposal counts it and its Leave completes _quiet or _drained.
     private int _active;
+    // 1 while a message is republished alone or once the publisher is disposed; written under _gate.
+    private int _gated;
     // Set while a message is republished alone: new sends wait for it, and _quiet completes once those in flight end.
     private TaskCompletionSource? _isolation;
     private TaskCompletionSource? _quiet;
@@ -76,6 +91,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         _routingKeyForType = options.RoutingKeyForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
+        _zeroCopy = options.ZeroCopyBody;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -88,14 +104,17 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ArgumentNullException.ThrowIfNull(options.RoutingKey);
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, 64);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
         var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
         {
             for (; created < channels.Length; created++)
+            {
                 channels[created] = new RabbitMqConfirmedChannel(
-                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
+                    await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody);
+            }
+
             return new RabbitMqOutboxPublisher(connection, channels, options);
         }
         catch
@@ -105,17 +124,61 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         }
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+    /// <summary>Publishes one message and completes with its outcome once the broker has confirmed it.</summary>
+    /// <remarks>
+    /// Await the returned value exactly once to return the confirm waiter to its pool. The publisher finishes tracking the
+    /// send when it settles, even if the caller reads the result later.
+    /// </remarks>
+    public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
-        ct.ThrowIfCancellationRequested();
-        while (!TryEnter(out var isolation))
+        if (ct.IsCancellationRequested) return ValueTask.FromCanceled<OutboxPublishResult>(ct);
+        if (!TryEnter(out var isolation))
+            return isolation is null ? new ValueTask<OutboxPublishResult>(Disposed) : PublishHeldBackAsync(message, isolation, ct);
+        var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
+        // A closed channel is replaced on the async path.
+        if (slot.Current is not { IsOpen: true } channel) return SendAsync(slot, message, ct);
+        RabbitMqConfirmedChannel.ConfirmWaiter? waiter;
+        ValueTask rest;
+        try
+        {
+            waiter = channel.TrySend(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message),
+                OutboxContentTypes.ContentEncoding(message.Encoding), OutboxWireText.TypeName(message.TypeId), message, ct, out rest);
+        }
+        catch (Exception ex)
+        {
+            // Classified with the outcomes of the async path (error path only).
+            waiter = null;
+#pragma warning disable CA2012 // TrySend threw, so it handed out no send; this one is awaited once, in EndSendAsync.
+            rest = ValueTask.FromException(ex);
+#pragma warning restore CA2012
+        }
+        return waiter is not null ? waiter.WaitAsync(this, ct) : EndSendAsync(rest);
+    }
+
+    /// <summary>A publish that found a message republished alone: it waits until that is done, as sending now could close its channel and fail it.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxPublishResult> PublishHeldBackAsync(OutboxStoredMessage message, Task? isolation, CancellationToken ct)
+    {
+        do
         {
             if (isolation is null) return Disposed;
-            // A message is being republished alone; sending now could close its channel and fail it.
             if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
         }
-        return await SendAsync(message, ct);
+        while (!TryEnter(out isolation));
+        return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
+    }
+
+    /// <summary>Ends a send that <see cref="PublishAsync"/> began and that had to wait, as <see cref="SendAsync"/> ends its own.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<OutboxPublishResult> EndSendAsync(ValueTask sending)
+    {
+        try
+        {
+            await sending;
+            return OutboxPublishResult.Published;
+        }
+        catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
+        finally { Leave(); }
     }
 
     /// <summary>
@@ -124,25 +187,36 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     /// </summary>
     private bool TryEnter(out Task? isolation)
     {
-        lock (_gate)
+        while (true)
         {
-            isolation = _disposed ? null : _isolation?.Task;
-            if (_disposed || isolation is not null) return false;
-            _active++;
-            return true;
+            Interlocked.Increment(ref _active);
+            if (Volatile.Read(ref _gated) == 0)
+            {
+                isolation = null;
+                return true;
+            }
+            // Gated: back out, which may complete what the gate waits for.
+            Leave();
+            lock (_gate)
+            {
+                isolation = _disposed ? null : _isolation?.Task;
+                if (_disposed || isolation is not null) return false;
+            }
+            // The isolation ended in between: try again.
         }
     }
 
     /// <summary>Ends what <see cref="TryEnter"/> counted.</summary>
-    private void Leave()
+    internal void Leave()
     {
+        // Nobody waits for the count while the gate is open, so the last send takes the lock only when it is closed.
+        if (Interlocked.Decrement(ref _active) != 0 || Volatile.Read(ref _gated) == 0) return;
         lock (_gate)
         {
-            if (--_active == 0)
-            {
-                if (_disposed) _drained.TrySetResult();
-                _quiet?.TrySetResult();
-            }
+            // A sender may have counted itself in meanwhile; it backs out or leaves through here too.
+            if (Volatile.Read(ref _active) != 0) return;
+            if (_disposed) _drained.TrySetResult();
+            _quiet?.TrySetResult();
         }
     }
 
@@ -221,6 +295,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 }
                 if (!stopped && !broken && sent < count && sent - settled < maxInFlight)
                 {
+                    // ! Not stopped, so there is a channel: a replacement that failed stopped the batch.
                     (sent, var run) = await SendRunAsync(channel!, messages, results, waiters, sent,
                         Math.Min(count - sent, maxInFlight - (sent - settled)), ct);
                     broken |= run == RunChannelClosed;
@@ -290,12 +365,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     var message = messages[next];
                     sending = true;
                     var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        TypeName(message.TypeId));
-                    try
-                    {
-                        await channel.Channel.BasicPublishAsync(_exchange, RoutingKeyFor(message.TypeId), mandatory: true, waiter.Properties,
-                            message.Content, ct);
-                    }
+                        OutboxWireText.TypeName(message.TypeId));
+                    try { await channel.PublishAsync(_exchange, RoutingKeyFor(message.TypeId), waiter, message, ct); }
                     catch
                     {
                         channel.Disarm(waiter);
@@ -352,7 +423,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 {
                     _isolation = isolation;
                     _quiet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    if (_active == 0) _quiet.TrySetResult();
+                    Interlocked.Exchange(ref _gated, 1);
+                    if (Volatile.Read(ref _active) == 0) _quiet.TrySetResult();
                     quiet = _quiet.Task;
                     break;
                 }
@@ -367,9 +439,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 // Disposal may have started while nothing was in flight.
                 if (_disposed) return Disposed;
-                _active++;
+                // The gate is closed, so no other send counts itself in for good.
+                Interlocked.Increment(ref _active);
             }
-            return await SendAsync(message, ct);
+            return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
         }
         finally
         {
@@ -377,6 +450,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 _isolation = null;
                 _quiet = null;
+                Volatile.Write(ref _gated, _disposed ? 1 : 0);
             }
             isolation.TrySetResult();
         }
@@ -402,11 +476,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
 
     /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, CancellationToken ct)
+    private async ValueTask<OutboxPublishResult> SendAsync(ChannelSlot slot, OutboxStoredMessage message, CancellationToken ct)
     {
         try
         {
-            var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
             var channel = slot.Current;
             if (channel is not { IsOpen: true })
             {
@@ -414,20 +487,20 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 channel = await ReplaceClosedChannelAsync(slot, ct);
                 if (channel is null) return OutboxPublishResult.Outage("A RabbitMQ channel could not be opened.");
             }
-            // Faults on broker nacks and mandatory returns, both classified below. Memory stays owned by the dispatch batch until this await completes.
+            // Faults on broker nacks and mandatory returns, both classified below. The dispatch batch owns the memory until this
+            // await completes; with ZeroCopyBody the client's hold on the batch's lease keeps it alive until the body is written.
             await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                TypeName(message.TypeId), message, ct);
+                OutboxWireText.TypeName(message.TypeId), message, ct);
             return OutboxPublishResult.Published;
         }
         catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
         finally { Leave(); }
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => _contentType ?? OutboxContentTypes.ContentType(message.Format)
-        ?? _serializer?.GetContentType(message.Format) ?? OutboxContentTypes.OctetStream;
+    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
 
     /// <summary>The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are the caller's.</summary>
-    private bool TryClassify(Exception ex, out OutboxPublishResult result)
+    internal bool TryClassify(Exception ex, out OutboxPublishResult result)
     {
         result = default;
         if (ex is OperationCanceledException) return false;
@@ -459,12 +532,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         }
     }
 
-    /// <summary>
-    /// The AMQP <c>type</c> property of a message: its type id as invariant text, made once per type id, so a publish
-    /// allocates none. The same string goes out with every message of the type, which is safe to share because it never changes.
-    /// </summary>
-    internal static string TypeName(int typeId) => s_typeNames.GetOrAdd(typeId, static id => id.ToString(CultureInfo.InvariantCulture));
 
+    // ! The lambda runs only when _routingKeyForType is set; the first branch takes null.
     private CachedString RoutingKeyFor(int typeId) => _routingKeyForType is null ? _routingKey
         : _routingKeys.GetOrAdd(typeId, static (id, self) => self._routingKeyForType!(id) is { } key ? new CachedString(key) : self._routingKey, this);
 
@@ -485,7 +554,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // disposing, and is what removes a closed channel from the connection's recovery list.
             if (closed is not null) await closed.Channel.AbortAsync(CancellationToken.None);
             var channel = new RabbitMqConfirmedChannel(
-                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct));
+                await _connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), _zeroCopy);
             slot.Current = channel;
             return channel;
         }
@@ -501,7 +570,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private async Task DisposeCoreAsync()
     {
         _disposed = true;
-        if (_active == 0) _drained.TrySetResult();
+        Interlocked.Exchange(ref _gated, 1);
+        if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
         await _drained.Task;
         List<Exception>? errors = null;
         foreach (var slot in _slots)

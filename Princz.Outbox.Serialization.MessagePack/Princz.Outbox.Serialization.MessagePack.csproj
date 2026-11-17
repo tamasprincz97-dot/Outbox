@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><PackageId>Princz.Outbox.Serialization.MessagePack</PackageId><Version>1.2.0-preview.1</Version></PropertyGroup>
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Serialization.MessagePack</PackageId><Version>1.2.0-preview.1</Version></PropertyGroup>
   <ItemGroup><ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" /><PackageReference Include="MessagePack" /></ItemGroup>
 </Project>

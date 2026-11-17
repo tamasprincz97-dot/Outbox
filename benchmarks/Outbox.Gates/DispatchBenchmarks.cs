@@ -1,3 +1,4 @@
+using System.Globalization;
 using BenchmarkDotNet.Attributes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -23,6 +24,16 @@ public class DispatchBenchmarks
 
     [Params(512)]
     public int PayloadBytes;
+
+    /// <summary>
+    /// Repeats every case OUTBOX_GATES_ROUNDS times (default 1). With more than one round, Program runs one launch per case
+    /// and puts base and head of a round next to each other, so the report can judge the per-round ratio.
+    /// </summary>
+    public static IEnumerable<int> Rounds =>
+        Enumerable.Range(1, int.Parse(Environment.GetEnvironmentVariable("OUTBOX_GATES_ROUNDS") ?? "1", CultureInfo.InvariantCulture));
+
+    [ParamsSource(nameof(Rounds))]
+    public int Round { get; set; }
 
     [GlobalSetup]
     public void Setup()

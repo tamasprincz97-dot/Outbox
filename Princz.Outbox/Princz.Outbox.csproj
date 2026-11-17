@@ -8,7 +8,7 @@
     <PackageId>Princz.Outbox</PackageId>
     <Version>1.2.0-preview.1</Version>
     <Authors>Tamás Princz</Authors>
-    <Description>Transactional outbox/inbox pattern library for .NET: the dispatcher, the hosted services and the storage, publisher and serializer contracts. Storage and brokers come from Princz.Outbox.Persistence.Npgsql, Princz.Outbox.Persistence.EFCore, Princz.Outbox.Transport.RabbitMq and Princz.Outbox.Transport.MassTransit.</Description>
+    <Description>Transactional outbox/inbox pattern library for .NET: the dispatcher, the hosted services and the storage, publisher and serializer contracts. Storage and brokers come from Princz.Outbox.Persistence.Npgsql, Princz.Outbox.Persistence.EFCore, Princz.Outbox.Transport.RabbitMq, Princz.Outbox.Transport.Kafka, Princz.Outbox.Transport.Nats and Princz.Outbox.Transport.MassTransit.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
@@ -22,98 +22,9 @@
   <ItemGroup>
     <ProjectReference Include="../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" />
     <PackageReference Include="CommunityToolkit.Diagnostics" />
-    <PackageReference Include="DotNext" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.ObjectPool" />
     <PackageReference Include="Microsoft.Extensions.Options" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="Microsoft.EntityFrameworkCore.Analyzers" Version="10.0.1" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="Microsoft.EntityFrameworkCore.Analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="Roslynator.Analyzers" Version="4.15.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="Roslynator.Analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="Roslynator.CodeAnalysis.Analyzers" Version="4.15.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="Roslynator.CodeAnalysis.Analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="Roslynator.Formatting.Analyzers" Version="4.15.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="Roslynator.Formatting.Analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="MassTransit.Analyzers" Version="8.5.7" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="MassTransit.Analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="Meziantou.Analyzer" Version="2.0.264" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="Meziantou.Analyzer">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="SonarAnalyzer.CSharp" Version="10.17.0.131074" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="SonarAnalyzer.CSharp">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageVersion Update="xunit.analyzers" Version="1.26.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Update="xunit.analyzers">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
-    </PackageReference>
   </ItemGroup>
 
 </Project>

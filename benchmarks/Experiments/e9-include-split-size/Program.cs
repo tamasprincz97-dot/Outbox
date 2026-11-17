@@ -976,7 +976,8 @@ internal static class Program
         await read.PrepareAsync();
         await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + readSql, connection);
         explain.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = Batch });
-        var completedIds = new NpgsqlParameter<Guid[]>("completed", NpgsqlDbType.Array | NpgsqlDbType.Uuid);
+        // The library's statements are positional: $1 ids.
+        var completedIds = new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid };
         await using var complete = new NpgsqlCommand(completeSql, connection) { Parameters = { completedIds } };
         await complete.PrepareAsync();
         var refillCount = new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer };

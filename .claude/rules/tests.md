@@ -22,6 +22,8 @@ paths:
 - `PoolSessions`: counts a data source's sessions through `pg_stat_activity`. Npgsql's own pool statistics are internal.
 - `CountingConnection`, `GatedConnection` and `OversizedGate` (in `RabbitMqOutboxPublisherTests.cs`): count channels and sends, and hold a send back until the test lets it go.
 - `NpgsqlOutboxReadBatch.Connection`: the batch's own connection, for failure tests only.
+- `RabbitMqPublisherFixture` (one broker per class; connects over AMQP 0.9.1 and 1.0), `Amqp10TestBroker` (a queue with a connection of each protocol), `Polling.WaitUntil`, `TestBatches.Fill` and `TestBatches.Unset`, and `TestDbTestBase.SeedAsync` and `Dispatcher` for a dispatch test over raw rows.
+- `KafkaPublisherFixture` (one broker for every Kafka class, of both clients; reads back with a Confluent consumer) and `KafkaDekafTestSupport`.
 
 ## Failures without timing
 

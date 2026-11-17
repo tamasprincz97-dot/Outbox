@@ -32,7 +32,10 @@ public class MessagePackOutboxTests
     {
         var buffer = new ArrayBufferWriter<byte>();
         var encoding = serializer.Serialize(message, buffer);
-        return [serializer.Serialize(message), serializer.Serialize(message!, typeof(T)), new(buffer.WrittenSpan.ToArray(), encoding)];
+        var runtimeBuffer = new ArrayBufferWriter<byte>();
+        var runtimeEncoding = serializer.Serialize(message!, typeof(T), runtimeBuffer);
+        return [serializer.Serialize(message), serializer.Serialize(message!, typeof(T)), new(buffer.WrittenSpan.ToArray(), encoding),
+            new(runtimeBuffer.WrittenSpan.ToArray(), runtimeEncoding)];
     }
 
     [Fact]
@@ -71,7 +74,7 @@ public class MessagePackOutboxTests
         services.AddRabbitMqOutboxSerializer();
         await using var provider = services.BuildServiceProvider();
         Assert.IsType<SystemTextJsonOutboxSerializer>(provider.GetRequiredService<IOutboxSerializer>());
-        Assert.Single(services.Where(service => service.ServiceType == typeof(IOutboxSerializer)));
+        Assert.Single(services, service => service.ServiceType == typeof(IOutboxSerializer));
     }
 
     [Theory]
@@ -86,7 +89,8 @@ public class MessagePackOutboxTests
         var original = new MessagePackOutboxSerializer(useLz4: true, options: ContractlessStandardResolver.Options);
         var pooled = MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: true);
         foreach (var writer in new[] { original, pooled })
-        foreach (var reader in new[] { original, pooled })
+        {
+            foreach (var reader in new[] { original, pooled })
         {
             var (content, encoding) = writer.Serialize(message);
             Assert.Equal(OutboxContentEncoding.MessagePackLz4BlockArray, encoding);
@@ -94,6 +98,7 @@ public class MessagePackOutboxTests
             Assert.Equal(message.OutboxMessageId, decoded.OutboxMessageId);
             Assert.Equal(message.Count, decoded.Count);
             Assert.Equal(message.Text, decoded.Text);
+        }
         }
     }
 

@@ -110,6 +110,36 @@ public sealed class SystemTextJsonWriterReuseTests
         Assert.Equal(message, serializer.Deserialize(output.WrittenSpan, typeof(Message), OutboxContentFormat.Json, OutboxContentEncoding.None));
     }
 
+    /// <summary>A thread keeps its writer between calls; a writer a converter disposed is dropped, not handed out again.</summary>
+    [Fact]
+    public void Writer_IsReusedOnTheThread_UnlessAConverterDisposedIt()
+    {
+        var seen = new List<Utf8JsonWriter>();
+        var options = new JsonSerializerOptions();
+        options.Converters.Add(new CallbackConverter((writer, message) =>
+        {
+            seen.Add(writer);
+            if (message.Id < 0)
+            {
+                writer.Dispose();
+                throw new InvalidOperationException("disposed");
+            }
+            writer.WriteNumberValue(message.Id);
+        }));
+        var serializer = new SystemTextJsonOutboxSerializer(options);
+
+        serializer.Serialize(new Message(1, "a", null), new ArrayBufferWriter<byte>());
+        serializer.Serialize(new Message(2, "b", null), new ArrayBufferWriter<byte>());
+        Assert.Throws<InvalidOperationException>(() => serializer.Serialize(new Message(-1, "c", null), new ArrayBufferWriter<byte>()));
+        var output = new ArrayBufferWriter<byte>();
+        serializer.Serialize(new Message(4, "d", null), output);
+
+        Assert.Same(seen[0], seen[1]);
+        Assert.Same(seen[0], seen[2]);
+        Assert.NotSame(seen[2], seen[3]);
+        Assert.Equal("4", System.Text.Encoding.UTF8.GetString(output.WrittenSpan));
+    }
+
     [Fact]
     public void ConverterCanReenterSerializer_WithIndependentDestination()
     {

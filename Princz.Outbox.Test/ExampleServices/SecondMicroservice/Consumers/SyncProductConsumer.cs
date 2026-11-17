@@ -1,6 +1,5 @@
-﻿namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers
+﻿namespace Princz.Outbox.Test.ExampleServices.SecondMicroservice.Consumers;
+
+internal class SyncProductConsumer
 {
-    internal class SyncProductConsumer
-    {
-    }
 }

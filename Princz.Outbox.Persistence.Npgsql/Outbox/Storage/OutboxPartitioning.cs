@@ -196,29 +196,36 @@ public sealed record OutboxPartitioning
         q.Append("DO $enable$\nDECLARE\n    v_defs text[];\n    v_def text;\nBEGIN\n");
         q.Append("    IF (SELECT relkind FROM pg_catalog.pg_class WHERE oid = 'outbox.").Append(tables[0])
             .Append("'::regclass) = 'p' THEN RETURN; END IF;\n");
-        q.Append("    LOCK TABLE ").AppendJoin(", ", tables.Select(static t => "outbox." + t)).Append(" IN ACCESS EXCLUSIVE MODE;\n");
+        q.Append("    LOCK TABLE ").AppendJoin(", ", tables.Select(static t => SchemaPrefix + t)).Append(" IN ACCESS EXCLUSIVE MODE;\n");
         foreach (var t in tables)
+        {
             q.Append("    IF EXISTS (SELECT 1 FROM outbox.").Append(t).Append(") THEN\n")
              .Append("        RAISE EXCEPTION 'outbox: partitioning is enabled only on a new, empty database' USING ERRCODE = '55000';\n")
              .Append("    END IF;\n");
+        }
         // Every non-PK index, as the migration (or EnsureCreated) made it; its text names the parent, which is recreated below.
         q.Append("    SELECT array_agg(pg_get_indexdef(x.indexrelid) ORDER BY x.indexrelid) INTO v_defs FROM pg_catalog.pg_index x\n")
          .Append("    WHERE x.indrelid IN (").AppendJoin(", ", tables.Select(static t => $"'outbox.{t}'::regclass")).Append(") AND NOT x.indisprimary;\n");
         foreach (var t in tables)
             q.Append("    ALTER TABLE outbox.").Append(t).Append(" RENAME TO ").Append(t).Append("_plain;\n");
         foreach (var t in tables)
+        {
             q.Append("    CREATE TABLE outbox.").Append(t).Append(" (LIKE outbox.").Append(t)
              .Append("_plain INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING STORAGE INCLUDING COMPRESSION) PARTITION BY RANGE (id);\n");
+        }
         // State first (insert order reversed). The outbox tables have no foreign keys.
-        foreach (var t in tables.Reverse())
-            q.Append("    DROP TABLE outbox.").Append(t).Append("_plain;\n");
+        for (var i = tables.Length - 1; i >= 0; i--)
+            q.Append("    DROP TABLE outbox.").Append(tables[i]).Append("_plain;\n");
         foreach (var t in tables)
             q.Append("    ALTER TABLE outbox.").Append(t).Append(" ADD CONSTRAINT \"PK_").Append(t).Append("\" PRIMARY KEY (id) WITH (fillfactor = 100);\n");
         q.Append("    FOREACH v_def IN ARRAY coalesce(v_defs, ARRAY[]::text[]) LOOP EXECUTE v_def; END LOOP;\n");
         foreach (var t in tables)
+        {
             q.Append("    PERFORM outbox.create_partitions('outbox.").Append(t).Append("', interval '")
              .Append(((long)step.TotalSeconds).ToString(CultureInfo.InvariantCulture)).Append(" seconds', now(), ")
              .Append(ahead.ToString(CultureInfo.InvariantCulture)).Append(");\n");
+        }
+
         q.Append("END\n$enable$;\n");
         return q.ToString();
     }
@@ -227,14 +234,19 @@ public sealed record OutboxPartitioning
     {
         if (interval < TimeSpan.FromSeconds(1) || interval.Ticks % TimeSpan.TicksPerSecond != 0)
             ThrowHelper.ThrowArgumentOutOfRangeException(nameof(interval), interval, "The partition interval must be whole seconds, at least 1 s.");
-        if (ahead < 2) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(ahead), ahead, "At least 2 intervals must be kept ahead.");
+        if (ahead < MinAhead) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(ahead), ahead, "At least 2 intervals must be kept ahead.");
     }
+
+    // A claim can publish its batch and then republish interrupted messages alone, each within PublishBatchTimeout.
+    private const int PublishPasses = 2;
+    // Partitions must outlast the cleanup that is due and the one after it.
+    private const int CleanupsAhead = 2;
 
     /// <summary>This value with <see cref="DetachTimeout"/> derived from the dispatch timeouts, as registration builds it.</summary>
     internal OutboxPartitioning WithDetachTimeout(OutboxOptions options) => this with
     {
         DetachTimeout = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMinutes(2).Ticks,
-            (2 * options.PublishBatchTimeout + options.BatchReadTimeout).Ticks)),
+            (PublishPasses * options.PublishBatchTimeout + options.BatchReadTimeout).Ticks)),
     };
 
     /// <summary>The partition validator's rules; null when they hold.</summary>
@@ -242,18 +254,27 @@ public sealed record OutboxPartitioning
     {
         if (p.Interval < TimeSpan.FromSeconds(1) || p.Interval.Ticks % TimeSpan.TicksPerSecond != 0)
             return $"{nameof(Interval)} must be whole seconds, at least 1 s.";
-        if (p.Ahead < 2) return $"{nameof(Ahead)} must be at least 2.";
-        if (p.Interval * p.Ahead < o.MaxIdClockSkew + 2 * o.CleanupInterval)
+        if (p.Ahead < MinAhead) return $"{nameof(Ahead)} must be at least 2.";
+        if (p.Interval * p.Ahead < o.MaxIdClockSkew + CleanupsAhead * o.CleanupInterval)
+        {
             return $"{nameof(Interval)} * {nameof(Ahead)} must be at least {nameof(OutboxOptions.MaxIdClockSkew)} + 2 × {nameof(OutboxOptions.CleanupInterval)} " +
-                   $"({o.MaxIdClockSkew + 2 * o.CleanupInterval}), or inserts can run past the newest partition between two cleanups.";
+                   $"({o.MaxIdClockSkew + CleanupsAhead * o.CleanupInterval}), or inserts can run past the newest partition between two cleanups.";
+        }
+
         if (o.MaxIdAge is not { } age || age <= TimeSpan.Zero) return $"{nameof(OutboxOptions.MaxIdAge)} must be set and positive.";
         if (age + o.MaxIdClockSkew > o.ProcessedRetentionDuration)
+        {
             return $"{nameof(OutboxOptions.MaxIdAge)} + {nameof(OutboxOptions.MaxIdClockSkew)} must not exceed " +
                    $"{nameof(OutboxOptions.ProcessedRetentionDuration)}, or an accepted id could land in a partition old enough to be retired.";
+        }
+
         var estimate = (long)Math.Ceiling(o.ProcessedRetentionDuration / p.Interval) + p.Ahead + 1;
         if (estimate > p.MaxPartitions)
+        {
             return $"About {estimate} partitions would be live (ceil(ProcessedRetentionDuration / Interval) + Ahead + 1), more than " +
                    $"{nameof(MaxPartitions)} ({p.MaxPartitions}). Widen the Interval.";
+        }
+
         if (p.DetachTimeout <= o.PublishBatchTimeout + o.BatchReadTimeout)
             return $"{nameof(DetachTimeout)} must exceed {nameof(OutboxOptions.PublishBatchTimeout)} + {nameof(OutboxOptions.BatchReadTimeout)}.";
         return null;
@@ -280,7 +301,8 @@ public sealed record OutboxPartitioning
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
         bool all = reader.GetBoolean(0), any = reader.GetBoolean(1);
-        return new Detection(all, any && !all, reader.GetBoolean(2));
+        const int HasDefaultPartitionColumn = 2;
+        return new Detection(all, any && !all, reader.GetBoolean(HasDefaultPartitionColumn));
     }
 
     /// <summary>The table whose rows decide whether a partition may go: outbox_messages, or the Split state table.</summary>
@@ -289,6 +311,12 @@ public sealed record OutboxPartitioning
     /// <summary>The Split records table, or null.</summary>
     internal static string? OtherTable(OutboxLayoutSql sql) => sql.Tables.Length > 1 ? sql.Tables[0] : null;
 
+    private const string SchemaPrefix = "outbox.";
+    private const int MinAhead = 2;
+    // Partition names end in yyyyMMddHHmmss, which is how outbox.partition_tables prints them.
+    private const int SuffixLength = 14;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
     internal readonly record struct Maintained(int Created, int Dropped, Guid PurgeBound);
 
     private enum State : byte { Missing, Attached, Pending, Standalone }
@@ -318,9 +346,11 @@ public sealed record OutboxPartitioning
 
         var attached = pairs.Values.Count(static x => x.Guard == State.Attached);
         if (attached > p.MaxPartitions)
+        {
             OutboxLogger.LogPartitionCountHigh(logger, attached, p.MaxPartitions, string.Join(", ", pairs
                 .Where(x => x.Value.Guard == State.Attached && Expired(x.Value.GuardHi, processedBefore))
                 .Select(x => guard + "_p" + x.Key)));
+        }
 
         var dropped = 0;
         foreach (var (suffix, pair) in pairs)
@@ -334,28 +364,41 @@ public sealed record OutboxPartitioning
             if (pair.Guard == State.Pending)
             {
                 if (!await InPrologueAsync(connection, sql, $"ALTER TABLE outbox.{guard} DETACH PARTITION outbox.{guard}_p{suffix} FINALIZE",
-                        null, "finalize", $"{guard}_p{suffix}", logger, ct)) continue;
+                        null, "finalize", $"{guard}_p{suffix}", logger, ct))
+                {
+                    continue;
+                }
+
                 pair.Guard = State.Standalone;
             }
             if (pair.Other == State.Pending)
             {
                 if (!await InPrologueAsync(connection, sql, $"ALTER TABLE outbox.{other} DETACH PARTITION outbox.{other}_p{suffix} FINALIZE",
-                        null, "finalize", $"{other}_p{suffix}", logger, ct)) continue;
+                        null, "finalize", $"{other}_p{suffix}", logger, ct))
+                {
+                    continue;
+                }
+
                 pair.Other = State.Standalone;
             }
             // 2. The guard table goes only once it is past retention and holds nothing retention would keep.
             if (pair.Guard == State.Attached)
             {
                 if (!Expired(pair.GuardHi, processedBefore) || !await GuardAsync(connection, $"{guard}_p{suffix}", processedBefore, failedBefore, ct))
+#pragma warning disable S907 // One forward jump to the shared last step; a flag through three branches would say less.
                     goto finish;
+#pragma warning restore S907
                 if (!await DetachAsync(connection, guard, suffix, p, logger, ct)) continue;
                 pair.Guard = State.Standalone;
             }
             // 3. Split: the records twin follows once its state twin is standalone or gone.
             if (other is not null && pair.Other == State.Attached && pair.Guard is State.Standalone or State.Missing
                 && await DetachAsync(connection, other, suffix, p, logger, ct))
+            {
                 pair.Other = State.Standalone;
-            finish:
+            }
+
+        finish:
             // 4. Drop what is standalone and still expired, re-attach anything else.
             if (pair.Guard is State.Attached && pair.Other is not State.Standalone) continue;
             if (await FinishAsync(connection, sql, suffix, processedBefore, failedBefore, logger, ct) is { } result)
@@ -393,11 +436,13 @@ public sealed record OutboxPartitioning
     /// </summary>
     private static async ValueTask<T> CatalogAsync<T>(Func<ValueTask<T>> read)
     {
-        for (var attempt = 1; ; attempt++)
+        const int Attempts = 5;
+        for (var attempt = 1; attempt < Attempts; attempt++)
         {
             try { return await read(); }
-            catch (PostgresException e) when (attempt < 5 && e.SqlState is "42P01") { }
+            catch (PostgresException e) when (e.SqlState is "42P01") { }
         }
+        return await read();
     }
 
     private static bool Expired(Guid hi, DateTime processedBefore) =>
@@ -409,17 +454,18 @@ public sealed record OutboxPartitioning
         await using var command = new NpgsqlCommand(
             "SELECT right(t.part::text, 14), t.lo, t.hi, t.attached, t.detach_pending FROM outbox.partition_tables($1::regclass) t", connection)
         {
-            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "outbox." + table } },
+            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + table } },
         };
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
+            const int Lo = 1, Hi = 2, Attached = 3, DetachPending = 4;
             var suffix = reader.GetString(0);
-            if (suffix.Length != 14 || !suffix.All(char.IsAsciiDigit)) continue; // dropped meanwhile: its name printed as an oid
+            if (suffix.Length != SuffixLength || suffix.AsSpan().ContainsAnyExceptInRange('0', '9')) continue; // dropped meanwhile: its name printed as an oid
             if (!pairs.TryGetValue(suffix, out var pair)) pairs[suffix] = pair = new Pair();
-            var state = reader.GetBoolean(4) ? State.Pending : reader.GetBoolean(3) ? State.Attached : State.Standalone;
-            if (isGuard) { pair.Guard = state; pair.GuardLo = reader.GetGuid(1); pair.GuardHi = reader.GetGuid(2); }
-            else { pair.Other = state; pair.OtherHi = reader.GetGuid(2); }
+            var state = reader.GetBoolean(DetachPending) ? State.Pending : reader.GetBoolean(Attached) ? State.Attached : State.Standalone;
+            if (isGuard) { pair.Guard = state; pair.GuardLo = reader.GetGuid(Lo); pair.GuardHi = reader.GetGuid(Hi); }
+            else { pair.Other = state; pair.OtherHi = reader.GetGuid(Hi); }
         }
     }
 
@@ -436,12 +482,13 @@ public sealed record OutboxPartitioning
                 {
                     Parameters =
                     {
-                        new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "outbox." + table },
+                        new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + table },
                         new NpgsqlParameter<TimeSpan> { NpgsqlDbType = NpgsqlDbType.Interval, TypedValue = p.Interval },
                         new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = DateTime.SpecifyKind(now, DateTimeKind.Utc) },
                         new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = p.Ahead },
                     },
                 };
+                // ! The function returns one row with its count.
                 created += (int)(await command.ExecuteScalarAsync(ct))!;
             }
         }, "ensure", GuardTable(sql), logger, ct);
@@ -458,7 +505,7 @@ public sealed record OutboxPartitioning
             "SELECT t.hi FROM outbox.partition_tables($1::regclass) t WHERE t.attached AND NOT t.detach_pending ORDER BY t.hi DESC LIMIT 1",
             connection)
         {
-            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "outbox." + GuardTable(sql) } },
+            Parameters = { new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) } },
         };
         return await command.ExecuteScalarAsync(ct) is Guid hi ? OutboxMessageIds.GetTimestamp(hi).UtcDateTime : null;
     }
@@ -479,13 +526,14 @@ public sealed record OutboxPartitioning
         {
             Parameters =
             {
-                new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "outbox." + partition },
+                new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + partition },
                 new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = processedBefore },
                 new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = failedBefore },
             },
         };
         try
         {
+            // ! The statement returns one row with a boolean.
             return (bool)(await command.ExecuteScalarAsync(ct))!;
         }
         catch (PostgresException e) when (e.SqlState is "42P01" or "XX000")
@@ -513,7 +561,8 @@ public sealed record OutboxPartitioning
         }
         catch (Exception e) when (Tolerated(e, ct) is { } reason)
         {
-            OutboxLogger.LogPartitionStepSkipped(logger, "detach", $"{table}_p{suffix}", reason);
+            var partition = $"{table}_p{suffix}";
+            OutboxLogger.LogPartitionStepSkipped(logger, "detach", partition, reason);
             return false;
         }
     }
@@ -530,8 +579,8 @@ public sealed record OutboxPartitioning
             {
                 Parameters =
                 {
-                    new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = "outbox." + GuardTable(sql) },
-                    new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = other is null ? DBNull.Value : "outbox." + other },
+                    new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = SchemaPrefix + GuardTable(sql) },
+                    new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Text, Value = other is null ? DBNull.Value : SchemaPrefix + other },
                     new NpgsqlParameter<string> { NpgsqlDbType = NpgsqlDbType.Text, TypedValue = suffix },
                     new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = processedBefore },
                     new NpgsqlParameter<DateTime> { NpgsqlDbType = NpgsqlDbType.TimestampTz, TypedValue = failedBefore },
@@ -558,6 +607,7 @@ public sealed record OutboxPartitioning
                 await prologue.ExecuteNonQueryAsync(ct);
             await using (var tryLock = new NpgsqlCommand($"SELECT pg_try_advisory_xact_lock({PartitionLockKey})", connection, transaction))
             {
+                // ! pg_try_advisory_xact_lock returns one boolean.
                 if (!(bool)(await tryLock.ExecuteScalarAsync(ct))!)
                 {
                     OutboxLogger.LogPartitionStepSkipped(logger, step, target, "another instance holds the maintenance lock");
@@ -565,9 +615,12 @@ public sealed record OutboxPartitioning
                 }
             }
             await using (var lockTables = new NpgsqlCommand(
-                $"LOCK TABLE ONLY {string.Join(", ", sql.Tables.Select(static t => "outbox." + t))} IN SHARE UPDATE EXCLUSIVE MODE",
+                $"LOCK TABLE ONLY {string.Join(", ", sql.Tables.Select(static t => SchemaPrefix + t))} IN SHARE UPDATE EXCLUSIVE MODE",
                 connection, transaction))
+            {
                 await lockTables.ExecuteNonQueryAsync(ct);
+            }
+
             if (statement is not null)
             {
                 await using var command = new NpgsqlCommand(statement, connection, transaction);

@@ -5,7 +5,11 @@ set -euo pipefail
 
 run=true
 if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = pr_update ]; then
+  # The samples have their own workflow (samples.yml); a change only there cannot affect the library tests.
+  # Two steps: a failed listing must fail this check, not read as "nothing changed". grep's 1 means every file was a
+  # sample file; any other failure stops the check.
   files=$(bash ci/changed-files.sh)
+  files=$(grep -vE '^samples/|^ci/samples-decide\.sh$|^\.latchkey/workflows/samples\.yml$' <<< "$files" || [ $? -eq 1 ])
   grep -qE '\.(cs|csproj|props|sln|sql)$|(^|/)xunit\.runner\.json$|^nuget\.config$|^ci/|^\.latchkey/workflows/tests\.yml$' <<< "$files" || run=false
 fi
 echo "run=$run"

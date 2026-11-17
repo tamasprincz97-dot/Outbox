@@ -2,57 +2,58 @@ using System.Runtime.CompilerServices;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
-namespace Princz.Outbox
+namespace Princz.Outbox;
+
+/// <summary>
+/// Background service that periodically purges old outbox and inbox records through the registered
+/// <see cref="IOutboxRetention"/>, at start and then every <see cref="OutboxOptions.CleanupInterval"/> (5 min by default).
+/// </summary>
+public sealed class OutboxCleanupService(
+    IOutboxRetention retention,
+    IOptions<OutboxOptions> options,
+    TimeProvider timeProvider,
+    ILogger<OutboxCleanupService> logger)
+    : Microsoft.Extensions.Hosting.BackgroundService
 {
+    private readonly OutboxOptions _options = options.Value;
+
     /// <summary>
-    /// Background service that periodically purges old outbox and inbox records through the registered
-    /// <see cref="IOutboxRetention"/>, at start and then every <see cref="OutboxOptions.CleanupInterval"/> (5 min by default).
+    /// Maximum rows removed per DELETE statement. Bounding the batch keeps each statement's
+    /// lock footprint and WAL growth small on large backlogs; the loop repeats until drained.
     /// </summary>
-    public sealed class OutboxCleanupService(
-        IOutboxRetention retention,
-        IOptions<OutboxOptions> options,
-        TimeProvider timeProvider,
-        ILogger<OutboxCleanupService> logger)
-        : Microsoft.Extensions.Hosting.BackgroundService
+    private const int DeleteBatchSize = 1000;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        private readonly OutboxOptions _options = options.Value;
+        using var timer = new PeriodicTimer(_options.CleanupInterval, timeProvider);
 
-        /// <summary>
-        /// Maximum rows removed per DELETE statement. Bounding the batch keeps each statement's
-        /// lock footprint and WAL growth small on large backlogs; the loop repeats until drained.
-        /// </summary>
-        private const int DeleteBatchSize = 1000;
-
-        protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+        // Once at start, so partitions exist (and expired ones go) before the first period passes.
+        for (var first = true; first || await timer.WaitForNextTickAsync(stoppingToken); first = false)
         {
-            using var timer = new PeriodicTimer(_options.CleanupInterval, timeProvider);
-
-            // Once at start, so partitions exist (and expired ones go) before the first period passes.
-            for (var first = true; first || await timer.WaitForNextTickAsync(stoppingToken); first = false)
-            {
-                try { await CleanupAsync(stoppingToken); }
-                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-                catch (Exception ex) { OutboxLogger.LogCleanupFailed(logger, ex); }
-            }
-        }
-
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        internal async ValueTask CleanupAsync(CancellationToken ct = default)
-        {
-            var now = timeProvider.GetUtcNow().UtcDateTime;
-            var purged = await retention.PurgeAsync(
-                now - _options.ProcessedRetentionDuration,
-                now - _options.FailedRetentionDuration,
-                now - _options.InboxRetentionDuration,
-                DeleteBatchSize, ct);
-
-            OutboxInstrumentation.MessagesPurged.Add(purged.Processed, new KeyValuePair<string, object?>("kind", "processed"));
-            OutboxInstrumentation.MessagesPurged.Add(purged.Failed, new KeyValuePair<string, object?>("kind", "failed"));
-            OutboxInstrumentation.MessagesPurged.Add(purged.Inbox, new KeyValuePair<string, object?>("kind", "inbox"));
-            OutboxLogger.LogCleanupCompleted(logger, purged.Processed, purged.Failed, purged.Inbox, purged.PartitionsCreated, purged.PartitionsDropped);
+            try { await CleanupAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex) { OutboxLogger.LogCleanupFailed(logger, ex); }
         }
     }
 
-    /// <summary>Registered by AddOutboxCleanupService: this process runs retention, and with it partition maintenance.</summary>
-    internal sealed class OutboxCleanupMarker;
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask CleanupAsync(CancellationToken ct = default)
+    {
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        var purged = await retention.PurgeAsync(
+            now - _options.ProcessedRetentionDuration,
+            now - _options.FailedRetentionDuration,
+            now - _options.InboxRetentionDuration,
+            DeleteBatchSize, ct);
+
+        OutboxInstrumentation.MessagesPurged.Add(purged.Processed, new KeyValuePair<string, object?>("kind", "processed"));
+        OutboxInstrumentation.MessagesPurged.Add(purged.Failed, new KeyValuePair<string, object?>("kind", "failed"));
+        OutboxInstrumentation.MessagesPurged.Add(purged.Inbox, new KeyValuePair<string, object?>("kind", "inbox"));
+        OutboxLogger.LogCleanupCompleted(logger, purged.Processed, purged.Failed, purged.Inbox, purged.PartitionsCreated, purged.PartitionsDropped);
+    }
 }
+
+/// <summary>Registered by AddOutboxCleanupService: this process runs retention, and with it partition maintenance.</summary>
+#pragma warning disable S2094 // A DI marker: its registration is the information.
+internal sealed class OutboxCleanupMarker;
+#pragma warning restore S2094

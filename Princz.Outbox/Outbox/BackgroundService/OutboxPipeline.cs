@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
@@ -11,43 +12,66 @@ namespace Princz.Outbox;
 /// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
-public sealed class OutboxPipeline
+public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
 {
-    private readonly IOptions<OutboxOptions> _options;
+    private readonly IOptions<OutboxOptions> _options = options;
     // Resolved on the first batch, not at startup, so building the pipeline does not build the publisher.
-    private readonly Lazy<OutboxDispatcher> _dispatcher;
-
-    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
+    // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
+    private readonly Lazy<OutboxDispatcher> _dispatcher = new(() =>
     {
-        _options = options;
-        // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
-        _dispatcher = new Lazy<OutboxDispatcher>(() =>
-        {
-            using var scope = scopeFactory.CreateScope();
-            // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
-            return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
-        }, LazyThreadSafetyMode.PublicationOnly);
-    }
+        using var scope = scopeFactory.CreateScope();
+        // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
+        return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+    }, LazyThreadSafetyMode.PublicationOnly);
+    // The worker drains one at a time, so a drain's state waits here for the next; an overlapping drain makes its own.
+    private Drain? _idleDrain;
 
-    /// <summary>Runs one wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles over fresh rows. The background worker uses a drain instead.</summary>
+    /// <summary>
+    /// Runs one wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles over fresh rows. The background worker uses a drain
+    /// instead. Await the returned value exactly once.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
     {
-        var batches = new Task<OutboxDispatchResult>[_options.Value.ConcurrentBatches];
-        // The batches are async I/O, so they start here without a thread-pool hop. The async wrapper turns an error thrown
-        // before the first await (resolving the dispatcher) into a faulted batch, so the other batches still finish.
-        for (var i = 0; i < batches.Length; i++)
-            batches[i] = RunBatchTaskAsync(ct);
+        var count = _options.Value.ConcurrentBatches;
+        if (count == 1) return await RunBatchAsync(OutboxReadLane.Fresh, ct);
 
-        // Every batch saves its outcome before an error surfaces, and a failure outranks a cancellation.
-        try { await Task.WhenAll(batches); }
-        catch when (Array.Find(batches, static b => b.IsFaulted) is { } failed)
-        {
-            ExceptionDispatchInfo.Throw(failed.Exception!.InnerException!);
-        }
-
+        var batches = ArrayPool<ValueTask<OutboxDispatchResult>>.Shared.Rent(count);
         var total = default(OutboxDispatchResult);
-        foreach (var batch in batches) total = Add(total, batch.Result);
+        Exception? failure = null;
+        try
+        {
+            // The batches are async I/O, so they start here without a thread-pool hop. An error thrown before a batch's first
+            // await (resolving the dispatcher) becomes that batch's failure, so the other batches still finish.
+#pragma warning disable CA2012 // Each started batch is kept in the rented array and awaited exactly once, below.
+            for (var i = 0; i < count; i++)
+                batches[i] = StartBatch(ct);
+#pragma warning restore CA2012
+
+            // Every batch saves its outcome before an error surfaces, and a failure outranks a cancellation.
+            for (var i = 0; i < count; i++)
+            {
+                try { total = Add(total, await batches[i]); }
+                catch (Exception ex)
+                {
+                    if (failure is null || (failure is OperationCanceledException && ex is not OperationCanceledException))
+                        failure = ex;
+                }
+            }
+        }
+        finally
+        {
+            batches.AsSpan(0, count).Clear();
+            ArrayPool<ValueTask<OutboxDispatchResult>>.Shared.Return(batches);
+        }
+        if (failure is not null) ExceptionDispatchInfo.Throw(failure);
         return total;
+    }
+
+    private ValueTask<OutboxDispatchResult> StartBatch(CancellationToken ct)
+    {
+        try { return RunBatchAsync(OutboxReadLane.Fresh, ct); }
+        catch (Exception ex) { return ValueTask.FromException<OutboxDispatchResult>(ex); }
     }
 
     /// <summary>
@@ -57,74 +81,8 @@ public sealed class OutboxPipeline
     /// lane also claims the lane's next batch (<see cref="IOutboxReadBatch.SaveAndReadNextAsync"/>), so a draining lane pays
     /// one database round trip per batch.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
-    {
-        var settings = _options.Value;
-        var drainLock = new Lock();
-        var total = default(OutboxDispatchResult);
-        Exception? error = null;
-
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        async ValueTask<bool> TryDispatchNextBatchAsync(OutboxChainedRead? chain)
-        {
-            // The only stop for an outage or an error: a lane asks here before every read, so it never reads past one.
-            lock (drainLock)
-            {
-                if (error is not null || total.PublisherUnavailable) return false;
-            }
-            try
-            {
-                var result = await _dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, ct);
-                lock (drainLock) total = Add(total, result);
-                return MayHaveMore(result, settings.BatchSize);
-            }
-            catch (Exception ex)
-            {
-                // A real failure outranks a cancellation, as in DispatchAsync.
-                lock (drainLock)
-                {
-                    if (error is null || (error is OperationCanceledException && ex is not OperationCanceledException))
-                        error = ex;
-                }
-                return false;
-            }
-        }
-
-        async Task RunLaneAsync()
-        {
-            var chain = settings.ClaimWithSave ? new OutboxChainedRead() : null;
-            try
-            {
-                while (await TryDispatchNextBatchAsync(chain)) { }
-            }
-            finally
-            {
-                // Claimed by the last save and never dispatched, because an outage, an error or a stop came first.
-                if (chain?.Next is { } claimed)
-                {
-                    try { await claimed.DisposeAsync(); }
-                    catch (Exception ex)
-                    {
-                        lock (drainLock) error ??= ex;
-                    }
-                }
-            }
-        }
-
-        // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
-        // start but stop at the gate before reading.
-        if (await TryDispatchNextBatchAsync(chain: null))
-        {
-            var lanes = new Task[settings.ConcurrentBatches];
-            for (var i = 0; i < lanes.Length; i++)
-                lanes[i] = RunLaneAsync();
-            await Task.WhenAll(lanes); // lanes report failures through `error`, never by throwing
-        }
-
-        // All lanes have finished, so total and error are no longer shared. An outage is the worker's to handle.
-        return new OutboxDrainResult(total, total.Released > 0, error);
-    }
+    internal ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct) =>
+        (Interlocked.Exchange(ref _idleDrain, null) ?? new Drain(this)).RunAsync(ct);
 
     /// <summary>
     /// A partial batch means no other row of its lane was eligible and unlocked, so another read would come back empty. New
@@ -140,9 +98,124 @@ public sealed class OutboxPipeline
         a.Acquired + b.Acquired, a.Acknowledged + b.Acknowledged, a.Retried + b.Retried,
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
 
-    private async Task<OutboxDispatchResult> RunBatchTaskAsync(CancellationToken ct) => await RunBatchAsync(OutboxReadLane.Fresh, ct);
-
     /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
     internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
         _dispatcher.Value.DispatchAsync(lane, ct);
+
+    /// <summary>
+    /// One drain's shared state: its lanes add their outcomes and report errors under its lock. It keeps its lane and chain
+    /// arrays for the next drain, so a warm drain allocates nothing of its own. A lane loops inside one method rather than
+    /// calling an async helper per batch: a pooled box is returned on whichever thread the batch finished on, so every extra
+    /// box per batch is another chance to miss the pool's per-thread cache.
+    /// </summary>
+    private sealed class Drain(OutboxPipeline pipeline)
+    {
+        private readonly Lock _lock = new();
+        // ! RunAsync sets it before anything reads it.
+        private OutboxOptions _settings = null!;
+        private CancellationToken _ct;
+        private OutboxDispatchResult _total;
+        private Exception? _error;
+        private ValueTask[] _lanes = [];
+        private OutboxChainedRead?[] _chains = [];
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        internal async ValueTask<OutboxDrainResult> RunAsync(CancellationToken ct)
+        {
+            _settings = pipeline._options.Value;
+            _ct = ct;
+            // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
+            // start but stop at the gate before reading.
+            bool mayHaveMore;
+            try { mayHaveMore = AddOutcomes(await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, null, _ct)); }
+            catch (Exception ex)
+            {
+                RecordError(ex);
+                mayHaveMore = false;
+            }
+            if (mayHaveMore)
+            {
+                var count = _settings.ConcurrentBatches;
+                if (_lanes.Length != count)
+                {
+                    _lanes = new ValueTask[count];
+                    _chains = new OutboxChainedRead?[count];
+                }
+#pragma warning disable CA2012 // Each lane is kept in the drain's array and awaited exactly once, below.
+                for (var i = 0; i < count; i++)
+                    _lanes[i] = RunLaneAsync(_settings.ClaimWithSave ? _chains[i] ??= new OutboxChainedRead() : null);
+#pragma warning restore CA2012
+                // Awaiting each lane once, in turn, waits for all of them; lanes report failures through _error.
+                for (var i = 0; i < count; i++)
+                {
+                    try { await _lanes[i]; }
+                    catch (Exception ex) { RecordError(ex); }
+                    _lanes[i] = default;
+                }
+            }
+
+            // All lanes have finished, so the state is no longer shared. An outage is the worker's to handle.
+            var result = new OutboxDrainResult(_total, _total.Released > 0, _error);
+            _total = default;
+            _error = null;
+            _ct = default;
+            Volatile.Write(ref pipeline._idleDrain, this);
+            return result;
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask RunLaneAsync(OutboxChainedRead? chain)
+        {
+            try
+            {
+                while (MayRead())
+                {
+                    OutboxDispatchResult result;
+                    try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, _ct); }
+                    catch (Exception ex)
+                    {
+                        RecordError(ex);
+                        break;
+                    }
+                    if (!AddOutcomes(result)) break;
+                }
+            }
+            finally
+            {
+                // Claimed by the last save and never dispatched, because an outage, an error or a stop came first.
+                if (chain?.Next is { } claimed)
+                {
+                    chain.Next = null;
+                    try { await claimed.DisposeAsync(); }
+                    catch (Exception ex)
+                    {
+                        lock (_lock) _error ??= ex;
+                    }
+                }
+            }
+        }
+
+        // The only stop for an outage or an error: a lane asks here before every read, so it never reads past one.
+        private bool MayRead()
+        {
+            lock (_lock) return _error is null && !_total.PublisherUnavailable;
+        }
+
+        /// <summary>Adds a batch's outcomes to the drain's total and says whether its lane should read again.</summary>
+        private bool AddOutcomes(in OutboxDispatchResult result)
+        {
+            lock (_lock) _total = Add(_total, result);
+            return MayHaveMore(result, _settings.BatchSize);
+        }
+
+        // A real failure outranks a cancellation, as in DispatchAsync.
+        private void RecordError(Exception ex)
+        {
+            lock (_lock)
+            {
+                if (_error is null || (_error is OperationCanceledException && ex is not OperationCanceledException))
+                    _error = ex;
+            }
+        }
+    }
 }

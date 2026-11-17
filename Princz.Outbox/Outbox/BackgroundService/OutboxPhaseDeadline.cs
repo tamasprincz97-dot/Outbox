@@ -20,7 +20,9 @@ namespace Princz.Outbox;
 /// later phase's limit; the publisher and store contracts say not to.
 /// </para>
 /// </remarks>
+#pragma warning disable CA1001 // Pooled for the dispatcher's lifetime and never disposed: between phases its source has no armed timer and no registration.
 internal sealed class OutboxPhaseDeadline
+#pragma warning restore CA1001
 {
     private CancellationTokenSource _source = new();
     private CancellationTokenRegistration _hostStop;
@@ -35,6 +37,7 @@ internal sealed class OutboxPhaseDeadline
         _graceAfterStop = graceAfterStop;
         _source.CancelAfter(limit);
         // Runs here and now when the host has already stopped.
+        // ! The state is this deadline, passed in the same call.
         _hostStop = hostStop.UnsafeRegister(static state => ((OutboxPhaseDeadline)state!).OnHostStop(), this);
         return _source.Token;
     }
@@ -46,7 +49,9 @@ internal sealed class OutboxPhaseDeadline
         _hostStop = default;
         if (_source.TryReset()) return;
         _source.Dispose();
+#pragma warning disable ZA1102 // The field owns it: the source it replaces was disposed on the line above.
         _source = new CancellationTokenSource();
+#pragma warning restore ZA1102
     }
 
     private void OnHostStop()

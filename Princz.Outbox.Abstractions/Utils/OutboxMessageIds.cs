@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using ByteAether.Ulid;
 using Ulid = ByteAether.Ulid.Ulid;
 
@@ -21,6 +23,22 @@ public static class OutboxMessageIds
     /// <summary>The oldest id time any writer accepts.</summary>
     public static readonly DateTimeOffset MinTimestamp = new(2020, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
+    private const long MinUnixMilliseconds = 1_577_836_800_000; // MinTimestamp
+    private const long UnixEpochMilliseconds = 62_135_596_800_000; // 1970-01-01 in milliseconds since 0001-01-01
+    private const long MaxUnixMilliseconds = 253_402_300_799_999; // DateTimeOffset.MaxValue
+    private const long MinUnixMillisecondsOfDateTime = -UnixEpochMilliseconds; // DateTimeOffset.MinValue
+
+    // The timestamp occupies the first two GUID fields: a 32-bit field followed by a 16-bit field.
+    private const int GuidSize = 16;
+    private const int LowTimestampBits = 16;
+    [InlineArray(GuidSize)]
+    private struct GuidBytes
+    {
+#pragma warning disable S1144 // This field defines the inline array's element type.
+        private byte _first;
+#pragma warning restore S1144
+    }
+
     /// <summary>A new ULID for the current time.</summary>
     public static Guid New() => Ulid.New(Options);
 
@@ -34,9 +52,13 @@ public static class OutboxMessageIds
     /// <summary>The Unix time in milliseconds in <paramref name="id"/>'s first 48 bits. Allocation-free; never throws.</summary>
     public static long GetUnixMilliseconds(Guid id)
     {
-        Span<byte> bytes = stackalloc byte[16];
-        id.TryWriteBytes(bytes, bigEndian: true, out _); // the uuid's text order, which is PostgreSQL's byte order
-        return (long)bytes[0] << 40 | (long)bytes[1] << 32 | (long)bytes[2] << 24 | (long)bytes[3] << 16 | (long)bytes[4] << 8 | bytes[5];
+        // TryWriteBytes writes all 16 bytes before anything reads them, so zeroing the buffer first is wasted.
+        Unsafe.SkipInit(out GuidBytes buffer);
+        Span<byte> bytes = buffer;
+        id.TryWriteBytes(bytes);
+        // The default GUID byte representation writes its first two fields in little-endian order.
+        return ((long)BinaryPrimitives.ReadUInt32LittleEndian(bytes) << LowTimestampBits)
+            | BinaryPrimitives.ReadUInt16LittleEndian(bytes[sizeof(uint)..]);
     }
 
     /// <summary>
@@ -47,14 +69,22 @@ public static class OutboxMessageIds
     /// <exception cref="ArgumentException">The id's time is outside that range.</exception>
     public static void EnsureTimeOrdered(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge = null)
     {
+        // On ticks rather than DateTimeOffset values: no range checks, and an absurd skew or age widens the range instead of throwing.
         var ms = GetUnixMilliseconds(id);
-        var floor = MinTimestamp.ToUnixTimeMilliseconds();
-        if (maxAge is { } age) floor = Math.Max(floor, (now - age).ToUnixTimeMilliseconds());
-        if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds())
-            Throw(id, ms, floor, now, maxClockSkew);
+        var nowTicks = now.UtcTicks;
+        var floor = MinUnixMilliseconds;
+        if (maxAge is { } age) floor = Math.Max(floor, (nowTicks - age.Ticks) / TimeSpan.TicksPerMillisecond - UnixEpochMilliseconds);
+        // A skew past long.MaxValue ticks would wrap; saturate it.
+        var upperTicks = maxClockSkew.Ticks > long.MaxValue - nowTicks ? long.MaxValue : nowTicks + maxClockSkew.Ticks;
+        var upper = upperTicks / TimeSpan.TicksPerMillisecond - UnixEpochMilliseconds;
+        if (ms < floor || ms > upper)
+            Throw(id, ms, floor, upper);
 
-        static void Throw(Guid id, long ms, long floor, DateTimeOffset now, TimeSpan maxClockSkew) => throw new ArgumentException(
-            $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{DateTimeOffset.FromUnixTimeMilliseconds(floor):O}, {now + maxClockSkew:O}]. " +
+#pragma warning disable CA2208, S3928 // Every public writer takes the event as its "message" argument, and callers read that name.
+        static void Throw(Guid id, long ms, long floor, long upper) => throw new ArgumentException(
+            $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{AsTime(floor):O}, {AsTime(upper):O}]. " +
             "Ids must be time-ordered: a ULID (OutboxMessageIds.New()) or a UUIDv7 (Guid.CreateVersion7()) made now.", "message");
+#pragma warning restore CA2208, S3928
+        static DateTimeOffset AsTime(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(Math.Clamp(ms, MinUnixMillisecondsOfDateTime, MaxUnixMilliseconds));
     }
 }

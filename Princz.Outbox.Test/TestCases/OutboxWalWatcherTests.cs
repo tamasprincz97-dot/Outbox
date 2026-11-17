@@ -81,7 +81,10 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
 
         await using (var noise = source.CreateCommand(
             "CREATE TABLE IF NOT EXISTS public.wal_noise (x int); INSERT INTO public.wal_noise SELECT generate_series(1, 20000)"))
+        {
             await noise.ExecuteNonQueryAsync(patience.Token);
+        }
+
         string written;
         await using (var position = source.CreateCommand("SELECT pg_current_wal_flush_lsn()::text"))
             written = (string)(await position.ExecuteScalarAsync(patience.Token))!;
@@ -107,7 +110,9 @@ public sealed class OutboxWalWatcherTests(WalDbInDockerFixture fixture) : IClass
 
             await using (var kill = source.CreateCommand(
                 $"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '{application}' AND backend_type = 'walsender'"))
+            {
                 await kill.ExecuteNonQueryAsync(patience.Token);
+            }
             // A commit may have been missed with the connection, so the failure itself wakes the worker.
             await watcher.WaitAsync(patience.Token);
             while (watcher.Connections < 2) await Task.Delay(50, patience.Token);

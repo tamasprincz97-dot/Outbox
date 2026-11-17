@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox</RootNamespace>
+
+    <PackageId>Princz.Outbox.Transport.Nats</PackageId>
+    <Version>1.2.0-preview.1</Version>
+    <Authors>Tamás Princz</Authors>
+    <Description>Direct NATS JetStream publisher for Princz.Outbox over NATS.Net: an outcome per PubAck, the row id as Nats-Msg-Id for server-side deduplication.</Description>
+    <PackageTags>outbox;transactional;messaging;nats;jetstream;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
+    <PackageReference Include="NATS.Client.JetStream" />
+  </ItemGroup>
+</Project>

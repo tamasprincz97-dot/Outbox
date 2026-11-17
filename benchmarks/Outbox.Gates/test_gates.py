@@ -94,6 +94,15 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(gates.NOT_SHOWN, gates.judge(relaxed, a, eight, SHARED).state)
         self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, nine, SHARED).state)
 
+    def test_the_allowed_share_decides_a_loss_as_well(self):
+        a = rounds(*[100] * 10)
+        nine_behind = rounds(80, 81, 79, 82, 80, 78, 120, 81, 80, 79)
+        verdict = gates.judge(check("faster", ahead_share=0.9), a, nine_behind, SHARED)
+        self.assertEqual(gates.WORSE, verdict.state)
+        self.assertIn("behind in enough rounds (9 are needed)", verdict.text)
+        # Every round, as before, where the check allows none behind.
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, nine_behind, SHARED).state)
+
     def test_nine_in_ten_still_means_every_round_of_five(self):
         a = rounds(100, 101, 99, 100, 102)
         self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster", ahead_share=0.9), a, rounds(120, 121, 98, 122, 120), SHARED).state)
@@ -144,14 +153,29 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(gates.MISSING, verdict.state)
         self.assertIn("4 rounds measured both arms", verdict.text)
 
-    def test_unpaired_arms_need_ranges_apart_and_more_than_the_noise_floor(self):
+    def test_unpaired_arms_need_ranges_apart_by_the_threshold(self):
         a = rounds(100, 101, 99, 100, 102)
         self.assertEqual(gates.MET, gates.judge(check("faster"), a, rounds(120, 121, 119, 122, 120), SHARED, paired=False).state)
         self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster"), a, rounds(120, 121, 101, 122, 120), SHARED, paired=False).state)
         noisy = rounds(100, 92, 96, 98, 94)  # its runs lie 8% apart
-        verdict = gates.judge(check("faster"), noisy, rounds(101, 107, 103, 105, 102), SHARED, paired=False)  # ranges apart, 7% ahead
+        verdict = gates.judge(check("faster"), noisy, rounds(101, 107, 103, 105, 102), SHARED, paired=False)  # 7% ahead, ranges 1% apart
         self.assertEqual(gates.NOT_SHOWN, verdict.state)
         self.assertIn("below what is needed", verdict.text)
+        # The Windows session of 2026-11-16: every head launch beat every base launch, the nearest by 5.9%. The ranges'
+        # width is counted once, in that gap, not again as a noise floor of 12.8%.
+        base, head = rounds(6540, 6542, 5802, 5797, 5818), rounds(5377, 5264, 5291, 5473, 5361)
+        verdict = gates.judge(check("faster", "ns"), base, head, SHARED, paired=False)
+        self.assertEqual(gates.MET, verdict.state)
+        self.assertIn("ranges 5.9% apart", verdict.text)
+        self.assertEqual(gates.NOT_SHOWN, gates.judge(check("faster", "ns", min_gain=0.10), base, head, SHARED, paired=False).state)
+        self.assertEqual(gates.WORSE, gates.judge(check("faster", "ns"), head, base, SHARED, paired=False).state)
+        # Behind with the ranges apart by less than the threshold: not worse, and the text does not say they overlap.
+        verdict = gates.judge(check("faster"), rounds(100, 101, 99, 100, 102), rounds(97, 96, 95, 97, 96), SHARED, paired=False)
+        self.assertEqual(gates.NOT_SHOWN, verdict.state)
+        self.assertIn("behind, ranges apart, but by less than the threshold", verdict.text)
+        verdict = gates.judge(check("not_slower"), rounds(100, 101, 99, 100, 102), rounds(95, 94, 93, 97, 94), SHARED, paired=False)
+        self.assertEqual(gates.UNCLEAR, verdict.state)
+        self.assertIn("apart by less than the threshold", verdict.text)
         self.assertEqual(gates.UNCLEAR, gates.judge(check("not_slower"), rounds(100, 80, 60, 90, 70), rounds(85, 68, 51, 76, 60), SHARED, paired=False).state)
 
     def test_allocation_compares_the_lowest_samples(self):
@@ -284,6 +308,21 @@ class ReportTests(unittest.TestCase):
         self.assertIn("process round 3 head: exit 1. boom", text)
         self.assertIn("4 rounds measured both arms", text)
 
+    def test_benchmarkdotnet_rounds_are_paired_and_gathered_across_entries(self):
+        def benchmark(method, job, round_number, ns):
+            measurements = [{"IterationMode": "Workload", "IterationStage": "Result", "LaunchIndex": 1, "Operations": 10, "Nanoseconds": ns * 10}] * 3
+            return {"DisplayInfo": f"DispatchBenchmarks.{method}: {job}(LaunchCount=1) [PayloadBytes=512, Round={round_number}]", "Method": method,
+                    "Parameters": f"PayloadBytes=512&Round={round_number}", "Statistics": {"Median": ns}, "Measurements": measurements}
+
+        directory = self.root / "bdn" / "results"
+        directory.mkdir(parents=True)
+        (directory / "x-report-full.json").write_text(json.dumps({"Benchmarks": [
+            benchmark("SynchronousPublish", job, r, ns + r) for r in range(1, 6) for job, ns in (("base", 6000), ("head", 5000))]}), encoding="utf-8")
+        cells, failures = gates.load_bdn(str(self.root / "bdn"))
+        self.assertEqual([], failures)
+        self.assertEqual({r: 5000 + r for r in range(1, 6)}, cells[("bdn", "head", "SynchronousPublish")]["ns"])
+        self.assertTrue(cells[("bdn", "base", "SynchronousPublish")]["paired"])
+
     def test_four_rounds_decide_nothing(self):
         self.write_every_step(rounds_count=4)
         self.write_bdn()
@@ -358,12 +397,58 @@ class PendingTests(unittest.TestCase):
             gates.pending(None)
         return out.getvalue().split()
 
-    def test_nothing_is_pending_today(self):
-        self.assertEqual(["lanes=false", "bdn=false"], self.pending())
+    def test_the_overtake_lanes_are_pending_and_no_benchmark(self):
+        self.assertEqual(["lanes=true", "bdn=false"], self.pending())
 
     def test_steps_and_benchmark_checks_are_reported(self):
         with mock.patch.object(gates, "STEPS", [object()]), mock.patch.object(gates, "CHECKS", SAMPLE_CHECKS):
             self.assertEqual(["lanes=true", "bdn=true"], self.pending())
+
+
+class OvertakeStepTests(unittest.TestCase):
+    """The steps and checks of decision O-3 (benchmarks/Outbox.Comparisons/README.md, What counts as overtaken)."""
+
+    def test_every_check_reads_a_row_that_a_step_measures(self):
+        arms = {(step.name, arm.build, arm.row) for step in gates.STEPS for arm in step.arms}
+        for c in gates.CHECKS:
+            self.assertIn(c.item, gates.ITEMS)
+            for cell in (c.a, c.b):
+                self.assertIn((cell[0], cell[1], cell[3]), arms, c.text)
+
+    def test_no_check_is_against_a_row_that_gives_up_a_guarantee(self):
+        by_design = {"Wolverine-native", "Wolverine-native-confirmed", "Wolverine-native-store-batch"}
+        for c in gates.CHECKS:
+            if c.item.startswith("O3-"):
+                self.assertNotIn(c.a[3], by_design, c.text)
+                self.assertNotIn("asynccommit", c.a[3], c.text)
+                self.assertTrue(c.a[3].startswith("Wolverine") and c.b[3].startswith("Princz"), c.text)
+
+    def test_each_lane_judges_every_cell_of_the_default_row(self):
+        required = {(c.a[2], c.a[3], c.b[3], c.a[4], c.a[5]) for c in gates.CHECKS if c.required and c.item.startswith("O3-")}
+        for payload in (512, 8192):
+            for batch in (1, 100):
+                for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched"):
+                    self.assertIn(("producer", target, "PrinczArray", payload, batch), required)
+                for lane in ("read", "complete"):
+                    self.assertIn((lane, "Wolverine", "Princz", payload, batch), required)
+                self.assertIn(("endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", payload, batch), required)
+        for lane in ("inbox-first", "inbox-duplicate"):
+            self.assertIn((lane, "Wolverine-store", "Princz-repository", None, 1), required)
+
+    def test_deleteinline_has_its_own_paired_completion_checks(self):
+        checks = [c for c in gates.CHECKS if c.item == "O1"]
+        self.assertEqual({(p, b) for p in (512, 8192) for b in (1, 100)}, {c.b[4:] for c in checks})
+        for c in checks:
+            self.assertEqual(("complete", "Wolverine"), c.a[2:4])
+            self.assertEqual(("complete", "Princz-deleteinline"), c.b[2:4])
+            self.assertEqual(0.9, c.ahead_share)
+            five = rounds(*[100] * 5)
+            self.assertEqual(gates.MISSING, gates.judge(c, five, rounds(*[120] * 5), SHARED).state)
+            ten = rounds(*[100] * 10)
+            self.assertEqual(gates.MET, gates.judge(c, ten, rounds(*([120] * 9), 90), SHARED).state)
+
+    def test_the_inbox_step_runs_through_the_delay_proxy(self):
+        self.assertTrue(next(s for s in gates.STEPS if s.name == "inbox").delayed)
 
 
 if __name__ == "__main__":

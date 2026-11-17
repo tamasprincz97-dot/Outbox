@@ -9,17 +9,24 @@ namespace Princz.Outbox.Transport.RabbitMq;
 
 /// <summary>
 /// A channel with publisher confirmations whose sends wait for their own confirm. The client's per-message tracking
-/// allocates a completion source, a dictionary node and a sequence-number header for every send; here each send borrows
-/// a reusable waiter keyed by its sequence number, and one multiple-ack settles a whole range.
+/// allocates a completion source, a dictionary node and a sequence-number header for every send; here tracking is off (the
+/// client then adds no header), each send borrows a reusable waiter keyed by its sequence number, and one multiple-ack
+/// settles a whole range.
 /// </summary>
 /// <remarks>
 /// Failures keep the client's exception types: a nack is a <see cref="PublishException"/>, an unroutable mandatory send a
 /// <see cref="PublishReturnException"/> and a closed channel an <see cref="OperationInterruptedException"/>.
 /// </remarks>
+#pragma warning disable CA1001 // Disposing the send lock under a late publish would throw instead of reporting the closed channel.
 internal sealed class RabbitMqConfirmedChannel
+#pragma warning restore CA1001
 {
     private readonly System.Threading.Lock _gate = new();
-    private readonly Dictionary<ulong, ConfirmWaiter> _pending = new();
+    internal const int InitialPendingSlots = 64;
+    // Unconfirmed sends by the low bits of their sequence number, which are consecutive on a channel. A slot holding another
+    // number is not this one's: every lookup checks the waiter's own number, and Arm grows the ring when a slot is taken.
+    // ponytail: the ring only grows, to the largest window seen; it never shrinks.
+    private ConfirmWaiter?[] _pending = new ConfirmWaiter?[InitialPendingSlots];
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
@@ -27,10 +34,13 @@ internal sealed class RabbitMqConfirmedChannel
     private ShutdownEventArgs? _closed;
     // Every sequence number up to here has been settled by a multiple-ack, so the next one starts after it.
     private ulong _settledThrough;
+    // Fixed for the publisher that owns this channel: its ZeroCopyBody option.
+    private readonly bool _zeroCopy;
 
-    internal RabbitMqConfirmedChannel(IChannel channel)
+    internal RabbitMqConfirmedChannel(IChannel channel, bool zeroCopy)
     {
         Channel = channel;
+        _zeroCopy = zeroCopy;
         channel.BasicAcksAsync += OnAckAsync;
         channel.BasicNacksAsync += OnNackAsync;
         channel.BasicReturnAsync += OnReturnAsync;
@@ -53,7 +63,25 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     internal AsyncExclusiveLock SendLock => _send;
 
-    /// <summary>Completes when the broker confirms this message. Memory and properties must stay valid until then.</summary>
+    /// <summary>
+    /// Hands an armed message to the client. With zero-copy on and a leased message, the client reads the batch's memory
+    /// until the body is on the wire and then releases the hold; from the call on, the client owns that hold, also when the
+    /// call throws. Otherwise the client copies the body before the returned send completes.
+    /// </summary>
+    internal ValueTask PublishAsync(CachedString exchange, CachedString routingKey, ConfirmWaiter waiter, in OutboxStoredMessage message,
+        CancellationToken ct)
+    {
+        // Taken last, so nothing can throw between the hold and the call that takes it over.
+        var owner = _zeroCopy ? message.ContentLease?.Retain() : null;
+        return owner is null
+            ? Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct)
+            : Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, owner, ct);
+    }
+
+    /// <summary>
+    /// Completes when the broker confirms this message. The properties must stay valid until then, and so must the memory
+    /// unless the client holds it through the message's lease.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
         string type, OutboxStoredMessage message, CancellationToken ct)
@@ -64,12 +92,87 @@ internal sealed class RabbitMqConfirmedChannel
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
             waiter = Arm(sequence, message, contentType, contentEncoding, type);
-            try { await Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, message.Content, ct); }
+            try { await PublishAsync(exchange, routingKey, waiter, message, ct); }
             catch
             {
                 Disarm(waiter);
                 throw;
             }
+        }
+        finally { _send.Release(); }
+
+        await waiter.WaitAsync(ct);
+    }
+
+    /// <summary>
+    /// Sends on the calling thread when nothing on the way has to wait: the send lock is free, and the client reads the
+    /// sequence number and takes the frames without suspending, which is the usual case. The message is then out and the
+    /// returned waiter armed; the caller waits on it once. Null when a step had to wait: <paramref name="rest"/> is then the
+    /// remainder of the send, confirm included, as <see cref="SendAsync"/> does it. A failure before that throws, with
+    /// nothing armed and the lock released.
+    /// </summary>
+    internal ConfirmWaiter? TrySend(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
+        string type, in OutboxStoredMessage message, CancellationToken ct, out ValueTask rest)
+    {
+        rest = default;
+        if (!_send.TryAcquire())
+        {
+            rest = SendAsync(exchange, routingKey, contentType, contentEncoding, type, message, ct);
+            return null;
+        }
+        ConfirmWaiter? waiter = null;
+        try
+        {
+            var sequence = Channel.GetNextPublishSequenceNumberAsync(ct);
+            if (!sequence.IsCompletedSuccessfully)
+            {
+                rest = FinishSendAsync(sequence, default, null, exchange, routingKey, contentType, contentEncoding, type, message, ct);
+                return null;
+            }
+#pragma warning disable SS034, VSTHRD002 // Completed successfully (checked above), so reading the result neither waits nor throws.
+            waiter = Arm(sequence.Result, message, contentType, contentEncoding, type);
+#pragma warning restore SS034, VSTHRD002
+            var publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
+            if (!publishing.IsCompletedSuccessfully)
+            {
+                rest = FinishSendAsync(default, publishing, waiter, exchange, routingKey, contentType, contentEncoding, type, message, ct);
+                return null;
+            }
+#pragma warning disable VSTHRD002 // Completed successfully (checked above): this only gives a pooled send back.
+            publishing.GetAwaiter().GetResult();
+#pragma warning restore VSTHRD002
+        }
+        catch
+        {
+            if (waiter is not null) Disarm(waiter);
+            _send.Release();
+            throw;
+        }
+        _send.Release();
+        return waiter;
+    }
+
+    /// <summary>
+    /// The rest of a send that <see cref="TrySend"/> began and that has to wait: from the sequence-number read when
+    /// <paramref name="waiter"/> is null, otherwise from the publish. It holds the send lock until the frames are out.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask FinishSendAsync(ValueTask<ulong> sequence, ValueTask publishing, ConfirmWaiter? waiter, CachedString exchange,
+        CachedString routingKey, string contentType, string? contentEncoding, string type, OutboxStoredMessage message, CancellationToken ct)
+    {
+        try
+        {
+            if (waiter is null)
+            {
+                waiter = Arm(await sequence, message, contentType, contentEncoding, type);
+                publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
+            }
+            await publishing;
+        }
+        catch
+        {
+            if (waiter is not null) Disarm(waiter);
+            throw;
         }
         finally { _send.Release(); }
 
@@ -87,7 +190,8 @@ internal sealed class RabbitMqConfirmedChannel
             if (_closed is { } reason) throw new OperationInterruptedException(reason);
             var waiter = _free.TryPop(out var reused) ? reused : new ConfirmWaiter(this);
             waiter.Arm(sequence, message, contentType, contentEncoding, type);
-            _pending.Add(sequence, waiter);
+            while (_pending[sequence & (ulong)(_pending.Length - 1)] is not null) _pending = Grown(_pending);
+            _pending[sequence & (ulong)(_pending.Length - 1)] = waiter;
             return waiter;
         }
     }
@@ -96,9 +200,45 @@ internal sealed class RabbitMqConfirmedChannel
     internal void Disarm(ConfirmWaiter waiter)
     {
         bool removed;
-        lock (_gate) removed = _pending.Remove(waiter.Sequence);
+        lock (_gate) removed = TryRemove(waiter.Sequence, out _);
         if (removed) waiter.Release();
         waiter.Release();
+    }
+
+    /// <summary>Takes the waiter of <paramref name="sequence"/> out of the ring, if it is there. Under <see cref="_gate"/>.</summary>
+    private bool TryRemove(ulong sequence, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out ConfirmWaiter? waiter)
+    {
+        ref var slot = ref _pending[sequence & (ulong)(_pending.Length - 1)];
+        waiter = slot;
+        if (waiter is null || waiter.Sequence != sequence)
+        {
+            waiter = null;
+            return false;
+        }
+        slot = null;
+        return true;
+    }
+
+    /// <summary>A ring twice the size, or larger until every pending number has a slot of its own.</summary>
+    private static ConfirmWaiter?[] Grown(ConfirmWaiter?[] pending)
+    {
+        for (var length = pending.Length * 2; ; length *= 2)
+        {
+            var grown = new ConfirmWaiter?[length];
+            var fits = true;
+            foreach (var waiter in pending)
+            {
+                if (waiter is null) continue;
+                ref var slot = ref grown[waiter.Sequence & (ulong)(length - 1)];
+                if (slot is not null)
+                {
+                    fits = false;
+                    break;
+                }
+                slot = waiter;
+            }
+            if (fits) return grown;
+        }
     }
 
     internal void Recycle(ConfirmWaiter waiter)
@@ -124,7 +264,7 @@ internal sealed class RabbitMqConfirmedChannel
         {
             if (!multiple)
             {
-                if (_pending.Remove(tag, out var single)) Finish(single, nack);
+                if (TryRemove(tag, out var single)) Finish(single, nack);
                 // Keeps the next multiple-ack's walk short after a run of in-order single acks.
                 if (tag == _settledThrough + 1) _settledThrough = tag;
                 return;
@@ -134,7 +274,7 @@ internal sealed class RabbitMqConfirmedChannel
             // visited by one multiple-ack at most; numbers already settled singly or disarmed are simply absent.
             for (var sequence = _settledThrough + 1; sequence <= tag; sequence++)
             {
-                if (_pending.Remove(sequence, out var waiter)) Finish(waiter, nack);
+                if (TryRemove(sequence, out var waiter)) Finish(waiter, nack);
             }
             if (tag > _settledThrough) _settledThrough = tag;
         }
@@ -152,9 +292,9 @@ internal sealed class RabbitMqConfirmedChannel
         if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;
         lock (_gate)
         {
-            foreach (var waiter in _pending.Values)
+            foreach (var waiter in _pending)
             {
-                if (waiter.Id != id) continue;
+                if (waiter is null || waiter.Id != id) continue;
                 waiter.Returned = new PublishReturnException(waiter.Sequence, "The broker returned an unroutable mandatory message.",
                     returned.Exchange, returned.RoutingKey, returned.ReplyCode, returned.ReplyText);
                 break;
@@ -168,12 +308,13 @@ internal sealed class RabbitMqConfirmedChannel
         lock (_gate)
         {
             _closed = reason;
-            foreach (var waiter in _pending.Values)
+            foreach (var waiter in _pending)
             {
+                if (waiter is null) continue;
                 waiter.TrySet(new OperationInterruptedException(reason));
                 waiter.Release();
             }
-            _pending.Clear();
+            Array.Clear(_pending);
         }
         return Task.CompletedTask;
     }
@@ -182,20 +323,38 @@ internal sealed class RabbitMqConfirmedChannel
     /// Owned by the sender until it has read the result and by the channel until a confirm, nack or shutdown settles its
     /// sequence number. Only when both have let go may the next send reuse it, so a late confirm never reaches a new message.
     /// </summary>
-    internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner) : IValueTaskSource
+    /// <remarks>
+    /// The result is set on the thread pool, with the waiter as the work item: not on the client's reader thread under the
+    /// channel's lock, and without a queued callback object per send. That completion holds a third share until it has run.
+    /// A send that went out without suspending hands the waiter to its caller as the publish result
+    /// (<see cref="WaitAsync(RabbitMqOutboxPublisher, CancellationToken)"/>), so the per-message path has no state machine.
+    /// </remarks>
+    internal sealed class ConfirmWaiter(RabbitMqConfirmedChannel owner)
+        : IValueTaskSource, IValueTaskSource<OutboxPublishResult>, IThreadPoolWorkItem
     {
-        private ManualResetValueTaskSourceCore<bool> _core = new() { RunContinuationsAsynchronously = true };
+#pragma warning disable S3459 // A mutable struct that starts from its default value; its own methods write it.
+        private ManualResetValueTaskSourceCore<bool> _core;
+#pragma warning restore S3459
         private CancellationTokenRegistration _cancellation;
+        // The waiter and the channel each hold a share; the last one to let go recycles it.
+        private const int WaiterAndChannel = 2;
         private int _owners;
         private int _settled;
+        private Exception? _error;
+        private const int FastSend = 1, Completing = 2;
+        private int _completion;
+        private RabbitMqOutboxPublisher? _publisher;
+        private OutboxPublishResult _result;
+        private byte[]? _traceParent;
 
         internal ulong Sequence { get; private set; }
         internal Guid Id { get; private set; }
         internal Exception? Returned;
 
         /// <summary>
-        /// Reused with the waiter, including the header dictionary the client adds its sequence-number header to. The client
-        /// is done with it once the send has been confirmed, which is before the waiter can be reused.
+        /// Reused with the waiter, including the header dictionary the client gives it on its first send (empty: with
+        /// tracking off the client adds no sequence-number header). The client is done with it once the send has been
+        /// confirmed, which is before the waiter can be reused.
         /// </summary>
         internal BasicProperties Properties { get; } = new() { Persistent = true };
 
@@ -212,35 +371,101 @@ internal sealed class RabbitMqConfirmedChannel
             Properties.MessageId = id.ToString("D");
             Properties.Type = type;
             // The enqueue time carried by the id, in seconds: a struct on the reused properties, so no allocation.
-            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / 1000);
-            // One string per correlated message; null clears the previous message's value.
+            Properties.Timestamp = new AmqpTimestamp(OutboxMessageIds.GetUnixMilliseconds(id) / TimeSpan.MillisecondsPerSecond);
+            // One string per correlated message, like the message id: correlation ids are mostly unique, so a shared
+            // string pool would miss and only add a lock. Null clears the previous message's value.
             Properties.CorrelationId = message.CorrelationId?.ToString("D");
             Properties.Headers?.Clear();
-            // The producer's stored traceparent, forwarded verbatim; untraced rows send no header.
-            if (message.TraceParent is { } traceParent)
-                (Properties.Headers ??= new Dictionary<string, object?>(1))["traceparent"] = traceParent;
+            var traceParent = message.TraceParent.Span;
+            if (!traceParent.IsEmpty)
+            {
+                // RabbitMQ encodes byte arrays as AMQP long strings. Reuse the canonical-size buffer with this waiter.
+                var header = traceParent.Length == TraceParentUtf8.Version00Length
+                    ? _traceParent ??= new byte[TraceParentUtf8.Version00Length]
+                    : new byte[traceParent.Length];
+                traceParent.CopyTo(header);
+                (Properties.Headers ??= new Dictionary<string, object?>(1, StringComparer.Ordinal))["traceparent"] = header;
+            }
             Returned = null;
             _settled = 0;
-            _owners = 2;
+            _completion = 0;
+            _result = default;
+            _owners = WaiterAndChannel;
         }
 
-        /// <summary>True once a confirm, a nack, a shutdown or a cancellation has decided the result, so waiting returns at once.</summary>
-        internal bool IsSettled => Volatile.Read(ref _settled) != 0;
+        /// <summary>
+        /// True once a confirm, a nack, a shutdown or a cancellation has decided the result and it has been set, so waiting
+        /// returns at once. Only the waiter's sender asks, so its version cannot change meanwhile.
+        /// </summary>
+        internal bool IsSettled => _core.GetStatus(_core.Version) != ValueTaskSourceStatus.Pending;
 
         internal ValueTask WaitAsync(CancellationToken ct)
         {
-            // A cancellation ends the wait at once; the channel keeps its share until the broker settles the sequence number.
-            // A waiter already settled has nothing left to cancel.
-            if (ct.CanBeCanceled && !IsSettled)
-                _cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);
+            RegisterCancellation(ct);
             return new ValueTask(this, _core.Version);
         }
 
+        /// <summary>
+        /// Connects a send that has finished writing to its confirm. If confirmation already took ownership of completion,
+        /// finish through the same wrapper as a suspended send.
+        /// </summary>
+        internal ValueTask<OutboxPublishResult> WaitAsync(RabbitMqOutboxPublisher publisher, CancellationToken ct)
+        {
+            _publisher = publisher;
+            if (Interlocked.CompareExchange(ref _completion, FastSend, 0) != 0)
+            {
+                _publisher = null;
+                return publisher.EndSendAsync(WaitAsync(ct));
+            }
+
+            RegisterCancellation(ct);
+            return new ValueTask<OutboxPublishResult>(this, _core.Version);
+        }
+
+        private void RegisterCancellation(CancellationToken ct)
+        {
+            // A cancellation ends the wait at once; the channel keeps its share until the broker settles the sequence number.
+            // A waiter already decided has nothing left to cancel.
+            if (ct.CanBeCanceled && Volatile.Read(ref _settled) == 0)
+                // ! The state is this waiter, passed in the same call.
+                _cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);
+        }
+
+        /// <summary>Decides the result once; the first caller wins. The result is set on the thread pool.</summary>
         internal void TrySet(Exception? error)
         {
             if (Interlocked.Exchange(ref _settled, 1) != 0) return;
-            if (error is null) _core.SetResult(true);
-            else _core.SetException(error);
+            _error = error;
+            // Whoever decides holds a share, so the count is above zero here; the completion's share ends in Execute.
+            Interlocked.Increment(ref _owners);
+            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+        }
+
+        void IThreadPoolWorkItem.Execute()
+        {
+            var error = _error;
+            _error = null;
+            if (Interlocked.Exchange(ref _completion, Completing) == FastSend)
+            {
+                // ! The fast send stores the publisher before it sets FastSend.
+                var publisher = _publisher!;
+                _publisher = null;
+                try
+                {
+                    if (error is null) _result = OutboxPublishResult.Published;
+                    else if (publisher.TryClassify(error, out _result)) error = null;
+                }
+                catch (Exception ex) { error = ex; }
+                finally { publisher.Leave(); }
+            }
+
+            // A waiting continuation runs here, on this pool thread.
+            try
+            {
+                if (error is null) _core.SetResult(true);
+                else _core.SetException(error);
+            }
+            finally { Release(); }
         }
 
         internal void Release()
@@ -251,13 +476,25 @@ internal sealed class RabbitMqConfirmedChannel
         public void GetResult(short token)
         {
             try { _core.GetResult(token); }
-            finally
+            finally { EndWait(); }
+        }
+
+        OutboxPublishResult IValueTaskSource<OutboxPublishResult>.GetResult(short token)
+        {
+            try
             {
-                // Waits for a running cancellation callback, so it cannot settle the waiter's next use.
-                _cancellation.Dispose();
-                _cancellation = default;
-                Release();
+                _core.GetResult(token);
+                return _result;
             }
+            finally { EndWait(); }
+        }
+
+        private void EndWait()
+        {
+            // Waits for a running cancellation callback, so it cannot settle the waiter's next use.
+            _cancellation.Dispose();
+            _cancellation = default;
+            Release();
         }
 
         public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);

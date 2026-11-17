@@ -1,14 +1,19 @@
-﻿using Npgsql;
+﻿using System.Buffers;
+using DotNext.Buffers;
+using Npgsql;
 using NpgsqlTypes;
 
 namespace Princz.Outbox.Persistence.Npgsql;
 
 /// <summary>
-/// The Array writer's value lists and its insert command, pooled per provider. It holds a connection only while a unit of
-/// work commits; <see cref="NpgsqlPreparation"/> prepares the bound command on that connection.
+/// The Array writer's value lists, payload buffer and insert command, pooled per provider. It holds a connection only while
+/// a unit of work commits; <see cref="NpgsqlPreparation"/> prepares the bound command on that connection.
 /// </summary>
 internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledResettable
 {
+    /// <summary>The unit's serialized payloads. A reset hands its array back to the shared pool, as disposing a writer did.</summary>
+    internal PoolingArrayBufferWriter<byte> Payload { get; } = new(ArrayPool<byte>.Shared);
+
     private readonly List<Guid> _ids = new(16);
     private readonly List<int> _types = new(16);
     private readonly List<short> _encodings = new(16);
@@ -19,8 +24,9 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private readonly List<(int Offset, int Length)> _positions = new(16);
 
     // Two shapes, built on first use: the insert alone, and the insert with the statement that ends the transaction in the
-    // same round trip. A provider uses only one. One multi-statement command, not a batch: a pooled prepared batch command
-    // cannot move to another connection.
+    // same round trip. A provider uses only one. The insert alone has positional parameters, so moving it to another
+    // connection finds that connection's statement; Npgsql re-parses named ones into a new SQL string on every move. The
+    // two-statement shape keeps named parameters, which positional ones cannot replace across two statements.
     private NpgsqlCommand? _insert, _insertAndEnd;
     private NpgsqlCommand? _bound;
 
@@ -28,19 +34,20 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
 
     private const int FormatParameter = 3;
 
-    // A parameter belongs to one command, so each shape has its own; both share the value lists.
-    private NpgsqlCommand Create(string sql) => new(sql)
+    // A parameter belongs to one command, so each shape has its own; both share the value lists. Unnamed parameters are
+    // positional, in this order ($1 to $7).
+    private NpgsqlCommand Create(string sql, bool named) => new(sql)
     {
         Parameters =
         {
-            new NpgsqlParameter<List<Guid>>("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids },
-            new NpgsqlParameter<List<int>>("types", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types },
-            new NpgsqlParameter<List<short>>("encodings", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings },
+            new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids },
+            new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types },
+            new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings },
             // Constant per serializer, so one value for the whole statement; set by Bind.
-            new NpgsqlParameter<short>("format", NpgsqlDbType.Smallint),
-            new NpgsqlParameter<List<string?>>("traceparents", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents },
-            new NpgsqlParameter<List<Guid?>>("correlations", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations },
-            new NpgsqlParameter<List<ReadOnlyMemory<byte>>>("contents", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents },
+            new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint),
+            new NpgsqlParameter<List<string?>>(named ? "traceparents" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents },
+            new NpgsqlParameter<List<Guid?>>(named ? "correlations" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations },
+            new NpgsqlParameter<List<ReadOnlyMemory<byte>>>(named ? "contents" : "", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents },
         }
     };
 
@@ -64,7 +71,9 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     {
         foreach (var (offset, length) in _positions)
             _contents.Add(content.Slice(offset, length));
-        _bound = end ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT") : _insert ??= Create(sql.InsertUnnest);
+        _bound = end
+            ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true)
+            : _insert ??= Create(sql.InsertUnnestPositional, named: false);
         ((NpgsqlParameter<short>)_bound.Parameters[FormatParameter]).TypedValue = (short)format;
         return _bound.Bind(connection, transaction);
     }
@@ -80,7 +89,10 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _contents.Clear(); // List.Clear releases every retained payload slice.
         _bound?.Unbind();
         _bound = null;
-        return _ids.Capacity <= 4096;
+        Payload.Clear(); // after the slices and the command let go of it
+        // ponytail: a buffer that grew past this many rows is dropped, so one huge commit does not stay pinned in the pool.
+        const int RetainedRows = 4096;
+        return _ids.Capacity <= RetainedRows;
     }
 
     public void Dispose()
@@ -88,5 +100,6 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         TryReset();
         _insert?.Dispose();
         _insertAndEnd?.Dispose();
+        Payload.Dispose();
     }
 }

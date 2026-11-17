@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><RunAnalyzers>false</RunAnalyzers>
+    <RootNamespace>Outbox.SampleApps</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
+  <!-- A load generator for the running sample apps: it talks to them over HTTP and reads their databases. It references
+       no library project, so it measures the apps as they are deployed. -->
+  <ItemGroup>
+    <PackageReference Include="Npgsql" />
+    <PackageReference Include="RabbitMQ.Client" />
+  </ItemGroup>
+</Project>

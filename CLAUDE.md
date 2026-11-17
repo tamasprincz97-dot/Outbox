@@ -1,6 +1,6 @@
 # Princz.Outbox
 
-A transactional outbox and inbox library for .NET 10 on PostgreSQL (Npgsql, EF Core) that publishes through RabbitMQ or MassTransit. The repository holds the library, its tests, benchmark harnesses and the write-ups of every measurement. One owner works on it and decides performance questions from measurements.
+A transactional outbox and inbox library for .NET 10 on PostgreSQL (Npgsql, EF Core) that publishes through RabbitMQ (AMQP 0.9.1 or 1.0), MassTransit, Kafka (Confluent.Kafka or Dekaf) or NATS JetStream. The repository holds the library, its tests, benchmark harnesses and the write-ups of every measurement. One owner works on it and decides performance questions from measurements.
 
 ## How it works
 
@@ -8,13 +8,13 @@ A producer writes its messages as rows inside its own business transaction (`IOu
 
 ## Packages
 
-The library is nine projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
+The library is thirteen projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
 
 - `Princz.Outbox.Abstractions`: the event interfaces, the ids and the seam interfaces (store, publisher, serializer, unit of work, notifier, retention, inbox repository). It references only the ULID package and grants no internals.
 - `Princz.Outbox`: the dispatcher, hosted services, options, telemetry, type registry and JSON serializer. It references no database and no broker client.
 - `Princz.Outbox.Persistence.Npgsql`: the Npgsql stores, writers, layout SQL, schema, partitioning, notifiers and inbox repository.
 - `Princz.Outbox.Persistence.EFCore`: `OutboxDbContext`, mappings, migrations, the interceptor, the EF unit of work and inbox repository. It references the Npgsql persistence project.
-- `Princz.Outbox.Transport.RabbitMq` and `Princz.Outbox.Transport.MassTransit`: the two publishers; MassTransit also holds `InboxConsumer<T>`.
+- `Princz.Outbox.Transport.RabbitMq` (AMQP 0.9.1), `Princz.Outbox.Transport.RabbitMqAmqp10` (AMQP 1.0), `Princz.Outbox.Transport.MassTransit`, `Princz.Outbox.Transport.Kafka` (Confluent.Kafka), `Princz.Outbox.Transport.KafkaDekaf` (Dekaf, opt-in) and `Princz.Outbox.Transport.Nats` provide publishers. MassTransit also holds `InboxConsumer<T>`.
 - `Princz.Outbox.Serialization.MemoryPack`, `Princz.Outbox.Serialization.MessagePack`, `Princz.Outbox.Compression.Zstd`: the codecs.
 
 Put new code in the project whose dependency it needs, and a new contract in the Abstractions. `PackageBoundaryTests` holds the dependency rules and the namespace rule.
@@ -22,10 +22,10 @@ Put new code in the project whose dependency it needs, and a new contract in the
 ## Commands
 
 - Build: `dotnet build Princz.Outbox.sln -c Release -nologo -v q`. Hundreds of analyzer warnings are normal; an error is not.
-- Test: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`. It needs Docker, because Testcontainers starts PostgreSQL and RabbitMQ. The suite takes about 7 minutes.
+- Test: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`. It needs Docker for PostgreSQL, RabbitMQ, Kafka and NATS Testcontainers. CI runs it on both PostgreSQL layouts.
 - One class: add `--filter "FullyQualifiedName~OutboxDispatcherContractTests"`.
 - The second table layout: set `OUTBOX_TEST_LAYOUT=Split`. CI runs both.
-- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates` and `benchmarks/Experiments/e12-split-layout`. Build them after you change a member they use.
+- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates`, `benchmarks/Experiments/e12-split-layout` and `benchmarks/Experiments/e17-kafka-clients`. Build them after you change a member they use.
 
 ## Scope of a change
 
@@ -55,7 +55,12 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/storage-layouts.md`: the two table layouts, the schema and partitioning.
 - `docs/superpowers/plans/`: the newest file is the current plan with its gates.
 - `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
+- `docs/handover-2026-11-16-micro-results.md`: the first CI run of the micro-optimization benchmarks (33 of 44 items faster, 3 slower), the action per item, the next steps. Start here to resume that work.
+- `docs/handover-2026-11-16-micro-benchmarks.md`: the review of the micro-optimization audit, its A/B benchmarks and the CI workflow that decides them; what is not measured and the next steps.
+- `docs/handover-2026-11-16.md`: the review of 2026-11-16 and the cleanup pass as applied, the Dekaf Kafka publisher and its benchmarks, the review of that commit (section 8), what is still open.
+- `docs/handover-2026-11-15.md`: the RabbitMQ.Client 7.3 and AMQP 1.0 publisher plans as implemented, what is still open, and where to resume.
+- `docs/handover-2026-11-13.md`: the PR #12 review fixes, the sample-app benchmark (`benchmarks/Outbox.SampleApps`) and the batch-sharing verdict.
 - `docs/handover-2026-11-12.md`: where PR #10 stands after its measurements and decisions, and the next task.
 - `docs/handover-2026-11-09.md`: history only. Its paths, commits and counts are stale.
-- `docs/superpowers/plans/2026-11-12-package-split.md`: why the library is nine packages, and which internals cross between them.
+- `docs/superpowers/plans/2026-11-12-package-split.md` describes the package boundaries and which internals cross them.
 - `.claude/rules/`: rules for the library, the tests and the benchmarks. Each loads when you open a matching file.

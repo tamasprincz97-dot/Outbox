@@ -75,8 +75,10 @@ public static class OutboxSchema
     /// <remarks>ponytail: partitions made by partition maintenance do not get it; add it to <see cref="StorageSqlOf"/> if it ships.</remarks>
     public static string ChurnFillFactorSql(OutboxStorageLayout layout, int fillFactor)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(fillFactor, 10);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(fillFactor, 100);
+        // PostgreSQL's own limits for a table's fillfactor.
+        const int MinFillFactor = 10, MaxFillFactor = 100;
+        ArgumentOutOfRangeException.ThrowIfLessThan(fillFactor, MinFillFactor);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(fillFactor, MaxFillFactor);
         var table = layout switch
         {
             OutboxStorageLayout.SingleTable => "outbox_messages",

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Microsoft.Extensions.ObjectPool;
 using Npgsql;
 using NpgsqlTypes;
@@ -29,8 +30,9 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
         _command.Parameters.Add(_consumerId);
     }
 
-    /// <summary>True when the marker was inserted; false when a committed marker already exists.</summary>
-    internal static async Task<bool> TryInsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+    /// <summary>True when the marker was inserted; false when a committed marker already exists. Await it once.</summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<bool> TryInsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid messageId, int consumerId, CancellationToken ct)
     {
         var insert = Pool.Get();
@@ -40,7 +42,10 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
             insert._consumerId.TypedValue = consumerId;
             var command = insert._command.Bind(connection, transaction);
             await command.EnsurePreparedAsync(ct);
-            return await command.ExecuteNonQueryAsync(ct) > 0;
+            // ExecuteNonQuery wraps this reader in one more Task. The count is complete once the reader is disposed.
+            var reader = await command.ExecuteReaderAsync(ct);
+            await reader.DisposeAsync();
+            return reader.RecordsAffected > 0;
         }
         // Runs only after the round trip finished, so no value is cleared while Npgsql still writes it.
         finally { Pool.Return(insert); }

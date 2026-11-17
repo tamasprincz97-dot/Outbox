@@ -128,6 +128,7 @@ public class OutboxOptionsValidatorTests
     [InlineData("1outbox", false)]
     [InlineData("out-box", false)]
     [InlineData("", false)]
+    [InlineData("outbox\n", false)]
     public void NotifyChannel_MustBeALowercaseIdentifier(string channel, bool valid)
     {
         Assert.Equal(valid, NpgsqlOutboxNotifier.IsValidChannel(channel));

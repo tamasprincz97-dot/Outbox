@@ -108,8 +108,11 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
     {
         var data = new TheoryData<OutboxStorageLayout, string>();
         foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
-        foreach (var writer in new[] { "v1", "array", "copy", "ef", "interceptor" })
+        {
+            foreach (var writer in new[] { "v1", "array", "copy", "ef", "interceptor" })
             data.Add(layout, writer);
+        }
+
         return data;
     }
 
@@ -184,6 +187,30 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
             await unit.CommitAsync();
         }
         Assert.Equal(new[] { ahead }, await IdsAsync(source, layout));
+    }
+
+    // N21: a writer reads the clock once per unit while its ids stay under the bound of that reading.
+    [Theory]
+    [InlineData("v1")]
+    [InlineData("array")]
+    [InlineData("ef")]
+    public async Task Writers_ReadTheClockOncePerUnit_WhileIdsStayUnderItsBound(string writer)
+    {
+        const OutboxStorageLayout layout = OutboxStorageLayout.SingleTable;
+        await using var source = await CleanAsync(layout);
+        var clock = new CountingClock(DateTimeOffset.UtcNow);
+        await using var unit = await CreateWriterAsync(writer, layout, _databases[layout], source, clock);
+
+        var before = clock.Reads;
+        for (var i = 0; i < 10; i++)
+            unit.AddOutboxMessage(Message(OutboxMessageIds.New(clock.Now.AddMilliseconds(-i))));
+        Assert.Equal(before + 1, clock.Reads);
+
+        // An id above the bound reads the clock again, and is checked against the new reading.
+        clock.Now = clock.Now.AddMinutes(5);
+        unit.AddOutboxMessage(Message(OutboxMessageIds.New(clock.Now)));
+        Assert.Equal(before + 2, clock.Reads);
+        Assert.ThrowsAny<ArgumentException>(() => unit.AddOutboxMessage(Message(OutboxMessageIds.New(clock.Now.AddMinutes(2)))));
     }
 
     [Fact]
@@ -280,5 +307,17 @@ public sealed class OutboxMessageIdTimeTests(TestDbInDockerFixture fixture) : Te
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class CountingClock(DateTimeOffset now) : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = now;
+        public int Reads { get; private set; }
+
+        public override DateTimeOffset GetUtcNow()
+        {
+            Reads++;
+            return Now;
+        }
     }
 }

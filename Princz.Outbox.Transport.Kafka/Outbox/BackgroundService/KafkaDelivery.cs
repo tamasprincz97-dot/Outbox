@@ -1,0 +1,205 @@
+using System.Globalization;
+using System.Threading.Tasks.Sources;
+using Confluent.Kafka;
+
+namespace Princz.Outbox.Transport.Kafka;
+
+/// <summary>
+/// The wait for one message's delivery report. Owned by the sender until it has read the result and by the producer until the
+/// report has run; only when both have let go may the next send reuse it, so a late report never reaches a new message.
+/// </summary>
+internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult>
+{
+    private static readonly OutboxPublishResult Canceled =
+        OutboxPublishResult.Unavailable("The publish was canceled before Kafka reported the delivery; the message may still arrive.");
+    private static readonly OutboxPublishResult Shutdown =
+        OutboxPublishResult.Unavailable("The producer shut down before Kafka reported the delivery; the message may still arrive.");
+
+    private KafkaOutboxPublisher? _owner;
+    private readonly bool _isolated;
+    private ManualResetValueTaskSourceCore<OutboxPublishResult> _core = new() { RunContinuationsAsynchronously = true };
+    private CancellationTokenRegistration _cancellation;
+    // The waiter and the producer each hold a share; the last one to let go gives the waiter back.
+    private const int WaiterAndProducer = 2;
+    private int _owners;
+    private int _settled;
+
+    /// <summary>This waiter's index in its publisher's in-flight list, or -1 when not in it. Read and written under the publisher's lock.</summary>
+    internal int Slot = -1;
+
+    internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated)
+    {
+        _owner = owner;
+        _isolated = isolated;
+        OnReport = Report;
+    }
+
+    /// <summary>The delivery handler given to Produce, made once per waiter. It runs on the producer's poll thread.</summary>
+    internal Action<DeliveryReport<byte[]?, byte[]>> OnReport { get; }
+
+    internal void Arm()
+    {
+        _core.Reset();
+        _settled = 0;
+        _owners = WaiterAndProducer;
+    }
+
+    /// <summary>True once the report or a cancellation has decided the result, so waiting returns at once.</summary>
+    internal bool IsSettled => Volatile.Read(ref _settled) != 0;
+
+    /// <summary>Await exactly once, after a successful Produce. A cancellation ends the wait with <see cref="OutboxPublishStatus.Unavailable"/>.</summary>
+    internal ValueTask<OutboxPublishResult> WaitAsync(CancellationToken ct)
+    {
+        // The producer keeps its share until the report comes; a waiter already settled has nothing left to cancel.
+        if (ct.CanBeCanceled && !IsSettled)
+            // ! The state is this waiter, passed in the same call.
+            _cancellation = ct.UnsafeRegister(static (state, _) => ((KafkaDeliveryWaiter)state!).TrySet(Canceled), this);
+        return new ValueTask<OutboxPublishResult>(this, _core.Version);
+    }
+
+    /// <summary>Produce failed, so no report will come and nobody will wait: give back both shares.</summary>
+    internal void Disarm()
+    {
+        Release();
+        Release();
+    }
+
+    private void Report(DeliveryReport<byte[]?, byte[]> report)
+    {
+        // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
+        // ! Only Abandon clears the owner, after the poll thread that reports has stopped.
+        _owner!.Leave(this);
+        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated));
+        Release();
+    }
+
+    // The poll thread has stopped, so this takes the producer's share of the waiter.
+    internal void Abandon()
+    {
+        // Confluent can retain the callback handle when a report is dropped. Do not let it retain the publisher too.
+        _owner = null;
+        TrySet(Shutdown);
+        Release();
+    }
+
+    private void TrySet(OutboxPublishResult result)
+    {
+        if (Interlocked.Exchange(ref _settled, 1) == 0) _core.SetResult(result);
+    }
+
+    private void Release()
+    {
+        if (Interlocked.Decrement(ref _owners) != 0) return;
+        if (_owner is { } owner) owner.Recycle(this);
+        else _core.Reset(); // Release any continuation still rooted by a dropped Confluent callback.
+    }
+
+    public OutboxPublishResult GetResult(short token)
+    {
+        try { return _core.GetResult(token); }
+        finally
+        {
+            // Waits for a running cancellation callback, so it cannot settle the waiter's next use.
+            _cancellation.Dispose();
+            _cancellation = default;
+            Release();
+        }
+    }
+
+    public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+    public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+        _core.OnCompleted(continuation, state, token, flags);
+}
+
+/// <summary>
+/// The message object one thread fills and produces, reused for every message of that thread. Confluent reads the message,
+/// its headers and their values only inside Produce and librdkafka copies them there (MSG_F_COPY, headers_add); with the
+/// report fields set to none it keeps no reference to the key or value. So nothing here may be awaited between
+/// <see cref="Fill"/> and Produce, and everything is free again once Produce returns.
+/// </summary>
+internal sealed class KafkaMessageScratch
+{
+    [ThreadStatic] private static KafkaMessageScratch? t_current;
+    // ponytail: Confluent sends a whole array, so the copy needs one of the message's exact length. A thread reuses its last
+    // array (up to this size) only when the next message has the same length; any other message allocates its own, on the
+    // large object heap from 85,000 bytes. Keep one array per length if measurements show this allocation matters.
+    private const int MaxKeptPayload = 1 << 20;
+
+    private readonly Message<byte[]?, byte[]> _message = new();
+    private readonly ValueHeader _id = new(KafkaOutboxHeaders.MessageId) { Value = new byte[36] };
+    private readonly ValueHeader _type = new(KafkaOutboxHeaders.Type);
+    private readonly ValueHeader _contentType = new(KafkaOutboxHeaders.ContentType);
+    private readonly ValueHeader _contentEncoding = new(KafkaOutboxHeaders.ContentEncoding);
+    private readonly ValueHeader _correlationId = new(KafkaOutboxHeaders.CorrelationId) { Value = new byte[36] };
+    private readonly ValueHeader _traceParent = new(KafkaOutboxHeaders.TraceParent);
+    // Confluent's Headers cannot be cleared, so there is one list per combination of the optional headers.
+    private readonly Headers?[] _headerSets = new Headers?[8];
+    // The optional headers a message carries: the index of its list in _headerSets.
+    private const int HasContentEncoding = 1, HasCorrelationId = 2, HasTraceParent = 4;
+    private byte[] _payload = [];
+
+    internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
+
+    /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
+    internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding)
+    {
+        var content = stored.Content.Span;
+        // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
+        var payload = _payload.Length == content.Length ? _payload : NewPayload(content.Length);
+        content.CopyTo(payload);
+        stored.Id.TryFormat(_id.Value, out _, "D");
+        _type.Value = type;
+        _contentType.Value = contentType;
+        var set = 0;
+        if (contentEncoding is not null)
+        {
+            _contentEncoding.Value = contentEncoding;
+            set |= HasContentEncoding;
+        }
+        if (stored.CorrelationId is { } correlationId)
+        {
+            correlationId.TryFormat(_correlationId.Value, out _, "D");
+            set |= HasCorrelationId;
+        }
+        var traceParent = stored.TraceParent.Span;
+        if (!traceParent.IsEmpty)
+        {
+            // A W3C traceparent has one length, so the array is made once per thread.
+            if (_traceParent.Value.Length != traceParent.Length) _traceParent.Value = new byte[traceParent.Length];
+            traceParent.CopyTo(_traceParent.Value);
+            set |= HasTraceParent;
+        }
+        // Timestamp stays Timestamp.Default (the send time): the id time would make a backlogged row break the broker's
+        // message.timestamp.before.max.ms and age out of retention as soon as it is appended.
+        // The key is the correlation header's bytes: librdkafka copies it inside Produce like the value.
+        _message.Key = keyByCorrelationId && (set & HasCorrelationId) != 0 ? _correlationId.Value : null;
+        _message.Value = payload;
+        _message.Headers = _headerSets[set] ??= HeaderSet(set);
+        return _message;
+    }
+
+    private byte[] NewPayload(int length)
+    {
+        var payload = GC.AllocateUninitializedArray<byte>(length);
+        if (length <= MaxKeptPayload) _payload = payload;
+        return payload;
+    }
+
+    private Headers HeaderSet(int set)
+    {
+        var headers = new Headers { _id, _type, _contentType };
+        if ((set & HasContentEncoding) != 0) headers.Add(_contentEncoding);
+        if ((set & HasCorrelationId) != 0) headers.Add(_correlationId);
+        if ((set & HasTraceParent) != 0) headers.Add(_traceParent);
+        return headers;
+    }
+
+    /// <summary>A header whose value array is replaced or rewritten for each message. Values are always exact-length.</summary>
+    private sealed class ValueHeader(string key) : IHeader
+    {
+        internal byte[] Value = [];
+        public string Key => key;
+        public byte[] GetValueBytes() => Value;
+    }
+}

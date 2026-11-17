@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text.Json;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
@@ -20,14 +20,6 @@ using Princz.Outbox.Transport.MassTransit;
 using Princz.Outbox.Transport.RabbitMq;
 
 namespace Princz.Outbox.Test.TestCases;
-
-public sealed class RabbitMqPublisherFixture : IAsyncLifetime
-{
-    private readonly RabbitMqContainer _container = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
-    public string ConnectionString => _container.GetConnectionString();
-    public Task InitializeAsync() => _container.StartAsync();
-    public Task DisposeAsync() => _container.DisposeAsync().AsTask();
-}
 
 public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
 {
@@ -118,7 +110,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         var traceParent = $"00-{System.Diagnostics.ActivityTraceId.CreateRandom()}-{System.Diagnostics.ActivitySpanId.CreateRandom()}-01";
         var correlation = Guid.NewGuid();
         var full = new OutboxStoredMessage(OutboxMessageIds.New(time), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw,
-            OutboxContentEncoding.None, traceParent, correlation);
+            OutboxContentEncoding.None, System.Text.Encoding.UTF8.GetBytes(traceParent), correlation);
         var bare = new OutboxStoredMessage(OutboxMessageIds.New(time.AddSeconds(5)), 1, new byte[] { 2 }, 0, OutboxContentFormat.Raw,
             OutboxContentEncoding.None);
         await publisher.PublishAsync(full);
@@ -319,7 +311,7 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
     [Fact]
     public async Task RecoveredConnection_PublishesAgainOnEveryChannel()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -362,9 +354,12 @@ public sealed class RabbitMqOutboxPublisherTests(RabbitMqPublisherFixture fixtur
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
             new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
         for (var i = 0; i < 10; i++)
+        {
             Assert.Equal(OutboxPublishStatus.Outage,
                 (await publisher.PublishAsync(new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { 1 }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None))).Status);
-        Assert.Equal(1, recorded.Count);
+        }
+
+        Assert.Single(recorded);
     }
 
     [Fact]
@@ -552,7 +547,10 @@ public class GatedChannel : DispatchProxy
     {
         if (method!.Name == nameof(IChannel.BasicPublishAsync)
             && args![Array.FindIndex(method.GetParameters(), static p => p.Name == "body")] is ReadOnlyMemory<byte> { Length: >= 1024 * 1024 })
+        {
             return _gate.PassAsync(() => (ValueTask)Call(method, args)!);
+        }
+
         return Call(method, args);
     }
     private object? Call(MethodInfo method, object?[]? args)
@@ -566,29 +564,17 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
 {
     private const int OversizedBytes = 17 * 1024 * 1024;
 
-    private async Task SeedAsync(params byte[][] contents)
-    {
-        await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
-        for (var i = 0; i < contents.Length; i++)
-            db.OutboxMessages.Add(new OutboxMessageEntity
-            {
-                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddSeconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Raw, ContentEncoding = OutboxContentEncoding.None, Content = contents[i]
-            });
-        await db.SaveChangesAsync();
-    }
+    // What this suite passes to the shared seeding and dispatcher: ids a second apart, 30 seconds to publish a batch.
+    private static readonly TimeSpan IdSpacing = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan PublishTimeout = TimeSpan.FromSeconds(30);
 
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, int parallelism) =>
-        new(store, publisher, Options.Create(new OutboxOptions
-        {
-            BatchSize = 100, PublishParallelism = parallelism,
-            PublishBatchTimeout = TimeSpan.FromSeconds(30), RetryIntervals = [TimeSpan.FromMinutes(1)]
-        }), NullLogger<OutboxDispatcher>.Instance);
+        Dispatcher(store, publisher, PublishTimeout, options => options.PublishParallelism = parallelism);
 
     [Fact]
     public async Task OversizedRowOnASharedChannel_SpendsOnlyItsOwnRetry()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -598,7 +584,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
                 new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
             var contents = Enumerable.Range(0, 50).Select(i => i == 10 ? new byte[OversizedBytes] : new[] { (byte)i }).ToArray();
-            await SeedAsync(contents);
+            await SeedAsync(IdSpacing, contents);
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
@@ -625,7 +611,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task IsolatedRetry_IsNotChargedWhenAnotherBatchClosesTheSharedChannel()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -636,7 +622,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(GatedConnection.Wrap(connection, gate),
                 new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName, ChannelCount = 1 });
             // B's oversized row is older, so B's batch of one reads it and A's batch skips it and reads the healthy row.
-            await SeedAsync(new byte[OversizedBytes], new byte[] { 1 });
+            await SeedAsync(IdSpacing, new byte[OversizedBytes], new byte[] { 1 });
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var storeA = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             using var storeB = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
@@ -694,7 +680,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task SendHeldBackUntilTheDeadline_ReportsNotSent()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -726,7 +712,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ExchangeDeletedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -738,7 +724,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await admin.QueueBindAsync(queue.QueueName, exchange, "message");
             await using var real = await RabbitMqOutboxPublisher.CreateAsync(connection,
                 new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 1 });
-            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
@@ -768,7 +754,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task ConnectionClosedMidBatch_SpendsNoRetriesEvenAfterEarlierConfirms()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -777,7 +763,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
                 await admin.QueueDeclareAsync("outbox-connection-closed", durable: true, exclusive: false, autoDelete: false);
             await using var real = await RabbitMqOutboxPublisher.CreateAsync(connection,
                 new RabbitMqOutboxPublisherOptions { RoutingKey = "outbox-connection-closed", ChannelCount = 1 });
-            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
@@ -807,7 +793,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingBinding_EveryMessageReturned_PausesWithoutSpendingRetries_ButALoneReturnIsCharged()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -821,7 +807,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
 
-            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             var paused = await Dispatcher(store, unbound, parallelism: 8).DispatchAsync();
             Assert.True(paused.PublisherUnavailable);
             Assert.Equal(0, paused.Retried);
@@ -829,7 +815,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             await using (var db = TestDbContextFactory.CreateDbContext())
                 Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
 
-            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             var mixed = await Dispatcher(store, new ReturnOnlyThird(bound, unbound), parallelism: 8).DispatchAsync();
             Assert.False(mixed.PublisherUnavailable);
             Assert.Equal(19, mixed.Acknowledged);
@@ -847,7 +833,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
     [Fact]
     public async Task MissingExchange_PausesWithoutSpendingRetriesAndResumesOnceDeclared()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         try
         {
@@ -861,7 +847,7 @@ public sealed class SharedChannelDispatchTests(TestDbInDockerFixture fixture) : 
             var exchange = $"outbox-missing-{Guid.NewGuid():N}";
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
                 new RabbitMqOutboxPublisherOptions { Exchange = exchange, RoutingKey = "message", ChannelCount = 2 });
-            await SeedAsync(Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
+            await SeedAsync(IdSpacing, Enumerable.Range(0, 20).Select(i => new[] { (byte)i }).ToArray());
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
             using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
             var dispatcher = Dispatcher(store, publisher, parallelism: 8);
@@ -896,7 +882,7 @@ public sealed class BrokerOutageTests(TestDbInDockerFixture fixture) : TestDbTes
     [Fact]
     public async Task StoppedBroker_BothPublishersReportAnOutageAndSpendNoRetries()
     {
-        var broker = new RabbitMqBuilder().WithImage("rabbitmq:4.4-alpine").Build();
+        var broker = new RabbitMqBuilder("rabbitmq:4.4-alpine").Build();
         await broker.StartAsync();
         var uri = new Uri(broker.GetConnectionString());
         var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -42,7 +42,7 @@ public sealed class InboxDuplicateRollbackTests(TestDbInDockerFixture fixture) :
             await first.CommitAsync();
         }
 
-        var duplicates = await Task.WhenAll(Enumerable.Range(0, 1000).Select(_ => repository.BeginProcessingAsync(messageId, consumerId: 7)))
+        var duplicates = await Task.WhenAll(Enumerable.Range(0, 1000).Select(_ => repository.BeginProcessingAsync(messageId, consumerId: 7).AsTask()))
             .WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.All(duplicates, Assert.Null);

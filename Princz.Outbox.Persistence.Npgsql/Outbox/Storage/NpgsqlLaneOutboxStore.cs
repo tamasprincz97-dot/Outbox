@@ -82,7 +82,7 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
     private sealed class Lane(NpgsqlLaneOutboxStore store, NpgsqlConnection connection) : IOutboxDispatchSession, IDisposable
     {
         private readonly NpgsqlOutboxReadCommand _read = new();
-        private NpgsqlOutboxSaveCommand _save = store.NewSave();
+        private NpgsqlOutboxSaveCommand _save = store.NewSave(keepConnection: true);
         private bool _reusable = true;
 
         internal NpgsqlConnection Connection => connection;
@@ -101,10 +101,12 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
             // Its value lists grew past the retained size: replace the command, not the lane. The new one finds the statement
             // already prepared on this connection by its SQL text.
             save.Dispose();
-            _save = store.NewSave();
+            _save = store.NewSave(keepConnection: true);
         }
 
+#pragma warning disable S927 // The interface's name is taken: the lane's own connection is the primary-constructor parameter.
         public ValueTask ReleaseAsync(NpgsqlConnection _, bool reusable)
+#pragma warning restore S927
         {
             _reusable &= reusable;
             store.Return(this);

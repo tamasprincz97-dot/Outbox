@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Samples.Billing.Service</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/*.cs" LinkBase="Shared" />
+    <ProjectReference Include="../Contracts/Samples.Contracts.csproj" />
+    <ProjectReference Include="../../Princz.Outbox/Princz.Outbox.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.MassTransit/Princz.Outbox.Transport.MassTransit.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Compression.Zstd/Princz.Outbox.Compression.Zstd.csproj" />
+    <PackageReference Include="MassTransit.RabbitMQ" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The Split layout's idempotent deployment script. The package does not ship it, so the sample links the repository's copy. -->
+    <Content Include="../../Princz.Outbox.Persistence.Npgsql/outbox-split.sql" Link="sql/outbox-split.sql" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The trained zstd dictionary (the train-dictionary command of Program.cs). Versioned by name; never changed in place. -->
+    <Content Include="billing-v1.zdict" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+using System.Buffers;
 using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -23,7 +23,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// clears (not the dispatch source under <c>Lanes</c>); set <c>Keepalive</c> on it if a firewall drops idle connections:
 /// the notifier also pings every 30 s of silence.
 /// </remarks>
-public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, IDisposable
+public sealed class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDisposable, IDisposable
 {
     /// <summary>The default channel name.</summary>
     public const string DefaultChannel = "outbox";
@@ -33,11 +33,15 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     private readonly NpgsqlDataSource _dataSource;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
+#pragma warning disable CA2213, S2930 // Never disposed: late signals still read its token, and without a timer it holds nothing to release.
     private readonly CancellationTokenSource _stop = new();
+#pragma warning restore CA2213, S2930
     private readonly Lock _gate = new();
     // Signals not yet sent as NOTIFY: any number of them before the sender's next round make one NOTIFY.
     private readonly OutboxNotifier _unsent = new();
     private readonly string _notifySql;
+    // One delegate for every LISTEN connection, not one per reconnect.
+    private readonly NotificationEventHandler _onNotification;
     private Task? _listening;
     private Task? _sending;
     private int _connections;
@@ -52,6 +56,7 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
         _dataSource = dataSource;
         _logger = logger ?? NullLogger.Instance;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _onNotification = (_, _) => _local.SignalNewMessages();
     }
 
     /// <summary>The LISTEN channel: a lowercase identifier of at most 63 characters.</summary>
@@ -65,7 +70,7 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
         _local.SignalNewMessages();
         _unsent.SignalNewMessages();
         if (_sending is null)
-            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token));
+            lock (_gate) _sending ??= Task.Run(() => SendAsync(_stop.Token), CancellationToken.None);
     }
 
     /// <summary>Wakes the local waiter only, so a worker's poll does not wake every other dispatcher.</summary>
@@ -87,10 +92,12 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
     }
 
     /// <summary>A lowercase identifier, so the quoted and unquoted names are the same channel.</summary>
-    internal static bool IsValidChannel(string channel) => ChannelPattern().IsMatch(channel);
+    internal static bool IsValidChannel(string channel) =>
+        channel.Length is > 0 and <= MaxIdentifierLength && !char.IsAsciiDigit(channel[0]) && !channel.AsSpan().ContainsAnyExcept(IdentifierCharacters);
 
-    [GeneratedRegex("^[a-z_][a-z0-9_]{0,62}$")]
-    private static partial Regex ChannelPattern();
+    // PostgreSQL truncates longer identifiers.
+    private const int MaxIdentifierLength = 63;
+    private static readonly SearchValues<char> IdentifierCharacters = SearchValues.Create("abcdefghijklmnopqrstuvwxyz0123456789_");
 
     private async Task ListenAsync(CancellationToken ct)
     {
@@ -100,7 +107,7 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
             try
             {
                 await using var connection = await _dataSource.OpenConnectionAsync(ct);
-                connection.Notification += (_, _) => _local.SignalNewMessages();
+                connection.Notification += _onNotification;
                 await using (var listen = new NpgsqlCommand($"LISTEN \"{Channel}\"", connection))
                     await listen.ExecuteNonQueryAsync(ct);
                 failures = 0;
@@ -130,23 +137,35 @@ public sealed partial class NpgsqlOutboxNotifier : IOutboxNotifier, IAsyncDispos
 
     private async Task SendAsync(CancellationToken ct)
     {
-        while (true)
+        // One command for every round: a data source command opens its own connection object for each execution and closes
+        // it with the reader, so the object is reused. A failed round may leave that object in any state, so the next round
+        // starts with a new command.
+        NpgsqlCommand? notify = null;
+        try
         {
-            try
+            while (true)
             {
-                await _unsent.WaitAsync(ct);
-                await using var notify = _dataSource.CreateCommand(_notifySql);
-                await notify.ExecuteNonQueryAsync(ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
-            catch (Exception ex)
-            {
-                OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
-                // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
-                try { await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, ct); }
-                catch (OperationCanceledException) { return; }
+                try
+                {
+                    await _unsent.WaitAsync(ct);
+                    notify ??= _dataSource.CreateCommand(_notifySql);
+                    // The reader, not ExecuteNonQuery, which wraps it in one more Task per round.
+                    await using var reader = await notify.ExecuteReaderAsync(ct);
+                    while (await reader.NextResultAsync(ct)) { }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                catch (Exception ex)
+                {
+                    if (notify is not null) await notify.DisposeAsync();
+                    notify = null;
+                    OutboxLogger.LogNotifyFailed(_logger, ex, Channel);
+                    // Bounds the attempts and the log while the database cannot be reached; signals raised meanwhile wait.
+                    try { await Task.Delay(TimeSpan.FromSeconds(1), _timeProvider, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
             }
         }
+        finally { if (notify is not null) await notify.DisposeAsync(); }
     }
 
     /// <summary>Stops listening and sending, and waits until the connections are released.</summary>

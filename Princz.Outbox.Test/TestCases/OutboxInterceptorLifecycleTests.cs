@@ -200,6 +200,121 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "retry" }, await ReadNamesAsync());
     }
 
+    // The dispatch state holds its column default on every new row (O-6) and the mapping says EF never generates it, so the
+    // INSERT leaves those columns out and reads nothing back. With only HasDefaultValue(0), EF added RETURNING retry_count to
+    // every row; before O-6 it sent all five columns.
+    [Fact]
+    public async Task AmbientMessage_Saved_InsertsTheOutboxRowWithoutReadingItBack()
+    {
+        await ResetAsync();
+        var recorder = new RecordCommands();
+        using var context = CreateContext(recorder);
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("first"));
+
+        await context.SaveChangesAsync();
+
+        var inserts = recorder.Commands.Where(sql => sql.Contains("INSERT INTO outbox.", StringComparison.Ordinal)).ToArray();
+        Assert.NotEmpty(inserts);
+        Assert.All(inserts, sql => Assert.DoesNotContain("RETURNING", sql, StringComparison.Ordinal));
+        foreach (var column in new[] { "processed_on_utc", "error", "retry_count", "next_retry_at", "failed_permanently_on_utc" })
+            Assert.All(inserts, sql => Assert.DoesNotContain(column, sql, StringComparison.Ordinal));
+        using var verify = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(0, (await verify.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
+    // A context-bound message is a value entry in its context's list (M14): no object per message once the list has grown.
+    // Before, each was a 72 B node with its claim state. The absolute bound holds for optimized code only.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task ContextBoundMessage_Buffered_AllocatesNoObjectPerMessage()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        // A first save leaves the context's buffer at its grown capacity, so the measured adds only add.
+        foreach (var message in Enumerable.Range(0, 100).Select(i => Message("first " + i)).ToArray())
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+        await context.SaveChangesAsync();
+        var messages = Enumerable.Range(0, 100).Select(i => Message("second " + i)).ToArray();
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        foreach (var message in messages)
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, message);
+        var perMessage = (GC.GetAllocatedBytesForCurrentThread() - before) / (double)messages.Length;
+
+        Assert.True(perMessage < 8, $"Buffering a message allocated {perMessage:F1} B.");
+    }
+
+    // M14: the save claims the context's entries by their count, so one added while the save runs stays pending for the next
+    // save, and a failed save keeps the claimed ones for its retry, in add order.
+    [Fact]
+    public async Task ContextBoundMessage_AddedDuringSave_StaysForTheNextSave()
+    {
+        await ResetAsync();
+        FirstMicroserviceDbContext? target = null;
+        using var context = CreateContext(new AddDuringFirstCommand(() => target!, Message("during")));
+        target = context;
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("before"));
+
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "before" }, await ReadNamesAsync());
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "before", "during" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public async Task ContextBoundMessages_FailedSaveThenRetry_AreWrittenOnceWithTheAmbientOne()
+    {
+        await ResetAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var context = CreateContext(new CancelFirstCommand(cancellation));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound 1"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound 2"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => context.SaveChangesAsync(cancellation.Token));
+        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound 1", "bound 2" }, await ReadNamesAsync());
+    }
+
+    // EF runs every modification batch through ExecuteReader, with or without a RETURNING clause.
+    private sealed class RecordCommands : DbCommandInterceptor
+    {
+        public List<string> Commands { get; } = [];
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            Commands.Add(command.CommandText);
+            return base.ReaderExecutingAsync(command, eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class AddDuringFirstCommand(Func<DbContext> context, ProductAddedEvent message) : DbCommandInterceptor
+    {
+        private bool _add = true;
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_add)
+            {
+                _add = false;
+                OutboxSaveChangesInterceptor.AddPendingMessage(context(), message);
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class CancelFirstCommand(CancellationTokenSource cancellation) : DbCommandInterceptor
     {
         private bool _cancel = true;

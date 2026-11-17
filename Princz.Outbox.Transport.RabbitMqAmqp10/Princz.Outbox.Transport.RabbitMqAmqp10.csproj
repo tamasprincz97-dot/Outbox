@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>Princz.Outbox</RootNamespace>
+
+    <PackageId>Princz.Outbox.Transport.RabbitMqAmqp10</PackageId>
+    <Version>1.2.0-preview.1</Version>
+    <Authors>Tamás Princz</Authors>
+    <Description>Direct RabbitMQ publisher for Princz.Outbox over AMQP 1.0, with the broker's outcome and reason per message.</Description>
+    <PackageTags>outbox;transactional;messaging;rabbitmq;amqp10;dotnet</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
+    <PackageReference Include="DotNext.Threading" />
+    <PackageReference Include="RabbitMQ.AMQP.Client" />
+  </ItemGroup>
+</Project>

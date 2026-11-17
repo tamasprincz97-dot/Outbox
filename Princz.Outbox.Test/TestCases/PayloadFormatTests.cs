@@ -6,6 +6,7 @@ using MemoryPack;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Test.TestUtils;
 using RabbitMQ.Client;
 using Xunit;
 using Princz.Outbox.Compression.Zstd;
@@ -159,8 +160,13 @@ public sealed class PayloadFormatTests
         var order = PayloadFormats.Order(7);
         var buffer = new ArrayBufferWriter<byte>();
         var written = serializer.Serialize(order, buffer);
+        var runtimeBuffer = new ArrayBufferWriter<byte>();
+        var runtimeWritten = serializer.Serialize(order, typeof(FormatOrderPlaced), runtimeBuffer);
+        var byRuntimeType = serializer.Serialize(order, typeof(FormatOrderPlaced));
+        // Both runtime-type overloads write the same bytes.
+        Assert.Equal(byRuntimeType.Content, runtimeBuffer.WrittenSpan.ToArray());
         foreach (var (bytes, rowEncoding) in new OutboxSerializedContent[]
-                 { serializer.Serialize(order), serializer.Serialize(order, typeof(FormatOrderPlaced)), new(buffer.WrittenSpan.ToArray(), written) })
+                 { serializer.Serialize(order), byRuntimeType, new(buffer.WrittenSpan.ToArray(), written), new(runtimeBuffer.WrittenSpan.ToArray(), runtimeWritten) })
         {
             Assert.Equal(encoding, rowEncoding);
             PayloadFormats.AssertSame(order, serializer.Deserialize(bytes, typeof(FormatOrderPlaced), format, rowEncoding));

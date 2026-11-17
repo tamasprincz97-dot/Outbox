@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using DotNext.Buffers;
@@ -113,8 +113,11 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
     {
         var data = new TheoryData<OutboxStorageLayout, string>();
         foreach (var layout in new[] { OutboxStorageLayout.SingleTable, OutboxStorageLayout.Split })
-        foreach (var writer in new[] { "v1", "v1-onetrip", "array", "array-onetrip", "copy", "ef", "interceptor" })
+        {
+            foreach (var writer in new[] { "v1", "v1-onetrip", "array", "array-onetrip", "copy", "ef", "interceptor" })
             data.Add(layout, writer);
+        }
+
         return data;
     }
 
@@ -273,7 +276,7 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         foreach (var lane in new[] { OutboxReadLane.Fresh, OutboxReadLane.Due })
         {
             await using var batch = await store.ReadBatchAsync(10, lane);
-            foreach (var message in batch.Messages) claimed[message.Id] = (message.TraceParent, message.CorrelationId);
+            foreach (var message in batch.Messages) claimed[message.Id] = (message.TraceParent.IsEmpty ? null : System.Text.Encoding.UTF8.GetString(message.TraceParent.Span), message.CorrelationId);
         }
         Assert.Equal(expected, claimed);
 
@@ -343,7 +346,10 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var state = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
         await using (var dead = source.CreateCommand(
             $"UPDATE {state} SET failed_permanently_on_utc = now() WHERE id IN (SELECT id FROM {state} ORDER BY id DESC LIMIT 2)"))
+        {
             Assert.Equal(2, await dead.ExecuteNonQueryAsync());
+        }
+
         using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
 
         var backlog = await store.GetBacklogAsync();

@@ -42,8 +42,8 @@ jobs:
           into: '~'
 
       # Started in a step, not as services: reset-ci.sh needs the containers by name, and they keep their health checks.
-      - name: Start PostgreSQL and RabbitMQ
-        run: bash ci/services.sh
+      - name: Start PostgreSQL, RabbitMQ, Kafka and NATS
+        run: bash ci/services.sh comparison
 
       - name: Measure the base commit
         if: env.LATCHKEY_CI_EVENT_CLASS == 'pr_update'

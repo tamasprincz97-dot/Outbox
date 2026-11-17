@@ -10,7 +10,7 @@ Source: section 3.1 of `docs/reviews/2026-11-09-full-library-review.md` and its 
 
 ## Decision
 
-Nine packages. The name is the category, then the technology. Each references only what its own code uses.
+The original split produced nine packages. The Kafka and NATS transports bring the total to eleven. The name is the category, then the technology. Each references only what its own code uses.
 
 | Category | Package and folder | Holds | References |
 |---|---|---|---|
@@ -20,6 +20,8 @@ Nine packages. The name is the category, then the technology. Each references on
 | Persistence | `Princz.Outbox.Persistence.EFCore` | `OutboxDbContext`, entity mappings, conventions, both migration sets, save-changes interceptor, EF unit of work, EF inbox repository. PostgreSQL only | `Persistence.Npgsql`, `Npgsql.EntityFrameworkCore.PostgreSQL`, EF Core |
 | Transport | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher`, `RabbitMqConfirmedChannel` | runtime, `RabbitMQ.Client`, `DotNext.Threading` |
 | Transport | `Princz.Outbox.Transport.MassTransit` | `MassTransitOutboxPublisher`, `InboxConsumer<T>` | runtime, `MassTransit` |
+| Transport | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher`, options and wire headers | runtime, `Confluent.Kafka` |
+| Transport | `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher`, options and wire headers | runtime, `NATS.Client.JetStream` |
 | Serialization | `Princz.Outbox.Serialization.MemoryPack` | `MemoryPackOutboxSerializer` | Abstractions, `MemoryPack` |
 | Serialization | `Princz.Outbox.Serialization.MessagePack` | `MessagePackOutboxSerializer` (reads legacy JSON through the runtime's JSON serializer) | runtime, `MessagePack` |
 | Compression | `Princz.Outbox.Compression.Zstd` | `ZstdDictionaryOutboxSerializer` | Abstractions, `ZstdSharp.Port` |
@@ -29,7 +31,7 @@ Nine packages. The name is the category, then the technology. Each references on
 1. **A namespace is its package's name.** The two exceptions: `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox` (as `Microsoft.Extensions.*.Abstractions` do), and the EF migrations are in `Princz.Outbox.Persistence.EFCore.Migrations` and `.Migrations.Split`. Every old namespace is gone.
 2. **Folders group files and add no namespace segment.** A moved file kept its relative path (`Outbox/Storage/...`), so `git log --follow` works.
 3. **One Abstractions package, not one per category.** The seam types reference each other across categories: the publisher takes the stored message, the store uses the content-format enum, the unit of work takes the event. Per-category abstraction packages would depend on each other for about thirteen small files. Split one out when a category gains a dependency of its own.
-4. **Internals.** The Abstractions grant none. The runtime lets the two persistence and two transport packages see its internals, and `Persistence.Npgsql` lets `Persistence.EFCore` see its own (`InternalsVisibleTo`). This follows the verified decision on 3.1.5: a public seam for third-party stores is built only when one is wanted. Consequence: the packages are versioned and upgraded together. The packed dependency is `>=` the same version, which NuGet does not hold to an exact match; a host that mixes versions can fail at run time with a missing member. Pin an exact version range in the project files when the packages are first published.
+4. **Internals.** The Abstractions grant none. The runtime lets the two persistence and four transport packages see its internals, and `Persistence.Npgsql` lets `Persistence.EFCore` see its own (`InternalsVisibleTo`). This follows the verified decision on 3.1.5: a public seam for third-party stores is built only when one is wanted. Consequence: the packages are versioned and upgraded together. The packed dependency is `>=` the same version, which NuGet does not hold to an exact match; a host that mixes versions can fail at run time with a missing member. Pin an exact version range in the project files when the packages are first published.
 5. **One registration class per package**, in the package's namespace.
 6. **No Interop package** until something needs one.
 
@@ -52,7 +54,7 @@ Nine packages. The name is the category, then the technology. Each references on
 
 ## Consequences
 
-- A host on SQL Server, Kafka or another broker installs `Princz.Outbox` and implements the seams. An assembly of event contracts installs `Princz.Outbox.Abstractions` alone.
+- A host on SQL Server or a broker without a transport package installs `Princz.Outbox` and implements the relevant seam. An assembly of event contracts installs `Princz.Outbox.Abstractions` alone.
 - The runtime building without Npgsql, EF Core, MassTransit and RabbitMQ.Client is checked by every build, and `PackageBoundaryTests` holds each package's allowed references and its namespace.
 - Every host changes its `using` lines once. Logging filters by category change.
 - Inside `Princz.Outbox.Persistence.*` and `Princz.Outbox.Transport.*` the names `Npgsql` and `MassTransit` resolve to the library's own namespaces first; code there imports the driver at the top of the file or writes `global::`.
@@ -84,6 +86,7 @@ Found by name after the move (a first pass, not a proof): the internal types of 
 | runtime | `Persistence.EFCore` | `OutboxEventId` | none |
 | runtime | `Transport.RabbitMq` | `OutboxErrorText`, `OutboxThrowHelper` | none |
 | runtime | `Transport.MassTransit` | `InboxConsumerId`, `OutboxEventId`, `OutboxLogger` | none |
+| runtime | `Transport.Kafka`, `Transport.Nats` | `OutboxErrorText` | none |
 | `Persistence.Npgsql` | `Persistence.EFCore` | `NpgsqlInboxInsert`, `OutboxWriterLifetime` | the `Func<NpgsqlConnection>` constructors of both stores; `Lanes`, `Configure`, `AddRetention` and `RegisteredLayout` of `NpgsqlOutboxServiceCollectionExtensions` |
 
 What this says about a public seam (option C):

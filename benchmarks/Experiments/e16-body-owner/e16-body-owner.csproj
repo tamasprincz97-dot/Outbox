@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <RunAnalyzers>false</RunAnalyzers><AssemblyName>E16.BodyOwner</AssemblyName><RootNamespace>E16BodyOwner</RootNamespace>
+    <!-- Workstation concurrent GC, the console default; the run records it. Pass -p:ServerGarbageCollection=true to compare. -->
+  </PropertyGroup>
+  <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
+  <ItemGroup>
+    <!-- The client alone: no library code stands between the two arms. -->
+    <PackageReference Include="RabbitMQ.Client" />
+  </ItemGroup>
+</Project>

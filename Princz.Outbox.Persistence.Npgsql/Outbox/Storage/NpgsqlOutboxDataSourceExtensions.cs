@@ -31,13 +31,17 @@ public static class NpgsqlOutboxDataSourceExtensions
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrentBatches);
         var settings = builder.ConnectionStringBuilder;
         settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches + 1;
-        settings.MaxPoolSize = concurrentBatches + 3;
+        settings.MaxPoolSize = concurrentBatches + ConnectionsBesideFreshLanes;
         settings.NoResetOnClose = true;
         settings.Enlist = false;
         settings.Pooling = true;
         settings.Multiplexing = false;
-        settings.KeepAlive = 30;
+        settings.KeepAlive = KeepAliveSeconds;
         if (string.IsNullOrEmpty(settings.ApplicationName)) settings.ApplicationName = "outbox-dispatcher";
         return builder;
     }
+
+    // The retry lane, and room for dead-letter reads, replays and the oldest-pending gauge.
+    private const int ConnectionsBesideFreshLanes = 3;
+    private const int KeepAliveSeconds = 30;
 }

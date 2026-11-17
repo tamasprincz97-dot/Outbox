@@ -1,6 +1,7 @@
-# Disposable PostgreSQL and RabbitMQ for the benchmark harnesses. The harnesses truncate the outbox schemas.
+# Disposable PostgreSQL, RabbitMQ, Kafka and NATS for the benchmark harnesses. The harnesses truncate the outbox schemas.
 #
 #   docker compose -f benchmarks/compose.yml up -d              comparisons, tuning, gates: checkpoints every 30 min
+#   docker compose -f benchmarks/compose.yml up -d pg rabbit    without the Kafka and NATS brokers (tuning, gates)
 #   PG_CHECKPOINT_TIMEOUT=30s  docker compose -f benchmarks/compose.yml up -d pg     E12, worst case for full-page images
 #   PG_CHECKPOINT_TIMEOUT=5min docker compose -f benchmarks/compose.yml up -d pg     E12, steady state: windows of 11 min or more
 #   docker compose -f benchmarks/compose.yml down -v            remove both, data included
@@ -32,3 +33,34 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: compare
       RABBITMQ_DEFAULT_PASS: compare
+
+  # One KRaft node. The listener port is the host port, so the advertised address works from the host.
+  # One replica: acks=all is a page-cache append, not an fsync. The -fsync rows use a topic with flush.messages=1.
+  kafka:
+    image: apache/kafka:4.4.0
+    container_name: outbox-comparisons-kafka
+    ports: ["127.0.0.1:39092:39092"]
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:39092,CONTROLLER://:39093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://127.0.0.1:39092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:39093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_HEAP_OPTS: -Xms512m -Xmx512m
+
+  # JetStream with file storage. One replica: a PubAck is a page-cache write, fsynced every 2 min by default.
+  nats:
+    image: nats:2.15.3-alpine
+    container_name: outbox-comparisons-nats
+    ports: ["127.0.0.1:44222:4222"]
+    command: ["-js", "-sd", "/data", "-m", "8222"]

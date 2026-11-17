@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace Princz.Outbox;
 
 /// <summary>Durable storage operations independent of the broker and application DbContext.</summary>
@@ -55,8 +57,10 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// The save never depends on the claim: when the claim fails after the commit, the result still carries the saved
     /// counts, with no next batch. A null <see cref="OutboxSavedAndNext.Next"/> means nothing was claimed, so the caller reads
     /// as usual; a batch without messages means the lane had no eligible row. The caller owns the next batch and disposes it.
-    /// The default saves and claims nothing.
+    /// The default saves and claims nothing. Await the returned value exactly once.
     /// </remarks>
+    // Pooled: a store that keeps the default pays no box per batch when its save suspends.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         int batchSize, CancellationToken ct = default) => new(await SaveAsync(confirmed, failures, ct), null);
 }
@@ -70,13 +74,17 @@ public enum OutboxReadLane
     Due,
 }
 
-/// <summary>The content memory is valid only until its owning batch is disposed. <paramref name="Format"/> and
+/// <summary>The content and traceparent memory are valid until their owning batch is disposed. <paramref name="Format"/> and
 /// <paramref name="Encoding"/> are the row's stored content_format and content_encoding. <paramref name="TraceParent"/> is the
-/// W3C traceparent of the Activity that enqueued the row (null when none was recorded); <paramref name="CorrelationId"/> is
-/// <see cref="IOutboxCorrelated.CorrelationId"/> of an event that carries one.</summary>
+/// UTF-8 W3C traceparent of the Activity that enqueued the row (empty when none was recorded). <paramref name="CorrelationId"/> is
+/// <see cref="IOutboxCorrelated.CorrelationId"/> of an event that carries one. <paramref name="ContentLease"/> lets a transport keep
+/// the content alive past its batch; it is null when the store cannot do that, and a publisher then finishes reading the
+/// content before its call returns.</summary>
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
-    OutboxContentFormat Format, OutboxContentEncoding Encoding, string? TraceParent = null, Guid? CorrelationId = null);
+    OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null,
+    IOutboxContentLease? ContentLease = null);
 /// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
 /// save (null when none was claimed).</summary>
@@ -84,5 +92,23 @@ public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOut
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
 /// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
-public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter);
-public sealed record OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter)
+{
+    // Ticks and a flag instead of TimeSpan?: 40 bytes instead of 48. A null delay always stores zero ticks, so equality holds.
+    private readonly long _retryAfterTicks = RetryAfter.GetValueOrDefault().Ticks;
+    private readonly bool _hasRetryAfter = RetryAfter.HasValue;
+
+    /// <summary>How long after the save the row is due again; null dead-letters it.</summary>
+    public TimeSpan? RetryAfter
+    {
+        get => _hasRetryAfter ? TimeSpan.FromTicks(_retryAfterTicks) : null;
+        init
+        {
+            _retryAfterTicks = value.GetValueOrDefault().Ticks;
+            _hasRetryAfter = value.HasValue;
+        }
+    }
+}
+/// <summary>One dead-lettered row for an administrator. A value: a page of rows is one array, with no object per row.</summary>
+public readonly record struct OutboxDeadLetter(Guid Id, int TypeId, int RetryCount, string? Error, DateTime FailedOnUtc);

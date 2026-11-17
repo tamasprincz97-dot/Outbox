@@ -9,8 +9,12 @@ using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Compression.Zstd;
 using Princz.Outbox.Serialization.MemoryPack;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Transport.Kafka;
+using Princz.Outbox.Transport.KafkaDekaf;
 using Princz.Outbox.Transport.MassTransit;
+using Princz.Outbox.Transport.Nats;
 using Princz.Outbox.Transport.RabbitMq;
+using Princz.Outbox.Transport.RabbitMqAmqp10;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -27,13 +31,20 @@ public class PackageBoundaryTests
     private static readonly Assembly PersistenceEFCore = typeof(OutboxDbContext).Assembly;
     private static readonly Assembly TransportRabbitMq = typeof(RabbitMqOutboxPublisher).Assembly;
     private static readonly Assembly TransportMassTransit = typeof(MassTransitOutboxPublisher).Assembly;
+    private static readonly Assembly TransportKafka = typeof(KafkaOutboxPublisher).Assembly;
+    private static readonly Assembly TransportNats = typeof(NatsOutboxPublisher).Assembly;
+    private static readonly Assembly TransportRabbitMqAmqp10 = typeof(RabbitMqAmqp10OutboxPublisherOptions).Assembly;
+    private static readonly Assembly TransportKafkaDekaf = typeof(KafkaDekafOutboxPublisherOptions).Assembly;
     private static readonly Assembly SerializationMemoryPack = typeof(MemoryPackOutboxSerializer).Assembly;
     private static readonly Assembly SerializationMessagePack = typeof(MessagePackOutboxSerializer).Assembly;
     private static readonly Assembly CompressionZstd = typeof(ZstdDictionaryOutboxSerializer).Assembly;
 
     // A reference whose name starts with one of these is a storage, a broker client, a codec or another package of this library.
     private static readonly string[] Specific =
-        ["Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox"];
+        [
+            "Npgsql", "Microsoft.EntityFrameworkCore", "MassTransit", "RabbitMQ.Client", "RabbitMQ.AMQP.Client", "Amqp.Net", "Confluent.Kafka", "Dekaf", "NATS",
+            "MemoryPack", "MessagePack", "ZstdSharp", "Princz.Outbox",
+        ];
 
     private static string[] SpecificReferences(Assembly assembly) =>
     [
@@ -52,13 +63,16 @@ public class PackageBoundaryTests
         Assembly[] assemblies =
         [
             Abstractions, Runtime, PersistenceNpgsql, PersistenceEFCore, TransportRabbitMq, TransportMassTransit,
-            SerializationMemoryPack, SerializationMessagePack, CompressionZstd,
+            TransportKafka, TransportNats, TransportRabbitMqAmqp10, TransportKafkaDekaf, SerializationMemoryPack, SerializationMessagePack,
+            CompressionZstd,
         ];
         Assert.Equal(
             [
                 AbstractionsName, RuntimeName, NpgsqlName, "Princz.Outbox.Persistence.EFCore", "Princz.Outbox.Transport.RabbitMq",
-                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Serialization.MemoryPack",
-                "Princz.Outbox.Serialization.MessagePack", "Princz.Outbox.Compression.Zstd",
+                "Princz.Outbox.Transport.MassTransit", "Princz.Outbox.Transport.Kafka", "Princz.Outbox.Transport.Nats",
+                "Princz.Outbox.Transport.RabbitMqAmqp10", "Princz.Outbox.Transport.KafkaDekaf", "Princz.Outbox.Serialization.MemoryPack",
+                "Princz.Outbox.Serialization.MessagePack",
+                "Princz.Outbox.Compression.Zstd",
             ],
             assemblies.Select(assembly => assembly.GetName().Name));
     }
@@ -72,6 +86,8 @@ public class PackageBoundaryTests
             (Abstractions, RuntimeName), (Runtime, RuntimeName), (PersistenceNpgsql, NpgsqlName),
             (PersistenceEFCore, "Princz.Outbox.Persistence.EFCore"), (TransportRabbitMq, "Princz.Outbox.Transport.RabbitMq"),
             (TransportMassTransit, "Princz.Outbox.Transport.MassTransit"),
+            (TransportKafka, "Princz.Outbox.Transport.Kafka"), (TransportNats, "Princz.Outbox.Transport.Nats"),
+            (TransportRabbitMqAmqp10, "Princz.Outbox.Transport.RabbitMqAmqp10"), (TransportKafkaDekaf, "Princz.Outbox.Transport.KafkaDekaf"),
             (SerializationMemoryPack, "Princz.Outbox.Serialization.MemoryPack"),
             (SerializationMessagePack, "Princz.Outbox.Serialization.MessagePack"), (CompressionZstd, "Princz.Outbox.Compression.Zstd"),
         ];
@@ -109,6 +125,23 @@ public class PackageBoundaryTests
     [Fact]
     public void TransportRabbitMq_ReferencesOnlyTheRabbitMqClient() =>
         Assert.Equal([RuntimeName, AbstractionsName, "RabbitMQ.Client"], SpecificReferences(TransportRabbitMq));
+
+    [Fact]
+    public void TransportKafka_ReferencesOnlyTheKafkaClient() =>
+        Assert.Equal(["Confluent.Kafka", RuntimeName, AbstractionsName], SpecificReferences(TransportKafka));
+
+    [Fact]
+    public void TransportNats_ReferencesOnlyTheNatsClient() =>
+        Assert.Equal(["NATS.Client.Abstractions", "NATS.Client.Core", "NATS.Client.JetStream", RuntimeName, AbstractionsName], SpecificReferences(TransportNats));
+
+    [Fact]
+    public void TransportRabbitMqAmqp10_ReferencesOnlyTheAmqp10Client() =>
+        Assert.Equal(["Amqp.Net", RuntimeName, AbstractionsName, "RabbitMQ.AMQP.Client"], SpecificReferences(TransportRabbitMqAmqp10));
+
+    /// <summary>The Dekaf package must not need the Confluent one: a host that chose it ships no native library.</summary>
+    [Fact]
+    public void TransportKafkaDekaf_ReferencesOnlyTheDekafClient() =>
+        Assert.Equal(["Dekaf", "Dekaf.Abstractions", RuntimeName, AbstractionsName], SpecificReferences(TransportKafkaDekaf));
 
     [Fact]
     public void TransportMassTransit_ReferencesOnlyMassTransit()
@@ -198,7 +231,7 @@ public class PackageBoundaryTests
     private sealed class PlainSession : IInboxProcessingSession
     {
         public System.Data.Common.DbTransaction Transaction => null!;
-        public Task CommitAsync(CancellationToken ct = default) => Task.CompletedTask;
+        public ValueTask CommitAsync(CancellationToken ct = default) => ValueTask.CompletedTask;
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

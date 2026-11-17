@@ -63,5 +63,5 @@ public class AmqpTypeNameBenchmark
     public string StringPerMessage() => TypeId.ToString(CultureInfo.InvariantCulture);
 
     [Benchmark]
-    public string CachedPerTypeId() => RabbitMqOutboxPublisher.TypeName(TypeId);
+    public string CachedPerTypeId() => OutboxWireText.TypeName(TypeId);
 }

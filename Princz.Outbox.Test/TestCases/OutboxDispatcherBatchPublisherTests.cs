@@ -84,6 +84,31 @@ public sealed class OutboxDispatcherBatchPublisherTests
         Assert.Null(deadLettered.RetryAfter);
     }
 
+    /// <summary>
+    /// A list that copies its ids gets them read in one call and compacted in place; any other list is read row by row.
+    /// Both confirm the same ids, in batch order.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Confirmed_AreThePublishedIdsInOrder_WhetherOrNotTheListCopiesItsIds(bool copiesIds)
+    {
+        var store = new MemoryOutboxStore(6);
+        var publisher = new BatchPublisher((_, results, _, _) =>
+        {
+            var written = results.Span;
+            for (var i = 0; i < 6; i++) written[i] = i % 3 == 1 ? OutboxPublishResult.Failed("no") : OutboxPublishResult.Published;
+            return default;
+        });
+
+        var result = await Dispatcher(copiesIds ? store : new PlainListStore(store), publisher, parallelism: 4).DispatchAsync();
+
+        Assert.Equal(new OutboxDispatchResult(Acquired: 6, Acknowledged: 4, Retried: 2), result);
+        var batch = Assert.Single(store.Batches);
+        Assert.Equal(new[] { 0, 2, 3, 5 }.Select(i => store.Messages[i].Id), batch.Confirmed);
+        Assert.Equal(new[] { 1, 4 }.Select(i => store.Messages[i].Id), batch.Failures!.Select(f => f.Id));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -163,6 +188,25 @@ public sealed class OutboxDispatcherBatchPublisherTests
         {
             PublishParallelism = parallelism, PublishBatchTimeout = timeout ?? TimeSpan.FromSeconds(30), BatchPublish = true,
         }), NullLogger<OutboxDispatcher>.Instance);
+
+    /// <summary>Hands the dispatcher each batch's messages as a plain array, which has no id copy of its own.</summary>
+    private sealed class PlainListStore(IOutboxStore inner) : IOutboxStore
+    {
+        public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) =>
+            new Batch(await inner.ReadBatchAsync(batchSize, lane, ct));
+
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
+
+        private sealed class Batch(IOutboxReadBatch inner) : IOutboxReadBatch
+        {
+            public IReadOnlyList<OutboxStoredMessage> Messages { get; } = [.. inner.Messages];
+            public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+                CancellationToken ct = default) => inner.SaveAsync(confirmed, failures, ct);
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
+    }
 
     private sealed class BatchPublisher(
         Func<IReadOnlyList<OutboxStoredMessage>, Memory<OutboxPublishResult>, int, CancellationToken, ValueTask> publishBatch) : IOutboxBatchPublisher

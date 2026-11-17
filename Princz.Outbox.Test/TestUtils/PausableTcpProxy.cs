@@ -1,0 +1,111 @@
+using System.Net;
+using System.Net.Sockets;
+
+namespace Princz.Outbox.Test.TestUtils;
+
+/// <summary>
+/// A TCP proxy on a loopback port that can stop forwarding what the client sends, so the client's socket buffer fills
+/// and its writes stand still: a broker that has stopped reading, made certain instead of raced for. What the server
+/// sends is always forwarded.
+/// </summary>
+internal sealed class PausableTcpProxy : IAsyncDisposable
+{
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly string _host;
+    private readonly int _port;
+    private readonly Lock _gate = new();
+    private readonly List<Task> _running = [];
+    private volatile TaskCompletionSource? _paused;
+
+    private PausableTcpProxy(string host, int port) => (_host, _port) = (host, port);
+
+    public static PausableTcpProxy Start(string host, int port)
+    {
+        var proxy = new PausableTcpProxy(host, port);
+        // Accepted sockets inherit it. While paused, the proxy then takes little of what the client sends, so a stall
+        // does not depend on how far this machine lets a loopback receive buffer grow.
+        proxy._listener.Server.ReceiveBufferSize = 64 * 1024;
+        proxy._listener.Start();
+        proxy.Track(proxy.AcceptAsync());
+        return proxy;
+    }
+
+    /// <summary>The loopback port to connect to in place of the server's.</summary>
+    public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+    /// <summary>Stops forwarding the client's bytes after the read in progress.</summary>
+    public void Pause() => _paused ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void Resume()
+    {
+        var paused = _paused;
+        _paused = null;
+        paused?.TrySetResult();
+    }
+
+    private void Track(Task task)
+    {
+        lock (_gate) _running.Add(task);
+    }
+
+    private async Task AcceptAsync()
+    {
+        try
+        {
+            while (true)
+            {
+                var client = await _listener.AcceptTcpClientAsync(_stop.Token);
+                Track(ServeAsync(client));
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (SocketException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private async Task ServeAsync(TcpClient client)
+    {
+        using var _ = client;
+        using var server = new TcpClient { NoDelay = true };
+        try
+        {
+            await server.ConnectAsync(_host, _port, _stop.Token);
+            // When either direction ends, the sockets close and the other direction ends with them.
+            await Task.WhenAny(PumpAsync(client.GetStream(), server.GetStream(), pausable: true),
+                PumpAsync(server.GetStream(), client.GetStream(), pausable: false));
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        catch (SocketException) { }
+    }
+
+    private async Task PumpAsync(NetworkStream from, NetworkStream to, bool pausable)
+    {
+        var buffer = new byte[64 * 1024];
+        try
+        {
+            while (true)
+            {
+                if (pausable && _paused is { } paused) await paused.Task.WaitAsync(_stop.Token);
+                var read = await from.ReadAsync(buffer, _stop.Token);
+                if (read == 0) return;
+                await to.WriteAsync(buffer.AsMemory(0, read), _stop.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _stop.CancelAsync();
+        _listener.Stop();
+        Task[] running;
+        lock (_gate) running = [.. _running];
+        await Task.WhenAll(running);
+        _listener.Dispose();
+        _stop.Dispose();
+    }
+}

@@ -10,13 +10,12 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// Npgsql's pool on disposal. A duplicate returns as soon as the insert reports the conflict; its rollback and the return
 /// of its connection finish in the background, so the connection stays busy for as long as before.
 /// </summary>
-internal sealed class NpgsqlInboxRepository : IInboxRepository
+internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource) : IInboxRepository
 {
-    private readonly NpgsqlDataSource _dataSource;
+    private readonly NpgsqlDataSource _dataSource = dataSource;
 
-    public NpgsqlInboxRepository(NpgsqlDataSource dataSource) => _dataSource = dataSource;
-
-    public async Task<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
         var connection = await _dataSource.OpenConnectionAsync(ct);
         NpgsqlTransaction? transaction = null;
@@ -46,6 +45,10 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
         }
     }
 
+    /// <summary>The data source does not retry, so the attempt runs once.</summary>
+    public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+        CancellationToken ct = default) => attempt(state, ct);
+
     /// <summary>
     /// Ends a duplicate's empty transaction after the caller has its answer. Nothing awaits this, so it never throws. A
     /// rollback that fails leaves a broken connection, which Npgsql closes instead of pooling when it is disposed.
@@ -57,8 +60,10 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
             try { await transaction.DisposeAsync(); }
             finally { await connection.DisposeAsync(); }
         }
-        // ponytail: not logged, since the repository has no logger; the next use of the database reports the same fault.
-        catch (Exception) { }
+        catch (Exception)
+        {
+            // ponytail: not logged, since the repository has no logger; the next use of the database reports the same fault.
+        }
     }
 
     private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession
@@ -67,13 +72,14 @@ internal sealed class NpgsqlInboxRepository : IInboxRepository
         private bool _committed;
         public DbTransaction Transaction => transaction;
 
-        public async Task CommitAsync(CancellationToken ct = default)
+        // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
+        public ValueTask CommitAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
-                ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
-            await transaction.CommitAsync(ct);
+                ThrowHelper.ThrowInvalidOperationException("The inbox session's commit has already been started.");
             _committed = true;
+            return new ValueTask(transaction.CommitAsync(ct));
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]

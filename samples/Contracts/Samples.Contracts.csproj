@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The event contracts. They reference Princz.Outbox.Abstractions, plus the codec packages for their attributes only:
+       PaymentCaptured carries MemoryPack and MessagePack contracts so the billing service can store it in either format. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" />
+    <PackageReference Include="MemoryPack" />
+    <PackageReference Include="MessagePack" />
+  </ItemGroup>
+</Project>

@@ -8,7 +8,7 @@ These options are explicit choices. They preserve durable initial saves, persist
 services.AddNpgsqlOutboxServices(dataSource, writerMode: OutboxWriterMode.Array);
 ```
 
-Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
+Factory-created Npgsql writers expose `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction` for business commands. Cast the returned unit, enlist commands in that transaction, and finish with the unit's `CommitAsync`. Do not commit or dispose those resources independently. A unit commits once: a second `CommitAsync` while the first runs throws `InvalidOperationException` at once, on the Npgsql and the EF writers alike. Both rollback and commit of business writes together with the new memory-publish path are covered by integration tests.
 
 Modes are `Array` (the default: typed UNNEST), `Batch` (formerly `Compatibility`: one INSERT per message in one pooled `NpgsqlBatch`, one SQL text with every value a parameter) and `Copy` (binary COPY). The `useArrayInsert` and `useBinaryCopy` flags were removed; `OutboxWriterMode` is the only selector.
 
@@ -26,7 +26,7 @@ Use it when you accept this cost: the ambiguous window now covers the insert as 
 
 ## Publishing committed bytes from memory (removed)
 
-This mode inserted rows with a lease so a local queue could publish them without reading them back. It depended on persisted leases, which the row-lock dispatcher removed, so selecting it now throws. Its measured gain was small outside multi-message transactions. Earlier results remain in [the result notes](results-2026-11-04.md).
+This mode inserted rows with a lease so a local queue could publish them without reading them back. It depended on persisted leases, which the row-lock dispatcher removed (`b1c94aa`). The mode, its queue and its options (`CommittedBatchCapacity`, `MaxCommittedBatchBytes`) no longer exist, so there is nothing left to select. [Why it is not being rebuilt](sample-apps-2026-11-13.md) is in the 2026-11-13 write-up, under "Sharing one batch object". Its measured gain was small outside multi-message transactions. Earlier results remain in [the result notes](results-2026-11-04.md).
 
 ## Bounded overlapping dispatch batches
 
@@ -55,6 +55,20 @@ This is overlapping batch dispatch, not arbitrary prefetch or an unbounded chann
 What changes with the batch path: a batch's in-flight messages share one channel instead of four, so a message that closes the channel interrupts up to `PublishParallelism` messages of its batch. They are republished alone, and the rest of the batch goes on a replacement channel.
 
 Measured on 2026-11-12, and off by default since. The gate was the publisher lane at parallelism 16 reaching the per-message rate at 64 (plan 2026-11-11, item C1), and it was not met: 0.79x on a quiet host, below it in 10 of 10 rounds, and 18% to 26% behind in four CI runs. What the path gives: 10% less allocation per batch at parallelism 16 and 28% less at 64, about 1.1x its per-message twin at 64, level with it at 16 ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md), [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md)). Not measured: duplicates after a broker stall on this path (E3 with `--batch-publish`). The comparison rows `PrinczDispatcher-p16-batch` and `-p64-batch` run it next to their default twins.
+
+## Zero-copy publish body (RabbitMQ.Client 7.3)
+
+`RabbitMqOutboxPublisherOptions.ZeroCopyBody`, default off. With it on, the publisher passes each payload to RabbitMQ.Client 7.3's `bodyOwner` publish. The client then writes the body from the batch's own memory into its socket pipe, where it otherwise copies it into a pooled buffer of its own first. That is one copy fewer per message, not none.
+
+What it needs: a message with a `ContentLease` (`IOutboxContentLease`). `OutboxMessageBatch` is the lease of every message it hands out, so the Npgsql stores and `OutboxMessageBatch.CopyFrom` qualify. A message without a lease is copied as before.
+
+What changes: the client reads the payload until its write loop has flushed it, which can be after the publish deadline when the broker has stopped reading. The publisher still returns at the deadline. A batch that ends while the client holds one of its payloads leaves its slab to those holds and takes a new one, so the transaction, the row locks and the connection end on time, and the next batch cannot overwrite bytes that are still being sent. The last hold returns the slab to the array pool.
+
+What it costs: one interlocked hold per message; one hold object for a batch instance, at its first hold; and a new slab and hold object for the next batch whenever a batch ends with a payload still held. That last case is not only a broker stall. The client releases a body just after its flush, and the broker's confirm can arrive before that. A store that saves outcomes over a round trip ends its batch later than that. The publishers lane saves to memory, so it shows the case: in one smoke-run cell on the shared VM (51,200-byte payloads, batch 100, one sample of two iterations) the `-zerocopy-p16` row allocated 4.3 MB per batch against 76 KB for its control. That is a lead from one sample and decides nothing.
+
+`RabbitMQ.Client` 7.3.0-beta.0 is a prerelease. `RabbitMqClientBodyOwnerTests` pins that the client releases the owner exactly once after a confirmed publish, an empty body, a publish whose token was already canceled and a publish on a closed channel.
+
+Measurement: none yet. E8 found dispatch allocating about 0.02x the payload, so the expected gain is processor time per message for large payloads. E16 (`benchmarks/Experiments/e16-body-owner`, client level: copy against owner) and the `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `-zerocopy-batch-p16` rows of the publishers lane measure it; each row's control is the row of the same name without `-zerocopy`. The gate of [the plan](../superpowers/plans/2026-11-14-rabbitmq-client-7.3.md): the option stays only if E16 shows the owner arm ahead in processor time per message at a payload size that matters, with ranges that do not overlap.
 
 ## Save and next claim in one round trip
 
@@ -89,6 +103,8 @@ services.AddOutboxCompletion(OutboxCompletion.DeleteMessage); // opt-in; before 
 ```
 
 `DeleteMessage`: the save deletes each published message instead of setting `processed_on_utc`. The statement keeps the completion's safety check: every id must delete exactly one row of the batch, or a division by zero aborts the transaction before the `COMMIT` in the same command. In experiment E4 ([write-up](experiments-2026-11-08.md#e4-delete-on-completion-vs-update-plus-cleanup)) it wrote 35-47% less WAL at 512 B payloads, left half the dead tuples and cut cleanup from 225 to 28 ms, because the UPDATE rewrites the row with its inline payload and cleanup deletes it again later. At 8 KiB (TOAST) it removed the cleanup stalls, and the drain looked about 12% slower, within noise (3 runs, 45 s); 128 KiB and compressible payloads were not measured, so it is not the default. The cost: no processed history (no audit or query of published messages), and `ProcessedRetentionDuration` has no effect; the cleanup service still deletes dead letters and inbox rows. Retries, dead letters and replay are unchanged, and inbox deduplication does not depend on outbox rows. A store built by hand takes `new NpgsqlPooledOutboxStore(source) { Completion = OutboxCompletion.DeleteMessage }` (or the lane store); the mode is fixed per store, so its pooled save commands never mix statements.
+
+`DeleteInline` uses PostgreSQL's `pg_column_size(content)` to delete confirmed rows at or below 2,000 stored payload bytes. Larger rows are marked processed and retained on both layouts. This approximates inline storage under default TOAST settings. Compression, row width and custom TOAST settings affect the approximation. Select it with `services.AddOutboxCompletion(OutboxCompletion.DeleteInline)`. The default is `MarkProcessed` pending the quiet-host gate.
 
 ## Storage layout
 
@@ -130,6 +146,88 @@ The lower-level `AddMessagePackOutboxSerializer(...)` keeps its existing contrac
 The core `IOutboxSerializer.DeserializeMemory` default method preserves existing custom serializers while allowing memory-based codecs to avoid the span-to-array copy. The normal MassTransit publisher now calls that method and continues to produce its usual MassTransit transport envelope.
 
 The direct RabbitMQ adapter sends stored bytes, including the header. Set `RabbitMqOutboxPublisherOptions.Serializer` to the same resolved serializer used by the producer. `IOutboxSerializer.GetContentType` identifies each row, so legacy JSON retains `application/json` and new MessagePack uses `MessagePackOutboxSerializer.ContentType`. An explicit publisher `ContentType` overrides all rows; omit it for mixed tables. Without a serializer or override, payloads starting with `{` or `[` keep JSON metadata and anything else is sent as `application/octet-stream`. That is a first-byte check, so set `Serializer` for binary rows. Receivers need the matching decoder and legacy fallback; a raw MessagePack decoder alone does not understand the outbox version header.
+
+## Direct RabbitMQ over AMQP 1.0
+
+`RabbitMqAmqp10OutboxPublisher` in `Princz.Outbox.Transport.RabbitMqAmqp10`, on `RabbitMQ.AMQP.Client` 1.4.1. Register it as `IOutboxPublisher` over a connection the host owns. It awaits the broker's outcome for each message on one sender link per routing key, allocates per message and has no batch path, so `OutboxOptions.BatchPublish` does not change it. The README section "Publishing over AMQP 1.0" has the message mapping and the outcomes.
+
+| Option | Default | What it does | Measurement |
+|---|---|---|---|
+| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text, which is what the AMQP 0.9.1 publisher sends. `Uuid` sends AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `DeliveryDelayForType` | none | A delay per type id, counted from the publish. The delegate is asked when a type id is first published and its answer is kept, so it must give the same answer for the same type id (two first publishes at once can both ask). A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
+| `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
+| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more content bytes is dead-lettered without being sent. Null sends everything | none |
+
+Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it: every publish on that connection is then an outage until the host replaces the connection and the publisher. `AnOversizedMessage_WithNoLocalLimit_EndsTheSession_AndEveryLaterPublishOnTheConnectionIsAnOutage` pins this; when it fails, the client or the broker has changed and the limit can be optional again.
+
+What the publisher does about a link that stops working. These are fixed, not options:
+
+| Situation | Result | What happens next |
+|---|---|---|
+| The target was deleted (`amqp:not-found`, `amqp:resource-deleted`) or is closed to the user (`amqp:unauthorized-access`) | `Outage` when the publisher has one target; `Unavailable` when `RoutingKeyForType` is set, so the rows of that target are charged while the others publish | The link is dropped. A publish opens a new one once the target exists |
+| The client refuses a send itself with the link's old error (the broker detached the link, and client 1.4.1 goes on reporting it open) | `Interrupted`, so the dispatcher republishes the message alone; `Unavailable` when it was sent alone | The link is dropped and the next send opens a new one |
+| A link cannot be opened | As the first row for a missing target, otherwise `Outage` | The failure is kept for one second, so the sends waiting for that link share it. The publisher closes the publisher object the client leaves registered in the connection |
+| A send passed its deadline | The publish throws `OperationCanceledException` | The client keeps the send. With 128 of them unanswered on a link, further publishes there are an `Outage` and are not handed to the client. Sends already with the client then can pass their deadline too, so a link holds up to 127 plus the sends in flight at that moment |
+| After a connection recovery the client gave up reattaching a sender (it tries twice) | `Outage` | After 30 seconds like that the link is dropped and the next send opens a new one |
+
+Leads, not measurements: a probe on 2026-11-14 (16 publishes in flight, 512-byte bodies, one link) showed about 9,100 messages per second and about 3.2 KB allocated per message, and a smoke run of the publishers lane on 2026-11-15 showed about 4 KB plus the payload size per message. Both were one run on a shared VM. The `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` rows of the publishers lane measure it against `RabbitMQ.Client-confirmed-raw-p16` and `-p64`. The owner decides from them whether the package ships and whether it needs a batch path first.
+
+## Kafka and NATS JetStream publishers
+
+Register one publisher as `IOutboxPublisher`. `OutboxOptions.BatchPublish` enables its batch path, and `PublishParallelism` caps outstanding deliveries per dispatch batch. The optional `TopicForType` and `SubjectForType` callbacks can run more than once during concurrent first use of a type id. Keep them deterministic and free of side effects. `ContentType` overrides the stored format's mapping, and `Serializer` supplies the mapping for custom formats.
+
+Kafka defaults to `acks=all` and idempotence. With `acks=1`, explicitly turn off idempotence. The publisher requires broker acknowledgements and owns its producer. `message.timeout.ms` defaults to 20 seconds unless you set it or `delivery.timeout.ms`; keep it below `PublishBatchTimeout`, or a stalled broker leaves a queued copy for each time the dispatcher sends the row again. A request already on the wire still waits for `request.timeout.ms`. Messages have a null key; `KeyByCorrelationId` sends a row's correlation id (the header's text) as the key, so rows that share one go to one partition. That does not order them, because publishes run concurrently and retries come later. A missing or unauthorized topic is `Unavailable`: with `TopicForType`, the rows of one bad topic are charged while the others publish, and when nothing publishes the batch counts as an outage. `OnError` can forward client diagnostics to the host logger. A broker-side batch rejection can affect multiple records, so the dispatcher retries interrupted records in separate single-record Kafka batches. Cancellation after a send was accepted or shutdown without a report leaves the delivery outcome unknown. Not measured: the payload copy allocates one array per message unless the previous message on that thread had the same length (Confluent sends only whole arrays), which the fixed-size comparison rows do not show; and with librdkafka's `linger.ms` of 5 ms a batch lane waits about 5 ms per `PublishParallelism` messages, which the `-linger0` comparison rows price.
+
+NATS uses a host-owned connection and a subject captured by a provisioned JetStream stream. `AckTimeout` defaults to the connection's request timeout and should fit within the dispatch deadline. A PubAck with the stream and stored sequence confirms delivery, including a duplicate within JetStream's deduplication window. After cancellation during an open-connection request, the client may already have sent it. In the single-publish API this cancellation propagates. In the batch API the outcome is `Unavailable`. A store the stream refused (err_code 10077: a stream or per-subject limit with `DiscardNew`) and a duplicate id still being stored (10158) are `Unavailable` too, so they are charged only when another message of the batch was published.
+
+See the [comparison harness](../../benchmarks/Outbox.Comparisons/README.md) for the publishing and end-to-end workloads.
+
+## Kafka over Dekaf
+
+`KafkaDekafOutboxPublisher` in `Princz.Outbox.Transport.KafkaDekaf`, on Dekaf 1.29.0, a Kafka client written in C#. It sends the records `KafkaOutboxPublisher` sends and is opt-in; the Confluent publisher is unchanged. Register it as `IOutboxPublisher` with a delegate that configures Dekaf's `ProducerBuilder`. The README section "Publishing to Kafka over Dekaf" has the limits to know first; the [plan](../superpowers/plans/2026-11-16-kafka-dekaf-transport.md) has the reasons and the [evaluation](../reviews/2026-11-15-dekaf-evaluation.md) the background.
+
+**Not measured.** Nothing here is decided by a measurement yet. The ways to measure it: the `Dekaf-confirmed-raw-*` rows of the publishers lane beside the `Confluent.Kafka-confirmed-raw-*` rows (set `OUTBOX_COMPARISON_PUBLISHERS=Confluent.Kafka,Dekaf` to run only those), the `PrinczDispatcher-kafkadekaf-*` rows of the broker lane, the probe `benchmarks/Experiments/e17-kafka-clients` (both publishers alternating per cell: messages per second, processor time, allocated bytes and collections per message; with `--arm` one client alone for memory and threads; with `--paths batch,window --lanes 1,4` and `--slow-neighbour` the batch path against a window of awaited sends under several lanes), and `KafkaClientMessageBenchmark` for what each publisher does to a row before its client takes it. On the shared development VM both clients published every cell of the lane and of E17 without a failure; the numbers there are leads only.
+
+| Option | Default | What it does | Measurement |
+|---|---|---|---|
+| `Topic`, `TopicForType`, `ContentType`, `Serializer`, `KeyByCorrelationId` | as the Confluent publisher's | The same meaning as in `KafkaOutboxPublisherOptions`. A `TopicForType` that throws fails that message, on both publishers. With `KeyByCorrelationId` a key also lands on the same partition as with the Confluent publisher (see the partitioner below) | none; a test pins the placement on a six-partition topic |
+| `MaxMessageBytes` | 1,032,192 (1 MiB less 16 KiB) | A message with more content bytes is dead-lettered without being sent. Dekaf 1.29.0 cannot send a request over 1 MiB and its builder cannot raise that; lower the limit to the topic's `max.message.bytes` to spare the round trip. Null sends everything, and the client then answers an oversized value with an `ArgumentOutOfRangeException`, which is charged like any failure | none |
+
+What the publisher sets on the builder, and when:
+
+| Setting | Value | Why | Can the delegate change it |
+|---|---|---|---|
+| Delivery timeout | 20 s (Dekaf: 120 s) | Below the default `PublishBatchTimeout` of 30 s, so a stalled broker is a timed-out delivery before the deadline, and the client does not keep a record long after the dispatcher sent the row again | yes; it must be at least the request timeout (15 s) plus the linger |
+| Maximum block | 10 s (Dekaf: 60 s) | How long a send waits for topic metadata or buffer room, and the start for a broker | yes |
+| Buffer memory | 64 MiB (Dekaf: sized from the process's memory, at least 32 MiB) | A known footprint | yes; it must exceed the largest message |
+| Partitioner | With `KeyByCorrelationId`: librdkafka's default, `ConsistentRandom` (CRC32 of the key; a random partition for a record without a key). Without it: not set (Dekaf: Murmur2 for a key, one partition per batch for a record without one) | A host that moves a topic with several partitions from the Confluent publisher keeps each correlation id on its partition. Not set without keys, because for those records this partitioner picks a partition per record | yes; a host whose other producers are Java clients sets `PartitionerType.Default` |
+| Topic auto-creation | off (Dekaf: on) | A typo in a topic name must not create a topic with the broker's defaults | yes |
+| `acks`, idempotence | all, on | A published message is on every in-sync replica, and the client's retries neither duplicate nor reorder it | no: set after the delegate |
+| Linger | not set (Dekaf: 0 ms) | | yes |
+
+How a send is made, and why the paths differ:
+
+| Path | Dekaf call | Why |
+|---|---|---|
+| `PublishAsync` | The awaited `ProduceAsync`, with the caller's token | The client sends an awaited record at once. It honours the deadline: a canceled publish is `Unavailable` and returns |
+| `PublishBatchAsync` | `FireAsync` with a delivery handler for each record, then `FlushAsync` for each run of `maxInFlight` | No allocation per record when warm. The flush is needed: with a linger of 0 the client leaves a partial batch open while an earlier batch is in flight and sends it on a periodic pass only. On the bare client that held 16 concurrent callers at about 400 to 800 messages per second where the awaited call reached 20,000 to 50,000 (shared VM, a lead). **Open:** the flush is the producer's. Before it seals, the client waits until every record batch it holds has left it, so with several dispatch lanes a batch waits for the other lanes' sends and a slow partition holds back the others. E17's `window` path is the alternative (awaited sends, at most `maxInFlight` at a time); see the release notes for the lead |
+| `PublishAloneAsync` | The same call and flush, on a second producer, one record at a time | Kafka has no setting for one record per batch. The next record is handed over when the client has reported the one before it, also when that one's caller stopped waiting |
+
+Outcomes (the client reports an exception per record; the broker's per-record errors are not read, so a broker error reaches every record of its batch):
+
+| What happened | Outcome |
+|---|---|
+| The broker acknowledged the record | `Published` |
+| The record is over the topic's size limit (the client split its batch and failed it alone) or over the client's own request or buffer size (`MessageTooLarge`) | `Rejected` |
+| The broker rejected the batch: `InvalidRecord`, `CorruptMessage`, `RecordListTooLarge` | `Interrupted`, so the dispatcher republishes each record alone; `Rejected` when it was sent alone |
+| A timeout of the client (delivery, maximum block, metadata), a topic that has no partitions or was not found, a record in flight when the publisher was disposed, a purge | `Unavailable` |
+| `RequestTimedOut`, `NetworkException`, `NotEnoughReplicas`, `NotEnoughReplicasAfterAppend`, `LeaderNotAvailable`, `NotLeaderOrFollower`, `KafkaStorageError`, `ThrottlingQuotaExceeded`, `UnknownTopicOrPartition`, `InvalidTopicException`, `TopicAuthorizationFailed` | `Unavailable` |
+| Authentication failed, `ClusterAuthorizationFailed`, `SaslAuthenticationFailed`, `InvalidRequiredAcks`, `UnsupportedVersion`, `UnsupportedForMessageFormat`, `UnsupportedCompressionType`, the idempotent producer's sequence and epoch errors, no memory for a batch, the producer could not start, the publisher is disposed | `Outage` |
+| Anything else (`InvalidTimestamp`, `PolicyViolation`, an exception that is not Dekaf's, a `TopicForType` that threw) | `Failed` |
+
+The retriable broker errors and the sequence errors normally never arrive as themselves: the client retries them and reports a delivery timeout when its time is up, with the last error in the text. A topic that was not found is kept for one second, during which every publish to it gets the same result without waiting, and after which one publish at a time asks again.
+
+Differences from the Confluent publisher that a host can notice: no `OnError` (use the logger factory); the start needs a broker and is lazy; a missing topic takes the maximum block to report the first time; no replacement of a producer after a fatal error, because Dekaf has no such state for a producer without transactions; messages over 1 MiB cannot be sent; a second `traceparent` on singly published records when the host listens to the `Dekaf` activity source.
 
 ## Payload reads and allocation work
 

@@ -22,7 +22,7 @@ function Invoke-Comparison([string]$Directory,[string[]]$Arguments) {
 }
 try {
     Push-Location $repository
-    $producerNames = @('Princz','PrinczV2','PrinczArray','PrinczCopy','EricksonLopez','SlimMessageBus','Wolverine','MassTransit')
+    $producerNames = @('Princz','PrinczArray','PrinczCopy','EricksonLopez','SlimMessageBus','Wolverine','MassTransit')
     if ($CommandPoolFeed) { $producerNames += 'CommandPool' }
     $env:OUTBOX_COMPARISON_LIBRARIES = $producerNames -join ','
     $producerOutput = Join-Path $outputRoot 'producer-final'

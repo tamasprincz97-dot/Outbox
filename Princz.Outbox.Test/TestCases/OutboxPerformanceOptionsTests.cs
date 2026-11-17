@@ -317,7 +317,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         await using var provider = Build(source, new Publisher());
         await using (var unit = await provider.GetRequiredService<IOutboxUnitOfWorkProvider>().CreateUnitOfWorkAsync())
         {
-            var postgres = Assert.IsAssignableFrom<INpgsqlOutboxUnitOfWork>(unit);
+            var postgres = Assert.IsType<INpgsqlOutboxUnitOfWork>(unit, exactMatch: false);
             await using var business = new NpgsqlCommand("INSERT INTO data.products (name) VALUES ($1)", postgres.Connection, postgres.Transaction);
             business.Parameters.AddWithValue(name);
             await business.ExecuteNonQueryAsync();

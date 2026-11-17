@@ -1,8 +1,9 @@
 using System.Globalization;
-using RabbitMQ.Client;
 using RabbitMQ.Client.Exceptions;
 using Xunit;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.RabbitMq;
+using static Princz.Outbox.Test.TestUtils.TestBatches;
 
 namespace Princz.Outbox.Test.TestCases;
 
@@ -15,15 +16,10 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     private static OutboxStoredMessage Message(byte[]? content = null, int typeId = 1) =>
         new(Guid.NewGuid(), typeId, content ?? [1], 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
 
-    /// <summary>What the dispatcher presets: a message the publisher never sends keeps it.</summary>
-    private static OutboxPublishResult[] Unset(int count) => Enumerable.Repeat(OutboxPublishResult.NotSent, count).ToArray();
-
-    private Task<IConnection> ConnectAsync() => new ConnectionFactory { Uri = new Uri(fixture.ConnectionString) }.CreateConnectionAsync();
-
     [Fact]
     public async Task Batch_IsConfirmedPerMessage_AndArrivesInOrderWithItsBodies()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName });
@@ -48,7 +44,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task TheTypeId_IsSentAsTheAmqpType_OnTheSingleAndTheBatchPath()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue.QueueName });
@@ -74,9 +70,9 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
         CultureInfo.CurrentCulture = culture;
         try
         {
-            Assert.Equal("4321", RabbitMqOutboxPublisher.TypeName(4321));
-            Assert.Same(RabbitMqOutboxPublisher.TypeName(4321), RabbitMqOutboxPublisher.TypeName(4321));
-            Assert.Equal("-8", RabbitMqOutboxPublisher.TypeName(-8));
+            Assert.Equal("4321", OutboxWireText.TypeName(4321));
+            Assert.Same(OutboxWireText.TypeName(4321), OutboxWireText.TypeName(4321));
+            Assert.Equal("-8", OutboxWireText.TypeName(-8));
         }
         finally { CultureInfo.CurrentCulture = previous; }
     }
@@ -84,7 +80,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task Batch_NeverHasMoreThanTheLimitUnsettled()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         var counting = CountingConnection.Wrap(connection);
@@ -114,7 +110,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task MandatoryReturn_IsReportedForItsOwnMessageOnly()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         var unbound = $"missing-{Guid.NewGuid():N}";
@@ -141,7 +137,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task BrokerNack_FailsOnlyTheRejectedMessages()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         // A full queue that rejects publishes makes the broker nack instead of dropping.
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true,
@@ -170,7 +166,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task MessageThatClosesTheChannel_InterruptsWhatWasInFlight_AndTheRestGoesOutOnANewChannel()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         var counting = CountingConnection.Wrap(connection);
@@ -200,7 +196,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task BatchHeldBackUntilTheDeadline_SendsNothing()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         await using var reader = await connection.CreateChannelAsync();
         var queue = await reader.QueueDeclareAsync("", durable: false, exclusive: true, autoDelete: true);
         var gate = new OversizedGate();
@@ -228,7 +224,7 @@ public sealed class RabbitMqBatchPublishTests(RabbitMqPublisherFixture fixture) 
     [Fact]
     public async Task DisposedPublisher_ReportsAnOutageForEveryMessage_AndACanceledCallThrows()
     {
-        await using var connection = await ConnectAsync();
+        await using var connection = await fixture.ConnectAmqp091Async();
         var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = "unused" });
         var messages = new[] { Message(), Message() };
         using var canceled = new CancellationTokenSource();

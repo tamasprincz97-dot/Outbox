@@ -2,11 +2,13 @@
 
 Updated 2026-11-04 after implementation `85915fd` and the [subsequent PR-branch simplification and row-lock pilot](simplification-results-2026-11-04.md). This is a backlog of experiments and validation work; gains are hypotheses unless the reports measure them. Production defaults remain unchanged; the new row-lock design is benchmark-only.
 
+Corrected 2026-11-13: this file was written before the row-lock dispatcher became the only one (`b1c94aa`, 2026-11-05). That commit removed persisted leases and, with them, the committed-memory handoff. The handoff parts below are marked; the rest of the file was not re-checked against the current code, so check an item against [the release notes](release-notes.md) before you start on it.
+
 ## What already exists
 
 The [2026-11-05 codec and incremental-reader evaluation](rabbitmq-codecs-streaming-2026-11-05.md) adds a new RabbitMQ default using pooled MessagePack/LZ4, with explicit JSON/MemoryPack choices and per-row content types for legacy JSON. A built-in scratch-pool configuration removes 393,248 B per warmed 128 KiB encode. The benchmark-only iterator reduced owned payload capacity 100× and improved first-publish time, but held readers across broker waits and did not consistently improve throughput or allocation. Keep the production reader until renewal/backpressure/connection-capacity work is justified.
 
-Selectable compatibility/prepared/array/COPY writers, versioned optional MessagePack/LZ4, lazy failure buffers, stage metrics, the synchronous-read experiment, bounded overlapping dispatch cycles, and the committed-memory prototype are implemented. The newer optional CommandPool pin is `56d4cfd`. Memory handoff has count/byte limits, token fencing, lease-expiry recovery, saturation fallback and a database poll every sixteenth local acquisition.
+Selectable compatibility/prepared/array/COPY writers, versioned optional MessagePack/LZ4, lazy failure buffers, stage metrics, the synchronous-read experiment, and bounded overlapping dispatch cycles are implemented. The newer optional CommandPool pin is `56d4cfd`. The committed-memory prototype was implemented in `85915fd` and removed in `b1c94aa`. While it existed it had count/byte limits, token fencing, lease-expiry recovery, saturation fallback and a database poll every sixteenth local acquisition.
 
 The remaining work is to validate and refine these options before expanding the design. See [configuration and ownership details](options.md) and [the article review](article-review-2026-11-04.md).
 
@@ -57,7 +59,9 @@ Scale the number of application instances too: a limit of 32 per pipeline call i
 
 ## 3. Validate the dispatch prototypes under failures and pressure
 
-### Committed-memory handoff
+### Committed-memory handoff (removed in `b1c94aa`)
+
+Nothing in this section can be run: the mode and the leases it relied on are gone. It stays as the list of what a new handoff would have to pass. The 2026-11-13 verdict is not to rebuild it, because under row-lock dispatch it could only save the read (0.55 ms of about 9 ms per event in the sample apps, a lead from one run on a 2-vCPU VM); the rejected designs and the probe that would have to pass first are in [sample-apps-2026-11-13.md](sample-apps-2026-11-13.md), under "Sharing one batch object".
 
 Run actual process termination at these boundaries: before commit, after commit before enqueue, during publication, after broker confirmation before completion, and while recording completion. Verify eventual delivery and token fencing after restart; duplicate delivery is expected in ambiguous cases and must be handled by consumer idempotency. Existing queue-loss and lease-expiry tests do not replace process-kill, database restart or power-loss testing.
 

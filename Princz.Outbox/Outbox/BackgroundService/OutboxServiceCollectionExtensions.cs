@@ -3,65 +3,64 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
 
-namespace Princz.Outbox
+namespace Princz.Outbox;
+
+public static class OutboxServiceCollectionExtensions
 {
-    public static class OutboxServiceCollectionExtensions
+    /// <summary>
+    /// Registers the outbox background processor: the fresh-lane drain and the retry lane
+    /// (<see cref="OutboxOptions.RetryPollInterval"/>), as two hosted services, and options validation.
+    /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
+    /// </summary>
+    public static IServiceCollection AddOutboxProcessorBackgroundService(this IServiceCollection services)
     {
-        /// <summary>
-        /// Registers the outbox background processor: the fresh-lane drain and the retry lane
-        /// (<see cref="OutboxOptions.RetryPollInterval"/>), as two hosted services, and options validation.
-        /// Safe to call multiple times — uses <c>TryAdd*</c> semantics.
-        /// </summary>
-        public static IServiceCollection AddOutboxProcessorBackgroundService(this IServiceCollection services)
-        {
-            services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
-            services.TryAddSingleton<OutboxPipeline>();
-            services.AddHostedService<OutboxBackgroundService>();
-            services.AddHostedService<OutboxRetryService>();
-            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
-            return services;
-        }
+        services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
+        services.TryAddSingleton<OutboxPipeline>();
+        services.AddHostedService<OutboxBackgroundService>();
+        services.AddHostedService<OutboxRetryService>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
+        return services;
+    }
 
-        /// <summary>
-        /// Registers dispatch over the application's selected <see cref="IOutboxStore"/> and <see cref="IOutboxPublisher"/>.
-        /// Register the publisher yourself, as a singleton: <c>AddMassTransitOutboxPublisher()</c> from Princz.Outbox.Transport.MassTransit,
-        /// a <c>RabbitMqOutboxPublisher</c> from Princz.Outbox.Transport.RabbitMq, or your own. Without one the host fails at startup.
-        /// </summary>
-        public static IServiceCollection AddOutboxDispatcher(this IServiceCollection services)
-        {
-            services.AddOptions<OutboxOptions>();
-            services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
-            services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
-            // One dispatcher serves every batch: it keeps no per-batch state. A registered store and publisher must be singletons.
-            services.TryAddSingleton<OutboxDispatcher>();
-            services.TryAddSingleton<OutboxPipeline>();
-            return services;
-        }
+    /// <summary>
+    /// Registers dispatch over the application's selected <see cref="IOutboxStore"/> and <see cref="IOutboxPublisher"/>.
+    /// Register the publisher yourself, as a singleton: <c>AddMassTransitOutboxPublisher()</c> from Princz.Outbox.Transport.MassTransit,
+    /// a <c>RabbitMqOutboxPublisher</c> from Princz.Outbox.Transport.RabbitMq, or your own. Without one the host fails at startup.
+    /// </summary>
+    public static IServiceCollection AddOutboxDispatcher(this IServiceCollection services)
+    {
+        services.AddOptions<OutboxOptions>();
+        services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
+        // One dispatcher serves every batch: it keeps no per-batch state. A registered store and publisher must be singletons.
+        services.TryAddSingleton<OutboxDispatcher>();
+        services.TryAddSingleton<OutboxPipeline>();
+        return services;
+    }
 
-        /// <summary>
-        /// Registers a <see cref="System.Text.Json"/>-based outbox serializer.
-        /// Safe to call multiple times — first registration wins.
-        /// </summary>
-        public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions)
-        {
-            var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
-            services.TryAddSingleton<IOutboxSerializer>(serializer);
-            return services;
-        }
+    /// <summary>
+    /// Registers a <see cref="System.Text.Json"/>-based outbox serializer.
+    /// Safe to call multiple times — first registration wins.
+    /// </summary>
+    public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions)
+    {
+        var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
+        services.TryAddSingleton<IOutboxSerializer>(serializer);
+        return services;
+    }
 
-        /// <summary>
-        /// Registers the background cleanup service that purges old outbox and inbox records through whatever
-        /// <see cref="IOutboxRetention"/> is registered. <c>AddOutboxServices</c> and <c>AddNpgsqlOutboxServices</c> register
-        /// their built-in store as the retention; with a custom <see cref="IOutboxStore"/>, register an <see cref="IOutboxRetention"/> too.
-        /// </summary>
-        public static IServiceCollection AddOutboxCleanupService(this IServiceCollection services)
-        {
-            // Fallback so consumers aren't forced to register a TimeProvider; an explicit
-            // registration (e.g. a fake clock in tests) wins because of TryAdd semantics.
-            services.TryAddSingleton(TimeProvider.System);
-            services.TryAddSingleton(new OutboxCleanupMarker());
-            services.AddHostedService<OutboxCleanupService>();
-            return services;
-        }
+    /// <summary>
+    /// Registers the background cleanup service that purges old outbox and inbox records through whatever
+    /// <see cref="IOutboxRetention"/> is registered. <c>AddOutboxServices</c> and <c>AddNpgsqlOutboxServices</c> register
+    /// their built-in store as the retention; with a custom <see cref="IOutboxStore"/>, register an <see cref="IOutboxRetention"/> too.
+    /// </summary>
+    public static IServiceCollection AddOutboxCleanupService(this IServiceCollection services)
+    {
+        // Fallback so consumers aren't forced to register a TimeProvider; an explicit
+        // registration (e.g. a fake clock in tests) wins because of TryAdd semantics.
+        services.TryAddSingleton(TimeProvider.System);
+        services.TryAddSingleton(new OutboxCleanupMarker());
+        services.AddHostedService<OutboxCleanupService>();
+        return services;
     }
 }
