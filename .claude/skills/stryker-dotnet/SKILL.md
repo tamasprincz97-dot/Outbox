@@ -29,9 +29,14 @@ stdout is not a TTY: an agent shell or CI step sees an empty result and exit 0.
 Run it under a pseudo-terminal and read the log, and rely on file reporters:
 
 ```bash
-TERM=dumb script -qec "dotnet tool run dotnet-stryker -- -f cfg.json" run.log >/dev/null
+TERM=dumb script -qec "stty cols 200 rows 50; dotnet tool run dotnet-stryker -- -f cfg.json" run.log >/dev/null
 tr -d '\033' < run.log | tail -40
 ```
+
+Leave `progress` out of `reporters` there. Under a pseudo-terminal with no width
+the progress bar throws `ArgumentOutOfRangeException ... ShellProgressBar.ProgressBar.UpdateProgress`
+after every mutant is tested, and the HTML/JSON reports are never written.
+Setting `stty cols` is not a tested fix on its own; drop the reporter.
 
 Reports land in `<output>/reports/mutation-report.{html,json,md}`; logs in
 `<output>/logs/` with `-L` or `--diag`.
@@ -51,7 +56,7 @@ Paths are relative to the **working directory**, not to the config file.
     "coverage-analysis": "perTest",
     "concurrency": 2,
     "additional-timeout": 5000,
-    "reporters": [ "progress", "cleartext", "html", "json", "markdown" ],
+    "reporters": [ "cleartext", "html", "json", "markdown" ],
     "thresholds": { "high": 80, "low": 60, "break": 0 }
   }
 }
@@ -129,6 +134,7 @@ jq -r '.files | to_entries[] | .key as $f | .value.mutants[]
 
 | Mistake | Fix |
 |---|---|
+| Crash in `ShellProgressBar` at the end, no report | Remove the `progress` reporter in non-interactive runs |
 | `dotnet stryker --help` prints nothing | Use a pty (`script`), and `dotnet tool run dotnet-stryker -- ...` |
 | Paths in config resolved wrong | They are relative to the cwd, run from the test project dir |
 | "No project found" | Add a direct ProjectReference to the mutated project |
