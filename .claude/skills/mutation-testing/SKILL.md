@@ -60,6 +60,9 @@ Mutation cost is roughly *mutants x time of the tests covering each mutant*.
   for a first pass. Mutants that only those tests reach then show as
   *no coverage* or *survived*: report the score as a **lower bound for the
   unit-level suite**, not as the suite's real strength.
+- Build that test selection by reading each test class (constructor, base class,
+  fixtures), then time it alone. Word-grep heuristics misclassify: `new ServiceCollection(`
+  looks like an xUnit `[Collection]`, and a missed unit class shows up as fake survivors.
 - On a diff or PR, mutate only changed files (`--since` style options).
 - Lower concurrency on shared or noisy machines; a timeout caused by CPU
   starvation is not a finding.
