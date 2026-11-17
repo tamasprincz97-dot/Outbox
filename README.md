@@ -256,15 +256,24 @@ flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NAT
 - **The id comes from the transport.** The publishers send the row id as `message-id` (AMQP 0.9.1),
   `KafkaOutboxHeaders.MessageId` or `NatsOutboxHeaders.MessageId`, in "D" text. With the AMQP 1.0
   publisher's `IdFormat = Uuid`, an AMQP 0.9.1 reader sees `urn:uuid:` before the id; strip it.
-  A missing or empty id is poison: reject it without requeueing. `ProcessAsync` throws
-  `ArgumentException` for `Guid.Empty` before any database work.
+  A missing or empty id is poison, and so is a body that does not decode: reject either without
+  requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
 - **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
   `IInboxRepository` from a scope you create for the delivery.
 - **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.
 - **No closure.** Pass what the handler needs as `state` and make the handler a static lambda. The
   handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
 - **Acknowledge after the task completes**, a duplicate included (the handler did not run and the
-  task completes). On an exception, nack or leave the offset, so the delivery comes again.
+  task completes). On an exception, nack it (RabbitMQ, NATS) so the broker redelivers it. On Kafka
+  an offset covers the whole partition: seek back to the failed message
+  (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
+  later one skips it.
+- **A message that always fails** comes back on every requeue. Give the queue a delivery limit and
+  a dead-letter exchange (a quorum queue with `x-delivery-limit` and `x-dead-letter-exchange`), so
+  it moves aside after a few attempts instead of looping.
+- **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
+  `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
+  failures by type.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;
@@ -290,6 +299,12 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
         }
 
         var order = Decode(delivery.Body.Span); // the body is valid only inside this callback
+        if (order is null)
+        {
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false);
+            return;
+        }
+
         await using var scope = scopes.CreateAsyncScope();
         try
         {
@@ -304,6 +319,7 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
         }
         catch (Exception exception)
         {
+            // Redelivered until the queue's delivery limit moves it to the dead-letter exchange.
             logger.LogError(exception, "Message {MessageId} failed; the broker redelivers it", messageId);
             await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: true);
             return;
@@ -312,7 +328,11 @@ public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory sc
         await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
     }
 
-    private static OrderPlaced Decode(ReadOnlySpan<byte> body) => System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body)!;
+    private static OrderPlaced? Decode(ReadOnlySpan<byte> body)
+    {
+        try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body); }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
 }
 ```
 

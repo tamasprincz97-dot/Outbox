@@ -15,7 +15,9 @@ public static class InboxProcessor
 {
     /// <summary>
     /// Processes one delivery. Acknowledge it (ack, store the offset) only after the returned task completes successfully,
-    /// which it also does for a duplicate. After an exception, do not acknowledge it, so the transport redelivers it.
+    /// which it also does for a duplicate. After an exception, do not acknowledge it: nack it (RabbitMQ, NATS) so the
+    /// broker redelivers it. On Kafka, where an offset covers the whole partition, seek back to the failed message before
+    /// storing any later offset; storing a later one skips it.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -27,8 +29,11 @@ public static class InboxProcessor
     /// </para>
     /// <para>
     /// When the claim, the handler or the commit throws, the session is disposed first, which rolls back the marker and
-    /// every write enlisted in it, and the exception then propagates unchanged; a redelivery runs the handler again. A
-    /// failed commit does not prove that nothing committed: the redelivery then finds the marker and is a duplicate.
+    /// every write enlisted in it, and the exception then propagates unchanged; a redelivery runs the handler again. Only
+    /// a retrying repository differs: once its retries run out it throws its own exception, EF Core's
+    /// <c>RetryLimitExceededException</c>, with the last transient failure as <c>InnerException</c>. A caller that sorts
+    /// failures by type unwraps it. A failed commit does not prove that nothing committed: the redelivery then finds the
+    /// marker and is a duplicate.
     /// </para>
     /// <para>
     /// The attempt runs inside <see cref="IInboxRepository.ExecuteProcessingAsync{TState}"/>, so a repository whose
