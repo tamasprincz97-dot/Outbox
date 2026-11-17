@@ -1,6 +1,7 @@
 using System.Reflection;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -470,6 +471,141 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.Equal(1, calls);
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_EmptyMessageId_ThrowsBeforeAnyDatabaseWork()
+    {
+        await using var repository = await CreateRepositoryAsync(directNpgsql: true);
+        var handled = new HandledFlag();
+
+        var exception = Assert.Throws<ArgumentException>(() => InboxProcessor.ProcessAsync(repository.Repository, Guid.Empty, 21,
+            static (flag, _, _) => { flag.Value = true; return ValueTask.CompletedTask; }, handled, NullLogger.Instance));
+
+        Assert.Equal("messageId", exception.ParamName);
+        Assert.False(handled.Value);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_WithTheIdOfAnInboxConsumerType_SharesThatConsumersMarkers(bool directNpgsql)
+    {
+        var message = CreateMessage();
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        var calls = new CallCount();
+        await InboxProcessor.ProcessAsync(repository.Repository, message.OutboxMessageId, InboxConsumerId.Of(typeof(TestConsumer)),
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, NullLogger.Instance);
+
+        var consumerRan = false;
+        await new TestConsumer(repository.Repository, _ => { consumerRan = true; return Task.CompletedTask; }).Consume(CreateContext(message));
+
+        Assert.Equal(1, calls.Value);
+        Assert.False(consumerRan);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal([InboxConsumerId.Of(typeof(TestConsumer))],
+            await observer.InboxMessages.Where(x => x.MessageId == message.OutboxMessageId).Select(x => x.ConsumerId).ToArrayAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_HandlerFailsAfterAnEnlistedWrite_RollsBackBoth_AndTheRedeliveryRuns(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-{id}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessAsync(repository.Repository, id, 22,
+            static async (name, session, ct) =>
+            {
+                await InsertProductAsync(session, name, ct);
+                throw new InvalidOperationException("handler failed");
+            }, name, NullLogger.Instance).AsTask());
+
+        await using (var observer = TestDbContextFactory.CreateDbContext())
+        {
+            Assert.False(await observer.Products.AnyAsync(x => x.Name == name));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == id));
+        }
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 22, static (name, session, ct) => InsertProductAsync(session, name, ct),
+            name, NullLogger.Instance);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_RetryingStrategy_TransientFailure_RunsTheHandlerAgain_AndCommitsOnce()
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-replayed-{id}";
+        var calls = new CallCount();
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+
+        await InboxProcessor.ProcessAsync(repository, id, 23, static (state, session, _) =>
+        {
+            Assert.IsType<FirstMicroserviceDbContext>(session.DbContext).Products.Add(new Product { Name = state.Name });
+            return ++state.Calls.Value == 1 ? throw new NpgsqlException("transient", new TimeoutException()) : ValueTask.CompletedTask;
+        }, (Name: name, Calls: calls), NullLogger.Instance);
+
+        Assert.Equal(2, calls.Value);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_Duplicate_SkipsTheHandler_LogsAtDebugInsideTheMessageScope(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 24, static (_, _, _) => ValueTask.CompletedTask, 0, NullLogger.Instance);
+        var logger = new ScopeRecordingLogger();
+        var calls = new CallCount();
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 24,
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, logger);
+
+        Assert.Equal(0, calls.Value);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Debug, entry.Level);
+        Assert.Contains(id.ToString(), entry.Message, StringComparison.Ordinal);
+        Assert.Equal([$"OutboxMessageId: {id}"], entry.Scopes);
+    }
+
+    private static async ValueTask InsertProductAsync(IInboxProcessingSession session, string name, CancellationToken ct)
+    {
+        await using var command = session.Transaction.Connection!.CreateCommand();
+        command.Transaction = session.Transaction;
+        command.CommandText = "INSERT INTO data.products (name) VALUES (@name)";
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = "name";
+        parameter.Value = name;
+        command.Parameters.Add(parameter);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed class HandledFlag { public bool Value; }
+    private sealed class CallCount { public int Value; }
+
+    private sealed class ScopeRecordingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        private readonly Stack<string> _scopes = new();
+        public List<(LogLevel Level, string Message, string[] Scopes)> Entries { get; } = [];
+        public IDisposable BeginScope<TScope>(TScope state) where TScope : notnull
+        {
+            _scopes.Push(state.ToString()!);
+            return new Pop(_scopes);
+        }
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception), _scopes.Reverse().ToArray()));
+        private sealed class Pop(Stack<string> scopes) : IDisposable { public void Dispose() => scopes.Pop(); }
     }
 
     private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)

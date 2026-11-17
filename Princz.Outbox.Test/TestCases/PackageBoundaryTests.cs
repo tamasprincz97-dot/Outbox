@@ -99,6 +99,12 @@ public class PackageBoundaryTests
                 $"{type.FullName} is in {package.Assembly.GetName().Name}")));
     }
 
+    // InboxConsumer<T> is a wrapper over the public InboxProcessor, so a consumer on another transport has what it has.
+    [Fact]
+    public void Runtime_GrantsNoInternalsToTheMassTransitTransport() =>
+        Assert.DoesNotContain(Runtime.GetCustomAttributes<System.Runtime.CompilerServices.InternalsVisibleToAttribute>(),
+            grant => grant.AssemblyName == "Princz.Outbox.Transport.MassTransit");
+
     [Fact]
     public void Abstractions_ReferencesNoOtherPackageAndNoHosting()
     {
