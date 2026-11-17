@@ -17,12 +17,12 @@ The library is thirteen packages, named by what they do and then by the technolo
 | Package | Holds | Brings |
 |---|---|---|
 | `Princz.Outbox.Abstractions` | The event interfaces and ids (`IOutboxEvent`, `OutboxEvent`, `OutboxMessageIds`) and the contracts a storage, publisher, serializer or inbox repository implements (`IOutboxStore`, `IOutboxPublisher`, `IOutboxSerializer`, `IOutboxUnitOfWorkProvider`, `IInboxRepository`) | the ULID package only |
-| `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry and the System.Text.Json serializer | no database and no broker client |
+| `Princz.Outbox` | The dispatcher, the hosted services, options, telemetry, the type registry, the System.Text.Json serializer and the transport-neutral inbox processor (`InboxProcessor`, `InboxConsumerId`) | no database and no broker client |
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
-| `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
+| `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
 | `Princz.Outbox.Transport.KafkaDekaf` | `KafkaDekafOutboxPublisher`, the same records through a Kafka client written in C# | Dekaf |
 | `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher` | NATS.Client.JetStream |
@@ -54,7 +54,7 @@ Every event carries one id from start to finish: `IOutboxEvent.OutboxMessageId` 
 outbox row id, the transport message id (AMQP `message_id`, and MassTransit's `MessageId`)
 and the inbox deduplication key. Give each event a new id when you create it, for example
 with `Guid.CreateVersion7()`, which also keeps the primary-key index in time order. Writers
-and `InboxConsumer` reject `Guid.Empty`, because an unset id would make every later message
+and the inbox (`InboxProcessor`, and so `InboxConsumer`) reject `Guid.Empty`, because an unset id would make every later message
 look like a duplicate of the first. Adding the same event twice fails the transaction on the
 primary key. `IOutboxMessageIdGenerator` and the ULID generators were removed, along with the
 writer constructors that took one.
@@ -210,8 +210,9 @@ a rolled-back outer transaction must reconstruct its unit of work and events.
 
 Use `AddInboxServices<TContext>()` for EF or `AddNpgsqlInboxServices(dataSource)` for
 direct Npgsql. Deduplication lives entirely in the database transaction; there is no
-Redis layer. Derive consumers from the `InboxConsumer<T>(IInboxRepository, ILogger)`
-constructor. The durable marker stays uncommitted during processing.
+Redis layer. With MassTransit, derive consumers from the `InboxConsumer<T>(IInboxRepository, ILogger)`
+constructor; with another client, call `InboxProcessor.ProcessAsync` (below). The durable marker
+stays uncommitted during processing.
 Failure, disposal or connection loss rolls it back so redelivery can retry.
 
 Inbox rows are the deduplication record, so `InboxRetentionDuration` must cover every way a
@@ -236,13 +237,104 @@ The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`
 32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so
 messages still inside the inbox retention window would be processed again; two consumers
 of one message whose names collide would share markers. Override `ConsumerId` with a fixed
-value in either case.
+value in either case. `InboxConsumerId.Of(typeof(X))` is X's default `ConsumerId`, so a consumer
+that moves between MassTransit and another client keeps its markers when it passes the old type's
+id, or the value of its override.
 
-With a retrying EF execution strategy such as `EnableRetryOnFailure()`, `InboxConsumer`
-runs the claim, handler and commit as one retriable unit. A transient failure can therefore
+With a retrying EF execution strategy such as `EnableRetryOnFailure()`, `InboxProcessor` (and so
+`InboxConsumer`) runs the claim, handler and commit as one retriable unit. A transient failure can therefore
 run the handler again within one delivery, with its database writes rolled back first, so
-external effects need the same idempotency that redelivery already requires. Code calling
-`BeginProcessingAsync` directly must do so inside `ExecuteProcessingAsync`.
+external effects need the same idempotency that redelivery already requires. Use
+`InboxProcessor` rather than `BeginProcessingAsync`; code that calls `BeginProcessingAsync`
+directly must do so inside `ExecuteProcessingAsync`.
+
+### Consumers on other transports
+
+`InboxProcessor.ProcessAsync(repository, messageId, consumerId, handler, state, logger, ct)` is the
+flow of `InboxConsumer<T>` for any client (RabbitMQ.Client, Confluent.Kafka, NATS JetStream):
+
+- **The id comes from the transport.** The publishers send the row id as `message-id` (AMQP 0.9.1),
+  `KafkaOutboxHeaders.MessageId` or `NatsOutboxHeaders.MessageId`, in "D" text. With the AMQP 1.0
+  publisher's `IdFormat = Uuid`, an AMQP 0.9.1 reader sees `urn:uuid:` before the id; strip it.
+  A missing or empty id is poison, and so is a body that does not decode: reject either without
+  requeueing. `ProcessAsync` throws `ArgumentException` for `Guid.Empty` before any database work.
+- **One scope per delivery.** The EF repository is scoped and the Npgsql one shared, so resolve
+  `IInboxRepository` from a scope you create for the delivery.
+- **The consumer id** is a fixed value or `InboxConsumerId.Of(typeof(YourConsumer))`.
+- **No closure.** Pass what the handler needs as `state` and make the handler a static lambda. The
+  handler writes through `session.Transaction` (or `session.DbContext` for EF) and never commits.
+- **Acknowledge after the task completes**, a duplicate included (the handler did not run and the
+  task completes). On an exception, nack it (RabbitMQ, NATS) so the broker redelivers it. On Kafka
+  an offset covers the whole partition: seek back to the failed message
+  (`consumer.Seek(result.TopicPartitionOffset)`) before storing any later offset, because storing a
+  later one skips it.
+- **A message that always fails** comes back on every requeue. Give the queue a delivery limit and
+  a dead-letter exchange (a quorum queue with `x-delivery-limit` and `x-dead-letter-exchange`), so
+  it moves aside after a few attempts instead of looping.
+- **With EF `EnableRetryOnFailure()`**, a transient failure that outlasts the retries surfaces as
+  `RetryLimitExceededException` with the last failure as `InnerException`; unwrap it if you sort
+  failures by type.
+
+```csharp
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Princz.Outbox;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+public sealed record OrderPlaced(Guid OutboxMessageId, long OrderId) : IOutboxEvent;
+
+public sealed class OrderPlacedHandler(IChannel channel, IServiceScopeFactory scopes, ILogger<OrderPlacedHandler> logger)
+{
+    private static readonly int ConsumerId = InboxConsumerId.Of(typeof(OrderPlacedHandler));
+
+    // Wire it with AsyncEventingBasicConsumer.ReceivedAsync and BasicConsumeAsync(queue, autoAck: false, ...).
+    public async Task OnReceivedAsync(object sender, BasicDeliverEventArgs delivery)
+    {
+        if (!Guid.TryParse(delivery.BasicProperties.MessageId, out var messageId) || messageId == Guid.Empty)
+        {
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false);
+            return;
+        }
+
+        var order = Decode(delivery.Body.Span); // the body is valid only inside this callback
+        if (order is null)
+        {
+            await channel.BasicRejectAsync(delivery.DeliveryTag, requeue: false);
+            return;
+        }
+
+        await using var scope = scopes.CreateAsyncScope();
+        try
+        {
+            await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), messageId, ConsumerId,
+                static async (order, session, ct) =>
+                {
+                    var transaction = (NpgsqlTransaction)session.Transaction;
+                    await using var insert = new NpgsqlCommand("INSERT INTO billing.invoices (order_id) VALUES ($1)",
+                        transaction.Connection, transaction) { Parameters = { new() { Value = order.OrderId } } };
+                    await insert.ExecuteNonQueryAsync(ct);
+                }, order, logger, delivery.CancellationToken);
+        }
+        catch (Exception exception)
+        {
+            // Redelivered until the queue's delivery limit moves it to the dead-letter exchange.
+            logger.LogError(exception, "Message {MessageId} failed; the broker redelivers it", messageId);
+            await channel.BasicNackAsync(delivery.DeliveryTag, multiple: false, requeue: true);
+            return;
+        }
+
+        await channel.BasicAckAsync(delivery.DeliveryTag, multiple: false);
+    }
+
+    private static OrderPlaced? Decode(ReadOnlySpan<byte> body)
+    {
+        try { return System.Text.Json.JsonSerializer.Deserialize<OrderPlaced>(body); }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
+}
+```
 
 ## Faster dispatch commits
 
@@ -450,7 +542,7 @@ publisher sent a message. A message with a delivery delay also carries the heade
 
 ## Direct Kafka and NATS JetStream publishing
 
-Register the selected publisher as a singleton `IOutboxPublisher` before adding the outbox services. Both send stored bytes. Consumers need the matching decoder and can use the row id to deduplicate deliveries. See `KafkaOutboxHeaders` and `NatsOutboxHeaders` for the wire metadata.
+Register the selected publisher as a singleton `IOutboxPublisher` before adding the outbox services. Both send stored bytes. Consumers need the matching decoder and can deduplicate deliveries on the row id with `InboxProcessor` (see [Consumers on other transports](#consumers-on-other-transports)). See `KafkaOutboxHeaders` and `NatsOutboxHeaders` for the wire metadata.
 
 ```csharp
 using Confluent.Kafka;

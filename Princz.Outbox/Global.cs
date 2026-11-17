@@ -4,7 +4,6 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Princz.Outbox.Persistence.Npgsql")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Persistence.EFCore")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.RabbitMq")]
-[assembly: InternalsVisibleTo("Princz.Outbox.Transport.MassTransit")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.Kafka")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.KafkaDekaf")]
 [assembly: InternalsVisibleTo("Princz.Outbox.Transport.Nats")]
