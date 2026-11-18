@@ -193,6 +193,20 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
     and the Array writer keeps a format per row and scans them once per commit. Micro item `N22_PerTypeSerializerWrite`
     measures what a selector costs the Array writer; neither of its arms is the code before this change, so the
     write-path allocation gates and the producer comparison lanes are the check against it.
+- New, not yet used by any publisher: wire formats for MassTransit and Wolverine consumers, step 2 of the same design
+  (sections 2 to 4). `OutboxWireFormats` registers per message type how it goes on the wire:
+  `.MassTransit<T>(m => ...)` (`MassTransitWireFormat`: `SendToQueue`, `Publish`, `ToExchange`, `ToTopic`, `RawJson`,
+  `Urns`, `EntityName`, `RetryMissingDestinationAfter`) and `.Wolverine<T>(w => ...)` (`WolverineWireFormat`:
+  `SendToQueue`, `Publish(prefix)`, `ToExchange`, `ToTopic`, `ToSubject`, `RawJson`, `MassTransitInterop`, `TypeName`,
+  `RetryMissingDestinationAfter`). `services.AddOutboxWireFormats(formats)` registers it with a start-up check that fails
+  the host when a registered type's serializer is not `SystemTextJsonOutboxSerializer`, and logs each type's format at
+  Information level. The publishers read the registry from step 3 on; until then it changes nothing on the wire.
+  - Names are computed for plain types only (top-level, not generic, with a namespace, no naming attribute):
+    MassTransit's URN `urn:message:Ns:Name` and its list with valid base classes and interfaces, its entity name
+    `Ns:Name`, Wolverine's type name (the full name). Any other type throws at registration and names the override. Tests
+    compare each rule with MassTransit 8.5.12 and Wolverine 6.59.1.
+  - A type may have one registration per framework. The two merge into one message when body, content type and
+    destination agree, and the second throws otherwise. The registry freezes at the first read by a publisher.
 - Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
   `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
   whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that

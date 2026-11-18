@@ -759,8 +759,9 @@ publishers. So the change is built as steps, and each can be reverted without th
    `Princz.Outbox.Benchmark`, and time the suite. Prove the Wolverine guard facts of section 8 with the paused-broker
    test and add them to the research document. Gate: all of this holds, or the design changes before any publisher does.
    Done on 2026-11-18: the facts hold, two of them with a correction (research 3.5, "Changed after step 0").
-1. **Per-type serializers** (section 9).
-2. **Naming rules and the registry** (sections 2 to 4). No container.
+1. **Per-type serializers** (section 9). Done on 2026-11-18.
+2. **Naming rules and the registry** (sections 2 to 4). No container. Done on 2026-11-18, with the envelope writer, the
+   row check of section 5 and the DI helper with its start-up check (section 9), which the publishers then reuse.
 3. **RabbitMQ 0.9.1** (sections 5 and 6). The first end-to-end test passes here, with no new package.
 4. **AMQP 1.0, Kafka Confluent, Kafka Dekaf and NATS**, one step each.
 5. **`MassTransitOutboxPublisher`** (section 7).

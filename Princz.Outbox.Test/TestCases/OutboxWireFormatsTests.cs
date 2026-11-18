@@ -1,0 +1,366 @@
+using System.Text;
+using System.Text.Json;
+using MassTransit;
+using MassTransit.RabbitMqTransport;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Test.WireContracts;
+using Wolverine.Util;
+using Xunit;
+
+namespace Princz.Outbox.Test.WireContracts
+{
+    // Top-level types: the computed names cover plain types only.
+    public interface IOrderEvent
+    {
+        Guid OrderId { get; }
+    }
+
+    public abstract record OrderEventBase : IOrderEvent
+    {
+        public Guid OrderId { get; init; }
+    }
+
+    public sealed record OrderPlaced : OrderEventBase, IOutboxEvent
+    {
+        public Guid OutboxMessageId { get; init; }
+        public decimal Amount { get; init; }
+    }
+
+    public sealed record PlainMessage(string Text);
+
+    [MessageUrn("custom-urn")]
+    public sealed record UrnAttributed(string Text);
+
+    [EntityName("custom-entity")]
+    public record EntityAttributed(string Text);
+
+    public sealed record DerivedFromAttributed(string Text) : EntityAttributed(Text);
+
+    [Wolverine.Attributes.MessageIdentity("alias")]
+    public sealed record IdentityAttributed(string Text);
+
+    public sealed record Wrapper<T>(T Value);
+
+    public static class Holder
+    {
+        public sealed record Nested(string Text);
+
+        public interface INestedContract
+        {
+        }
+    }
+
+    public sealed record WithNestedContract(string Text) : Holder.INestedContract;
+}
+
+namespace Princz.Outbox.Test.TestCases
+{
+    /// <summary>Wire formats without a broker (interop design, sections 2 to 4): the naming rules against the frameworks'
+    /// own, the registry's merge and resolution rules, the MassTransit envelope bytes and the start-up check.</summary>
+    public sealed class OutboxWireFormatsTests
+    {
+        // Ids of their own: MessageTypeHelper is process-wide.
+        static OutboxWireFormatsTests()
+        {
+            MessageTypeHelper.Add(9701, typeof(OrderPlaced));
+            MessageTypeHelper.Add(9702, typeof(PlainMessage));
+        }
+
+        public static TheoryData<Type> PlainTypes => [typeof(OrderPlaced), typeof(PlainMessage), typeof(IOrderEvent), typeof(OrderEventBase)];
+
+        [Theory]
+        [MemberData(nameof(PlainTypes))]
+        public void Names_OfAPlainType_EqualTheFrameworksOwn(Type type)
+        {
+            Assert.Equal(MessageUrn.ForTypeString(type), OutboxWireNames.MassTransitUrn(type));
+            Assert.Equal(type.ToMessageTypeName(), OutboxWireNames.WolverineTypeName(type));
+            var entityName = (string)typeof(OutboxWireFormatsTests).GetMethod(nameof(MassTransitEntityName), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .MakeGenericMethod(type).Invoke(null, null)!;
+            Assert.Equal(entityName, OutboxWireNames.MassTransitEntityName(type));
+        }
+
+        private static string MassTransitEntityName<T>() =>
+            ((IEntityNameFormatter)new MessageNameFormatterEntityNameFormatter(new RabbitMqMessageNameFormatter())).FormatEntityName<T>();
+
+        [Theory]
+        [InlineData(typeof(OrderPlaced))]
+        [InlineData(typeof(PlainMessage))]
+        public void UrnList_EqualsWhatMassTransitsPublisherLists(Type type) =>
+            Assert.Equal(MessageTypeCache.GetMessageTypeNames(type), OutboxWireNames.MassTransitUrns(type));
+
+        [Fact]
+        public void UrnList_OfOrderPlaced_HasItsBaseRecordAndInterfaces()
+        {
+            var urns = OutboxWireNames.MassTransitUrns(typeof(OrderPlaced));
+            Assert.Equal("urn:message:Princz.Outbox.Test.WireContracts:OrderPlaced", urns[0]);
+            Assert.Contains("urn:message:Princz.Outbox.Test.WireContracts:OrderEventBase", urns);
+            Assert.Contains("urn:message:Princz.Outbox.Test.WireContracts:IOrderEvent", urns);
+            Assert.DoesNotContain(urns, u => u.Contains("System", StringComparison.Ordinal));
+        }
+
+        public static TheoryData<Type, string> NotPlain => new()
+        {
+            { typeof(Holder.Nested), "is nested" },
+            { typeof(Wrapper<PlainMessage>), "is generic" },
+            { typeof(UrnAttributed), "[MessageUrnAttribute]" },
+            { typeof(EntityAttributed), "[EntityNameAttribute]" },
+            { typeof(DerivedFromAttributed), "on its base class" },
+            { typeof(WithNestedContract), "is nested" },
+        };
+
+        [Theory]
+        [MemberData(nameof(NotPlain))]
+        public void MassTransitRegistration_OfATypeThatIsNotPlain_Throws_AndAsksForTheUrns(Type type, string reason)
+        {
+            var register = typeof(OutboxWireFormatsTests).GetMethod(nameof(RegisterMassTransit), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .MakeGenericMethod(type);
+            var error = Assert.IsType<ArgumentException>(Assert.Throws<System.Reflection.TargetInvocationException>(() => register.Invoke(null, [null])).InnerException);
+            Assert.Contains(reason, error.Message, StringComparison.Ordinal);
+            Assert.Contains("Urns", error.Message, StringComparison.Ordinal);
+            // With the names set, the same type registers.
+            register.Invoke(null, [(Action<MassTransitWireFormat>)(m => m.Urns("urn:message:x").EntityName("x").SendToQueue("q"))]);
+        }
+
+        private static void RegisterMassTransit<T>(Action<MassTransitWireFormat>? configure) => new OutboxWireFormats().MassTransit<T>(configure ?? (m => m.SendToQueue("q")));
+
+        [Fact]
+        public void WolverineRegistration_OfAnAttributedType_Throws_AndAsksForTheTypeName()
+        {
+            var error = Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<IdentityAttributed>(w => w.SendToQueue("q")));
+            Assert.Contains("[MessageIdentityAttribute]", error.Message, StringComparison.Ordinal);
+            Assert.Contains("TypeName", error.Message, StringComparison.Ordinal);
+            new OutboxWireFormats().Wolverine<IdentityAttributed>(w => w.TypeName("alias").SendToQueue("q"));
+            // Raw JSON sends no name, so it needs none.
+            new OutboxWireFormats().Wolverine<IdentityAttributed>(w => w.RawJson().SendToQueue("q"));
+        }
+
+        [Fact]
+        public void KafkaOnlyMassTransitFormat_NeedsNoUrn()
+        {
+            var formats = new OutboxWireFormats().MassTransit<Holder.Nested>(m => m.ToTopic("stock"));
+            MessageTypeHelper.Add(9703, typeof(Holder.Nested));
+            Assert.Equal(OutboxWireResolution.Format, formats.ResolveHeaders(9703, OutboxWireTransport.Kafka, out var kafka));
+            Assert.Equal("stock", kafka!.Destination);
+            Assert.Equal(["MessageId", "CorrelationId", "MT-Activity-Id"], kafka.Headers.Select(h => h.Name));
+            Assert.Throws<InvalidOperationException>(() => formats.Validate(OutboxWireTransport.RabbitMq));
+        }
+
+        [Fact]
+        public void MassTransitEnvelope_ToAQueue_ResolvesForRabbitMq()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.SendToQueue("order-placed").RetryMissingDestinationAfter(TimeSpan.FromMinutes(10)));
+            formats.Validate(OutboxWireTransport.RabbitMq);
+            Assert.Equal(OutboxWireResolution.Format, formats.ResolveAmqp(9701, out var format));
+            Assert.Equal("", format!.Exchange);
+            Assert.Equal("order-placed", format.RoutingKey);
+            Assert.Equal("application/vnd.masstransit+json", format.ContentType);
+            Assert.Null(format.TypeName);
+            Assert.Equal(OutboxWireNames.MassTransitUrns(typeof(OrderPlaced)), format.Envelope!.Urns);
+            Assert.Equal([new OutboxWireHeader("MT-Activity-Id", OutboxWireValue.TraceParent)], format.Headers);
+            Assert.Equal(TimeSpan.FromMinutes(10), format.RetryMissingDestinationAfter);
+        }
+
+        [Fact]
+        public void PublishDestinations_AreTheFrameworksTypeExchanges()
+        {
+            var massTransit = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish());
+            massTransit.ResolveAmqp(9701, out var mt);
+            Assert.Equal(("Princz.Outbox.Test.WireContracts:OrderPlaced", ""), (mt!.Exchange, mt.RoutingKey));
+
+            var wolverine = new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.Publish("pfx"));
+            wolverine.ResolveAmqp(9701, out var w);
+            Assert.Equal("pfx-Princz.Outbox.Test.WireContracts.OrderPlaced", w!.Exchange);
+            Assert.Equal("Princz.Outbox.Test.WireContracts.OrderPlaced", w.TypeName);
+            Assert.Equal("application/json", w.ContentType);
+            Assert.Null(w.Envelope);
+        }
+
+        [Fact]
+        public void MassTransitRawJson_AndWolverineNative_MergeIntoOneMessage()
+        {
+            var formats = new OutboxWireFormats()
+                .MassTransit<OrderPlaced>(m => m.RawJson().ToExchange("orders"))
+                .Wolverine<OrderPlaced>(w => w.ToExchange("orders"));
+            formats.ResolveAmqp(9701, out var format);
+            Assert.Equal("orders", format!.Exchange);
+            Assert.Null(format.Envelope);
+            Assert.Equal("application/json", format.ContentType);
+            Assert.Equal(typeof(OrderPlaced).FullName, format.TypeName);
+            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "parent-id"], format.Headers.Select(h => h.Name));
+            Assert.Equal(string.Join(';', OutboxWireNames.MassTransitUrns(typeof(OrderPlaced))), format.Headers[0].Constant);
+        }
+
+        [Fact]
+        public void MassTransitEnvelope_AndWolverineInterop_MergeIntoOneMessage()
+        {
+            var formats = new OutboxWireFormats()
+                .Wolverine<OrderPlaced>(w => w.MassTransitInterop().SendToQueue("shipping"))
+                .MassTransit<OrderPlaced>(m => m.SendToQueue("shipping"));
+            formats.ResolveAmqp(9701, out var format);
+            Assert.NotNull(format!.Envelope);
+            Assert.Equal(typeof(OrderPlaced).FullName, format.TypeName);
+            Assert.Equal(["MT-Activity-Id"], format.Headers.Select(h => h.Name));
+            Assert.Throws<InvalidOperationException>(() => formats.Validate(OutboxWireTransport.Kafka));
+        }
+
+        [Theory]
+        [InlineData("body")]
+        [InlineData("destination")]
+        [InlineData("content type")]
+        [InlineData("RetryMissingDestinationAfter")]
+        public void RegistrationsThatDisagree_Throw_AndNameTheMember(string member)
+        {
+            // Raw JSON on both sides gives the same body, so only the content type (application/json against as stored) differs.
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m =>
+                (member == "content type" ? m.RawJson() : m).SendToQueue("q").RetryMissingDestinationAfter(TimeSpan.FromSeconds(1)));
+            Action<WolverineWireFormat> wolverine = member switch
+            {
+                "body" => w => w.SendToQueue("q"),
+                "destination" => w => w.MassTransitInterop().SendToQueue("other"),
+                "content type" => w => w.RawJson().SendToQueue("q"),
+                _ => w => w.MassTransitInterop().SendToQueue("q").RetryMissingDestinationAfter(TimeSpan.FromSeconds(2)),
+            };
+            var error = Assert.Throws<ArgumentException>(() => formats.Wolverine<OrderPlaced>(wolverine));
+            Assert.Contains(member, error.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void ASecondRegistrationOfOneFramework_Throws()
+        {
+            var formats = new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.SendToQueue("q"));
+            Assert.Throws<ArgumentException>(() => formats.Wolverine<OrderPlaced>(w => w.SendToQueue("q")));
+        }
+
+        [Fact]
+        public void KafkaOnlyRegistrations_OfBothFrameworks_MergeTheirHeaders()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.ToTopic("orders")).Wolverine<OrderPlaced>(w => w.ToTopic("orders"));
+            formats.ResolveHeaders(9701, OutboxWireTransport.Kafka, out var kafka);
+            Assert.Equal(["MessageId", "CorrelationId", "MT-Activity-Id", "message-type", "id", "parent-id"], kafka!.Headers.Select(h => h.Name));
+            Assert.Equal(typeof(OrderPlaced).FullName, kafka.TypeName);
+        }
+
+        [Fact]
+        public void Validate_RefusesWhatATransportCannotSend()
+        {
+            Assert.Contains("NATS", Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().MassTransit<OrderPlaced>().Validate(OutboxWireTransport.Nats)).Message, StringComparison.Ordinal);
+            Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.MassTransitInterop()).Validate(OutboxWireTransport.Nats));
+            // A destination of another transport is a configuration error, not a fallback to the publisher's own routing.
+            Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.SendToQueue("q")).Validate(OutboxWireTransport.Kafka));
+            Assert.Throws<InvalidOperationException>(() =>
+                new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.ToSubject("s")).Validate(OutboxWireTransport.RabbitMq));
+            // No destination: the publisher's own, on every transport the format supports.
+            var anywhere = new OutboxWireFormats().Wolverine<OrderPlaced>();
+            anywhere.Validate(OutboxWireTransport.RabbitMq);
+            anywhere.Validate(OutboxWireTransport.Kafka);
+            anywhere.Validate(OutboxWireTransport.Nats);
+            anywhere.ResolveHeaders(9701, OutboxWireTransport.Nats, out var nats);
+            Assert.Null(nats!.Destination);
+        }
+
+        [Fact]
+        public void Resolve_SaysNone_ForATypeWithoutAFormat_AndUnknownType_ForAnUnregisteredId()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>();
+            Assert.Equal(OutboxWireResolution.None, formats.ResolveAmqp(9702, out var none));
+            Assert.Null(none);
+            Assert.Equal(OutboxWireResolution.UnknownType, formats.ResolveAmqp(979_999, out _));
+            Assert.Equal(OutboxWireResolution.UnknownType, formats.ResolveHeaders(979_999, OutboxWireTransport.Kafka, out _));
+        }
+
+        [Fact]
+        public void Registry_FreezesAtTheFirstRead()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>();
+            formats.ResolveAmqp(9701, out _);
+            Assert.Throws<InvalidOperationException>(() => formats.Wolverine<PlainMessage>());
+        }
+
+        [Fact]
+        public void Names_AreChecked_WhenTheFormatIsBuilt()
+        {
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Urns("urn:message:a;b")));
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Urns(" urn:message:a")));
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.TypeName("")));
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.SendToQueue("a").ToExchange("b")));
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RawJson().MassTransitInterop()));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RetryMissingDestinationAfter(TimeSpan.Zero)));
+        }
+
+        private static readonly DateTimeOffset RowTime = new(2026, 11, 17, 10, 0, 0, 123, TimeSpan.Zero);
+
+        private static OutboxStoredMessage Row(string json, Guid? correlationId = null, OutboxContentFormat format = OutboxContentFormat.Json,
+            OutboxContentEncoding encoding = OutboxContentEncoding.None) =>
+            new(OutboxMessageIds.New(RowTime), 9701, Encoding.UTF8.GetBytes(json), 0, format, encoding, default, correlationId);
+
+        private static string WriteEnvelope(MassTransitEnvelope envelope, in OutboxStoredMessage row)
+        {
+            var bytes = new byte[envelope.GetLength(row)];
+            envelope.Write(row, bytes);
+            return Encoding.UTF8.GetString(bytes);
+        }
+
+        [Fact]
+        public void Envelope_IsTheGoldenBytes_WithTheStoredJsonSplicedIn()
+        {
+            var envelope = new MassTransitEnvelope(["urn:message:A:B", "urn:message:A:\"Q\""]);
+            var correlationId = Guid.NewGuid();
+            var row = Row("{\"amount\":1.50, \"tier\":2}", correlationId);
+            Assert.Equal(
+                $"{{\"messageId\":\"{row.Id:D}\",\"correlationId\":\"{correlationId:D}\",\"messageType\":[\"urn:message:A:B\",\"urn:message:A:\\u0022Q\\u0022\"]," +
+                "\"message\":{\"amount\":1.50, \"tier\":2},\"sentTime\":\"2026-11-17T10:00:00.1230000Z\"}",
+                WriteEnvelope(envelope, row));
+            // The same row gives the same bytes on every attempt.
+            Assert.Equal(WriteEnvelope(envelope, row), WriteEnvelope(envelope, row));
+        }
+
+        [Fact]
+        public void Envelope_WithoutACorrelationId_LeavesTheFieldOut_AndIsValidJson()
+        {
+            var row = Row("{\"a\":1}");
+            var text = WriteEnvelope(new MassTransitEnvelope(["urn:message:A:B"]), row);
+            using var document = JsonDocument.Parse(text);
+            Assert.False(document.RootElement.TryGetProperty("correlationId", out _));
+            Assert.Equal(row.Id, document.RootElement.GetProperty("messageId").GetGuid());
+            Assert.Equal(OutboxMessageIds.GetTimestamp(row.Id), document.RootElement.GetProperty("sentTime").GetDateTimeOffset());
+            Assert.Equal(1, document.RootElement.GetProperty("message").GetProperty("a").GetInt32());
+        }
+
+        [Fact]
+        public void RejectReason_RefusesRowsThatAreNotPlainJson_AndNonObjectsForTheEnvelope()
+        {
+            Assert.Null(OutboxWireFormats.RejectReason(Row(" \r\n{\"a\":1}"), envelope: true));
+            Assert.Null(OutboxWireFormats.RejectReason(Row("[1]"), envelope: false));
+            Assert.Contains("MessagePack", OutboxWireFormats.RejectReason(Row("{}", format: OutboxContentFormat.MessagePack), envelope: false), StringComparison.Ordinal);
+            Assert.NotNull(OutboxWireFormats.RejectReason(Row("{}", encoding: OutboxContentEncoding.ZstdDictionary), envelope: false));
+            Assert.NotNull(OutboxWireFormats.RejectReason(Row("[1]"), envelope: true));
+            Assert.NotNull(OutboxWireFormats.RejectReason(Row("\uFEFF{\"a\":1}"), envelope: true));
+            Assert.NotNull(OutboxWireFormats.RejectReason(Row(""), envelope: true));
+        }
+
+        [Fact]
+        public async Task StartUpCheck_RefusesAnInteropTypeWhoseSerializerIsNotJson()
+        {
+            var json = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions());
+            var messagePack = MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: false);
+
+            await CheckAsync(new ServiceCollection().AddOutboxSerializers(messagePack, s => s.For<OrderPlaced>(json)));
+            await CheckAsync(new ServiceCollection());
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => CheckAsync(new ServiceCollection().AddOutboxSerializers(json, s => s.For<OrderPlaced>(messagePack))));
+            Assert.Contains(nameof(OrderPlaced), error.Message, StringComparison.Ordinal);
+            Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddOutboxWireFormats(new OutboxWireFormats()).AddOutboxWireFormats(new OutboxWireFormats()));
+        }
+
+        private static async Task CheckAsync(IServiceCollection services)
+        {
+            await using var provider = services.AddOutboxWireFormats(new OutboxWireFormats().MassTransit<OrderPlaced>()).BuildServiceProvider();
+            foreach (var service in provider.GetServices<IHostedService>())
+                await service.StartAsync(CancellationToken.None);
+        }
+    }
+}
