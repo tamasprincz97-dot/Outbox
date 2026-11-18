@@ -25,7 +25,7 @@ Put new code in the project whose dependency it needs, and a new contract in the
 - Test: `dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release`. It needs Docker for PostgreSQL, RabbitMQ, Kafka and NATS Testcontainers. CI runs it on both PostgreSQL layouts.
 - One class: add `--filter "FullyQualifiedName~OutboxDispatcherContractTests"`.
 - The second table layout: set `OUTBOX_TEST_LAYOUT=Split`. CI runs both.
-- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates`, `benchmarks/Experiments/e12-split-layout` and `benchmarks/Experiments/e17-kafka-clients`. Build them after you change a member they use.
+- Harnesses outside the solution: `dotnet build benchmarks/Outbox.Comparisons -c Release`, and the same for `benchmarks/Outbox.Tuning`, `benchmarks/Outbox.Gates`, `benchmarks/Outbox.ProducerComparison`, `benchmarks/Experiments/e12-split-layout` and `benchmarks/Experiments/e17-kafka-clients`. Build them after you change a member they use.
 
 ## Scope of a change
 

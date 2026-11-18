@@ -52,7 +52,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
             var id = OutboxEventId.ForEnqueue(message, TimeProvider.System.GetUtcNow(), Princz.Outbox.OutboxOptions.DefaultMaxIdClockSkew);
             var offset = writer.WrittenCount;
             var encoding = serializer.Serialize(message, writer);
-            _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset, encoding);
+            _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(), offset, writer.WrittenCount - offset, encoding, serializer.Format);
         }
 
         public async ValueTask CommitAsync(CancellationToken ct = default)
@@ -70,7 +70,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                     else
                     {
                         // COMMIT adds no rows, so the affected count is the insert's in both shapes.
-                        var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, serializer.Format, oneTrip).ExecuteNonQueryAsync(ct);
+                        var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
                         if (inserted != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
                         if (!oneTrip) await transaction.CommitAsync(ct);
                     }

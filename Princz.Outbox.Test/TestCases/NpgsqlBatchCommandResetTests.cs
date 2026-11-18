@@ -79,8 +79,8 @@ public sealed class NpgsqlBatchCommandResetTests : IAsyncLifetime
         {
             await using var transaction = await connection.BeginTransactionAsync();
             var rows = Enumerable.Range(0, count)
-                .Select(_ => new OutboxContentMetadata(OutboxMessageIds.New(), 1, 0, content.Length, OutboxContentEncoding.None)).ToArray();
-            var batch = buffer.Bind(connection, transaction, rows, content, OutboxContentFormat.Raw, commitWithInsert);
+                .Select(_ => new OutboxContentMetadata(OutboxMessageIds.New(), 1, 0, content.Length, OutboxContentEncoding.None, OutboxContentFormat.Raw)).ToArray();
+            var batch = buffer.Bind(connection, transaction, rows, content, commitWithInsert);
             await batch.PrepareAsync();
             await batch.ExecuteNonQueryAsync();
             if (!commitWithInsert) await transaction.CommitAsync();

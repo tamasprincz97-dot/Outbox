@@ -82,6 +82,7 @@ ITEMS = {
     "N19": ("Batch writer: clear only the inserts a unit bound", "new"),
     "N20": ("EF unit of work: compare-exchange instead of a semaphore", "new"),
     "N21": ("One clock reading per unit of work", "new"),
+    "N22": ("Per-type serializers: what a selector costs the Array writer", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}

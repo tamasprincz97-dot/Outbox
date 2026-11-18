@@ -431,6 +431,63 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         Assert.True(perMessage < 100, $"Each message beyond the first allocated {perMessage:F0} bytes.");
     }
 
+    public sealed record SelectorEvent(Guid OutboxMessageId, int Number) : IOutboxEvent;
+
+    /// <summary>
+    /// Per-type serializers on the Array writer: with rows of two formats in every commit it sends the per-row statement,
+    /// and past warm-up a message more still allocates next to nothing (the format list grows once, like the others).
+    /// </summary>
+    [Fact]
+    public async Task ArrayWriter_WithPerTypeSerializers_SteadyState_AllocatesNoMorePerMessage()
+    {
+        MessageTypeHelper.Add(9601, typeof(SelectorEvent));
+        await ResetAsync();
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
+        var serializers = new OutboxSerializers(TestDataFactory.JsonOutboxSerializer,
+            s => s.For<SelectorEvent>(Serialization.MessagePack.MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4: false)));
+        var provider = new NpgsqlOutboxUnitOfWorkProvider(source, serializers, TimeProvider.System, writerMode: OutboxWriterMode.Array, layout: Layout);
+        // Pairs of one row per format, so every commit, small or large, takes the per-row statement.
+        const int Small = 1, Large = 65, Rounds = 6;
+        var next = 0;
+
+        async Task<long> CommitAsync(int pairs)
+        {
+            var batch = Enumerable.Range(0, pairs).Select(_ => (Message(next), new SelectorEvent(OutboxMessageIds.New(), next++))).ToArray();
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            await using (var unit = await provider.CreateUnitOfWorkAsync())
+            {
+                foreach (var (product, selected) in batch)
+                {
+                    unit.AddOutboxMessage(product);
+                    unit.AddOutboxMessage(selected);
+                }
+                await unit.CommitAsync();
+            }
+            return GC.GetTotalAllocatedBytes(precise: true) - before;
+        }
+
+        await CommitAsync(Large);
+        await CommitAsync(Small);
+        var small = new List<long>();
+        var large = new List<long>();
+        for (var round = 0; round < Rounds; round++)
+        {
+            small.Add(await CommitAsync(Small));
+            large.Add(await CommitAsync(Large));
+        }
+        small.Sort();
+        large.Sort();
+        var perMessage = (large[Rounds / 2] - small[Rounds / 2]) / (2.0 * (Large - Small));
+        Assert.True(perMessage < 100, $"Each message beyond the first pair allocated {perMessage:F0} bytes.");
+
+        await using var formats = source.CreateCommand(
+            $"SELECT DISTINCT content_format FROM {(Layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages")} ORDER BY 1");
+        await using var reader = await formats.ExecuteReaderAsync();
+        var stored = new List<short>();
+        while (await reader.ReadAsync()) stored.Add(reader.GetInt16(0));
+        Assert.Equal(new short[] { (short)OutboxContentFormat.Json, (short)OutboxContentFormat.MessagePack }, stored);
+    }
+
     /// <summary>
     /// The pooled Array command moves to whichever connection the next unit gets. With positional parameters a move costs a
     /// lookup of that connection's statement (50-250 B measured); with named ones Npgsql re-parsed the SQL into a new string

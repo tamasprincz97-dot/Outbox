@@ -537,6 +537,19 @@ with it no message in the sets crossed PostgreSQL's 2 KB TOAST threshold. Every 
 dictionary it was written with. Select MessagePack's resolver with `MessagePackOutboxResolver` and the dictionary
 formats with the [Zstd integration](Princz.Outbox.Compression.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
 
+Each row stores its own format, so one host can write different types in different formats. Register the serializers
+together, in place of any other serializer registration:
+
+```csharp
+services.AddOutboxSerializers(MessagePackOutboxSerializer.CreateRabbitMqDefault(),
+    s => s.For<OrderShipped>(new SystemTextJsonOutboxSerializer(jsonOptions)));
+```
+
+Every writer then stores `OrderShipped` as JSON and every other type as MessagePack, and a reader picks the serializer
+by each row's stored format, so rows written before the switch still read. The call throws if a serializer is already
+registered, because the first registration would win. A writer you build yourself (the EF unit-of-work provider, the
+interceptor) must be given this registered instance.
+
 
 Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed
 owners can fit fixed worker slots; variable-length async batches need explicit memory

@@ -32,4 +32,14 @@
 		<ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
 	</ItemGroup>
 
+	<!-- WolverineFx (through the test project) brings the NewId package, whose MassTransit.NewId type MassTransit.Abstractions
+	     also contains (CS0433). The alias hides the package's copy, so GuidBenchmark keeps MassTransit's. -->
+	<Target Name="AliasNewIdPackage" BeforeTargets="FindReferenceAssembliesForReferences;ResolveReferences">
+		<ItemGroup>
+			<ReferencePath Condition="'%(FileName)' == 'NewId'">
+				<Aliases>NewIdPackage</Aliases>
+			</ReferencePath>
+		</ItemGroup>
+	</Target>
+
 </Project>

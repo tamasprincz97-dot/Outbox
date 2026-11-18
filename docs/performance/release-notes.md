@@ -172,6 +172,32 @@ Local preview only. This preview breaks the dispatch API.
 
 Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The squashed schema has no `locked_by` or `leased_until` column, so an old worker cannot run against it; recreate the schema as described above. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
+- New, not measured: per-type serializers, step 1 of the MassTransit and Wolverine interop design
+  (`docs/superpowers/specs/2026-11-18-masstransit-wolverine-interop-design.md`, section 9). `OutboxSerializers` is a
+  default serializer plus a serializer per message type (`OutboxSerializersBuilder.For<T>`), registered with
+  `services.AddOutboxSerializers(default, s => s.For<T>(serializer))`, which throws when an `IOutboxSerializer` is already
+  registered (serializer registrations are first-wins, so it would be ignored). It implements the new
+  `IOutboxSerializerSelector`; `OutboxSerializerSelection.For(serializer, type)` returns the selector's choice, or the
+  serializer itself when it is not a selector. Every writer (Npgsql Batch, Copy and Array, the EF unit of work and the
+  interceptor) asks it per message and stores each row's own format, so one commit can hold rows of several formats. No
+  migration: `content_format` was already per row. Reads (`Deserialize`, `DeserializeMemory`) pick the serializer by the
+  row's stored format, so rows written before a type got its own serializer still read. The plain `Serialize` methods of
+  `OutboxSerializers` throw `InvalidOperationException` for a type with its own serializer, so a writer that does not ask
+  the selector cannot store that type under the default's format. A custom `IOutboxSerializer` needs no change.
+  - Without per-type serializers every writer sends the same SQL and parameters as before. The Array writer sends a new
+    statement shape, with a `smallint[]` of formats in place of the scalar format, only for a commit whose rows differ
+    in format.
+  - Breaking: the public `OutboxContentMetadata` constructor takes the row's `format` after `encoding`, and the struct
+    has a `Format` field.
+  - Not measured: each write now calls `For(Type)` (a type test without a selector, a frozen-dictionary lookup with one),
+    and the Array writer keeps a format per row and scans them once per commit. Micro item `N22_PerTypeSerializerWrite`
+    measures what a selector costs the Array writer; neither of its arms is the code before this change, so the
+    write-path allocation gates and the producer comparison lanes are the check against it.
+- Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
+  `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
+  whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that
+  package's assembly (CS0433 otherwise).
+
 ## Interface changes
 
 - Breaking (retry policy): the dispatcher alone decides each failure's delay and dead-letter. `OutboxRetry` gains `TimeSpan? RetryAfter` (null dead-letters the row; a negative delay is rejected) and `IOutboxReadBatch.SaveAsync(confirmed, failures, ct)` no longer takes `TimeSpan[] retryIntervals`; the retry SQL binds the given delays and drops `@max_retries` (`next_retry_at = clock_timestamp() + delay`, dead-letter when the delay is NULL). A custom store or batch must apply `RetryAfter` as given; a caller of `SaveAsync` must compute it (the rule: N intervals allow N attempts; failure k < N waits interval k, failure N dead-letters). The semantics are unchanged and now documented precisely: the last interval is never waited, so the default allows 5 attempts with 4 waits. `OutboxOptions.MaxRetries` is renamed `MaxAttempts` (still `RetryIntervals.Length`).

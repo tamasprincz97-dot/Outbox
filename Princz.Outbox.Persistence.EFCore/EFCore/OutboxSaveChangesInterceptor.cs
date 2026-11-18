@@ -213,19 +213,19 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         try
         {
             var now = _timeProvider.GetUtcNow();
-            var format = _serializer.Format;
             // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
             foreach (var item in attempt.Messages)
                 OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
             foreach (var item in attempt.Messages)
             {
-                var (content, encoding) = _serializer.Serialize(item.Message, item.MessageType);
+                var serializer = _serializer.For(item.MessageType);
+                var (content, encoding) = serializer.Serialize(item.Message, item.MessageType);
                 var entity = new OutboxMessageEntity
                 {
                     Id = item.Id,
                     TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
                     Content = content,
-                    ContentFormat = format,
+                    ContentFormat = serializer.Format,
                     ContentEncoding = encoding,
                     // Captured when the message was added, which is its enqueue: the save may run under another Activity.
                     TraceParent = item.TraceParent,

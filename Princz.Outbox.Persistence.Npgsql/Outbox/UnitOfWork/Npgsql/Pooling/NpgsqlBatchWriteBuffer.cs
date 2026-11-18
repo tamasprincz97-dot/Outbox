@@ -61,7 +61,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// <paramref name="end"/>, the COMMIT, and attaches the batch to this unit's connection and transaction.
     /// </summary>
     internal NpgsqlBatch Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlySpan<OutboxContentMetadata> rows,
-        ReadOnlyMemory<byte> content, OutboxContentFormat format, bool end)
+        ReadOnlyMemory<byte> content, bool end)
     {
         var commands = _batch.BatchCommands;
         while (_inserts.Count < rows.Length) _inserts.Add(new Insert(sql.Insert));
@@ -73,7 +73,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
             ref readonly var row = ref rows[i];
             insert.Id.TypedValue = row.MessageId;
             insert.Type.TypedValue = row.TypeId;
-            insert.Format.TypedValue = (short)format;
+            insert.Format.TypedValue = (short)row.Format;
             insert.Encoding.TypedValue = (short)row.Encoding;
             insert.Correlation.TypedValue = row.CorrelationId;
             insert.TraceParent.TypedValue = row.TraceParent;
