@@ -53,6 +53,8 @@ namespace Princz.Outbox.Test.WireContracts
     }
 
     public sealed record WithNestedContract(string Text) : Holder.INestedContract;
+
+    public sealed record CacheLate(string Text);
 }
 
 namespace Princz.Outbox.Test.TestCases
@@ -120,7 +122,7 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Contains(reason, error.Message, StringComparison.Ordinal);
             Assert.Contains("Urns", error.Message, StringComparison.Ordinal);
             // With the names set, the same type registers.
-            register.Invoke(null, [(Action<MassTransitWireFormat>)(m => m.Urns("urn:message:x").EntityName("x").SendToQueue("q"))]);
+            register.Invoke(null, [(Action<MassTransitWireFormat>)(m => m.Urns("urn:message:x").EntityName("x").Publish())]);
         }
 
         private static void RegisterMassTransit<T>(Action<MassTransitWireFormat>? configure) => new OutboxWireFormats().MassTransit<T>(configure ?? (m => m.SendToQueue("q")));
@@ -274,6 +276,74 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         [Fact]
+        public void WireCache_NeverStoresAnUnknownType_BuildsAFormatOnce_AndRejectsARowTheFormatCannotTake()
+        {
+            const int lateId = 9704;
+            var built = 0;
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.SendToQueue("orders")).Wolverine<CacheLate>(w => w.SendToQueue("late"));
+            var cache = new OutboxWireCache<string>(formats, format =>
+            {
+                built++;
+                return format.RoutingKey;
+            });
+
+            // Unknown twice: an answer that was stored would stay after the id is registered.
+            for (var i = 0; i < 2; i++)
+            {
+                Assert.False(cache.TryGet(Row("{}") with { TypeId = lateId }, out var none, out var unknown));
+                Assert.Null(none);
+                Assert.Equal(OutboxPublishStatus.UnknownType, unknown.Status);
+            }
+            MessageTypeHelper.Add(lateId, typeof(CacheLate));
+            Assert.True(cache.TryGet(Row("{}") with { TypeId = lateId }, out var late, out _));
+            Assert.Equal("late", late);
+
+            // A type without a format: the publisher's own, with no row check.
+            Assert.True(cache.TryGet(Row("[1]", format: OutboxContentFormat.MessagePack) with { TypeId = 9702 }, out var plain, out _));
+            Assert.Null(plain);
+
+            Assert.True(cache.TryGet(Row("{}"), out var orders, out _));
+            Assert.True(cache.TryGet(Row("{}"), out _, out _));
+            Assert.Equal("orders", orders);
+            Assert.Equal(2, built);
+
+            // The envelope needs an object; every format needs plain JSON.
+            Assert.False(cache.TryGet(Row("[1]"), out _, out var noObject));
+            Assert.Equal(OutboxPublishStatus.Rejected, noObject.Status);
+            Assert.Contains("object", noObject.Error, StringComparison.Ordinal);
+            Assert.True(cache.TryGet(Row("[1]") with { TypeId = lateId }, out _, out _));
+            Assert.False(cache.TryGet(Row("{}", format: OutboxContentFormat.MessagePack) with { TypeId = lateId }, out _, out var binary));
+            Assert.Equal(OutboxPublishStatus.Rejected, binary.Status);
+        }
+
+        [Fact]
+        public void WireCache_ForHeaders_ResolvesItsOwnTransport_AndIsRefusedForARegistryTheTransportCannotSend()
+        {
+            var formats = new OutboxWireFormats().Wolverine<PlainMessage>(w => w.ToTopic("stock").ToSubject("stock.events"));
+            var kafka = new OutboxWireCache<string>(formats, OutboxWireTransport.Kafka, format => format.Destination!);
+            var nats = new OutboxWireCache<string>(formats, OutboxWireTransport.Nats, format => format.Destination!);
+
+            Assert.True(kafka.TryGet(Row("[1]") with { TypeId = 9702 }, out var topic, out _));
+            Assert.True(nats.TryGet(Row("[1]") with { TypeId = 9702 }, out var subject, out _));
+            Assert.Equal("stock", topic);
+            Assert.Equal("stock.events", subject);
+
+            // Created with the publisher: a registry the transport cannot send stops it there, not on the first message.
+            Assert.Throws<InvalidOperationException>(() => new OutboxWireCache<string>(formats, _ => ""));
+            Assert.Throws<InvalidOperationException>(() => new OutboxWireCache<string>(new OutboxWireFormats().MassTransit<OrderPlaced>(), OutboxWireTransport.Nats, _ => ""));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new OutboxWireCache<string>(new OutboxWireFormats(), OutboxWireTransport.RabbitMq, _ => ""));
+        }
+
+        [Fact]
+        public void EntityName_WithoutPublish_Throws_SoTheNameIsNeverDropped()
+        {
+            var error = Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.EntityName("orders").SendToQueue("q")));
+            Assert.Contains("Publish()", error.Message, StringComparison.Ordinal);
+            new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.EntityName("orders").Publish()).ResolveAmqp(9701, out var format);
+            Assert.Equal("orders", format!.Exchange);
+        }
+
+        [Fact]
         public void Registry_FreezesAtTheFirstRead()
         {
             var formats = new OutboxWireFormats().MassTransit<OrderPlaced>();
@@ -329,6 +399,21 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Equal(row.Id, document.RootElement.GetProperty("messageId").GetGuid());
             Assert.Equal(OutboxMessageIds.GetTimestamp(row.Id), document.RootElement.GetProperty("sentTime").GetDateTimeOffset());
             Assert.Equal(1, document.RootElement.GetProperty("message").GetProperty("a").GetInt32());
+        }
+
+        /// <summary>An id that is not time ordered can carry a time past the last date there is; its row is still sent.</summary>
+        [Fact]
+        public void Envelope_OfAnIdWhoseTimeIsPastTheLastDate_WritesTheLastDate()
+        {
+            // The first 48 bits are the time in milliseconds: all ones is far past year 9999.
+            var row = Row("{\"a\":1}") with { Id = new Guid("ffffffff-ffff-7000-8000-000000000001") };
+            Assert.True(OutboxMessageIds.GetUnixMilliseconds(row.Id) > DateTimeOffset.MaxValue.ToUnixTimeMilliseconds());
+
+            using var document = JsonDocument.Parse(WriteEnvelope(new MassTransitEnvelope(["urn:message:A:B"]), row));
+
+            Assert.Equal(row.Id, document.RootElement.GetProperty("messageId").GetGuid());
+            Assert.Equal(DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()),
+                document.RootElement.GetProperty("sentTime").GetDateTimeOffset());
         }
 
         [Fact]

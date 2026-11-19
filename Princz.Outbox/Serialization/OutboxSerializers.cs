@@ -27,7 +27,8 @@ public sealed class OutboxSerializersBuilder
 
 /// <summary>
 /// A default serializer plus per-type serializers. Writers store each row with the format of the serializer its type
-/// resolves to (<see cref="IOutboxSerializerSelector"/>); readers pick a serializer by the row's stored format.
+/// resolves to (<see cref="IOutboxSerializerSelector"/>); readers pick a serializer by the row's stored format, the
+/// type's own first, then any other of that format when the first cannot read the row's encoding.
 /// </summary>
 /// <remarks>
 /// The plain <c>Serialize</c> methods throw for a type with its own serializer: a writer that did not ask the selector
@@ -71,11 +72,40 @@ public sealed class OutboxSerializers : IOutboxSerializer, IOutboxSerializerSele
     public OutboxContentEncoding Serialize(object message, Type type, IBufferWriter<byte> bufferWriter) =>
         Plain(type).Serialize(message, type, bufferWriter);
 
-    public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
-        Reader(type, format).Deserialize(data, type, format, encoding);
+    // Two serializers can write one format (plain and compressed JSON), and a type moved from one to the other still has rows
+    // of the older one. A reader says it cannot read a row with InvalidDataException, so the others of that format are asked
+    // before the first refusal is reported.
+    public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
+    {
+        var first = Reader(type, format);
+        try { return first.Deserialize(data, type, format, encoding); }
+        catch (InvalidDataException)
+        {
+            foreach (var other in _readers)
+            {
+                if (ReferenceEquals(other, first) || other.Format != format) continue;
+                try { return other.Deserialize(data, type, format, encoding); }
+                catch (InvalidDataException) { }
+            }
+            throw;
+        }
+    }
 
-    public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
-        Reader(type, format).DeserializeMemory(data, type, format, encoding);
+    public object? DeserializeMemory(ReadOnlyMemory<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding)
+    {
+        var first = Reader(type, format);
+        try { return first.DeserializeMemory(data, type, format, encoding); }
+        catch (InvalidDataException)
+        {
+            foreach (var other in _readers)
+            {
+                if (ReferenceEquals(other, first) || other.Format != format) continue;
+                try { return other.DeserializeMemory(data, type, format, encoding); }
+                catch (InvalidDataException) { }
+            }
+            throw;
+        }
+    }
 
     private IOutboxSerializer Plain(Type type)
     {

@@ -144,7 +144,7 @@ def load(directory):
     cells, failures = {}, []
     for report in sorted(Path(directory).glob("**/*-report-full.json")):
         for benchmark in json.loads(report.read_text(encoding="utf-8"))["Benchmarks"]:
-            item = re.match(r"[MN]\d+", benchmark["Type"])
+            item = re.match(r"[IMN]\d+", benchmark["Type"])
             if not item:
                 continue
             case, round_number = _parameters(benchmark.get("Parameters"))

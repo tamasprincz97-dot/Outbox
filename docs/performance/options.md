@@ -89,10 +89,10 @@ with `ZeroCopyBody`. Micro items `I01_MassTransitEnvelopeWrite` (the writer agai
 
 `RabbitMqOutboxPublisherOptions.MissingExchangeRetryDelay`, default 5 seconds, must be positive. After the broker reports
 a format's exchange missing (a `404` that closed a channel with that one message in flight), its messages fail without a
-send for this long; the first one after it is the probe, and while it is in flight the others still fail. A probe that
-is confirmed clears the mark. Each probe that finds the exchange still missing closes a shared channel and makes the messages in
-flight on it go out again alone, so a shorter delay costs throughput while the exchange is missing and buys nothing for
-retried rows. 5 seconds is the default first retry interval: a host that changes that interval sets this to match. Not
+send for this long. After that every message of the exchange is sent again, so a consumer that has declared it in the
+meantime gets all of them. While the exchange is still missing, the first `404` on each channel closes that channel,
+makes the messages in flight on it go out again alone, and the mark is set anew, so a shorter delay costs throughput
+while the exchange is missing and buys nothing for retried rows. 5 seconds is the default first retry interval: a host that changes that interval sets this to match. Not
 measured.
 
 ## Save and next claim in one round trip

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Princz.Outbox.Compression.Zstd;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
@@ -54,6 +55,23 @@ public sealed class OutboxSerializersTests
         Assert.Equal(old, composite.DeserializeMemory(json, typeof(JsonEvent), OutboxContentFormat.Json, jsonEncoding));
         Assert.Throws<InvalidDataException>(() => composite.Deserialize(json, typeof(JsonEvent), OutboxContentFormat.MemoryPack, jsonEncoding));
         Assert.Equal(OutboxContentTypes.Json, composite.GetContentType(OutboxContentFormat.Json));
+    }
+
+    /// <summary>Plain and compressed JSON are one format, so the format alone does not pick the reader of an older row.</summary>
+    [Fact]
+    public void Deserialize_ReadsARowOfAnotherSerializerOfTheSameFormat_AfterATypeMovedFromCompressedToPlainJson()
+    {
+        var compressed = new ZstdDictionaryOutboxSerializer(Json, PayloadFormats.StandardDictionary.Value);
+        var composite = new OutboxSerializers(compressed, s => s.For<JsonEvent>(Json));
+        var old = new JsonEvent(OutboxMessageIds.New(), new string('x', 2000));
+        var (content, encoding) = compressed.Serialize(old);
+        Assert.Equal(OutboxContentEncoding.ZstdDictionary, encoding);
+
+        Assert.Equal(old, composite.Deserialize(content, typeof(JsonEvent), OutboxContentFormat.Json, encoding));
+        Assert.Equal(old, composite.DeserializeMemory(content, typeof(JsonEvent), OutboxContentFormat.Json, encoding));
+        // A row that no serializer of the format can read is still refused.
+        Assert.Throws<InvalidDataException>(() => composite.Deserialize([1, 2, 3], typeof(JsonEvent), OutboxContentFormat.Json, encoding));
+        Assert.Throws<InvalidDataException>(() => composite.DeserializeMemory(new byte[] { 1, 2, 3 }, typeof(JsonEvent), OutboxContentFormat.Json, encoding));
     }
 
     [Fact]

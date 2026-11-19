@@ -224,8 +224,8 @@ namespace Princz.Outbox.Test.TestCases
             }
         }
 
-        /// <summary>An envelope lives in a pooled buffer until the broker confirms it: a buffer given back early would be reused by
-        /// another message and arrive as its bytes. The envelope never takes the row's lease, with zero copy on or off.</summary>
+        /// <summary>An envelope lives in its waiter's own buffer until the broker confirms it: a waiter reused early would
+        /// overwrite it with another message's bytes. The envelope never takes the row's lease, with zero copy on or off.</summary>
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
@@ -341,6 +341,8 @@ namespace Princz.Outbox.Test.TestCases
             var marked = await publisher.PublishAsync(Json(QueuedId));
             Assert.Equal(OutboxPublishStatus.Failed, marked.Status);
             Assert.Contains(exchange, marked.Error);
+            // The time left is never shown as a negative duration.
+            Assert.DoesNotContain("-", marked.Error![marked.Error.IndexOf("tried again", StringComparison.Ordinal)..]);
             Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Json(RawJsonId))).Status);
             Assert.Equal(channels, CountingConnection.Created(connection));
 
@@ -422,22 +424,107 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Contains("did not exist when", marked.Error);
         }
 
+        /// <summary>A publisher whose one format exchange is missing and marked, and the queue to bind once it is declared.</summary>
+        private async Task<(RabbitMqOutboxPublisher Publisher, string Exchange)> MarkedAsync(RabbitMQ.Client.IConnection connection, int delayMs)
+        {
+            var exchange = $"wire-probe-{Guid.NewGuid():N}";
+            var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
+            {
+                MissingExchangeRetryDelay = TimeSpan.FromMilliseconds(delayMs),
+                WireFormats = new OutboxWireFormats().Wolverine<WireProbed>(w => w.ToExchange(exchange)),
+            });
+            // Alone in flight, so the 404 is its own: failed and marked.
+            Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(Json(ProbedId))).Status);
+            return (publisher, exchange);
+        }
+
+        /// <summary>
+        /// A mark only delays. Once it has expired every message of the exchange is sent again, so when the consumer has
+        /// declared it in the meantime all of them arrive, and none is charged a retry for a send that never happened.
+        /// </summary>
         [Fact]
-        public async Task AfterTheMarkExpires_OneSenderProbes_AndTheOthersStillFailWithoutASend()
+        public async Task AfterTheMarkExpires_EveryMessageIsSentAgain_AndPublishedOnceTheExchangeExists()
         {
             await using var connection = await fixture.ConnectAmqp091Async();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await QueueAsync(reader);
+            var (publisher, exchange) = await MarkedAsync(connection, delayMs: 300);
+            await using var _ = publisher;
+            await reader.ExchangeDeclareAsync(exchange, "fanout", durable: false, autoDelete: true);
+            await reader.QueueBindAsync(queue, exchange, "");
+            await Task.Delay(400);
+
+            var singles = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => publisher.PublishAsync(Json(ProbedId)).AsTask()));
+            var batch = Unset(4);
+            await publisher.PublishBatchAsync([Json(ProbedId), Json(ProbedId), Json(ProbedId), Json(ProbedId)], batch, maxInFlight: 4);
+
+            Assert.All(singles, r => Assert.Equal(OutboxPublishStatus.Published, r.Status));
+            Assert.All(batch, r => Assert.Equal(OutboxPublishStatus.Published, r.Status));
+            Assert.Equal(12u, (await reader.QueueDeclarePassiveAsync(queue)).MessageCount);
+        }
+
+        /// <summary>The dispatcher republishes an interrupted message alone, and that path checks the mark twice: before and
+        /// after it has waited for the other sends. Neither check may hold back the message once the mark has expired.</summary>
+        [Fact]
+        public async Task AfterTheMarkExpires_AMessageRepublishedAlone_IsSent()
+        {
+            await using var connection = await fixture.ConnectAmqp091Async();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await QueueAsync(reader);
+            var (publisher, exchange) = await MarkedAsync(connection, delayMs: 300);
+            await using var _ = publisher;
+            await reader.ExchangeDeclareAsync(exchange, "fanout", durable: false, autoDelete: true);
+            await reader.QueueBindAsync(queue, exchange, "");
+            await Task.Delay(400);
+
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAloneAsync(Json(ProbedId))).Status);
+            Assert.Equal(1u, (await reader.QueueDeclarePassiveAsync(queue)).MessageCount);
+        }
+
+        [Fact]
+        public async Task AfterTheMarkExpires_WhileTheExchangeIsStillMissing_NoMessageIsPublished()
+        {
+            await using var connection = await fixture.ConnectAmqp091Async();
+            var (publisher, _) = await MarkedAsync(connection, delayMs: 300);
+            await using var __ = publisher;
+            await Task.Delay(400);
+            var messages = Enumerable.Range(0, 8).Select(_ => Json(ProbedId)).ToArray();
+
+            var results = await Task.WhenAll(messages.Select(m => publisher.PublishAsync(m).AsTask()));
+
+            // Those in flight together are interrupted by the close and republished alone, as the dispatcher does.
+            Assert.All(results, r => Assert.Contains(r.Status, new[] { OutboxPublishStatus.Failed, OutboxPublishStatus.Interrupted }));
+            for (var i = 0; i < messages.Length; i++)
+                if (results[i].Status == OutboxPublishStatus.Interrupted) results[i] = await publisher.PublishAloneAsync(messages[i]);
+            Assert.All(results, r => Assert.Equal(OutboxPublishStatus.Failed, r.Status));
+        }
+
+        /// <summary>A waiter keeps its envelope buffer for its next message, which may have no envelope.</summary>
+        [Fact]
+        public async Task AStoredJsonMessage_SentAfterAnEnvelopeOnTheSameChannel_KeepsItsOwnBody()
+        {
+            await using var connection = await fixture.ConnectAmqp091Async();
+            await using var reader = await connection.CreateChannelAsync();
+            var queue = await QueueAsync(reader);
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
             {
-                MissingExchangeRetryDelay = TimeSpan.FromMilliseconds(200),
-                WireFormats = new OutboxWireFormats().Wolverine<WireProbed>(w => w.ToExchange($"wire-probe-{Guid.NewGuid():N}")),
+                ChannelCount = 1,
+                WireFormats = new OutboxWireFormats()
+                    .MassTransit<WireEnveloped>(m => m.SendToQueue(queue))
+                    .Wolverine<WireQueued>(w => w.SendToQueue(queue)),
             });
-            Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(Json(ProbedId))).Status);
-            await Task.Delay(300);
+            var plain = Json(QueuedId);
 
-            var results = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => publisher.PublishAsync(Json(ProbedId)).AsTask()));
+            // One after the other on one channel: the second send takes the waiter the first gave back. The channel gives up
+            // its share of a waiter just after the sender sees the result, hence the pause.
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Json(EnvelopedId))).Status);
+            await Task.Delay(200);
+            Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(plain)).Status);
 
-            Assert.All(results, r => Assert.Equal(OutboxPublishStatus.Failed, r.Status));
-            Assert.Equal(1, results.Count(r => r.Error!.Contains("does not exist")));
+            await RabbitMqPublisherFixture.GetAsync(reader, queue, Patience);
+            var second = await RabbitMqPublisherFixture.GetAsync(reader, queue, Patience);
+            Assert.Equal(plain.Content.ToArray(), second.Body.ToArray());
+            Assert.Equal("application/json", second.BasicProperties.ContentType);
         }
 
         [Fact]

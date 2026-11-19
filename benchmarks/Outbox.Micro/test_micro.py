@@ -215,7 +215,7 @@ class MicroTests(unittest.TestCase):
 
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")
-        classes = {match for source in sources for match in re.findall(r"public class ([MN]\d+)_\w+ : MicroBenchmark", source.read_text(encoding="utf-8-sig"))}
+        classes = {match for source in sources for match in re.findall(r"public class ([IMN]\d+)_\w+ : MicroBenchmark", source.read_text(encoding="utf-8-sig"))}
         self.assertEqual(classes, set(micro.ITEMS))
 
 

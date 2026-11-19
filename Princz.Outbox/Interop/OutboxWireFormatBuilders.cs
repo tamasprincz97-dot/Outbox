@@ -35,7 +35,8 @@ public sealed class MassTransitWireFormat
     /// interfaces). Required for a nested, generic or <c>[MessageUrn]</c> type.</summary>
     public MassTransitWireFormat Urns(params string[] urns) => Set(() => _urns = OutboxWireNameRules.Urns(urns));
 
-    /// <summary>The type exchange name for <see cref="Publish"/>, in place of <c>Namespace:Name</c>.</summary>
+    /// <summary>The type exchange name for <see cref="Publish"/>, in place of <c>Namespace:Name</c>. Registering the type
+    /// throws when this is set and <see cref="Publish"/> is not.</summary>
     public MassTransitWireFormat EntityName(string entityName) => Set(() => _entityName = OutboxWireNameRules.Name(entityName, nameof(entityName)));
 
     /// <summary>The retry delay of a message whose destination does not exist yet, in place of the dispatcher's retry
@@ -50,6 +51,9 @@ public sealed class MassTransitWireFormat
 
     internal OutboxWireRegistration Build(Type type)
     {
+        // Without Publish the name would be dropped and the message would go somewhere else, reported as published.
+        if (_entityName is not null && !_publish)
+            throw new ArgumentException($"{type}: EntityName names the exchange of Publish(), and Publish() is not set. Add Publish(), or remove EntityName.");
         var destination = _destination.Build(_publish ? _entityName ?? OutboxWireNames.MassTransitEntityName(type) : null);
         // A Kafka-only format sends no URN, so a type whose URN is not computed needs none.
         var onlyKafka = destination.Topic is not null && destination.Exchange is null;

@@ -48,6 +48,5 @@ internal sealed class RabbitMqWireFormat
 internal sealed class RabbitMqFormatDestinationException(ShutdownEventArgs reason, bool ownMessage)
     : Exception($"The broker closed the channel: {reason.ReplyCode} {reason.ReplyText}")
 {
-    public ShutdownEventArgs Reason { get; } = reason;
     public bool OwnMessage { get; } = ownMessage;
 }

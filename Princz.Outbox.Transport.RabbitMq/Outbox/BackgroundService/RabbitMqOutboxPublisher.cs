@@ -86,9 +86,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     // Every channel of this publisher is opened with it, the replacements too.
     private readonly bool _zeroCopy;
     // Null keeps every path as without wire formats; checked once per send.
-    private readonly OutboxWireFormats? _wireFormats;
-    // Per type id: its resolved format, or null for a type without one. UnknownType is never cached.
-    private readonly ConcurrentDictionary<int, RabbitMqWireFormat?> _wire = new();
+    private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
     // Format exchanges the broker reported missing, by name, until a TickCount64 deadline.
     private readonly ConcurrentDictionary<string, long> _missingUntil = new(StringComparer.Ordinal);
     // Set once a mark was ever written, so a confirmed send looks for a mark to clear only then.
@@ -109,7 +107,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private bool _disposed;
     private Task? _disposeTask;
 
-    private RabbitMqOutboxPublisher(IConnection connection, RabbitMqConfirmedChannel[] channels, RabbitMqOutboxPublisherOptions options)
+    private RabbitMqOutboxPublisher(IConnection connection, RabbitMqConfirmedChannel[] channels, RabbitMqOutboxPublisherOptions options,
+        OutboxWireCache<RabbitMqWireFormat>? wire)
     {
         _connection = connection;
         _slots = Array.ConvertAll(channels, static channel => new ChannelSlot(channel));
@@ -119,7 +118,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         _zeroCopy = options.ZeroCopyBody;
-        _wireFormats = options.WireFormats;
+        _wire = wire;
         _missingDelayMs = (long)Math.Ceiling(options.MissingExchangeRetryDelay.TotalMilliseconds);
     }
 
@@ -135,7 +134,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.MissingExchangeRetryDelay, TimeSpan.Zero);
-        options.WireFormats?.Validate(OutboxWireTransport.RabbitMq);
+        // Before any channel is opened: this throws for a registry the publisher cannot send.
+        var wire = options.WireFormats is { } formats
+            ? new OutboxWireCache<RabbitMqWireFormat>(formats, static format => new RabbitMqWireFormat(format)) : null;
         var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
@@ -146,7 +147,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                     await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody);
             }
 
-            return new RabbitMqOutboxPublisher(connection, channels, options);
+            return new RabbitMqOutboxPublisher(connection, channels, options, wire);
         }
         catch
         {
@@ -565,54 +566,33 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     {
         outcome = default;
         wire = null;
-        if (_wireFormats is null) return true;
-        if (!_wire.TryGetValue(message.TypeId, out wire))
-        {
-            switch (_wireFormats.ResolveAmqp(message.TypeId, out var format))
-            {
-                case OutboxWireResolution.UnknownType:
-                    outcome = OutboxPublishResult.UnknownType;
-                    return false;
-                case OutboxWireResolution.Format:
-                    // ! Format always comes with the format.
-                    wire = _wire.GetOrAdd(message.TypeId, new RabbitMqWireFormat(format!));
-                    break;
-                default:
-                    _wire.TryAdd(message.TypeId, null);
-                    break;
-            }
-        }
-        if (wire is null) return true;
-        if (OutboxWireFormats.RejectReason(message, wire.Envelope is not null) is { } reason)
-        {
-            outcome = OutboxPublishResult.Rejected(reason);
-            return false;
-        }
-        return !IsMarked(wire, out outcome);
+        if (_wire is null) return true;
+        if (!_wire.TryGet(message, out wire, out outcome)) return false;
+        return wire is null || !IsMarked(wire, out outcome);
     }
 
     /// <summary>
-    /// True while the format's exchange is marked missing, with the outcome. When the mark has expired, one sender claims the
-    /// probe by moving the mark on and is sent; the others keep failing until the probe's confirm clears the mark
-    /// (<see cref="Found"/>) or its 404 sets a new one.
+    /// True while the format's exchange is marked missing, with the outcome (<see cref="StillMissing"/>). A mark only delays:
+    /// once it has expired, every message of the exchange is sent again (interop design, section 5).
     /// </summary>
     private bool IsMarked(RabbitMqWireFormat wire, out OutboxPublishResult outcome)
     {
         outcome = default;
-        if (wire.ExchangeName is not { Length: > 0 } exchange) return false;
-        while (_missingUntil.TryGetValue(exchange, out var until))
+        if (!_marked || wire.ExchangeName is not { Length: > 0 } exchange || !_missingUntil.TryGetValue(exchange, out var until)) return false;
+        var now = Environment.TickCount64;
+        if (now >= until)
         {
-            var now = Environment.TickCount64;
-            if (now < until)
-            {
-                outcome = wire.Missing($"The exchange '{exchange}' did not exist when a message was last sent to it; it is tried again " +
-                                       $"{TimeSpan.FromMilliseconds(until - now):g} from now.");
-                return true;
-            }
-            if (_missingUntil.TryUpdate(exchange, now + _missingDelayMs, until)) return false;
+            // Only the deadline that was read: a 404 on another thread may have just written a newer one.
+            _missingUntil.TryRemove(KeyValuePair.Create(exchange, until));
+            return false;
         }
-        return false;
+        outcome = StillMissing(wire, exchange, until - now);
+        return true;
     }
+
+    private static OutboxPublishResult StillMissing(RabbitMqWireFormat wire, string exchange, long remainingMs) =>
+        wire.Missing($"The exchange '{exchange}' did not exist when a message was last sent to it; it is tried again " +
+                     $"{TimeSpan.FromMilliseconds(remainingMs):g} from now.");
 
     /// <summary>The broker took a message of <paramref name="wire"/>'s exchange, so a mark on it is stale.</summary>
     internal void Found(RabbitMqWireFormat? wire)
@@ -670,7 +650,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 return true;
             // A send on a channel that a 404 closed before its shutdown was handled: the message that closed it may have been a
             // format's, so this one is republished alone rather than taken for the publisher's own exchange.
-            case AlreadyClosedException closed when _wireFormats is not null && closed.ShutdownReason?.ReplyCode == Constants.NotFound:
+            case AlreadyClosedException closed when _wire is not null && closed.ShutdownReason?.ReplyCode == Constants.NotFound:
                 result = OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
                 return true;
             // The publisher's own exchange is fixed, so these two replies mean no message can be sent.

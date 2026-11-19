@@ -81,16 +81,50 @@ which also passed 3/3 alone. The SingleTable inbox allocation failure of the fir
 
 A fresh reviewer read the diff: no Critical findings. Fixed, each with a test that failed first: I2 (alone attribution),
 I3 (mark re-check after the wait, one probe per interval), M1 (queue-format messages are no 404 culprits), I1 (grow-only
-envelope buffer, decision 6), I4 (moot after I1), M3 (stale remarks), M4 (docs). Deferred and in plan Task 8: M2 (an id
-past year 9999 throws from the envelope writer), M5 (the text could show a negative duration; `IsMarked` now reads the
-clock once, so only a check is left). M6 (the merged registration's MassTransit half) is in plan Task 1.
+envelope buffer, decision 6), I4 (moot after I1), M3 (stale remarks), M4 (docs). Deferred then, done in section 5a: M2 (an
+id past year 9999 threw from the envelope writer), M5 (the text could show a negative duration). M6 (the merged
+registration's MassTransit half) is in plan Task 1. The second review (section 5a) replaced I3's "one probe per interval".
 
 ## 5. What is left
 
-See the plan. In order: Task 1 Wolverine end-to-end (owner go-ahead for the package), Tasks 2 to 5 (step 4: AMQP 1.0,
-Kafka Confluent, Kafka Dekaf, NATS), Task 6 (step 5, `MassTransitOutboxPublisher`), Task 7 (step 6, the Wolverine
-package), Task 8 (deferred minors). Still open from before: a second design review, the owner's open calls (design
-section "Open calls for the owner"), and benchmark runs, which the owner starts.
+See the plan; its Task 0 (the pre-work of section 5a) is done. Before any task starts, the owner answers D1 to D4 at the
+top of the plan (the four test packages, an outage against `Failed` for a format destination, the Confluent missing-topic
+timeout, the Dekaf `IsTopicNotFound` limit); each names the tasks it blocks. Then Tasks 1, 2, 3, 5 and 6 can run side by
+side in worktrees of their own, Task 4 after Task 3, Task 7 last, Task 8 (the smaller leftovers) when convenient. Still
+open from before: the owner's open calls (design section "Open calls for the owner") and benchmark runs, which the owner
+starts.
+
+## 5a. Second review and the pre-work (2026-11-19, in the working tree, not committed)
+
+Three reviewers read steps 0 to 3 and the plan. No Critical finding in the code; the plan had defects that would have
+cost a task each. What changed, each behaviour fix with a test that failed first:
+
+- **A mark only delays.** Step 3's probe claim moved the deadline forward. That charged the other rows of the exchange a
+  retry without a send, and the claimant was refused by its own claim after the isolation wait. `IsMarked` now returns
+  the mark's `Failed` until the deadline and removes the expired entry (only the value it read); after that every message
+  of the exchange is sent again, as design section 5 says. Decision 7 above still holds.
+- **`OutboxWireCache<TWire>`** (`Princz.Outbox/Interop/OutboxWireCache.cs`, internal): validates the registry for the
+  transport, never stores an unknown type id, rejects a row the format cannot take. The 0.9.1 publisher uses it; plan
+  Tasks 2 to 5 use it instead of a copy each.
+- **`OutboxSerializers`** tries the other serializers of the same payload format when the type's own refuses a row (a
+  type moved from compressed to plain JSON while old rows are still stored).
+- **`EntityName` without `Publish()`** throws at registration; it was ignored.
+- **M2:** the envelope's `sentTime` is clamped to the last valid date. The plan had said `Rejected`; a rejection would
+  dead-letter the row, so the clamp was chosen. The owner has not confirmed this.
+- **M5:** the missing-exchange text is asserted to hold no negative duration.
+- **Tests added** for the untested branches: the wire cache, `Found`, and the waiter's envelope length reset (a stored
+  JSON message after an envelope on the same pooled waiter).
+- **`micro.py`** reads the `I` items; `python -m unittest test_micro` passes, 19 of 19.
+- **The plan** was rewritten: owner decisions D1 to D4 at the top, type-id ranges per task, the run order, corrected
+  Tasks 1 to 7.
+
+Verification on the owner's Windows machine: build 0 errors; the six harnesses build; SingleTable 1287/1287. Split
+1250/1287 in the whole run: all 37 failures are `RabbitMqAmqp10OutboxPublisherTests`, whose broker container closed the
+connection mid-class ("amqp:connection:forced", then connection refused). The class passed 38/38 alone on Split, and its
+project is untouched. Why the container stopped was not looked into.
+
+Left open: `Found` now only clears an unexpired mark early (a confirm for a message sent before the 404). It could be
+deleted with its four call sites; the owner decides. Nothing here is measured.
 
 ## 6. Rules that bit
 
@@ -100,3 +134,6 @@ section "Open calls for the owner"), and benchmark runs, which the owner starts.
 - On the cloud VM: `docker-up` first. A worker restart (exit 137) also stops Docker.
 - `MessageTypeHelper` is process-wide: new test contracts take ids of their own (step 3 used 9721 to 9742).
 - `MassTransitEnvelope` and the waiter are internal; the test and benchmark projects see them.
+- On the owner's Windows machine a formatter hook rewrites a `.cs` file after the Edit and Write tools (it removed a
+  parameter and rewrote lines the change did not touch). Change C# through a script that replaces exact text and keeps
+  the file's CRLF, and read `git diff` afterwards.

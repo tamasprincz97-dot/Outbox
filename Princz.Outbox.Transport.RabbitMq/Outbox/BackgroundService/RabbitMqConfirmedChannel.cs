@@ -76,7 +76,7 @@ internal sealed class RabbitMqConfirmedChannel
     internal ValueTask PublishAsync(CachedString exchange, CachedString routingKey, ConfirmWaiter waiter, in OutboxStoredMessage message,
         CancellationToken ct)
     {
-        // ponytail: an envelope never takes the zero-copy path; pass an IMemoryOwner over the rented buffer if the copy shows up.
+        // ponytail: an envelope never takes the zero-copy path; pass an IMemoryOwner over the waiter's buffer if the copy shows up.
         if (waiter.HasEnvelope) return Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, waiter.Envelope, ct);
         // Taken last, so nothing can throw between the hold and the call that takes it over.
         var owner = _zeroCopy ? message.ContentLease?.Retain() : null;

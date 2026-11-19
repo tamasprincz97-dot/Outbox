@@ -234,6 +234,25 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
   - Tests: `RabbitMqWireFormatTests` (wire level) and `RabbitMqWireFormatEndToEndTests` (a MassTransit 8.5.12 bus, by
     queue, by the type exchange and as raw JSON). Wolverine listeners are checked at wire level only: a Wolverine handler
     needs runtime code generation, and the test project has no runtime compiler package yet.
+- Fixes after the review of steps 0 to 3 of the same design (2026-11-19). Not measured.
+  - Behaviour change on the AMQP 0.9.1 publisher with `WireFormats`: once the mark on a missing format exchange has
+    expired (`MissingExchangeRetryDelay`), every message of that exchange is sent again, as the design says. Step 3 let
+    one message through as a probe and failed the others of the batch without a send, also when the exchange existed by
+    then, so a late consumer could find most of a burst charged or dead-lettered; and a message republished alone was
+    refused by the probe it had just claimed. While the exchange is still missing, each interval now costs up to one
+    channel close per channel in place of one.
+  - `OutboxSerializers` reads a row with another registered serializer of the same format when the type's own refuses
+    it (`InvalidDataException`). Before, a type moved from compressed JSON to plain JSON could not read its older rows
+    in a publisher that deserializes (`MassTransitOutboxPublisher`), though the notes above said such rows still read.
+  - Behaviour change: `MassTransitWireFormat.EntityName` without `Publish()` throws `ArgumentException` at
+    registration. Before, the name was dropped without an error and the message went to another destination.
+  - The MassTransit envelope writes the last date there is as `sentTime` for a row id whose time is past it (an id that
+    is not time ordered). Before, the envelope writer threw for such a row, on every attempt.
+  - Internal: `OutboxWireCache<TWire>` in the core holds what every publisher owes a row before it sends it (validate
+    the registry for the transport, never store an unknown type id, apply the row check), and
+    `RabbitMqOutboxPublisher` uses it. The publishers of step 4 use the same class, so the rules exist once.
+  - `benchmarks/Outbox.Micro/micro.py` reads the `I` items (`I01`, `I02`); before, it reported them as missing and its
+    own unit test failed.
 - Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
   `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
   whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that

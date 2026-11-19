@@ -64,7 +64,7 @@ internal sealed class OutboxHeaderWireFormat
 /// <summary>
 /// The MassTransit envelope around a row's stored JSON: <c>messageId</c>, <c>correlationId</c> (only when stored),
 /// <c>messageType</c>, <c>message</c> (the stored bytes, unchanged) and <c>sentTime</c> (the time in the row id, so every
-/// attempt writes the same bytes). UTF-8, no BOM, compact, in that order.
+/// attempt writes the same bytes; the last date there is for an id whose time is past it). UTF-8, no BOM, compact, in that order.
 /// </summary>
 internal sealed class MassTransitEnvelope
 {
@@ -75,6 +75,7 @@ internal sealed class MassTransitEnvelope
     private const int GuidLength = 36;
     // DateTime (Kind Utc) in round-trip format: yyyy-MM-ddTHH:mm:ss.fffffffZ.
     private const int SentTimeLength = 28;
+    private static readonly long MaxUnixMilliseconds = DateTimeOffset.MaxValue.ToUnixTimeMilliseconds();
 
     // "\",\"messageType\":[...],\"message\":", escaped once per type.
     private readonly byte[] _middle;
@@ -107,7 +108,9 @@ internal sealed class MassTransitEnvelope
         at = Copy(_middle, destination, at);
         at = Copy(message.Content.Span, destination, at);
         at = Copy(SentTimeStart, destination, at);
-        var sentTime = OutboxMessageIds.GetTimestamp(message.Id).UtcDateTime;
+        // An id that is not time ordered has arbitrary bits where the time is, which can be past the last date there is.
+        // Such a row gets the last date, so it is never charged for its id.
+        var sentTime = DateTime.UnixEpoch.AddMilliseconds(Math.Min(OutboxMessageIds.GetUnixMilliseconds(message.Id), MaxUnixMilliseconds));
         if (!Utf8Formatter.TryFormat(sentTime, destination[at..], out var written, new StandardFormat('O')) || written != SentTimeLength)
             throw new InvalidOperationException("The envelope's sentTime did not format to its fixed length.");
         Copy(End, destination, at + written);
