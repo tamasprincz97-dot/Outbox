@@ -207,6 +207,33 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
     compare each rule with MassTransit 8.5.12 and Wolverine 6.59.1.
   - A type may have one registration per framework. The two merge into one message when body, content type and
     destination agree, and the second throws otherwise. The registry freezes at the first read by a publisher.
+- New, not measured: the AMQP 0.9.1 publisher reads wire formats, step 3 of the same design (sections 5 and 6).
+  `RabbitMqOutboxPublisherOptions.WireFormats` (default null) sends each registered type in its format: its exchange and
+  routing key, `type`, content type and extra headers (`MT-MessageType`, `MT-Activity-Id`, `parent-id`), and for the
+  MassTransit envelope a body built per message in a buffer the confirm waiter keeps and reuses. A format's destination, type
+  name and content type win over `Exchange`, `RoutingKey`, `RoutingKeyForType` and `ContentType` for that type.
+  `CreateAsync` throws when a registered type has no RabbitMQ destination (`Validate`). See the README,
+  [MassTransit and Wolverine consumers](../../README.md#masstransit-and-wolverine-consumers).
+  - New option: `MissingExchangeRetryDelay` (5 s, must be positive), how long a format's exchange that the broker
+    reported missing fails its messages without a send.
+  - Behaviour changes, only with `WireFormats` set: a row of a type id that `MessageTypeHelper` does not know is
+    `UnknownType` (released, no retry, counted), so the dispatching host must register every type id it dispatches,
+    also those without a format; a formatted row not stored as JSON with no encoding, or not a JSON object for the
+    envelope, is `Rejected`; a format's missing queue, missing exchange or exchange with nothing bound is `Failed` (with
+    the format's `RetryMissingDestinationAfter` as the retry delay when set), not `Unavailable` or `Outage`. A `404` that
+    closes a channel while a format's message is in flight on it interrupts every message on it (each is republished
+    alone), where it was an outage; alone, the 404 is the message's own (`Failed` and the exchange marked for a format's
+    exchange, an outage for the publisher's own); with no format message in flight it is still an outage, except a send
+    that the client refuses because a 404 has just closed its channel, which is interrupted (republished alone) whenever
+    `WireFormats` is set. Without `WireFormats` the publisher sends as before; the default path checks one field, and the
+    batch path stops sending on a channel as soon as a settled result shows it closed.
+  - The envelope never takes the `ZeroCopyBody` path: the client copies it. Each confirm waiter keeps a grow-only buffer
+    for it, so a warm envelope publish allocates no buffer, and a Wolverine-native publish adds headers to the reused
+    properties; `RabbitMqPublisherFastPathTests` bounds both at the plain path's bound. Not measured: micro items `I01_MassTransitEnvelopeWrite` and `I02_FormattedPublishSetup` measure the
+    envelope writer and the per-message setup of a formatted send against a plain one.
+  - Tests: `RabbitMqWireFormatTests` (wire level) and `RabbitMqWireFormatEndToEndTests` (a MassTransit 8.5.12 bus, by
+    queue, by the type exchange and as raw JSON). Wolverine listeners are checked at wire level only: a Wolverine handler
+    needs runtime code generation, and the test project has no runtime compiler package yet.
 - Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
   `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
   whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that

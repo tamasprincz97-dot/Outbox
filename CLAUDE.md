@@ -65,3 +65,4 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/handover-2026-11-09.md`: history only. Its paths, commits and counts are stale.
 - `docs/superpowers/plans/2026-11-12-package-split.md` describes the package boundaries and which internals cross them.
 - `.claude/rules/`: rules for the library, the tests and the benchmarks. Each loads when you open a matching file.
+- `docs/handover-2026-11-19-interop-step3.md`: the MassTransit and Wolverine interop after step 3 (RabbitMQ 0.9.1 done), its decisions and review; `docs/superpowers/plans/2026-11-19-interop-steps-4-to-6.md` is the plan for the rest. Start here to resume the interop work.

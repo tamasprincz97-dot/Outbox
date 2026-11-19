@@ -29,6 +29,22 @@ public sealed class RabbitMqOutboxPublisherOptions
     /// message without one is copied as before. Off by default. Not measured: see docs/performance/options.md.
     /// </summary>
     public bool ZeroCopyBody { get; set; }
+    /// <summary>
+    /// Sends the registered types to MassTransit or Wolverine consumers, each in its own format and to its own destination;
+    /// a type without an entry is sent as without it. With a registry, every type id this publisher sends must be registered
+    /// in <see cref="MessageTypeHelper"/>: a row of an unregistered type id is <see cref="OutboxPublishStatus.UnknownType"/>.
+    /// A row of a formatted type that is not stored as JSON with no encoding is <see cref="OutboxPublishStatus.Rejected"/>, and
+    /// a missing destination the format chose is <see cref="OutboxPublishStatus.Failed"/>. Checked when the publisher is
+    /// created: a type this transport cannot send throws.
+    /// </summary>
+    public OutboxWireFormats? WireFormats { get; set; }
+    /// <summary>
+    /// How long a format's exchange that the broker reported missing is treated as missing: its messages are
+    /// <see cref="OutboxPublishStatus.Failed"/> without a send, and the first one after it tries again. Positive; 5 seconds
+    /// by default, the dispatcher's default first retry interval, so a retried row is the probe. Set it to your first retry
+    /// interval when you change that.
+    /// </summary>
+    public TimeSpan MissingExchangeRetryDelay { get; set; } = TimeSpan.FromSeconds(5);
 }
 
 /// <summary>Publishes stored wire bytes with persistence, mandatory routing and broker confirmations.</summary>
@@ -43,7 +59,9 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// Each message also carries: message-id (the row id), type (the type id), timestamp (the time in the id, in seconds),
 /// correlation-id (only for a row with a stored correlation id) and a <c>traceparent</c> header (only for a row enqueued under a
 /// recorded Activity).
-/// This adapter does not produce MassTransit's transport envelope.
+/// With <see cref="RabbitMqOutboxPublisherOptions.WireFormats"/>, a registered type is sent in its MassTransit or Wolverine
+/// format instead (the MassTransit envelope, raw JSON with MassTransit's headers, or Wolverine's type name), to the
+/// destination the format names; a missing destination of a format is the message's failure, not an outage.
 /// </remarks>
 public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
 {
@@ -67,6 +85,15 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly IOutboxSerializer? _serializer;
     // Every channel of this publisher is opened with it, the replacements too.
     private readonly bool _zeroCopy;
+    // Null keeps every path as without wire formats; checked once per send.
+    private readonly OutboxWireFormats? _wireFormats;
+    // Per type id: its resolved format, or null for a type without one. UnknownType is never cached.
+    private readonly ConcurrentDictionary<int, RabbitMqWireFormat?> _wire = new();
+    // Format exchanges the broker reported missing, by name, until a TickCount64 deadline.
+    private readonly ConcurrentDictionary<string, long> _missingUntil = new(StringComparer.Ordinal);
+    // Set once a mark was ever written, so a confirmed send looks for a mark to clear only then.
+    private volatile bool _marked;
+    private readonly long _missingDelayMs;
     private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
@@ -92,6 +119,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         _zeroCopy = options.ZeroCopyBody;
+        _wireFormats = options.WireFormats;
+        _missingDelayMs = (long)Math.Ceiling(options.MissingExchangeRetryDelay.TotalMilliseconds);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -105,6 +134,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         ArgumentOutOfRangeException.ThrowIfLessThan(options.ChannelCount, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.ChannelCount, MaxChannelCount);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.MissingExchangeRetryDelay, TimeSpan.Zero);
+        options.WireFormats?.Validate(OutboxWireTransport.RabbitMq);
         var channels = new RabbitMqConfirmedChannel[options.ChannelCount];
         var created = 0;
         try
@@ -132,17 +163,19 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         if (ct.IsCancellationRequested) return ValueTask.FromCanceled<OutboxPublishResult>(ct);
+        // Before TryEnter: a message that is not sent is not counted in flight.
+        if (!TryWire(message, out var wire, out var outcome)) return new ValueTask<OutboxPublishResult>(outcome);
         if (!TryEnter(out var isolation))
-            return isolation is null ? new ValueTask<OutboxPublishResult>(Disposed) : PublishHeldBackAsync(message, isolation, ct);
+            return isolation is null ? new ValueTask<OutboxPublishResult>(Disposed) : PublishHeldBackAsync(message, wire, isolation, ct);
         var slot = _slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length];
         // A closed channel is replaced on the async path.
-        if (slot.Current is not { IsOpen: true } channel) return SendAsync(slot, message, ct);
+        if (slot.Current is not { IsOpen: true } channel) return SendAsync(slot, message, wire, ct);
         RabbitMqConfirmedChannel.ConfirmWaiter? waiter;
         ValueTask rest;
         try
         {
-            waiter = channel.TrySend(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message),
-                OutboxContentTypes.ContentEncoding(message.Encoding), OutboxWireText.TypeName(message.TypeId), message, ct, out rest);
+            waiter = channel.TrySend(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), ContentTypeOf(message, wire),
+                OutboxContentTypes.ContentEncoding(message.Encoding), TypeOf(wire, message.TypeId), wire, message, ct, out rest);
         }
         catch (Exception ex)
         {
@@ -152,12 +185,13 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             rest = ValueTask.FromException(ex);
 #pragma warning restore CA2012
         }
-        return waiter is not null ? waiter.WaitAsync(this, ct) : EndSendAsync(rest);
+        return waiter is not null ? waiter.WaitAsync(this, ct) : EndSendAsync(rest, wire);
     }
 
     /// <summary>A publish that found a message republished alone: it waits until that is done, as sending now could close its channel and fail it.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> PublishHeldBackAsync(OutboxStoredMessage message, Task? isolation, CancellationToken ct)
+    private async ValueTask<OutboxPublishResult> PublishHeldBackAsync(OutboxStoredMessage message, RabbitMqWireFormat? wire, Task? isolation,
+        CancellationToken ct)
     {
         do
         {
@@ -165,19 +199,26 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
         }
         while (!TryEnter(out isolation));
-        return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
+        // The message republished alone may have marked this format's exchange while this one waited.
+        if (wire is not null && IsMarked(wire, out var marked))
+        {
+            Leave();
+            return marked;
+        }
+        return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, wire, ct);
     }
 
     /// <summary>Ends a send that <see cref="PublishAsync"/> began and that had to wait, as <see cref="SendAsync"/> ends its own.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<OutboxPublishResult> EndSendAsync(ValueTask sending)
+    internal async ValueTask<OutboxPublishResult> EndSendAsync(ValueTask sending, RabbitMqWireFormat? wire)
     {
         try
         {
             await sending;
+            Found(wire);
             return OutboxPublishResult.Published;
         }
-        catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
+        catch (Exception ex) when (TryClassify(ex, wire, out var failure)) { return failure; }
         finally { Leave(); }
     }
 
@@ -317,18 +358,23 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                         continue;
                     }
                     OutboxPublishResult result;
+                    // Read before the wait: once it returns, the waiter may be recycled for another send.
+                    var wire = waiter.Wire;
                     try
                     {
                         await waiter.WaitAsync(ct);
+                        Found(wire);
                         result = OutboxPublishResult.Published;
                     }
                     catch (OperationCanceledException ex) { result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)); }
-                    catch (Exception ex) { result = TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
+                    catch (Exception ex) { result = TryClassify(ex, wire, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)); }
                     // The channel closed under this message, so everything else in flight on it is settled too.
                     if (result.Status == OutboxPublishStatus.Interrupted) broken = draining = true;
                     // No message can be sent at all.
                     if (result.Status == OutboxPublishStatus.Outage) stopped = draining = true;
                     results.Span[settled++] = result;
+                    // A 404 that one format message owned closed the channel with no Interrupted result.
+                    if (channel is not { IsOpen: true }) broken = draining = true;
                 }
                 while (settled < sent && (draining || waiters[settled] is not { IsSettled: false }));
             }
@@ -353,6 +399,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         Memory<OutboxPublishResult> results, RabbitMqConfirmedChannel.ConfirmWaiter?[] waiters, int next, int room, CancellationToken ct)
     {
         var sending = false;
+        RabbitMqWireFormat? sendingWire = null;
         try
         {
             await channel.SendLock.AcquireAsync(ct);
@@ -363,10 +410,18 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 for (var end = next + room; next < end; next++)
                 {
                     var message = messages[next];
+                    // A message that is not sent takes no sequence number; nothing waits for it.
+                    if (!TryWire(message, out var wire, out var outcome))
+                    {
+                        results.Span[next] = outcome;
+                        waiters[next] = null;
+                        continue;
+                    }
                     sending = true;
-                    var waiter = channel.Arm(sequence++, message, ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                        OutboxWireText.TypeName(message.TypeId));
-                    try { await channel.PublishAsync(_exchange, RoutingKeyFor(message.TypeId), waiter, message, ct); }
+                    sendingWire = wire;
+                    var waiter = channel.Arm(sequence++, message, ContentTypeOf(message, wire), OutboxContentTypes.ContentEncoding(message.Encoding),
+                        TypeOf(wire, message.TypeId), wire);
+                    try { await channel.PublishAsync(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), waiter, message, ct); }
                     catch
                     {
                         channel.Disarm(waiter);
@@ -386,7 +441,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             {
                 // The failure belongs to the message being sent; the ones behind it have not been tried.
                 var result = canceled ? OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex))
-                    : TryClassify(ex, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+                    : TryClassify(ex, sendingWire, out var failure) ? failure : OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
                 results.Span[next] = result;
                 waiters[next++] = null;
                 if (result.Status == OutboxPublishStatus.Outage) return (next, RunStop);
@@ -411,6 +466,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     public async ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
+        if (!TryWire(message, out var wire, out var outcome)) return outcome;
         var isolation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task quiet;
         while (true)
@@ -435,6 +491,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         try
         {
             if (!await WaitHeldBackAsync(quiet, ct)) return OutboxPublishResult.NotSent;
+            // Another message alone may have marked this format's exchange while this one waited.
+            if (wire is not null && IsMarked(wire, out var marked)) return marked;
             lock (_gate)
             {
                 // Disposal may have started while nothing was in flight.
@@ -442,7 +500,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 // The gate is closed, so no other send counts itself in for good.
                 Interlocked.Increment(ref _active);
             }
-            return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, ct);
+            return await SendAsync(_slots[Interlocked.Increment(ref _nextSlot) % (uint)_slots.Length], message, wire, ct, alone: true);
         }
         finally
         {
@@ -476,7 +534,8 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
 
     /// <summary>The caller has counted this send in <see cref="_active"/>; this ends it.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<OutboxPublishResult> SendAsync(ChannelSlot slot, OutboxStoredMessage message, CancellationToken ct)
+    private async ValueTask<OutboxPublishResult> SendAsync(ChannelSlot slot, OutboxStoredMessage message, RabbitMqWireFormat? wire, CancellationToken ct,
+        bool alone = false)
     {
         try
         {
@@ -489,18 +548,100 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             }
             // Faults on broker nacks and mandatory returns, both classified below. The dispatch batch owns the memory until this
             // await completes; with ZeroCopyBody the client's hold on the batch's lease keeps it alive until the body is written.
-            await channel.SendAsync(_exchange, RoutingKeyFor(message.TypeId), ContentTypeOf(message), OutboxContentTypes.ContentEncoding(message.Encoding),
-                OutboxWireText.TypeName(message.TypeId), message, ct);
+            await channel.SendAsync(ExchangeOf(wire), RoutingKeyOf(wire, message.TypeId), ContentTypeOf(message, wire),
+                OutboxContentTypes.ContentEncoding(message.Encoding), TypeOf(wire, message.TypeId), wire, message, ct);
+            Found(wire);
             return OutboxPublishResult.Published;
         }
-        catch (Exception ex) when (TryClassify(ex, out var failure)) { return failure; }
+        catch (Exception ex) when (TryClassify(ex, wire, alone, out var failure)) { return failure; }
         finally { Leave(); }
     }
 
-    private string ContentTypeOf(in OutboxStoredMessage message) => OutboxWireText.ContentType(_contentType, _serializer, message.Format);
+    /// <summary>
+    /// The message's wire format (null: the publisher's own), or false with the outcome when it must not be sent: its type id
+    /// is not registered, the row cannot take the format, or the format's exchange is marked missing.
+    /// </summary>
+    private bool TryWire(in OutboxStoredMessage message, out RabbitMqWireFormat? wire, out OutboxPublishResult outcome)
+    {
+        outcome = default;
+        wire = null;
+        if (_wireFormats is null) return true;
+        if (!_wire.TryGetValue(message.TypeId, out wire))
+        {
+            switch (_wireFormats.ResolveAmqp(message.TypeId, out var format))
+            {
+                case OutboxWireResolution.UnknownType:
+                    outcome = OutboxPublishResult.UnknownType;
+                    return false;
+                case OutboxWireResolution.Format:
+                    // ! Format always comes with the format.
+                    wire = _wire.GetOrAdd(message.TypeId, new RabbitMqWireFormat(format!));
+                    break;
+                default:
+                    _wire.TryAdd(message.TypeId, null);
+                    break;
+            }
+        }
+        if (wire is null) return true;
+        if (OutboxWireFormats.RejectReason(message, wire.Envelope is not null) is { } reason)
+        {
+            outcome = OutboxPublishResult.Rejected(reason);
+            return false;
+        }
+        return !IsMarked(wire, out outcome);
+    }
 
-    /// <summary>The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are the caller's.</summary>
-    internal bool TryClassify(Exception ex, out OutboxPublishResult result)
+    /// <summary>
+    /// True while the format's exchange is marked missing, with the outcome. When the mark has expired, one sender claims the
+    /// probe by moving the mark on and is sent; the others keep failing until the probe's confirm clears the mark
+    /// (<see cref="Found"/>) or its 404 sets a new one.
+    /// </summary>
+    private bool IsMarked(RabbitMqWireFormat wire, out OutboxPublishResult outcome)
+    {
+        outcome = default;
+        if (wire.ExchangeName is not { Length: > 0 } exchange) return false;
+        while (_missingUntil.TryGetValue(exchange, out var until))
+        {
+            var now = Environment.TickCount64;
+            if (now < until)
+            {
+                outcome = wire.Missing($"The exchange '{exchange}' did not exist when a message was last sent to it; it is tried again " +
+                                       $"{TimeSpan.FromMilliseconds(until - now):g} from now.");
+                return true;
+            }
+            if (_missingUntil.TryUpdate(exchange, now + _missingDelayMs, until)) return false;
+        }
+        return false;
+    }
+
+    /// <summary>The broker took a message of <paramref name="wire"/>'s exchange, so a mark on it is stale.</summary>
+    internal void Found(RabbitMqWireFormat? wire)
+    {
+        if (wire is null || !_marked || wire.ExchangeName is not { Length: > 0 } exchange) return;
+        if (_missingUntil.ContainsKey(exchange)) _missingUntil.TryRemove(exchange, out _);
+    }
+
+    private void MarkMissing(string exchange)
+    {
+        _missingUntil[exchange] = Environment.TickCount64 + _missingDelayMs;
+        _marked = true;
+    }
+
+    // A format's destination, type name and content type win over the publisher's own for that type (interop design, section 2).
+    private CachedString ExchangeOf(RabbitMqWireFormat? wire) => wire?.Exchange ?? _exchange;
+    private CachedString RoutingKeyOf(RabbitMqWireFormat? wire, int typeId) => wire?.Exchange is not null ? wire.RoutingKey : RoutingKeyFor(typeId);
+    private string ContentTypeOf(in OutboxStoredMessage message, RabbitMqWireFormat? wire) =>
+        wire?.ContentType ?? OutboxWireText.ContentType(_contentType, _serializer, message.Format);
+    private static string TypeOf(RabbitMqWireFormat? wire, int typeId) => wire?.TypeName ?? OutboxWireText.TypeName(typeId);
+
+    /// <summary>
+    /// The result of a failure this publisher can name. False for a cancellation and for anything it does not know, which are
+    /// the caller's. <paramref name="wire"/> is the message's format: a destination it chose that does not exist is the
+    /// message's failure, where the publisher's own fixed destination is an outage.
+    /// </summary>
+    internal bool TryClassify(Exception ex, RabbitMqWireFormat? wire, out OutboxPublishResult result) => TryClassify(ex, wire, alone: false, out result);
+
+    internal bool TryClassify(Exception ex, RabbitMqWireFormat? wire, bool alone, out OutboxPublishResult result)
     {
         result = default;
         if (ex is OperationCanceledException) return false;
@@ -512,7 +653,27 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         }
         switch (ex)
         {
-            // The exchange is fixed for this publisher, so these two replies mean no message can be sent.
+            // The only message in flight when a 404 closed its channel, sent to its format's exchange: that exchange is missing.
+            // Marked, so the type's next messages fail without closing a channel until the mark expires.
+            // Alone, the message just sent is the one the 404 is about: a channel closes at once on a 404, so an earlier message
+            // cannot cause it, even when a waiter whose sender stopped waiting is still counted in flight.
+            case RabbitMqFormatDestinationException when alone && wire?.ExchangeName is not { Length: > 0 }:
+                result = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+                return true;
+            case RabbitMqFormatDestinationException { OwnMessage: var own } when (own || alone) && wire?.ExchangeName is { Length: > 0 } exchange:
+                MarkMissing(exchange);
+                result = wire.Missing($"The exchange '{exchange}' does not exist. " + OutboxErrorText.Describe(ex));
+                return true;
+            // Others were in flight too, so the close may be theirs: republished alone, each finds out.
+            case RabbitMqFormatDestinationException:
+                result = OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                return true;
+            // A send on a channel that a 404 closed before its shutdown was handled: the message that closed it may have been a
+            // format's, so this one is republished alone rather than taken for the publisher's own exchange.
+            case AlreadyClosedException closed when _wireFormats is not null && closed.ShutdownReason?.ReplyCode == Constants.NotFound:
+                result = OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                return true;
+            // The publisher's own exchange is fixed, so these two replies mean no message can be sent.
             case OperationInterruptedException interrupted:
                 result = interrupted.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
                     ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
@@ -520,6 +681,11 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 return true;
             // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
             // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
+            // A format's queue that does not exist, or a format's exchange with nothing bound: the message's own failure.
+            case PublishReturnException when wire?.ExchangeName is not null:
+                result = wire.Missing("The broker returned the message as unroutable: its queue does not exist, or nothing is bound to its exchange. " +
+                                      OutboxErrorText.Describe(ex));
+                return true;
             case PublishReturnException:
                 result = OutboxPublishResult.Unavailable("The broker returned the message as unroutable. " + OutboxErrorText.Describe(ex));
                 return true;
