@@ -373,10 +373,10 @@ for mixed JSON/MessagePack tables. Without it, each row's stored format sets the
 a custom format needs `Serializer` to map it, or is sent as `application/octet-stream`.
 Every message carries `message-id`, `type` (the type id), `timestamp` (the id's time), and,
 when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` routes by type id,
-resolved once per type. This adapter uses raw bytes rather than
-MassTransit's envelope: configure compatible consumers, including raw JSON options
-when using MassTransit receivers. Keep `MassTransitOutboxPublisher` (`AddMassTransitOutboxPublisher()`) for
-existing normal MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
+resolved once per type. By default this adapter sends the stored bytes as they are, which a default MassTransit endpoint
+or Wolverine listener does not read; register the types they consume in `WireFormats`
+([MassTransit and Wolverine consumers](#masstransit-and-wolverine-consumers)). `MassTransitOutboxPublisher`
+(`AddMassTransitOutboxPublisher()`) is the other way to reach MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
 (`benchmarks/Outbox.Comparisons/results/publishers-final`).
@@ -385,6 +385,62 @@ message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in 
 from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish
 deadline; a payload the client has not written yet keeps its memory through the message's `ContentLease`. See
 [Zero-copy publish body](docs/performance/options.md#zero-copy-publish-body-rabbitmqclient-73) for what it needs and costs.
+
+### MassTransit and Wolverine consumers
+
+`RabbitMqOutboxPublisherOptions.WireFormats` sends chosen message types in the shape a MassTransit 8 or Wolverine 6
+consumer reads, to the destination it listens on, from the stored JSON and without deserializing it. Only the AMQP 0.9.1
+publisher reads it so far; the other publishers follow. A type without an entry is sent as before.
+
+```csharp
+var formats = new OutboxWireFormats()
+    .MassTransit<OrderPlaced>(m => m.SendToQueue("order-placed"))         // envelope to a consumer's queue
+    .MassTransit<PaymentCaptured>(m => m.Publish())                       // envelope to the type exchange Ns:PaymentCaptured
+    .MassTransit<StockReserved>(m => m.SendToQueue("stock").RawJson())    // raw JSON + MT-MessageType, for UseRawJsonDeserializer()
+    .Wolverine<ShipmentRequested>(w => w.SendToQueue("shipments"))        // stored JSON, type = Wolverine's type name
+    .Wolverine<InvoiceIssued>(w => w.Publish())                           // conventional exchange named after the type
+    .Wolverine<OrderShipped>(w => w.MassTransitInterop().SendToQueue("shipping")) // envelope + type name, UseMassTransitInterop()
+    .Wolverine<AuditEntry>(w => w.RawJson().SendToQueue("audit"));        // no type name, for DefaultIncomingMessage<T>()
+services.AddOutboxWireFormats(formats);   // start-up check of each type's serializer, one log line per type
+var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats });
+```
+
+- **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
+  `correlationId` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
+  consumers match), the stored JSON unchanged as `message`, and `sentTime` (the time in the row id, so every attempt sends
+  the same bytes). The trace goes in `MT-Activity-Id` for MassTransit and `parent-id` for Wolverine, next to `traceparent`.
+  `message-id` and `correlation-id` are the row's on every format. Names are computed for top-level, non-generic types
+  without a naming attribute; any other type throws at registration and names the override (`Urns`, `EntityName`,
+  `TypeName`). Queue names are never computed: pass the consumer's.
+- **The consumer's side.** A MassTransit consumer of an interface receives a `Publish()`ed type only once its exchange
+  is bound to the interface's: MassTransit's publisher makes that binding, so set `DeployPublishTopology` on the
+  consuming bus (read from MassTransit's source; no test here checks it yet). A raw JSON format needs `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
+  `SentTime` from the message id, which is wrong for outbox ids. `MassTransitInterop()` needs `UseMassTransitInterop()` on
+  the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
+- **The stored JSON.** The bytes reach the consumer unchanged, so they must be what it reads. Both frameworks read
+  property names in any case and enums as numbers: a string enum converter in the outbox's `JsonSerializerOptions` makes
+  every message fault in the consumer (MassTransit's `_error`, Wolverine's dead-letter queue) while the outbox reports
+  `Published`. Every formatted type must be stored as JSON with no encoding: give it a JSON serializer with
+  `AddOutboxSerializers(default, s => s.For<T>(new SystemTextJsonOutboxSerializer(options)))`. A row stored otherwise is
+  `Rejected` (dead-lettered at once), and replaying it does not help. For a type that already has rows, deploy the JSON
+  serializer to every host that writes the type first, wait until none of its rows in another format is left (pending,
+  waiting for a retry, or dead-lettered and still to be replayed), then deploy the wire format to the dispatcher.
+- **Every type id must be registered** in the dispatching host once `WireFormats` is set, also the types without a
+  format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released without a retry, because
+  the publisher cannot tell which format it needs. A batch of them at the head of the lane is read again and again and
+  stops the drain for every type, so alert on the `outbox.unknown_type` counter.
+- **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
+  exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
+  `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
+  retried, and dead-lettered (replayable) when the retries run out. The publisher's own exchange keeps its rules above.
+  A missing exchange closes the channel and names no message, so the messages in flight on that channel are sent again
+  alone to find the one it belonged to; the exchange is then marked missing for
+  `RabbitMqOutboxPublisherOptions.MissingExchangeRetryDelay` (5 s, the default first retry interval: set it to your first
+  interval), during which its messages fail without a send. A consumer started after its producer therefore has a
+  window of the retry budget: the default `RetryIntervals` give 5 attempts over 12 minutes 35 seconds. A format's
+  `RetryMissingDestinationAfter(delay)` replaces the intervals for a missing destination, so the window is
+  (attempts - 1) × delay, for example 40 minutes with 5 attempts and 10 minutes; a consumer later than that leaves dead
+  letters to replay.
 
 ### Publishing over AMQP 1.0
 

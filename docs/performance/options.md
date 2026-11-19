@@ -70,6 +70,31 @@ What it costs: one interlocked hold per message; one hold object for a batch ins
 
 Measurement: none yet. E8 found dispatch allocating about 0.02x the payload, so the expected gain is processor time per message for large payloads. E16 (`benchmarks/Experiments/e16-body-owner`, client level: copy against owner) and the `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `-zerocopy-batch-p16` rows of the publishers lane measure it; each row's control is the row of the same name without `-zerocopy`. The gate of [the plan](../superpowers/plans/2026-11-14-rabbitmq-client-7.3.md): the option stays only if E16 shows the owner arm ahead in processor time per message at a payload size that matters, with ranges that do not overlap.
 
+## Wire formats on the AMQP 0.9.1 publisher
+
+`RabbitMqOutboxPublisherOptions.WireFormats`, default null. Registered types go out in a MassTransit or Wolverine format
+(README, [MassTransit and Wolverine consumers](../README.md#masstransit-and-wolverine-consumers)). Without it every path
+checks one field and sends as before; the batch path also stops sending on a channel as soon as a settled result shows it
+closed, where it used to find out at the next send.
+
+What it costs per message, not measured: a dictionary lookup of the type's resolved format, and for a format with an
+exchange a second one for the missing-exchange mark; the row check (format, encoding, and for the envelope a scan to the
+first non-whitespace byte); one to three extra headers on the reused properties, whose values are a pre-encoded constant,
+the message id and correlation id strings already made for the properties, or the waiter's trace buffer; and for the
+MassTransit envelope a write of the envelope into a buffer the confirm waiter keeps (grow-only: each waiter keeps its
+largest envelope, and the waiters are bounded by the in-flight window). The envelope is always copied by the client, also
+with `ZeroCopyBody`. Micro items `I01_MassTransitEnvelopeWrite` (the writer against a plain copy of the stored bytes) and
+`I02_FormattedPublishSetup` (a plain against a Wolverine-native property setup) measure it, and
+`RabbitMqPublisherFastPathTests` bounds a warm Wolverine-native and a warm envelope dispatch at the plain bound.
+
+`RabbitMqOutboxPublisherOptions.MissingExchangeRetryDelay`, default 5 seconds, must be positive. After the broker reports
+a format's exchange missing (a `404` that closed a channel with that one message in flight), its messages fail without a
+send for this long; the first one after it is the probe, and while it is in flight the others still fail. A probe that
+is confirmed clears the mark. Each probe that finds the exchange still missing closes a shared channel and makes the messages in
+flight on it go out again alone, so a shorter delay costs throughput while the exchange is missing and buys nothing for
+retried rows. 5 seconds is the default first retry interval: a host that changes that interval sets this to match. Not
+measured.
+
 ## Save and next claim in one round trip
 
 `OutboxOptions.ClaimWithSave`, default off. With it on, while a lane drains, a full batch that made progress saves through `IOutboxReadBatch.SaveAndReadNextAsync`: outcomes, `COMMIT`, `BEGIN`, a one-row marker and the lane's next claim travel as one command. The marker is what separates the two: a failure before it is a failed save, a failure after it is a failed claim, which is reported as a committed save with no next batch. A lane's first batch, a partial batch, the retry lane and custom stores (the interface default) save as before.

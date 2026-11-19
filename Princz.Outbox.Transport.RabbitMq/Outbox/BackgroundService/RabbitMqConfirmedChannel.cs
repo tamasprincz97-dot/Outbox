@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using DotNext.Threading;
@@ -15,7 +16,8 @@ namespace Princz.Outbox.Transport.RabbitMq;
 /// </summary>
 /// <remarks>
 /// Failures keep the client's exception types: a nack is a <see cref="PublishException"/>, an unroutable mandatory send a
-/// <see cref="PublishReturnException"/> and a closed channel an <see cref="OperationInterruptedException"/>.
+/// <see cref="PublishReturnException"/> and a closed channel an <see cref="OperationInterruptedException"/>, except a 404 with a
+/// wire format's message in flight, which is a <see cref="RabbitMqFormatDestinationException"/>.
 /// </remarks>
 #pragma warning disable CA1001 // Disposing the send lock under a late publish would throw instead of reporting the closed channel.
 internal sealed class RabbitMqConfirmedChannel
@@ -32,6 +34,8 @@ internal sealed class RabbitMqConfirmedChannel
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
     private readonly AsyncExclusiveLock _send = new();
     private ShutdownEventArgs? _closed;
+    // The close was a 404 with a wire format's message in flight: a later send on this channel is interrupted, not an outage.
+    private bool _closedByFormat;
     // Every sequence number up to here has been settled by a multiple-ack, so the next one starts after it.
     private ulong _settledThrough;
     // Fixed for the publisher that owns this channel: its ZeroCopyBody option.
@@ -66,11 +70,14 @@ internal sealed class RabbitMqConfirmedChannel
     /// <summary>
     /// Hands an armed message to the client. With zero-copy on and a leased message, the client reads the batch's memory
     /// until the body is on the wire and then releases the hold; from the call on, the client owns that hold, also when the
-    /// call throws. Otherwise the client copies the body before the returned send completes.
+    /// call throws. Otherwise the client copies the body before the returned send completes. A MassTransit envelope is the
+    /// waiter's own buffer and is always copied.
     /// </summary>
     internal ValueTask PublishAsync(CachedString exchange, CachedString routingKey, ConfirmWaiter waiter, in OutboxStoredMessage message,
         CancellationToken ct)
     {
+        // ponytail: an envelope never takes the zero-copy path; pass an IMemoryOwner over the rented buffer if the copy shows up.
+        if (waiter.HasEnvelope) return Channel.BasicPublishAsync(exchange, routingKey, mandatory: true, waiter.Properties, waiter.Envelope, ct);
         // Taken last, so nothing can throw between the hold and the call that takes it over.
         var owner = _zeroCopy ? message.ContentLease?.Retain() : null;
         return owner is null
@@ -84,14 +91,14 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
-        string type, OutboxStoredMessage message, CancellationToken ct)
+        string type, RabbitMqWireFormat? wire, OutboxStoredMessage message, CancellationToken ct)
     {
         ConfirmWaiter waiter;
         await _send.AcquireAsync(ct);
         try
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
-            waiter = Arm(sequence, message, contentType, contentEncoding, type);
+            waiter = Arm(sequence, message, contentType, contentEncoding, type, wire);
             try { await PublishAsync(exchange, routingKey, waiter, message, ct); }
             catch
             {
@@ -112,12 +119,12 @@ internal sealed class RabbitMqConfirmedChannel
     /// nothing armed and the lock released.
     /// </summary>
     internal ConfirmWaiter? TrySend(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
-        string type, in OutboxStoredMessage message, CancellationToken ct, out ValueTask rest)
+        string type, RabbitMqWireFormat? wire, in OutboxStoredMessage message, CancellationToken ct, out ValueTask rest)
     {
         rest = default;
         if (!_send.TryAcquire())
         {
-            rest = SendAsync(exchange, routingKey, contentType, contentEncoding, type, message, ct);
+            rest = SendAsync(exchange, routingKey, contentType, contentEncoding, type, wire, message, ct);
             return null;
         }
         ConfirmWaiter? waiter = null;
@@ -126,16 +133,16 @@ internal sealed class RabbitMqConfirmedChannel
             var sequence = Channel.GetNextPublishSequenceNumberAsync(ct);
             if (!sequence.IsCompletedSuccessfully)
             {
-                rest = FinishSendAsync(sequence, default, null, exchange, routingKey, contentType, contentEncoding, type, message, ct);
+                rest = FinishSendAsync(sequence, default, null, exchange, routingKey, contentType, contentEncoding, type, wire, message, ct);
                 return null;
             }
 #pragma warning disable SS034, VSTHRD002 // Completed successfully (checked above), so reading the result neither waits nor throws.
-            waiter = Arm(sequence.Result, message, contentType, contentEncoding, type);
+            waiter = Arm(sequence.Result, message, contentType, contentEncoding, type, wire);
 #pragma warning restore SS034, VSTHRD002
             var publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             if (!publishing.IsCompletedSuccessfully)
             {
-                rest = FinishSendAsync(default, publishing, waiter, exchange, routingKey, contentType, contentEncoding, type, message, ct);
+                rest = FinishSendAsync(default, publishing, waiter, exchange, routingKey, contentType, contentEncoding, type, wire, message, ct);
                 return null;
             }
 #pragma warning disable VSTHRD002 // Completed successfully (checked above): this only gives a pooled send back.
@@ -158,13 +165,14 @@ internal sealed class RabbitMqConfirmedChannel
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FinishSendAsync(ValueTask<ulong> sequence, ValueTask publishing, ConfirmWaiter? waiter, CachedString exchange,
-        CachedString routingKey, string contentType, string? contentEncoding, string type, OutboxStoredMessage message, CancellationToken ct)
+        CachedString routingKey, string contentType, string? contentEncoding, string type, RabbitMqWireFormat? wire, OutboxStoredMessage message,
+        CancellationToken ct)
     {
         try
         {
             if (waiter is null)
             {
-                waiter = Arm(await sequence, message, contentType, contentEncoding, type);
+                waiter = Arm(await sequence, message, contentType, contentEncoding, type, wire);
                 publishing = PublishAsync(exchange, routingKey, waiter, message, ct);
             }
             await publishing;
@@ -183,13 +191,15 @@ internal sealed class RabbitMqConfirmedChannel
     /// Registers the waiter of the message about to be sent as <paramref name="sequence"/>, under <see cref="SendLock"/>. Send
     /// with its <see cref="ConfirmWaiter.Properties"/>, then either await it once or, when the send failed, <see cref="Disarm"/> it.
     /// </summary>
-    internal ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
+    internal ConfirmWaiter Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type,
+        RabbitMqWireFormat? wire)
     {
         lock (_gate)
         {
-            if (_closed is { } reason) throw new OperationInterruptedException(reason);
+            if (_closed is { } reason)
+                throw _closedByFormat ? new RabbitMqFormatDestinationException(reason, ownMessage: false) : new OperationInterruptedException(reason);
             var waiter = _free.TryPop(out var reused) ? reused : new ConfirmWaiter(this);
-            waiter.Arm(sequence, message, contentType, contentEncoding, type);
+            waiter.Arm(sequence, message, contentType, contentEncoding, type, wire);
             while (_pending[sequence & (ulong)(_pending.Length - 1)] is not null) _pending = Grown(_pending);
             _pending[sequence & (ulong)(_pending.Length - 1)] = waiter;
             return waiter;
@@ -308,10 +318,24 @@ internal sealed class RabbitMqConfirmedChannel
         lock (_gate)
         {
             _closed = reason;
+            // A 404 names no message. With a wire format's message in flight, the format's exchange may be the missing one: the
+            // message owns the close when it is the only one in flight, and otherwise every message is republished alone.
+            int inFlight = 0, formatted = 0;
+            if (reason.ReplyCode == Constants.NotFound)
+            {
+                foreach (var waiter in _pending)
+                {
+                    if (waiter is null) continue;
+                    inFlight++;
+                    // A queue goes through the default exchange, which cannot be missing.
+                    if (waiter.Wire?.ExchangeName is { Length: > 0 }) formatted++;
+                }
+            }
+            _closedByFormat = formatted > 0;
             foreach (var waiter in _pending)
             {
                 if (waiter is null) continue;
-                waiter.TrySet(new OperationInterruptedException(reason));
+                waiter.TrySet(_closedByFormat ? new RabbitMqFormatDestinationException(reason, ownMessage: inFlight == 1) : new OperationInterruptedException(reason));
                 waiter.Release();
             }
             Array.Clear(_pending);
@@ -346,6 +370,11 @@ internal sealed class RabbitMqConfirmedChannel
         private RabbitMqOutboxPublisher? _publisher;
         private OutboxPublishResult _result;
         private byte[]? _traceParent;
+        // The MassTransit envelope of this send, in a buffer the waiter keeps: it is rewritten only when the waiter is reused,
+        // after the confirm, so the client has long copied it. Length 0: this send has no envelope.
+        // ponytail: grow-only, so a waiter keeps its largest envelope; the waiters are bounded by the in-flight window.
+        private byte[]? _envelope;
+        private int _envelopeLength;
 
         internal ulong Sequence { get; private set; }
         internal Guid Id { get; private set; }
@@ -358,7 +387,11 @@ internal sealed class RabbitMqConfirmedChannel
         /// </summary>
         internal BasicProperties Properties { get; } = new() { Persistent = true };
 
-        internal void Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type)
+        /// <summary>The send's wire format, null for the publisher's own; read when its failure is classified.</summary>
+        internal RabbitMqWireFormat? Wire { get; private set; }
+
+        internal void Arm(ulong sequence, in OutboxStoredMessage message, string contentType, string? contentEncoding, string type,
+            RabbitMqWireFormat? wire)
         {
             _core.Reset();
             Sequence = sequence;
@@ -377,14 +410,39 @@ internal sealed class RabbitMqConfirmedChannel
             Properties.CorrelationId = message.CorrelationId?.ToString("D");
             Properties.Headers?.Clear();
             var traceParent = message.TraceParent.Span;
+            byte[]? header = null;
             if (!traceParent.IsEmpty)
             {
                 // RabbitMQ encodes byte arrays as AMQP long strings. Reuse the canonical-size buffer with this waiter.
-                var header = traceParent.Length == TraceParentUtf8.Version00Length
+                header = traceParent.Length == TraceParentUtf8.Version00Length
                     ? _traceParent ??= new byte[TraceParentUtf8.Version00Length]
                     : new byte[traceParent.Length];
                 traceParent.CopyTo(header);
                 (Properties.Headers ??= new Dictionary<string, object?>(1, StringComparer.Ordinal))["traceparent"] = header;
+            }
+            Wire = wire;
+            _envelopeLength = 0;
+            if (wire?.Envelope is { } envelope)
+            {
+                var length = envelope.GetLength(message);
+                if (_envelope is null || _envelope.Length < length) _envelope = new byte[BitOperations.RoundUpToPowerOf2((uint)Math.Max(length, 256))];
+                envelope.Write(message, _envelope.AsSpan(0, length));
+                _envelopeLength = length;
+            }
+            if (wire is not null)
+            {
+                foreach (var extra in wire.Headers)
+                {
+                    // The strings and the trace buffer are the ones already on the properties: the client encodes both as long strings.
+                    object? value = extra.Value switch
+                    {
+                        OutboxWireValue.Constant => extra.Constant,
+                        OutboxWireValue.RowId => Properties.MessageId,
+                        OutboxWireValue.CorrelationId => Properties.CorrelationId,
+                        _ => header,
+                    };
+                    if (value is not null) (Properties.Headers ??= new Dictionary<string, object?>(4, StringComparer.Ordinal))[extra.Name] = value;
+                }
             }
             Returned = null;
             _settled = 0;
@@ -415,7 +473,7 @@ internal sealed class RabbitMqConfirmedChannel
             if (Interlocked.CompareExchange(ref _completion, FastSend, 0) != 0)
             {
                 _publisher = null;
-                return publisher.EndSendAsync(WaitAsync(ct));
+                return publisher.EndSendAsync(WaitAsync(ct), Wire);
             }
 
             RegisterCancellation(ct);
@@ -452,8 +510,12 @@ internal sealed class RabbitMqConfirmedChannel
                 _publisher = null;
                 try
                 {
-                    if (error is null) _result = OutboxPublishResult.Published;
-                    else if (publisher.TryClassify(error, out _result)) error = null;
+                    if (error is null)
+                    {
+                        publisher.Found(Wire);
+                        _result = OutboxPublishResult.Published;
+                    }
+                    else if (publisher.TryClassify(error, Wire, out _result)) error = null;
                 }
                 catch (Exception ex) { error = ex; }
                 finally { publisher.Leave(); }
@@ -467,6 +529,10 @@ internal sealed class RabbitMqConfirmedChannel
             }
             finally { Release(); }
         }
+
+        internal bool HasEnvelope => _envelopeLength != 0;
+
+        internal ReadOnlyMemory<byte> Envelope => _envelope.AsMemory(0, _envelopeLength);
 
         internal void Release()
         {

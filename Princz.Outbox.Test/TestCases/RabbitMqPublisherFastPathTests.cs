@@ -56,6 +56,85 @@ public sealed class RabbitMqPublisherFastPathTests
         Assert.True(perBatch < 100 * 96 + 1024, $"A warm dispatch of 100 messages through the publisher allocated {perBatch:F1} bytes.");
     }
 
+    /// <summary>
+    /// A Wolverine-native wire format (interop design, section 10) sets a type name, a content type and a <c>parent-id</c>
+    /// header on the reused properties, so a warm dispatch still allocates only each message's id string: the header
+    /// dictionary and the trace buffer are the waiter's own.
+    /// </summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task WarmWindowDispatch_WithAWolverineNativeFormat_AllocatesOnlyTheMessageIdPerMessage()
+    {
+        const int typeId = 9741;
+        MessageTypeHelper.Add(typeId, typeof(Princz.Outbox.Test.RabbitWireContracts.WireAllocation));
+        var trace = System.Text.Encoding.UTF8.GetBytes("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01");
+        using var connection = new FakeConnection(capacity: 40_000);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy, new RabbitMqOutboxPublisherOptions
+        {
+            RoutingKey = "queue", ChannelCount = 1,
+            WireFormats = new OutboxWireFormats().Wolverine<Princz.Outbox.Test.RabbitWireContracts.WireAllocation>(w => w.SendToQueue("shipments")),
+        });
+        var store = new ReusableStore(100, i => new OutboxStoredMessage(Guid.NewGuid(), typeId, "{}"u8.ToArray(), 0, OutboxContentFormat.Json,
+            OutboxContentEncoding.None, trace));
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
+            NullLogger<OutboxDispatcher>.Instance);
+
+        var (perBatch, acknowledged) = await Task.Run(async () =>
+        {
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            var sum = 0;
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
+            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
+        });
+
+        Assert.Equal(200 * 100, acknowledged);
+        // The same bound as without a format: the message id (96 B) and the dispatch's own state machines.
+        Assert.True(perBatch < 100 * 96 + 1024, $"A warm Wolverine-native dispatch of 100 messages allocated {perBatch:F1} bytes.");
+    }
+
+    /// <summary>
+    /// The MassTransit envelope is written into a buffer the confirm waiter keeps and reuses, so a warm envelope dispatch
+    /// allocates no buffer per message: only each message's id string, as without a format. No correlation ids: each is a
+    /// fresh string per message by design, like the message id.
+    /// </summary>
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public async Task WarmWindowDispatch_WithTheMassTransitEnvelope_AllocatesOnlyTheMessageIdPerMessage()
+    {
+        const int typeId = 9742;
+        MessageTypeHelper.Add(typeId, typeof(Princz.Outbox.Test.RabbitWireContracts.WireAllocationEnveloped));
+        using var connection = new FakeConnection(capacity: 40_000);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy, new RabbitMqOutboxPublisherOptions
+        {
+            RoutingKey = "queue", ChannelCount = 1,
+            WireFormats = new OutboxWireFormats().MassTransit<Princz.Outbox.Test.RabbitWireContracts.WireAllocationEnveloped>(m => m.SendToQueue("orders")),
+        });
+        var body = System.Text.Encoding.UTF8.GetBytes("{\"orderId\":\"8d2b5f8e-0000-0000-0000-000000000001\",\"pad\":\"" + new string('x', 2000) + "\"}");
+        var store = new ReusableStore(100, i => new OutboxStoredMessage(OutboxMessageIds.New(), typeId, body, 0, OutboxContentFormat.Json,
+            OutboxContentEncoding.None));
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { PublishParallelism = 16 }),
+            NullLogger<OutboxDispatcher>.Instance);
+
+        var (perBatch, acknowledged) = await Task.Run(async () =>
+        {
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            var sum = 0;
+            var before = GC.GetTotalAllocatedBytes(precise: true);
+            for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
+            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
+        });
+
+        Assert.Equal(200 * 100, acknowledged);
+        Assert.True(perBatch < 100 * 96 + 1024, $"A warm envelope dispatch of 100 messages allocated {perBatch:F1} bytes.");
+    }
+
     /// <summary>Many sends on several channels from many dispatches at once: every one is confirmed as its own.</summary>
     [Fact]
     public async Task ConcurrentDispatches_OnSeveralChannels_ConfirmEveryMessage()
@@ -290,9 +369,9 @@ public sealed class RabbitMqPublisherFastPathTests
     }
 
     /// <summary>Hands out the same batch on every read, so the store itself allocates nothing.</summary>
-    private sealed class ReusableStore(int count) : IOutboxStore, IOutboxReadBatch
+    private sealed class ReusableStore(int count, Func<int, OutboxStoredMessage>? make = null) : IOutboxStore, IOutboxReadBatch
     {
-        private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count).Select(i => Message((byte)i)).ToArray();
+        private readonly OutboxStoredMessage[] _messages = Enumerable.Range(0, count).Select(i => make?.Invoke(i) ?? Message((byte)i)).ToArray();
         public IReadOnlyList<OutboxStoredMessage> Messages => _messages;
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => new(this);
         public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
