@@ -56,6 +56,7 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/superpowers/plans/`: the newest file is the current plan with its gates.
 - `docs/performance/experiments-*.md` and `docs/performance/remaining-ideas.md`: read these before you propose an optimisation. Many ideas are already measured or rejected, with the reason.
 - `docs/handover-2026-11-19-interop.md`: history. The MassTransit and Wolverine interop work after steps 0 to 2; `docs/handover-2026-11-19-interop-step3.md` replaces it.
+- `docs/handover-2026-11-19-skills-research.md`: not library work. The agent skills installed and removed on this machine, the `rogov-postgresql-internals` skill built from "PostgreSQL 14 Internals", the ranked books and Microsoft Learn pages still to convert, and the next steps.
 - `docs/handover-2026-11-16-micro-results.md`: the first CI run of the micro-optimization benchmarks (33 of 44 items faster, 3 slower), the action per item, the next steps. Start here to resume that work.
 - `docs/handover-2026-11-16-micro-benchmarks.md`: the review of the micro-optimization audit, its A/B benchmarks and the CI workflow that decides them; what is not measured and the next steps.
 - `docs/handover-2026-11-16.md`: the review of 2026-11-16 and the cleanup pass as applied, the Dekaf Kafka publisher and its benchmarks, the review of that commit (section 8), what is still open.
