@@ -1,0 +1,232 @@
+namespace Princz.Outbox;
+
+/// <summary>
+/// How one type goes to MassTransit consumers. Without a destination the publisher's own routing applies. On RabbitMQ the
+/// body is MassTransit's envelope unless <see cref="RawJson"/> is set; on Kafka it is always the stored JSON (the rider's
+/// shape). Queue names are never computed: pass the consumer's queue.
+/// </summary>
+public sealed class MassTransitWireFormat
+{
+    private readonly OutboxWireDestinationBuilder _destination = new();
+    private bool _rawJson;
+    private string[]? _urns;
+    private string? _entityName;
+    private bool _publish;
+    private TimeSpan? _retry;
+
+    /// <summary>To a consumer's queue, through the default exchange.</summary>
+    public MassTransitWireFormat SendToQueue(string queue) => Set(() => _destination.Queue(queue));
+
+    /// <summary>To the type's exchange (<see cref="EntityName"/>, by default <c>Namespace:Name</c>), as MassTransit's
+    /// <c>Publish</c> does. A message published before any consumer has bound to it is retried, then dead-lettered.</summary>
+    public MassTransitWireFormat Publish() => Set(() => { _destination.Exchange("publish", "x"); _publish = true; });
+
+    /// <summary>To an exchange of your choosing.</summary>
+    public MassTransitWireFormat ToExchange(string exchange, string routingKey = "") => Set(() => _destination.Exchange(exchange, routingKey));
+
+    /// <summary>To a Kafka topic, for a rider <c>TopicEndpoint</c>.</summary>
+    public MassTransitWireFormat ToTopic(string topic) => Set(() => _destination.Topic(topic));
+
+    /// <summary>On RabbitMQ, the stored JSON as <c>application/json</c> with an <c>MT-MessageType</c> header, for an endpoint
+    /// with <c>UseRawJsonDeserializer()</c>, instead of the envelope.</summary>
+    public MassTransitWireFormat RawJson() => Set(() => _rawJson = true);
+
+    /// <summary>The message type URNs, in place of the computed list (the type's URN, then its valid base classes and
+    /// interfaces). Required for a nested, generic or <c>[MessageUrn]</c> type.</summary>
+    public MassTransitWireFormat Urns(params string[] urns) => Set(() => _urns = OutboxWireNameRules.Urns(urns));
+
+    /// <summary>The type exchange name for <see cref="Publish"/>, in place of <c>Namespace:Name</c>. Registering the type
+    /// throws when this is set and <see cref="Publish"/> is not.</summary>
+    public MassTransitWireFormat EntityName(string entityName) => Set(() => _entityName = OutboxWireNameRules.Name(entityName, nameof(entityName)));
+
+    /// <summary>The retry delay of a message whose destination does not exist yet, in place of the dispatcher's retry
+    /// intervals. Attempts are not added: the window a late consumer gets is (attempts - 1) × delay.</summary>
+    public MassTransitWireFormat RetryMissingDestinationAfter(TimeSpan delay) => Set(() => _retry = OutboxWireNameRules.Delay(delay));
+
+    private MassTransitWireFormat Set(Action set)
+    {
+        set();
+        return this;
+    }
+
+    internal OutboxWireRegistration Build(Type type)
+    {
+        // Without Publish the name would be dropped and the message would go somewhere else, reported as published.
+        if (_entityName is not null && !_publish)
+            throw new ArgumentException($"{type}: EntityName names the exchange of Publish(), and Publish() is not set. Add Publish(), or remove EntityName.");
+        var destination = _destination.Build(_publish ? _entityName ?? OutboxWireNames.MassTransitEntityName(type) : null);
+        // A Kafka-only format sends no URN, so a type whose URN is not computed needs none.
+        var onlyKafka = destination.Topic is not null && destination.Exchange is null;
+        var urns = _urns ?? (onlyKafka ? null : OutboxWireNames.MassTransitUrns(type));
+        var activity = new OutboxWireHeader("MT-Activity-Id", OutboxWireValue.TraceParent);
+        return new OutboxWireRegistration(
+            Framework: "MassTransit",
+            Envelope: _rawJson || urns is null ? null : new MassTransitEnvelope(urns),
+            AmqpContentType: _rawJson ? OutboxContentTypes.Json : OutboxWireFormats.MassTransitContentType,
+            TypeName: null,
+            AmqpHeaders: _rawJson && urns is not null ? [new("MT-MessageType", OutboxWireValue.Constant, string.Join(';', urns)), activity] : [activity],
+            KafkaHeaders: [new("MessageId", OutboxWireValue.RowId), new("CorrelationId", OutboxWireValue.CorrelationId), activity],
+            NatsHeaders: null,
+            UnsupportedOnKafka: null,
+            UnsupportedOnNats: "MassTransit has no NATS transport",
+            Destination: destination,
+            RetryMissingDestinationAfter: _retry);
+    }
+}
+
+/// <summary>
+/// How one type goes to Wolverine listeners. Without a destination the publisher's own routing applies. The body is the
+/// stored JSON with Wolverine's type name (its full name by default) unless <see cref="RawJson"/> or
+/// <see cref="MassTransitInterop"/> is set.
+/// </summary>
+public sealed class WolverineWireFormat
+{
+    private readonly OutboxWireDestinationBuilder _destination = new();
+    private bool _rawJson;
+    private bool _interop;
+    private string[]? _urns;
+    private string? _typeName;
+    private string? _publishPrefix;
+    private bool _publish;
+    private TimeSpan? _retry;
+
+    /// <summary>To a listener's queue, through the default exchange.</summary>
+    public WolverineWireFormat SendToQueue(string queue) => Set(() => _destination.Queue(queue));
+
+    /// <summary>To the conventional exchange named after the type name, with <paramref name="prefix"/> and a dash before it
+    /// when Wolverine's <c>PrefixIdentifiers</c> is set. A message published before the listener has started is retried,
+    /// then dead-lettered.</summary>
+    public WolverineWireFormat Publish(string? prefix = null) => Set(() =>
+    {
+        _destination.Exchange("publish", "x");
+        _publish = true;
+        _publishPrefix = prefix is null ? null : OutboxWireNameRules.Name(prefix, nameof(prefix));
+    });
+
+    /// <summary>To an exchange of your choosing.</summary>
+    public WolverineWireFormat ToExchange(string exchange, string routingKey = "") => Set(() => _destination.Exchange(exchange, routingKey));
+
+    /// <summary>To a Kafka topic.</summary>
+    public WolverineWireFormat ToTopic(string topic) => Set(() => _destination.Topic(topic));
+
+    /// <summary>To a NATS subject.</summary>
+    public WolverineWireFormat ToSubject(string subject) => Set(() => _destination.Subject(subject));
+
+    /// <summary>The stored JSON with no type name or extra header, for a listener with <c>DefaultIncomingMessage&lt;T&gt;()</c>.</summary>
+    public WolverineWireFormat RawJson() => Set(() => _rawJson = true);
+
+    /// <summary>On RabbitMQ, MassTransit's envelope with Wolverine's type name, for a listener with
+    /// <c>UseMassTransitInterop()</c>; MassTransit consumers can read the same message. <paramref name="urns"/> replace the
+    /// computed URN list.</summary>
+    public WolverineWireFormat MassTransitInterop(params string[] urns) => Set(() =>
+    {
+        _interop = true;
+        if (urns.Length > 0) _urns = OutboxWireNameRules.Urns(urns);
+    });
+
+    /// <summary>Wolverine's message type name, in place of the type's full name. Required for a nested, generic or
+    /// <c>[MessageIdentity]</c> type.</summary>
+    public WolverineWireFormat TypeName(string typeName) => Set(() => _typeName = OutboxWireNameRules.Name(typeName, nameof(typeName)));
+
+    /// <inheritdoc cref="MassTransitWireFormat.RetryMissingDestinationAfter"/>
+    public WolverineWireFormat RetryMissingDestinationAfter(TimeSpan delay) => Set(() => _retry = OutboxWireNameRules.Delay(delay));
+
+    private WolverineWireFormat Set(Action set)
+    {
+        set();
+        return this;
+    }
+
+    internal OutboxWireRegistration Build(Type type)
+    {
+        if (_rawJson && _interop)
+            throw new ArgumentException($"{type}: RawJson and MassTransitInterop are two different bodies; choose one.");
+        var name = _typeName ?? (_rawJson && !_publish ? null : OutboxWireNames.WolverineTypeName(type));
+        var destination = _destination.Build(_publish ? (_publishPrefix is null ? name : $"{_publishPrefix}-{name}") : null);
+        if (_rawJson)
+            return Registration(null, null, null, [], [], [], null, destination);
+        if (_interop)
+        {
+            var urns = _urns ?? OutboxWireNames.MassTransitUrns(type);
+            const string onRabbitMqOnly = "the MassTransit envelope (MassTransitInterop) is sent on RabbitMQ only";
+            return Registration(new MassTransitEnvelope(urns), OutboxWireFormats.MassTransitContentType, name,
+                [new("MT-Activity-Id", OutboxWireValue.TraceParent)], null, null, onRabbitMqOnly, destination);
+        }
+        OutboxWireHeader[] headers = [new("message-type", OutboxWireValue.Constant, name), new("id", OutboxWireValue.RowId), new("parent-id", OutboxWireValue.TraceParent)];
+        return Registration(null, OutboxContentTypes.Json, name, [new("parent-id", OutboxWireValue.TraceParent)], headers, headers, null, destination);
+    }
+
+    private OutboxWireRegistration Registration(MassTransitEnvelope? envelope, string? contentType, string? name, OutboxWireHeader[] amqp,
+        OutboxWireHeader[]? kafka, OutboxWireHeader[]? nats, string? unsupported, OutboxWireDestination destination) =>
+        new("Wolverine", envelope, contentType, name, amqp, kafka, nats, unsupported, unsupported, destination, _retry);
+}
+
+/// <summary>Collects a registration's destinations: at most one per transport kind.</summary>
+internal sealed class OutboxWireDestinationBuilder
+{
+    private string? _exchange;
+    private string _routingKey = "";
+    private string? _topic;
+    private string? _subject;
+
+    public void Queue(string queue)
+    {
+        OnlyOne(_exchange, "RabbitMQ destination");
+        _routingKey = OutboxWireNameRules.Name(queue, nameof(queue));
+        _exchange = "";
+    }
+
+    public void Exchange(string exchange, string routingKey)
+    {
+        OnlyOne(_exchange, "RabbitMQ destination");
+        _exchange = OutboxWireNameRules.Name(exchange, nameof(exchange));
+        _routingKey = routingKey ?? throw new ArgumentNullException(nameof(routingKey));
+    }
+
+    public void Topic(string topic)
+    {
+        OnlyOne(_topic, "Kafka topic");
+        _topic = OutboxWireNameRules.Name(topic, nameof(topic));
+    }
+
+    public void Subject(string subject)
+    {
+        OnlyOne(_subject, "NATS subject");
+        _subject = OutboxWireNameRules.Name(subject, nameof(subject));
+    }
+
+    /// <summary><paramref name="publishExchange"/> replaces the placeholder that Publish() set, once the names are final.</summary>
+    public OutboxWireDestination Build(string? publishExchange) =>
+        new(publishExchange is null ? _exchange : OutboxWireNameRules.Name(publishExchange, "exchange"), publishExchange is null ? _routingKey : "", _topic, _subject);
+
+    private static void OnlyOne(string? current, string what)
+    {
+        if (current is not null) throw new ArgumentException($"A wire format has one {what}; this one already has one.");
+    }
+}
+
+internal static class OutboxWireNameRules
+{
+    /// <summary>A name the frameworks match exactly: not empty, and no leading or trailing whitespace.</summary>
+    public static string Name(string value, string parameter)
+    {
+        ArgumentNullException.ThrowIfNull(value, parameter);
+        if (value.Length == 0 || char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]))
+            throw new ArgumentException($"'{value}' is not a usable name: it is empty or has leading or trailing whitespace.", parameter);
+        return value;
+    }
+
+    /// <summary>URNs: names that also contain no ';', which separates them in MT-MessageType.</summary>
+    public static string[] Urns(string[] urns)
+    {
+        ArgumentNullException.ThrowIfNull(urns);
+        if (urns.Length == 0) throw new ArgumentException("The URN list is empty.", nameof(urns));
+        foreach (var urn in urns)
+            if (Name(urn, nameof(urns)).Contains(';'))
+                throw new ArgumentException($"The URN '{urn}' contains ';', which separates URNs in MT-MessageType.", nameof(urns));
+        return [.. urns];
+    }
+
+    public static TimeSpan Delay(TimeSpan delay) =>
+        delay > TimeSpan.Zero ? delay : throw new ArgumentOutOfRangeException(nameof(delay), delay, "The delay must be positive.");
+}

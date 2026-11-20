@@ -12,6 +12,10 @@ public enum RabbitMqAmqp10IdFormat
 /// <summary>Settings of the AMQP 1.0 publisher, read once when it is created.</summary>
 public sealed class RabbitMqAmqp10OutboxPublisherOptions
 {
+    /// <summary>Optional MassTransit and Wolverine wire formats. Formatted rows use text ids and any destination named by the format.</summary>
+    public OutboxWireFormats? WireFormats { get; set; }
+
+
     /// <summary>The target exchange. Empty means <see cref="RoutingKey"/> is a queue name and the message goes straight to that queue.</summary>
     public string Exchange { get; set; } = string.Empty;
     /// <summary>

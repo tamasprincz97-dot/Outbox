@@ -27,8 +27,8 @@ public class InsertOutboxMessagesInBusinessTransactionBenchmark : OutboxDatabase
         try
         {
             for (var i = 0; i < BatchSize; i++)
-                insert.Add(OutboxMessageIds.New(), InsertedTypeId, i * PayloadBytes, PayloadBytes, Princz.Outbox.OutboxContentEncoding.None);
-            var command = insert.Bind(connection, transaction, lane.Payload, Princz.Outbox.OutboxContentFormat.Raw, end: true);
+                insert.Add(OutboxMessageIds.New(), InsertedTypeId, i * PayloadBytes, PayloadBytes, Princz.Outbox.OutboxContentEncoding.None, Princz.Outbox.OutboxContentFormat.Raw);
+            var command = insert.Bind(connection, transaction, lane.Payload, end: true);
             if (prepare) await command.EnsurePreparedAsync(CancellationToken.None);
             await command.ExecuteNonQueryAsync();
         }

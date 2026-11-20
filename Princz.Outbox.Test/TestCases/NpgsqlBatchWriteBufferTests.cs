@@ -14,7 +14,7 @@ public sealed class NpgsqlBatchWriteBufferTests
 
     private static OutboxContentMetadata[] Rows(int count, int badOffsetAt = -1) =>
         [.. Enumerable.Range(0, count).Select(i => new OutboxContentMetadata(
-            OutboxMessageIds.New(), 1, i == badOffsetAt ? Content.Length + 1 : i * 16, 16, OutboxContentEncoding.None, "00-trace"))];
+            OutboxMessageIds.New(), 1, i == badOffsetAt ? Content.Length + 1 : i * 16, 16, OutboxContentEncoding.None, OutboxContentFormat.Raw, "00-trace"))];
 
     // The insert parameters in their declared order: id, type, format, encoding, correlation, traceparent, content.
     private static void AssertReleased(IEnumerable<NpgsqlBatchCommand> inserts)
@@ -31,12 +31,12 @@ public sealed class NpgsqlBatchWriteBufferTests
     {
         var buffer = new NpgsqlBatchWriteBuffer(OutboxLayoutSql.Single);
         // ! Bind never calls the connection or the transaction.
-        var large = buffer.Bind(null!, null!, Rows(64), Content, OutboxContentFormat.Raw, end: true).BatchCommands.Cast<NpgsqlBatchCommand>().Take(64).ToArray();
+        var large = buffer.Bind(null!, null!, Rows(64), Content, end: true).BatchCommands.Cast<NpgsqlBatchCommand>().Take(64).ToArray();
         Assert.Equal("00-trace", ((NpgsqlParameter<string?>)large[63].Parameters[5]).TypedValue);
         Assert.True(buffer.TryReset());
         AssertReleased(large);
 
-        buffer.Bind(null!, null!, Rows(1), Content, OutboxContentFormat.Raw, end: true);
+        buffer.Bind(null!, null!, Rows(1), Content, end: true);
         Assert.True(buffer.TryReset());
         Assert.Equal(64, buffer.Cached);
         AssertReleased(large);
@@ -46,10 +46,10 @@ public sealed class NpgsqlBatchWriteBufferTests
     public void TryReset_AfterABindThatFailedMidway_ReleasesTheInsertsItFilled()
     {
         var buffer = new NpgsqlBatchWriteBuffer(OutboxLayoutSql.Single);
-        var inserts = buffer.Bind(null!, null!, Rows(8), Content, OutboxContentFormat.Raw, end: true).BatchCommands.Cast<NpgsqlBatchCommand>().Take(8).ToArray();
+        var inserts = buffer.Bind(null!, null!, Rows(8), Content, end: true).BatchCommands.Cast<NpgsqlBatchCommand>().Take(8).ToArray();
         buffer.TryReset();
         // Row 5's slice is out of range, so the bind throws after filling rows 0 to 4.
-        Assert.Throws<ArgumentOutOfRangeException>(() => buffer.Bind(null!, null!, Rows(8, badOffsetAt: 5), Content, OutboxContentFormat.Raw, end: true));
+        Assert.Throws<ArgumentOutOfRangeException>(() => buffer.Bind(null!, null!, Rows(8, badOffsetAt: 5), Content, end: true));
         Assert.Equal("00-trace", ((NpgsqlParameter<string?>)inserts[4].Parameters[5]).TypedValue);
         buffer.TryReset();
         AssertReleased(inserts);

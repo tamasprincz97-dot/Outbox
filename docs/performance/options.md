@@ -70,6 +70,31 @@ What it costs: one interlocked hold per message; one hold object for a batch ins
 
 Measurement: none yet. E8 found dispatch allocating about 0.02x the payload, so the expected gain is processor time per message for large payloads. E16 (`benchmarks/Experiments/e16-body-owner`, client level: copy against owner) and the `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `-zerocopy-batch-p16` rows of the publishers lane measure it; each row's control is the row of the same name without `-zerocopy`. The gate of [the plan](../superpowers/plans/2026-11-14-rabbitmq-client-7.3.md): the option stays only if E16 shows the owner arm ahead in processor time per message at a payload size that matters, with ranges that do not overlap.
 
+## Wire formats on the AMQP 0.9.1 publisher
+
+`RabbitMqOutboxPublisherOptions.WireFormats`, default null. Registered types go out in a MassTransit or Wolverine format
+(README, [MassTransit and Wolverine consumers](../README.md#masstransit-and-wolverine-consumers)). Without it every path
+checks one field and sends as before; the batch path also stops sending on a channel as soon as a settled result shows it
+closed, where it used to find out at the next send.
+
+What it costs per message, not measured: a dictionary lookup of the type's resolved format, and for a format with an
+exchange a second one for the missing-exchange mark; the row check (format, encoding, and for the envelope a scan to the
+first non-whitespace byte); one to three extra headers on the reused properties, whose values are a pre-encoded constant,
+the message id and correlation id strings already made for the properties, or the waiter's trace buffer; and for the
+MassTransit envelope a write of the envelope into a buffer the confirm waiter keeps (grow-only: each waiter keeps its
+largest envelope, and the waiters are bounded by the in-flight window). The envelope is always copied by the client, also
+with `ZeroCopyBody`. Micro items `I01_MassTransitEnvelopeWrite` (the writer against a plain copy of the stored bytes) and
+`I02_FormattedPublishSetup` (a plain against a Wolverine-native property setup) measure it, and
+`RabbitMqPublisherFastPathTests` bounds a warm Wolverine-native and a warm envelope dispatch at the plain bound.
+
+`RabbitMqOutboxPublisherOptions.MissingExchangeRetryDelay`, default 5 seconds, must be positive. After the broker reports
+a format's exchange missing (a `404` that closed a channel with that one message in flight), its messages fail without a
+send for this long. After that every message of the exchange is sent again, so a consumer that has declared it in the
+meantime gets all of them. While the exchange is still missing, the first `404` on each channel closes that channel,
+makes the messages in flight on it go out again alone, and the mark is set anew, so a shorter delay costs throughput
+while the exchange is missing and buys nothing for retried rows. 5 seconds is the default first retry interval: a host that changes that interval sets this to match. Not
+measured.
+
 ## Save and next claim in one round trip
 
 `OutboxOptions.ClaimWithSave`, default off. With it on, while a lane drains, a full batch that made progress saves through `IOutboxReadBatch.SaveAndReadNextAsync`: outcomes, `COMMIT`, `BEGIN`, a one-row marker and the lane's next claim travel as one command. The marker is what separates the two: a failure before it is a failed save, a failure after it is a failed claim, which is reported as a committed save with no next batch. A lane's first batch, a partial batch, the retry lane and custom stores (the interface default) save as before.
@@ -153,10 +178,11 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 
 | Option | Default | What it does | Measurement |
 |---|---|---|---|
-| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text, which is what the AMQP 0.9.1 publisher sends. `Uuid` sends AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text. For plain rows, `Uuid` sends AMQP 1.0 UUIDs. An AMQP 1.0 reader gets a Guid and an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `WireFormats` | none | MassTransit and Wolverine rows use "D" text ids and any format destination takes priority. Unknown type ids return `UnknownType`. A missing format destination or binding returns `Failed` with the format's retry delay if specified. A connection outage remains `Outage` | I03, not measured |
 | `DeliveryDelayForType` | none | A delay per type id, counted from the publish. The delegate is asked when a type id is first published and its answer is kept, so it must give the same answer for the same type id (two first publishes at once can both ask). A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
 | `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
-| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more content bytes is dead-lettered without being sent. Null sends everything | none |
+| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more body bytes is dead-lettered without being sent. The body includes the MassTransit envelope if one is used. Null sends everything | none |
 
 Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it: every publish on that connection is then an outage until the host replaces the connection and the publisher. `AnOversizedMessage_WithNoLocalLimit_EndsTheSession_AndEveryLaterPublishOnTheConnectionIsAnOutage` pins this; when it fails, the client or the broker has changed and the limit can be optional again.
 
@@ -173,6 +199,15 @@ What the publisher does about a link that stops working. These are fixed, not op
 Leads, not measurements: a probe on 2026-11-14 (16 publishes in flight, 512-byte bodies, one link) showed about 9,100 messages per second and about 3.2 KB allocated per message, and a smoke run of the publishers lane on 2026-11-15 showed about 4 KB plus the payload size per message. Both were one run on a shared VM. The `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` rows of the publishers lane measure it against `RabbitMQ.Client-confirmed-raw-p16` and `-p64`. The owner decides from them whether the package ships and whether it needs a batch path first.
 
 ## Kafka and NATS JetStream publishers
+
+- `WireFormats` is optional on the Confluent, Dekaf and NATS options. A format named topic or subject overrides the
+  publisher's selector and default. With the registry set, a missing type id returns `UnknownType`.
+- For a missing format destination, `Failed` carries `RetryMissingDestinationAfter` when set. Confluent changes only explicit
+  unknown-topic or unknown-partition results. With default metadata timing, the first sends may time out as `Unavailable`.
+  With `WireFormats`, Confluent disables automatic topic creation unless its configuration explicitly specifies it.
+  Dekaf treats missing-topic metadata and a metadata timeout for an unseen topic with no brokers reachable the same.
+  NATS applies the format failure only when the connection is open and no responder captures the subject.
+- I04 to I06 compare plain and formatted header setup over the same input. Performance is not measured.
 
 Register one publisher as `IOutboxPublisher`. `OutboxOptions.BatchPublish` enables its batch path, and `PublishParallelism` caps outstanding deliveries per dispatch batch. The optional `TopicForType` and `SubjectForType` callbacks can run more than once during concurrent first use of a type id. Keep them deterministic and free of side effects. `ContentType` overrides the stored format's mapping, and `Serializer` supplies the mapping for custom formats.
 

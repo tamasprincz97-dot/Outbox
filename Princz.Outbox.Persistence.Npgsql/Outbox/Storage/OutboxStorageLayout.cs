@@ -69,6 +69,23 @@ internal sealed class OutboxLayoutSql
     /// $6 correlations, $7 contents), so a pooled command that moves to another connection is not re-parsed. One statement
     /// only: positional parameters cannot span two.</summary>
     internal required string InsertUnnestPositional { get; init; }
+    /// <summary>InsertUnnest with a format per row (<c>@formats smallint[]</c>, unnested last) in place of the scalar
+    /// <c>@format</c>: for a commit whose rows were written by serializers of different formats.</summary>
+    internal string InsertUnnestFormats => field ??= PerRowFormat(InsertUnnest, "@format::smallint", "@contents::bytea[]", "@formats::smallint[]");
+    /// <summary>InsertUnnestPositional with a format per row: <c>$4</c> becomes a <c>smallint[]</c>, unnested last.</summary>
+    internal string InsertUnnestFormatsPositional => field ??= PerRowFormat(InsertUnnestPositional, "$4::smallint", "$7::bytea[]", "$4::smallint[]");
+
+    private static string PerRowFormat(string sql, string scalar, string lastArray, string formats) =>
+        Once(Once(Once(sql, scalar + ",", "u.format,"), lastArray + ")", $"{lastArray}, {formats})"),
+            "correlation_id, content)", "correlation_id, content, format)");
+
+    private static string Once(string text, string old, string replacement)
+    {
+        var at = text.IndexOf(old, StringComparison.Ordinal);
+        if (at < 0 || text.IndexOf(old, at + 1, StringComparison.Ordinal) >= 0)
+            ThrowHelper.ThrowInvalidOperationException($"The insert SQL must contain '{old}' exactly once.");
+        return string.Concat(text.AsSpan(0, at), replacement, text.AsSpan(at + old.Length));
+    }
     /// <summary>Executed in order inside the unit's transaction.</summary>
     internal required CopyTarget[] Copy { get; init; }
     internal required string PurgeProcessed { get; init; }

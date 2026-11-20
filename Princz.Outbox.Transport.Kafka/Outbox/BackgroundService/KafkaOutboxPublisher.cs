@@ -11,6 +11,8 @@ public sealed class KafkaOutboxPublisherOptions
 {
     /// <summary>The topic every message goes to unless <see cref="TopicForType"/> names another. Required, not empty.</summary>
     public string Topic { get; set; } = string.Empty;
+    /// <summary>Optional MassTransit and Wolverine wire formats. A format topic overrides this publisher's topic selection.</summary>
+    public OutboxWireFormats? WireFormats { get; set; }
     /// <summary>
     /// Optional topic per message type id. The result is cached. Concurrent first sends can call the selector more than
     /// once for the same type, so it must be deterministic and free of side effects. Null (or no map) means <see cref="Topic"/>.
@@ -122,6 +124,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly Func<IProducer<byte[]?, byte[]>, IProducer<byte[]?, byte[]>>? _wrap;
     private readonly TopicPartition _topic;
     private readonly Func<int, string?>? _topicForType;
+    private readonly OutboxWireFormats? _wireFormats;
+    private readonly OutboxWireCache<KafkaWireFormat>? _wires;
     // Resolved once per type id; a hit allocates nothing, and the partition object is reused because Produce would make one.
     private readonly ConcurrentDictionary<int, TopicPartition> _topics = new();
     private readonly string? _contentType;
@@ -176,6 +180,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             throw new ArgumentException("The outbox publisher requires broker acknowledgements (acks=all or acks=1).", nameof(config));
         if (!settings.ContainsKey("acks") && !settings.ContainsKey("request.required.acks")) settings["acks"] = "all";
         settings.TryAdd("enable.idempotence", "true");
+        if (options.WireFormats is not null) settings.TryAdd("allow.auto.create.topics", "false");
         if (!settings.ContainsKey("delivery.timeout.ms")) settings.TryAdd("message.timeout.ms", DefaultMessageTimeoutMs);
         // "none" still carries the error, which is all the publisher reads, and copies no key, value or headers back.
         settings[ConfigPropertyNames.Producer.DeliveryReportFields] = "none";
@@ -187,6 +192,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         _wrap = wrap;
         _topic = new TopicPartition(options.Topic, Partition.Any);
         _topicForType = options.TopicForType;
+        _wireFormats = options.WireFormats;
+        _wires = _wireFormats is { } formats
+            ? new(formats, OutboxWireTransport.Kafka, static format => new KafkaWireFormat(format)) : null;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         _keyByCorrelationId = options.KeyByCorrelationId;
@@ -215,6 +223,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 {
                     Topic = _topic.Topic, TopicForType = id => TopicFor(id).Topic, ContentType = _contentType,
                     Serializer = _serializer, KeyByCorrelationId = _keyByCorrelationId, OnError = _onError,
+                    WireFormats = _wireFormats,
                 }, _wrap, _drainTimeout, isolated: true);
             }
             catch (Exception ex) { return ValueTask.FromResult(OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))); }
@@ -357,13 +366,17 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     /// </summary>
     private int TryProduce(in OutboxStoredMessage message, KafkaDeliveryWaiter waiter, out OutboxPublishResult failure)
     {
+        KafkaWireFormat? wire = null;
+        if (_wires is not null && !_wires.TryGet(message, out wire, out failure)) return NotProduced;
+        waiter.FormatDestination = wire?.Topic is null ? null : wire;
         var producer = Enter(waiter, out failure);
         if (producer is null) return NotProduced;
         try
         {
-            producer.Produce(TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
-                OutboxWireText.TypeNameUtf8(message.TypeId), OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format),
-                OutboxWireText.ContentEncodingUtf8(message.Encoding)), waiter.OnReport);
+            producer.Produce(wire?.Topic ?? TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
+                wire?.TypeName ?? OutboxWireText.TypeNameUtf8(message.TypeId),
+                OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format),
+                OutboxWireText.ContentEncodingUtf8(message.Encoding), wire), waiter.OnReport);
             return Produced;
         }
         catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
@@ -374,7 +387,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         catch (KafkaException ex)
         {
             Leave(waiter);
-            failure = Classify(ex.Error, isolated: _isolated);
+            failure = Classify(ex.Error, isolated: _isolated, destination: waiter.FormatDestination);
             return NotProduced;
         }
         catch (Exception ex)
@@ -479,9 +492,15 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         : _topics.GetOrAdd(typeId, static (id, self) => self._topicForType!(id) is { } topic ? new TopicPartition(topic, Partition.Any) : self._topic, this);
 
     /// <summary>The outcome a refused Produce call's error, or with <paramref name="reported"/> a delivery report's, stands for.</summary>
-    internal static OutboxPublishResult Classify(Error error, bool reported = false, bool isolated = false)
+    internal static OutboxPublishResult Classify(Error error, bool reported = false, bool isolated = false,
+        KafkaWireFormat? destination = null)
     {
         if (!error.IsError) return OutboxPublishResult.Published;
+        if (!error.IsFatal && destination is not null &&
+            error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.Local_UnknownPartition)
+        {
+            return destination.Missing(Describe(error));
+        }
         var status = error.IsFatal ? OutboxPublishStatus.Outage : error.Code switch
         {
             // The broker checks the record batch. Retry on the isolated producer before charging any of its records.

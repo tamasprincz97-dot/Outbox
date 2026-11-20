@@ -10,6 +10,8 @@ public static class MessageTypeHelper
     private static readonly ConcurrentDictionary<Type, int> _typeToIdCache = new();
     private static readonly ConcurrentDictionary<int, Type> _idToTypeCache = new();
 
+    internal static ICollection<Type> RegisteredTypes => _typeToIdCache.Keys;
+
     // Raised by ClearCache; a per-type cached id stamped with an older generation is looked up again. Starts at 1 so the
     // zero a field starts with never matches.
     private static int s_generation = 1;

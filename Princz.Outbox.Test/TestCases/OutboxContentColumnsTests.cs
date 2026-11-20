@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Text.Json;
 using DotNext.Buffers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -82,22 +83,23 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
     }
 
     private static async Task<IOutboxUnitOfWork> CreateWriterAsync(string writer, OutboxStorageLayout layout, string connectionString,
-        NpgsqlDataSource source)
+        NpgsqlDataSource source, IOutboxSerializer? serializer = null)
     {
+        serializer ??= Serializer;
         switch (writer)
         {
             case "ef" when layout == OutboxStorageLayout.Split:
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxSplitDbContext>(
                     new Factory<OutboxSplitDbContext>(() => (OutboxSplitDbContext)CreateContext(layout, connectionString)),
-                    Serializer, TimeProvider.System).CreateUnitOfWorkAsync();
+                    serializer, TimeProvider.System).CreateUnitOfWorkAsync();
             case "ef":
                 return await new EFCoreOutboxUnitOfWorkProvider<OutboxDbContext>(
                     new Factory<OutboxDbContext>(() => CreateContext(layout, connectionString)),
-                    Serializer, TimeProvider.System).CreateUnitOfWorkAsync();
+                    serializer, TimeProvider.System).CreateUnitOfWorkAsync();
             case "v1" or "v1-onetrip" or "array" or "array-onetrip" or "copy":
                 var mode = writer.StartsWith("array", StringComparison.Ordinal) ? OutboxWriterMode.Array
                     : writer == "copy" ? OutboxWriterMode.Copy : OutboxWriterMode.Batch;
-                return await new NpgsqlOutboxUnitOfWorkProvider(source, Serializer, TimeProvider.System, writerMode: mode,
+                return await new NpgsqlOutboxUnitOfWorkProvider(source, serializer, TimeProvider.System, writerMode: mode,
                     commitWithInsert: writer.EndsWith("-onetrip", StringComparison.Ordinal), layout: layout).CreateUnitOfWorkAsync();
             default:
                 throw new ArgumentOutOfRangeException(nameof(writer));
@@ -180,6 +182,62 @@ public sealed class OutboxContentColumnsTests(TestDbInDockerFixture fixture) : T
         var decoded = Assert.IsType<ProductAddedEvent>(
             Serializer.DeserializeMemory(message.Content, typeof(ProductAddedEvent), message.Format, message.Encoding));
         Assert.Equal(expected.Name, decoded.Name);
+    }
+
+    /// <summary>
+    /// Per-type serializers: in one commit <see cref="ProductAddedEvent"/> stays MessagePack and <see cref="CorrelatedEvent"/>
+    /// is JSON. Every writer stores each row's own format (the Array writer through its per-row statement), and the
+    /// composite reads each row back by its stored format.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Writers))]
+    public async Task EveryWriter_StoresEachTypesOwnFormat_WithPerTypeSerializers(OutboxStorageLayout layout, string writer)
+    {
+        var serializers = new OutboxSerializers(Serializer, s => s.For<CorrelatedEvent>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions())));
+        var connectionString = _databases[layout];
+        await using var source = NpgsqlDataSource.Create(connectionString);
+        await using (var type = source.CreateCommand(
+            "INSERT INTO outbox.outbox_message_types (id, assembly_qualified_type_name) VALUES ($1, $2) ON CONFLICT DO NOTHING"))
+        {
+            type.Parameters.AddWithValue(CorrelatedEventTypeId);
+            type.Parameters.AddWithValue(typeof(CorrelatedEvent).AssemblyQualifiedName!);
+            await type.ExecuteNonQueryAsync();
+        }
+        var product = Message(16);
+        var json = new CorrelatedEvent(OutboxMessageIds.New(), null, "json");
+        if (writer == "interceptor")
+        {
+            await using var context = CreateContext(layout, connectionString, new OutboxSaveChangesInterceptor(serializers, TimeProvider.System));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, product);
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, json);
+            await context.SaveChangesAsync();
+        }
+        else
+        {
+            await using var unit = await CreateWriterAsync(writer, layout, connectionString, source, serializers);
+            unit.AddOutboxMessage(product);
+            unit.AddOutboxMessage(json);
+            await unit.CommitAsync();
+        }
+
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = layout };
+        await using (var batch = await store.ReadBatchAsync(10, OutboxReadLane.Fresh))
+        {
+            Assert.Equal(2, batch.Messages.Count);
+            var stored = batch.Messages.ToDictionary(m => m.Id);
+            Assert.Equal(OutboxContentFormat.MessagePack, stored[product.OutboxMessageId].Format);
+            Assert.Equal(OutboxContentFormat.Json, stored[json.OutboxMessageId].Format);
+            var row = stored[json.OutboxMessageId];
+            Assert.Equal("json", Assert.IsType<CorrelatedEvent>(
+                serializers.DeserializeMemory(row.Content, typeof(CorrelatedEvent), row.Format, row.Encoding)).Text);
+            row = stored[product.OutboxMessageId];
+            Assert.Equal(product.Name, Assert.IsType<ProductAddedEvent>(
+                serializers.DeserializeMemory(row.Content, typeof(ProductAddedEvent), row.Format, row.Encoding)).Name);
+        }
+
+        var records = layout == OutboxStorageLayout.Split ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        await using var clear = source.CreateCommand($"DELETE FROM {records}");
+        await clear.ExecuteNonQueryAsync();
     }
 
     /// <summary>REVISION 5: an event that opts in to business correlation.</summary>

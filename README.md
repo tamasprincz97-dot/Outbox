@@ -21,6 +21,7 @@ The library is thirteen packages, named by what they do and then by the technolo
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
+| `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
@@ -80,7 +81,7 @@ of it may still exist.
 - **Run the dispatcher as its own deployment** when API replicas scale independently: call `AddOutboxProcessorBackgroundService()` only in the dispatcher's host, so scaling the API does not multiply claim queries and broker channels. A commit then cannot wake the dispatcher in-process, so it waits for its poll (`PollInterval`, default 5 s, sub-second allowed) unless you opt in to LISTEN/NOTIFY: call `AddOutboxListenNotify(listenDataSource)` in the dispatcher (one held LISTEN connection, reconnected with backoff while the poll carries on) and in the producers. After each commit the producers' writers signal the notifier, which sends `NOTIFY` on a pooled connection of `listenDataSource`, outside the producer's transaction: one NOTIFY covers every commit since the previous one. The EF writers, built by hand, take the notifier themselves: the `notifier` argument of `EFCoreOutboxUnitOfWorkProvider` and `OutboxSaveChangesInterceptor`. The interceptor signals right after a save that EF commits itself, or when a transaction started through the context commits; a transaction committed outside EF gives no signal, so its messages wait for the poll (experiment E7: p50 2.5 s with the 5 s poll, 4.5 ms with NOTIFY).
 - **LISTEN/NOTIFY has costs.** The NOTIFY is sent after the commit and not inside it, because PostgreSQL takes one cluster-wide lock at the commit of each notifying transaction, so producers that notify in their own transaction commit one at a time (experiment E13: 100 producers committing as fast as they can fell from 13,820 to 1,119 commits/s with NOTIFY in their transaction, and their median commit time rose from 6.5 ms to 79 ms; with the notifier's NOTIFY after the commit their rate could not be told apart from the rate with no wake-up path). What it costs instead: the dispatcher wakes about 0.7 ms after the commit returns, the notifier runs one short transaction per burst of commits (about one NOTIFY per 20 commits at 13,000 commits/s) on a pooled connection of `listenDataSource`, and a process that stops between its commit and its NOTIFY leaves those messages to the poll. A listening session that stays in a long transaction lets the notification queue grow until NOTIFY fails (logged; the poll delivers), and LISTEN does not work through PgBouncer in transaction mode (the poll still delivers). Skip it when `PollInterval` is fast enough.
 - **WAL watcher (optional).** `AddOutboxWalWatcher(connectionString)` in the dispatcher wakes it from PostgreSQL's write-ahead log: one logical replication connection receives each commit that inserted outbox rows. The producers send nothing and need no change, so their commits take no notification lock (E13: 12,702 commits/s against 13,820 with no wake-up path, on one machine that also ran the load; the dispatcher wakes about 0.1 ms after the commit returns, against about 0.7 ms with NOTIFY). The watcher only signals: the dispatcher still claims rows with its usual query and keeps polling, so nothing is published from the log and a missed signal costs latency only. Its replication slot is temporary, so a stopped dispatcher never makes the server keep WAL. It needs `wal_level = logical` (a server restart), a role with `REPLICATION`, a direct connection (a transaction pooler cannot carry replication), and one replication slot and one WAL sender per dispatcher instance; the server decodes all of the database's WAL for each watcher, so its cost follows the total write volume. Creating the slot waits for the transactions open at that moment, so a long transaction delays the first connect (the poll carries on). The publication (`outbox_wal`, inserts only) is created on the first connect when the role owns the outbox table; otherwise create it beforehand on `outbox.outbox_messages` (`outbox.outbox_message_state` under Split). Remove the call to turn the watcher off; the publication stays behind, so drop it (`DROP PUBLICATION outbox_wal`) when you stop using the watcher. Point the connection string at the primary: the watcher is tested only there, and a standby can decode the log only from PostgreSQL 16. Details: [docs/performance/experiments-2026-11-10-e13.md](docs/performance/experiments-2026-11-10-e13.md).
-- **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
+- **Tracing.** A message enqueued under a recorded `Activity` stores its W3C traceparent (55 bytes; NULL and free otherwise) and the RabbitMQ publisher forwards it as the `traceparent` header, so the consumer continues the producer's trace. `MassTransitOutboxPublisher` forwards it the way a MassTransit consumer reads it (`MT-Activity-Id`), also when the host listens to MassTransit's activity source. The dispatcher's `outbox.dispatch` span (ActivitySource `Princz.Outbox`) links them.
 - **Client tracing.** If the host listens to the `RabbitMQ.Client.*` activity sources, the client injects its own publish span into the `traceparent` header and the producer's stored value is lost. Set a no-output propagator on the outbox's connection to keep it:
   `factory.TracingOptions = new ConnectionTracingOptions { Propagator = DistributedContextPropagator.CreateNoOutputPropagator() };`
   The client's spans are still recorded. The source `RabbitMQ.Client.Connection` (new in RabbitMQ.Client 7.3) emits one `connection attempt` span per reconnect, which shows a broker outage in a trace.
@@ -373,10 +374,10 @@ for mixed JSON/MessagePack tables. Without it, each row's stored format sets the
 a custom format needs `Serializer` to map it, or is sent as `application/octet-stream`.
 Every message carries `message-id`, `type` (the type id), `timestamp` (the id's time), and,
 when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` routes by type id,
-resolved once per type. This adapter uses raw bytes rather than
-MassTransit's envelope: configure compatible consumers, including raw JSON options
-when using MassTransit receivers. Keep `MassTransitOutboxPublisher` (`AddMassTransitOutboxPublisher()`) for
-existing normal MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
+resolved once per type. By default this adapter sends the stored bytes as they are, which a default MassTransit endpoint
+or Wolverine listener does not read; register the types they consume in `WireFormats`
+([MassTransit and Wolverine consumers](#masstransit-and-wolverine-consumers)). `MassTransitOutboxPublisher`
+(`AddMassTransitOutboxPublisher()`) is the other way to reach MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
 (`benchmarks/Outbox.Comparisons/results/publishers-final`).
@@ -385,6 +386,100 @@ message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in 
 from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish
 deadline; a payload the client has not written yet keeps its memory through the message's `ContentLease`. See
 [Zero-copy publish body](docs/performance/options.md#zero-copy-publish-body-rabbitmqclient-73) for what it needs and costs.
+
+### Publishing through a Wolverine bus
+
+Install `Princz.Outbox.Transport.Wolverine` and register `AddWolverineOutboxPublisher` alongside the Wolverine host. The
+publisher uses the stored JSON, message ID, correlation ID and trace parent. Configure `EndpointForType[typeof(T)]`
+with the name or URI of a configured RabbitMQ publishing endpoint, or set `DefaultEndpoint` for types without a mapping.
+
+The host checks every route after Wolverine starts. Endpoints must run on the real RabbitMQ transport and send inline
+(`SendInline()`).
+`Durability.UseSyncRetryBlock` must be true. In `ConfigureChannelCreation()`, enable both
+`PublisherConfirmationsEnabled` and `PublisherConfirmationTrackingEnabled`. Wolverine 6.59.1 enables confirms in
+`ServerlessWithOutbox` and forces RabbitMQ endpoints to durable mode, so that mode fails the inline check.
+The publisher holds sends until those checks pass. A failure on a sending endpoint that reports a disconnected or
+reconnecting state returns `Unavailable`. A fresh batch with no confirmed sends pauses dispatch and spends no retry.
+
+RabbitMQ can confirm an unroutable message when Wolverine sends without `mandatory`. Wolverine sets `mandatory`
+for queue endpoints in `ServerlessWithOutbox`. Use the direct RabbitMQ publisher with a Wolverine wire format when you
+need unroutable publishes reported as failures.
+
+### MassTransit and Wolverine consumers
+
+`RabbitMqOutboxPublisherOptions.WireFormats` sends chosen message types in the shape a MassTransit 8 or Wolverine 6
+consumer reads, to the destination it listens on, from the stored JSON and without deserializing it. Only the AMQP 0.9.1
+publisher reads it so far; the other publishers follow. A type without an entry is sent as before.
+
+```csharp
+var formats = new OutboxWireFormats()
+    .MassTransit<OrderPlaced>(m => m.SendToQueue("order-placed"))         // envelope to a consumer's queue
+    .MassTransit<PaymentCaptured>(m => m.Publish())                       // envelope to the type exchange Ns:PaymentCaptured
+    .MassTransit<StockReserved>(m => m.SendToQueue("stock").RawJson())    // raw JSON + MT-MessageType, for UseRawJsonDeserializer()
+    .Wolverine<ShipmentRequested>(w => w.SendToQueue("shipments"))        // stored JSON, type = Wolverine's type name
+    .Wolverine<InvoiceIssued>(w => w.Publish())                           // conventional exchange named after the type
+    .Wolverine<OrderShipped>(w => w.MassTransitInterop().SendToQueue("shipping")) // envelope + type name, UseMassTransitInterop()
+    .Wolverine<AuditEntry>(w => w.RawJson().SendToQueue("audit"));        // no type name, for DefaultIncomingMessage<T>()
+services.AddOutboxWireFormats(formats);   // start-up check of each type's serializer, one log line per type
+var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats });
+```
+
+- **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
+  `correlationId` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
+  consumers match), the stored JSON unchanged as `message`, and `sentTime` (the time in the row id, so every attempt sends
+  the same bytes). MassTransit and Wolverine's MassTransit interop mode read `MT-Activity-Id`, and Wolverine native
+  reads `parent-id`. Wolverine raw JSON carries the standard `traceparent` header only, so Wolverine does not populate
+  the envelope's parent in that mode.
+  `message-id` and `correlation-id` are the row's on every format. Names are computed for top-level, non-generic types
+  without a naming attribute; any other type throws at registration and names the override (`Urns`, `EntityName`,
+  `TypeName`). Queue names are never computed: pass the consumer's.
+- **The consumer's side.** A MassTransit consumer of an interface needs the concrete type's exchange bound to the
+  interface exchange. Set `DeployPublishTopology = true` and register the concrete publish topology with
+  `cfg.Publish<ConcreteMessage>(_ => { })` on the consuming bus. A MassTransit raw JSON format needs
+  `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
+  `SentTime` from the message id, which is wrong for outbox ids. `MassTransitInterop()` needs `UseMassTransitInterop()` on
+  the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
+- **The stored JSON.** The bytes reach the consumer unchanged, so they must be what it reads. Both frameworks read
+  property names in any case and enums as numbers: a string enum converter in the outbox's `JsonSerializerOptions` makes
+  every message fault in the consumer (MassTransit's `_error`, Wolverine's dead-letter queue) while the outbox reports
+  `Published`. Every formatted type must be stored as JSON with no encoding: give it a JSON serializer with
+  `AddOutboxSerializers(default, s => s.For<T>(new SystemTextJsonOutboxSerializer(options)))`. A row stored otherwise is
+  `Rejected` (dead-lettered at once), and replaying it does not help. For a type that already has rows, deploy the JSON
+  serializer to every host that writes the type first, wait until none of its rows in another format is left (pending,
+  waiting for a retry, or dead-lettered and still to be replayed), then deploy the wire format to the dispatcher.
+- **Every type id must be registered** in the dispatching host once `WireFormats` is set, also the types without a
+  format: a row of a type id that `MessageTypeHelper` does not know is `UnknownType`, released without a retry, because
+  the publisher cannot tell which format it needs. A batch of them at the head of the lane is read again and again and
+  stops the drain for every type, so alert on the `outbox.unknown_type` counter.
+- **A missing destination is the message's failure.** The library declares no topology. A format's queue that does not
+  exist, a format's exchange that does not exist, and a format's exchange with nothing bound to it (including a
+  `Publish()` before the first subscriber, where MassTransit's own publish succeeds silently) are `Failed`: charged,
+  retried, and dead-lettered (replayable) when the retries run out. The publisher's own exchange keeps its rules above.
+  A missing exchange closes the channel and names no message, so the messages in flight on that channel are sent again
+  alone to find the one it belonged to; the exchange is then marked missing for
+  `RabbitMqOutboxPublisherOptions.MissingExchangeRetryDelay` (5 s, the default first retry interval: set it to your first
+  interval), during which its messages fail without a send. A consumer started after its producer therefore has a
+  window of the retry budget: the default `RetryIntervals` give 5 attempts over 12 minutes 35 seconds. A format's
+  `RetryMissingDestinationAfter(delay)` replaces the intervals for a missing destination, so the window is
+  (attempts - 1) × delay, for example 40 minutes with 5 attempts and 10 minutes; a consumer later than that leaves dead
+  letters to replay.
+
+### Wire formats on Kafka and NATS
+
+The Confluent and Dekaf Kafka publishers accept `WireFormats` for MassTransit rider and Wolverine consumers. A format topic
+takes priority over `TopicForType` and the default topic on batch, single and isolated sends. The body is the stored JSON.
+Confluent disables automatic topic creation when a registry is supplied, unless the caller has explicitly configured it.
+An explicit unknown-topic error is `Failed` for a format topic. Before Confluent knows a topic is missing, sends can time
+out as `Unavailable`. Dekaf treats a missing topic and a metadata timeout for an unseen format topic while every broker
+is down as `Failed`.
+
+With `NatsOutboxPublisherOptions.WireFormats`, a Wolverine format can set a subject and sends Wolverine's
+`message-type`, `id` and `parent-id` headers with the stored JSON. A format subject with no responders returns
+`Failed` while the connection is open. A wildcard stream that captures a mistyped subject still acknowledges it as
+`Published`.
+
+When a registry is supplied, an unregistered type id returns `UnknownType` and a formatted row stored with a non-JSON codec
+or encoding returns `Rejected`. A missing format destination uses `RetryMissingDestinationAfter` if supplied.
 
 ### Publishing over AMQP 1.0
 
@@ -405,6 +500,10 @@ SASL ANONYMOUS; set `SaslMechanism.Plain` for a user with a password.
   queue (overflow `reject-publish`) refuses with its name, stored as the row's error: `Queue 'orders' is full (maxlen).`
   `QueueFullRetryDelay` gives such a row its own retry delay.
 - One sender link per routing key (`RoutingKeyForType`), so a target that grants no credit does not hold back the others.
+- `RabbitMqAmqp10OutboxPublisherOptions.WireFormats` supports the [MassTransit and Wolverine formats](#masstransit-and-wolverine-consumers).
+  A configured destination takes priority and gets a separate sender link by address. Formatted rows use text GUIDs even
+  with `IdFormat = Uuid`. With a registry, unregistered type ids return `UnknownType`, and a missing format destination or
+  binding returns `Failed`, with `RetryMissingDestinationAfter` when set. A broker outage leaves those rows uncharged.
 - Delayed delivery: `DeliveryDelayForType` holds a message type back for a time counted from the publish. It needs a quorum queue
   on RabbitMQ 4.4 or later; a classic queue ignores the delay and delivers at once.
 - `subject` (the type id) and application properties, which a stream consumer can filter on the server (RabbitMQ 4.1 and 4.2).
@@ -432,7 +531,8 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - **A message over the broker's size limit must never be sent.** RabbitMQ 4.4 answers it by ending the AMQP session, which
   `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. Every publish is then an outage until
   the host replaces the connection and the publisher, and the same row would end the next session. `MaxMessageBytes` dead-letters
-  a larger row without sending it. Its default, 16 MiB less 64 KiB, fits a broker with the default `max_message_size`; set it
+  a larger row without sending it, counting the MassTransit envelope when used. Its default, 16 MiB less 64 KiB,
+  fits a broker with the default `max_message_size`. Set it
   a little below your broker's limit when that differs.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
   missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
@@ -536,6 +636,19 @@ The trained dictionary is what makes compression pay off on small messages (with
 with it no message in the sets crossed PostgreSQL's 2 KB TOAST threshold. Every reader of a compressed row needs the
 dictionary it was written with. Select MessagePack's resolver with `MessagePackOutboxResolver` and the dictionary
 formats with the [Zstd integration](Princz.Outbox.Compression.Zstd/README.md). See [the size results](docs/performance/experiments-2026-11-10-e12.md#payload-sizes).
+
+Each row stores its own format, so one host can write different types in different formats. Register the serializers
+together, in place of any other serializer registration:
+
+```csharp
+services.AddOutboxSerializers(MessagePackOutboxSerializer.CreateRabbitMqDefault(),
+    s => s.For<OrderShipped>(new SystemTextJsonOutboxSerializer(jsonOptions)));
+```
+
+Every writer then stores `OrderShipped` as JSON and every other type as MessagePack, and a reader picks the serializer
+by each row's stored format, so rows written before the switch still read. The call throws if a serializer is already
+registered, because the first registration would win. A writer you build yourself (the EF unit-of-work provider, the
+interceptor) must be given this registered instance.
 
 
 Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed

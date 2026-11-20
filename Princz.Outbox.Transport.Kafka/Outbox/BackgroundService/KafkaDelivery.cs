@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using Confluent.Kafka;
 
@@ -26,6 +27,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 
     /// <summary>This waiter's index in its publisher's in-flight list, or -1 when not in it. Read and written under the publisher's lock.</summary>
     internal int Slot = -1;
+    internal KafkaWireFormat? FormatDestination { get; set; }
 
     internal KafkaDeliveryWaiter(KafkaOutboxPublisher owner, bool isolated)
     {
@@ -69,7 +71,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
         // Counted out before the result is visible, so a caller that has its result never finds this message still in flight.
         // ! Only Abandon clears the owner, after the poll thread that reports has stopped.
         _owner!.Leave(this);
-        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated));
+        TrySet(KafkaOutboxPublisher.Classify(report.Error, reported: true, isolated: _isolated, destination: FormatDestination));
         Release();
     }
 
@@ -90,6 +92,7 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
     private void Release()
     {
         if (Interlocked.Decrement(ref _owners) != 0) return;
+        FormatDestination = null;
         if (_owner is { } owner) owner.Recycle(this);
         else _core.Reset(); // Release any continuation still rooted by a dropped Confluent callback.
     }
@@ -135,6 +138,8 @@ internal sealed class KafkaMessageScratch
     private readonly ValueHeader _traceParent = new(KafkaOutboxHeaders.TraceParent);
     // Confluent's Headers cannot be cleared, so there is one list per combination of the optional headers.
     private readonly Headers?[] _headerSets = new Headers?[8];
+    // A worker thread outlives publishers. Weak keys let the per-thread lists disappear with the format.
+    private ConditionalWeakTable<KafkaWireFormat, Headers?[]>? _formattedHeaderSets;
     // The optional headers a message carries: the index of its list in _headerSets.
     private const int HasContentEncoding = 1, HasCorrelationId = 2, HasTraceParent = 4;
     private byte[] _payload = [];
@@ -142,7 +147,8 @@ internal sealed class KafkaMessageScratch
     internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
 
     /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
-    internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding)
+    internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType,
+        byte[]? contentEncoding, KafkaWireFormat? wire = null)
     {
         var content = stored.Content.Span;
         // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
@@ -175,7 +181,9 @@ internal sealed class KafkaMessageScratch
         // The key is the correlation header's bytes: librdkafka copies it inside Produce like the value.
         _message.Key = keyByCorrelationId && (set & HasCorrelationId) != 0 ? _correlationId.Value : null;
         _message.Value = payload;
-        _message.Headers = _headerSets[set] ??= HeaderSet(set);
+        var sets = wire is null ? _headerSets
+            : (_formattedHeaderSets ??= new()).GetValue(wire, static _ => new Headers?[8]);
+        _message.Headers = sets[set] ??= HeaderSet(set, wire);
         return _message;
     }
 
@@ -186,13 +194,42 @@ internal sealed class KafkaMessageScratch
         return payload;
     }
 
-    private Headers HeaderSet(int set)
+    private Headers HeaderSet(int set, KafkaWireFormat? wire)
     {
         var headers = new Headers { _id, _type, _contentType };
         if ((set & HasContentEncoding) != 0) headers.Add(_contentEncoding);
         if ((set & HasCorrelationId) != 0) headers.Add(_correlationId);
         if ((set & HasTraceParent) != 0) headers.Add(_traceParent);
+        if (wire is not null)
+        {
+            foreach (var header in wire.Headers)
+            {
+                switch (header.Value)
+                {
+                    case OutboxWireValue.Constant:
+                        if (header.Constant is { } value) headers.Add(header.Name, value);
+                        break;
+                    case OutboxWireValue.RowId:
+                        headers.Add(new AliasedHeader(header.Name, _id));
+                        break;
+                    case OutboxWireValue.CorrelationId:
+                        if ((set & HasCorrelationId) != 0) headers.Add(new AliasedHeader(header.Name, _correlationId));
+                        break;
+                    case OutboxWireValue.TraceParent:
+                        if ((set & HasTraceParent) != 0) headers.Add(new AliasedHeader(header.Name, _traceParent));
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(wire));
+                }
+            }
+        }
         return headers;
+    }
+
+    private sealed class AliasedHeader(string key, ValueHeader source) : IHeader
+    {
+        public string Key => key;
+        public byte[] GetValueBytes() => source.Value;
     }
 
     /// <summary>A header whose value array is replaced or rewritten for each message. Values are always exact-length.</summary>

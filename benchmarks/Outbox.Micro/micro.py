@@ -82,6 +82,13 @@ ITEMS = {
     "N19": ("Batch writer: clear only the inserts a unit bound", "new"),
     "N20": ("EF unit of work: compare-exchange instead of a semaphore", "new"),
     "N21": ("One clock reading per unit of work", "new"),
+    "N22": ("Per-type serializers: what a selector costs the Array writer", "new"),
+    "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
+    "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
+    "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
+    "I04": ("Interop: Confluent Kafka MassTransit rider header setup against plain JSON", "new"),
+    "I05": ("Interop: Dekaf Kafka MassTransit rider header setup against plain JSON", "new"),
+    "I06": ("Interop: NATS Wolverine-native header setup against plain JSON", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
@@ -141,7 +148,7 @@ def load(directory):
     cells, failures = {}, []
     for report in sorted(Path(directory).glob("**/*-report-full.json")):
         for benchmark in json.loads(report.read_text(encoding="utf-8"))["Benchmarks"]:
-            item = re.match(r"[MN]\d+", benchmark["Type"])
+            item = re.match(r"[IMN]\d+", benchmark["Type"])
             if not item:
                 continue
             case, round_number = _parameters(benchmark.get("Parameters"))

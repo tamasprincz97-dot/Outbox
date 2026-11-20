@@ -172,6 +172,129 @@ Local preview only. This preview breaks the dispatch API.
 
 Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The squashed schema has no `locked_by` or `leased_until` column, so an old worker cannot run against it; recreate the schema as described above. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
+- New: `Princz.Outbox.Transport.Wolverine` sends stored JSON through explicitly configured Wolverine RabbitMQ endpoints.
+  `AddWolverineOutboxPublisher` validates the RabbitMQ sender, inline sending, synchronous retry, publisher confirmations and registered types when the host
+  starts. Wolverine 6.59.1 forces durable RabbitMQ endpoints in `ServerlessWithOutbox`, so the inline check refuses that mode.
+  `EndpointForType` overrides `DefaultEndpoint`. Sends before validation return `Outage`. A send failure returns
+  `Unavailable` when the sending endpoint reports a disconnected or reconnecting state. The publisher copies the body once so a canceled wait can safely release the outbox batch. A missing queue
+  can still be confirmed and dropped when Wolverine sends without `mandatory`. Performance is not measured.
+- New, not measured (I04 to I06): Kafka (Confluent and Dekaf) and NATS publishers support `WireFormats`. A format
+  topic or subject overrides publisher routing. Registered format rows need unencoded JSON. Unknown type ids with the
+  registry enabled return `UnknownType`. Known missing format destinations return `Failed` with the configured format retry delay.
+  - Confluent defaults `allow.auto.create.topics` to false when a registry is supplied. Explicit configuration wins. Initial
+    sends to a missing topic can time out as `Unavailable` before the client reports that it is unknown.
+  - Dekaf treats missing metadata for an unseen topic as missing even when all brokers are down. Cached missing-topic
+    results retain the failure classification and retry delay of each formatted row.
+  - NATS keeps a closed connection as an outage. No responders with an open connection is `Failed` for a format subject,
+    and a wildcard stream that captures a typo can acknowledge it as `Published`.
+- New, not measured (I03): `RabbitMqAmqp10OutboxPublisherOptions.WireFormats` supports MassTransit and Wolverine
+  consumers. Formatted rows override `IdFormat` with text GUIDs and use a separate sender link per format address.
+  Missing format destinations and bindings return `Failed`; connection outages take precedence. An unknown type id
+  returns `UnknownType` when a registry is set. `MaxMessageBytes` includes the full envelope body when one is used.
+- New, not measured: per-type serializers, step 1 of the MassTransit and Wolverine interop design
+  (`docs/superpowers/specs/2026-11-18-masstransit-wolverine-interop-design.md`, section 9). `OutboxSerializers` is a
+  default serializer plus a serializer per message type (`OutboxSerializersBuilder.For<T>`), registered with
+  `services.AddOutboxSerializers(default, s => s.For<T>(serializer))`, which throws when an `IOutboxSerializer` is already
+  registered (serializer registrations are first-wins, so it would be ignored). It implements the new
+  `IOutboxSerializerSelector`; `OutboxSerializerSelection.For(serializer, type)` returns the selector's choice, or the
+  serializer itself when it is not a selector. Every writer (Npgsql Batch, Copy and Array, the EF unit of work and the
+  interceptor) asks it per message and stores each row's own format, so one commit can hold rows of several formats. No
+  migration: `content_format` was already per row. Reads (`Deserialize`, `DeserializeMemory`) pick the serializer by the
+  row's stored format, so rows written before a type got its own serializer still read. The plain `Serialize` methods of
+  `OutboxSerializers` throw `InvalidOperationException` for a type with its own serializer, so a writer that does not ask
+  the selector cannot store that type under the default's format. A custom `IOutboxSerializer` needs no change.
+  - Without per-type serializers every writer sends the same SQL and parameters as before. The Array writer sends a new
+    statement shape, with a `smallint[]` of formats in place of the scalar format, only for a commit whose rows differ
+    in format.
+  - Breaking: the public `OutboxContentMetadata` constructor takes the row's `format` after `encoding`, and the struct
+    has a `Format` field.
+  - Not measured: each write now calls `For(Type)` (a type test without a selector, a frozen-dictionary lookup with one),
+    and the Array writer keeps a format per row and scans them once per commit. Micro item `N22_PerTypeSerializerWrite`
+    measures what a selector costs the Array writer; neither of its arms is the code before this change, so the
+    write-path allocation gates and the producer comparison lanes are the check against it.
+- New: wire formats for MassTransit and Wolverine consumers, step 2 of the same design
+  (sections 2 to 4). `OutboxWireFormats` registers per message type how it goes on the wire:
+  `.MassTransit<T>(m => ...)` (`MassTransitWireFormat`: `SendToQueue`, `Publish`, `ToExchange`, `ToTopic`, `RawJson`,
+  `Urns`, `EntityName`, `RetryMissingDestinationAfter`) and `.Wolverine<T>(w => ...)` (`WolverineWireFormat`:
+  `SendToQueue`, `Publish(prefix)`, `ToExchange`, `ToTopic`, `ToSubject`, `RawJson`, `MassTransitInterop`, `TypeName`,
+  `RetryMissingDestinationAfter`). `services.AddOutboxWireFormats(formats)` registers it with a start-up check that fails
+  the host when a registered type's serializer is not `SystemTextJsonOutboxSerializer`, and logs each type's format at
+  Information level. The publishers read the registry from step 3 on; until then it changes nothing on the wire.
+  - Names are computed for plain types only (top-level, not generic, with a namespace, no naming attribute):
+    MassTransit's URN `urn:message:Ns:Name` and its list with valid base classes and interfaces, its entity name
+    `Ns:Name`, Wolverine's type name (the full name). Any other type throws at registration and names the override. Tests
+    compare each rule with MassTransit 8.5.12 and Wolverine 6.59.1.
+  - A type may have one registration per framework. The two merge into one message when body, content type and
+    destination agree, and the second throws otherwise. The registry freezes at the first read by a publisher.
+- New, not measured: the AMQP 0.9.1 publisher reads wire formats, step 3 of the same design (sections 5 and 6).
+  `RabbitMqOutboxPublisherOptions.WireFormats` (default null) sends each registered type in its format: its exchange and
+  routing key, `type`, content type and extra headers (`MT-MessageType`, `MT-Activity-Id`, `parent-id`), and for the
+  MassTransit envelope a body built per message in a buffer the confirm waiter keeps and reuses. A format's destination, type
+  name and content type win over `Exchange`, `RoutingKey`, `RoutingKeyForType` and `ContentType` for that type.
+  `CreateAsync` throws when a registered type has no RabbitMQ destination (`Validate`). See the README,
+  [MassTransit and Wolverine consumers](../../README.md#masstransit-and-wolverine-consumers).
+  - New option: `MissingExchangeRetryDelay` (5 s, must be positive), how long a format's exchange that the broker
+    reported missing fails its messages without a send.
+  - Behaviour changes, only with `WireFormats` set: a row of a type id that `MessageTypeHelper` does not know is
+    `UnknownType` (released, no retry, counted), so the dispatching host must register every type id it dispatches,
+    also those without a format; a formatted row not stored as JSON with no encoding, or not a JSON object for the
+    envelope, is `Rejected`; a format's missing queue, missing exchange or exchange with nothing bound is `Failed` (with
+    the format's `RetryMissingDestinationAfter` as the retry delay when set), not `Unavailable` or `Outage`. A `404` that
+    closes a channel while a format's message is in flight on it interrupts every message on it (each is republished
+    alone), where it was an outage; alone, the 404 is the message's own (`Failed` and the exchange marked for a format's
+    exchange, an outage for the publisher's own); with no format message in flight it is still an outage, except a send
+    that the client refuses because a 404 has just closed its channel, which is interrupted (republished alone) whenever
+    `WireFormats` is set. Without `WireFormats` the publisher sends as before; the default path checks one field, and the
+    batch path stops sending on a channel as soon as a settled result shows it closed.
+  - The envelope never takes the `ZeroCopyBody` path: the client copies it. Each confirm waiter keeps a grow-only buffer
+    for it, so a warm envelope publish allocates no buffer, and a Wolverine-native publish adds headers to the reused
+    properties; `RabbitMqPublisherFastPathTests` bounds both at the plain path's bound. Not measured: micro items `I01_MassTransitEnvelopeWrite` and `I02_FormattedPublishSetup` measure the
+    envelope writer and the per-message setup of a formatted send against a plain one.
+  - Tests: `RabbitMqWireFormatTests` (wire level) and `RabbitMqWireFormatEndToEndTests` (a MassTransit 8.5.12 bus, by
+    queue, by the type exchange and as raw JSON). An interface-only MassTransit consumer also needs the concrete
+    publish topology registered on the consuming bus. Wolverine listener tests use the test-only
+    `WolverineFx.RuntimeCompilation` 6.59.1 package and cover queue, conventional exchange, raw JSON,
+    MassTransit interop and the merged registration.
+- Fixes after the review of steps 0 to 3 of the same design (2026-11-19). Not measured.
+  - Behaviour change on the AMQP 0.9.1 publisher with `WireFormats`: once the mark on a missing format exchange has
+    expired (`MissingExchangeRetryDelay`), every message of that exchange is sent again, as the design says. Step 3 let
+    one message through as a probe and failed the others of the batch without a send, also when the exchange existed by
+    then, so a late consumer could find most of a burst charged or dead-lettered; and a message republished alone was
+    refused by the probe it had just claimed. While the exchange is still missing, each interval now costs up to one
+    channel close per channel in place of one.
+  - `OutboxSerializers` reads a row with another registered serializer of the same format when the type's own refuses
+    it (`InvalidDataException`). Before, a type moved from compressed JSON to plain JSON could not read its older rows
+    in a publisher that deserializes (`MassTransitOutboxPublisher`), though the notes above said such rows still read.
+  - Behaviour change: `MassTransitWireFormat.EntityName` without `Publish()` throws `ArgumentException` at
+    registration. Before, the name was dropped without an error and the message went to another destination.
+  - The MassTransit envelope writes the last date there is as `sentTime` for a row id whose time is past it (an id that
+    is not time ordered). Before, the envelope writer threw for such a row, on every attempt.
+  - Internal: `OutboxWireCache<TWire>` in the core holds what every publisher owes a row before it sends it (validate
+    the registry for the transport, never store an unknown type id, apply the row check), and
+    `RabbitMqOutboxPublisher` uses it. The publishers of step 4 use the same class, so the rules exist once.
+  - `benchmarks/Outbox.Micro/micro.py` reads the `I` items (`I01`, `I02`); before, it reported them as missing and its
+    own unit test failed.
+- `MassTransitOutboxPublisher`, step 5 of the same design (section 7). Both points apply to every user of this publisher.
+  - Behaviour change: a MassTransit consumer continues the trace stored with the row. The publish sets the
+    `MT-Activity-Id` header from the stored traceparent, and it runs inside an activity whose parent is that trace. The
+    second part is for a host that listens to MassTransit's activity source: there MassTransit replaces the header with
+    its own send span, which takes its trace from the current activity. Before, the consumer started a trace of its own
+    (no listener) or continued the trace of the dispatch batch (listener). A malformed traceparent is left out.
+    - Limit: the activity has no source, so no exporter records it. With a listener, MassTransit's send span names a
+      parent span that the backend does not have; the trace id is right.
+    - Cost per row with a traceparent: about 464 B more (328 B for the activity, 136 B for the header text; counted
+      with `GC.GetAllocatedBytesForCurrentThread` on a workstation, not a benchmark). A row without one pays nothing
+      more. Throughput not measured.
+  - No change for a broker outage, against what the design expected. MassTransit 8.5.12 throws no exception there: with
+    a broker stopped during a publish, and with a bus that never connected, the publish waits until its token ends it.
+    The dispatcher counts that as an outage and spends no retry, as before. So the publisher catches nothing.
+    `MassTransitOutboxPublisherTests` pins both cases, and that a failure which is no outage (a message MassTransit
+    cannot serialize) still throws and is charged.
+- Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
+  `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
+  whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that
+  package's assembly (CS0433 otherwise).
+
 ## Interface changes
 
 - Breaking (retry policy): the dispatcher alone decides each failure's delay and dead-letter. `OutboxRetry` gains `TimeSpan? RetryAfter` (null dead-letters the row; a negative delay is rejected) and `IOutboxReadBatch.SaveAsync(confirmed, failures, ct)` no longer takes `TimeSpan[] retryIntervals`; the retry SQL binds the given delays and drops `@max_retries` (`next_retry_at = clock_timestamp() + delay`, dead-letter when the delay is NULL). A custom store or batch must apply `RetryAfter` as given; a caller of `SaveAsync` must compute it (the rule: N intervals allow N attempts; failure k < N waits interval k, failure N dead-letters). The semantics are unchanged and now documented precisely: the last interval is never waited, so the default allows 5 attempts with 4 waits. `OutboxOptions.MaxRetries` is renamed `MaxAttempts` (still `RetryIntervals.Length`).

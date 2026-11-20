@@ -52,9 +52,10 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         _lifetime.EnsureActive();
         var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
         var offset = _writer.WrittenCount;
-        var encoding = _serializer.Serialize(message, _writer);
+        var serializer = _serializer.For(typeof(T));
+        var encoding = serializer.Serialize(message, _writer);
         _buffer.Add(id, MessageTypeHelper.GetIdFromType<T>(),
-            offset, _writer.WrittenCount - offset, encoding, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
+            offset, _writer.WrittenCount - offset, encoding, serializer.Format, OutboxEventId.CurrentTraceParent(), OutboxEventId.CorrelationOf(message));
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -67,7 +68,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
         {
             if (_buffer.Count > 0)
             {
-                var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, _serializer.Format, CommitWithInsert);
+                var command = _buffer.Bind(_connection, _transaction, _writer.WrittenMemory, CommitWithInsert);
                 await command.EnsurePreparedAsync(ct);
                 // The insert and any combined COMMIT return no rows, so Npgsql reads both before returning the reader.
                 await using (await command.ExecuteReaderAsync(ct)) { }
