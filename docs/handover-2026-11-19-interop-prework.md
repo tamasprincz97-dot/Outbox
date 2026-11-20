@@ -54,6 +54,9 @@ has not seen `243994c`.
 
 ## 4. Decisions the owner has to make
 
+**D1 to D4 were decided on 2026-11-19, after this handover, each as the plan's default:** all four packages (test
+project only), an outage wins, document only, treat as missing. The table stays as the record of what was asked.
+
 The first four block tasks. They are in the table at the top of the plan with the default the plan is written for.
 
 | # | Decision | Blocks |
@@ -74,8 +77,11 @@ Three smaller ones were decided by the session without the owner and can be reve
 ## 5. Next steps, in order
 
 1. The owner pushes the branch and answers D1 to D4.
-2. Tasks 1, 2, 3, 5 and 6 of the plan, side by side, each in its own worktree. Task 4 (Dekaf) after Task 3. Task 7 (the
+2. Tasks 1, 2, 3 and 5 of the plan, side by side, each in its own worktree. Task 4 (Dekaf) after Task 3. Task 7 (the
    Wolverine package) last. Task 8 (the smaller leftovers) when convenient. A task whose decision is open does not start.
+   Task 6 (`MassTransitOutboxPublisher`) needed no decision and was done after this handover, in the working tree: the
+   plan's Task 6 has the result (no outage code changed, because MassTransit throws nothing for an outage; the trace is
+   forwarded both with and without a listener).
 3. The coordinator applies the shared docs (`release-notes.md`, `options.md`, `README.md`) after the merge, then runs the
    whole suite on both layouts.
 4. The owner runs the micro items (`I01`, `I02`, and `I03` to `I06` when they exist) on CI. Until then every entry is
@@ -93,5 +99,5 @@ Three smaller ones were decided by the session without the owner and can be reve
 - **The whole suite takes 18 to 21 minutes per layout here**, not the 11 of the cloud VM. Run it in the background and
   build nothing while a `--no-build` run is going.
 - **Type ids:** `MessageTypeHelper` is process-wide. In use: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741,
-  9742. The plan gives each task its range from 9751.
+  9742, 9811 (Task 6). The plan gives each task its range from 9751.
 - Commit only when the owner asks, one commit, explicit paths, no AI attribution lines.

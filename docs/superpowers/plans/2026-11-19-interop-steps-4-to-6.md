@@ -14,6 +14,10 @@ This plan was reviewed on 2026-11-19 against the code, and corrected. Line numbe
 
 ## Owner decisions that block a task
 
+**Decided by the owner on 2026-11-19, all four as the plan's default:** D1 all four packages may be added (test project
+only); D2 an outage wins over `Failed`; D3 document only; D4 treat both as missing. No task text changes, and no task
+waits for a decision any more.
+
 Each has a default the plan is written for. A task whose decision is still open does not start.
 
 | # | Decision | Default in this plan | Blocks |
@@ -57,6 +61,7 @@ Each has a default the plan is written for. A task whose decision is still open 
 | 4 | 9781 to 9789 |
 | 5 | 9791 to 9799 |
 | 7 | 9801 to 9809 |
+| 6 | 9811 to 9819 (9811 in use) |
 
 In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742. Do not use `KafkaPublisherFixture.Message()` for formatted rows: it makes `Raw` rows of type id 1, which a format rejects.
 
@@ -217,6 +222,11 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 
 ### Task 6: `MassTransitOutboxPublisher` (step 5, section 7)
 
+**Done 2026-11-19, uncommitted.** Result: neither outage case throws in MassTransit 8.5.12 (the publish waits until its
+token ends), so no outage code changed; the tests pin that. The trace needed both ways: the `MT-Activity-Id` header in the
+pipe (no listener) and an activity started from the stored traceparent around `Publish` (listener), about 464 B per traced
+row. Tests: `MassTransitOutboxPublisherTests`, 7 cases.
+
 **Files:**
 - Modify: `Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs`
 - Test: `Princz.Outbox.Test/TestCases/MassTransitOutboxPublisherTests.cs` (create if missing; `BrokerOutageTests` in `RabbitMqOutboxPublisherTests.cs` shows how to start and stop a broker and a bus)
@@ -225,16 +235,16 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 
 `BrokerOutageTests` already asserts that a dispatch on a stopped broker is `PublisherUnavailable` with no retry for this publisher: the publish waits and the batch deadline ends it. So a test of that case passes today and proves nothing.
 
-- [ ] **Step 1: Tests.**
+- [x] **Step 1: Tests.**
   - Outage cases that can throw, each calling `PublishAsync` directly with a 30-second token: `ABrokerStoppedWhileAPublishAwaitsItsConfirm_IsUnavailable`, `ABusThatNeverConnected_IsUnavailable`. Expected today: an exception or a wait until the token; write down which.
   - `AnExceptionThatIsNoOutage_StillThrows_AndTheDispatcherChargesIt`: for example a type whose serialization throws. `PublishAsync` throws, and the dispatcher makes it `Failed`.
   - `TheConsumer_SeesTheStoredTraceAsItsParent`: the consumer's `Activity.TraceId` equals the stored one, with and without an `ActivityListener` on `MassTransit` in the producer. RED: the trace ids differ.
-- [ ] **Step 2: Run.** The trace test fails. For the outage tests, record what happens.
-- [ ] **Step 3: Implement.**
+- [x] **Step 2: Run.** The trace test fails. For the outage tests, record what happens.
+- [x] **Step 3: Implement.**
   - Outage: if a case of step 1 throws, catch exactly the exception types seen (record them in a comment) and return `Unavailable`. **If neither throws, change no outage code**, say so in the release notes, and report it to the owner.
   - Trace: set the `MT-Activity-Id` header in the pipe. If only an `Activity` started from the stored traceparent around `Publish` passes both variants of the trace test, use that and record the allocation per message.
-- [ ] **Step 4: Run** the new tests and `OutboxWorkerRegressionTests`, `MessageIdentityTests`. Expected: PASS.
-- [ ] **Step 5: Release notes:** each behaviour change applies to every user of this publisher.
+- [x] **Step 4: Run** the new tests and `OutboxWorkerRegressionTests`, `MessageIdentityTests`. Expected: PASS.
+- [x] **Step 5: Release notes:** each behaviour change applies to every user of this publisher.
 
 ### Task 7: `Princz.Outbox.Transport.Wolverine` (step 6, section 8)
 

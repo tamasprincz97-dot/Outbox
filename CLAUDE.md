@@ -67,4 +67,5 @@ These need no go-ahead: builds, the tests, harness builds, a smoke run of under 
 - `docs/superpowers/plans/2026-11-12-package-split.md` describes the package boundaries and which internals cross them.
 - `.claude/rules/`: rules for the library, the tests and the benchmarks. Each loads when you open a matching file.
 - `docs/handover-2026-11-19-interop-step3.md`: the MassTransit and Wolverine interop after step 3 (RabbitMQ 0.9.1 done), its decisions and review; `docs/superpowers/plans/2026-11-19-interop-steps-4-to-6.md` is the plan for the rest. Its section 5a has the detail of the review fixes.
-- `docs/handover-2026-11-19-interop-prework.md`: the interop work after the review of steps 0 to 3 and its fixes (`243994c`), the four owner decisions that block steps 4 to 6, the next steps. Start here to resume the interop work.
+- `docs/handover-2026-11-19-interop-prework.md`: the interop work after the review of steps 0 to 3 and its fixes (`243994c`), the four owner decisions that blocked steps 4 to 6. History; the next file replaces its next steps.
+- `docs/handover-2026-11-20-interop-task6.md`: the interop work after plan Task 6 (`MassTransitOutboxPublisher`) and the owner's answers to D1 to D4, what the owner still has to answer, the next tasks. Start here to resume the interop work.

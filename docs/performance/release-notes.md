@@ -253,6 +253,22 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
     `RabbitMqOutboxPublisher` uses it. The publishers of step 4 use the same class, so the rules exist once.
   - `benchmarks/Outbox.Micro/micro.py` reads the `I` items (`I01`, `I02`); before, it reported them as missing and its
     own unit test failed.
+- `MassTransitOutboxPublisher`, step 5 of the same design (section 7). Both points apply to every user of this publisher.
+  - Behaviour change: a MassTransit consumer continues the trace stored with the row. The publish sets the
+    `MT-Activity-Id` header from the stored traceparent, and it runs inside an activity whose parent is that trace. The
+    second part is for a host that listens to MassTransit's activity source: there MassTransit replaces the header with
+    its own send span, which takes its trace from the current activity. Before, the consumer started a trace of its own
+    (no listener) or continued the trace of the dispatch batch (listener). A malformed traceparent is left out.
+    - Limit: the activity has no source, so no exporter records it. With a listener, MassTransit's send span names a
+      parent span that the backend does not have; the trace id is right.
+    - Cost per row with a traceparent: about 464 B more (328 B for the activity, 136 B for the header text; counted
+      with `GC.GetAllocatedBytesForCurrentThread` on a workstation, not a benchmark). A row without one pays nothing
+      more. Throughput not measured.
+  - No change for a broker outage, against what the design expected. MassTransit 8.5.12 throws no exception there: with
+    a broker stopped during a publish, and with a bus that never connected, the publish waits until its token ends it.
+    The dispatcher counts that as an outage and spends no retry, as before. So the publisher catches nothing.
+    `MassTransitOutboxPublisherTests` pins both cases, and that a failure which is no outage (a message MassTransit
+    cannot serialize) still throws and is charged.
 - Tests: `Princz.Outbox.Test` references WolverineFx.RabbitMQ 6.59.1 (step 0 of the same design), and
   `WolverineGuardFactsTests` pins what a Wolverine send does on a stopped broker. WolverineFx brings the NewId package,
   whose `MassTransit.NewId` type `MassTransit.Abstractions` also contains, so `Princz.Outbox.Benchmark` aliases that
