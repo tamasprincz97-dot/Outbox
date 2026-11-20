@@ -21,6 +21,7 @@ The library is thirteen packages, named by what they do and then by the technolo
 | `Princz.Outbox.Persistence.Npgsql` | `AddNpgsqlOutboxServices`, `AddNpgsqlInboxServices`, the Npgsql stores and writers, retention, partitioning, LISTEN/NOTIFY and the WAL watcher, `outbox.sql` and `outbox-split.sql` | Npgsql |
 | `Princz.Outbox.Persistence.EFCore` | `AddOutboxServices<TContext>`, `AddInboxServices`, `OutboxDbContext`, the mappings and migrations, the SaveChanges interceptor. PostgreSQL only | EF Core, the Npgsql EF provider and `Princz.Outbox.Persistence.Npgsql` |
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
+| `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
 | `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` | MassTransit |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
@@ -386,6 +387,24 @@ from the batch's own memory instead of copying it into a buffer of its own first
 deadline; a payload the client has not written yet keeps its memory through the message's `ContentLease`. See
 [Zero-copy publish body](docs/performance/options.md#zero-copy-publish-body-rabbitmqclient-73) for what it needs and costs.
 
+### Publishing through a Wolverine bus
+
+Install `Princz.Outbox.Transport.Wolverine` and register `AddWolverineOutboxPublisher` alongside the Wolverine host. The
+publisher uses the stored JSON, message ID, correlation ID and trace parent. Configure `EndpointForType[typeof(T)]`
+with the name or URI of a configured RabbitMQ publishing endpoint, or set `DefaultEndpoint` for types without a mapping.
+
+The host checks every route after Wolverine starts. Endpoints must run on the real RabbitMQ transport and send inline
+(`SendInline()`).
+`Durability.UseSyncRetryBlock` must be true. In `ConfigureChannelCreation()`, enable both
+`PublisherConfirmationsEnabled` and `PublisherConfirmationTrackingEnabled`. Wolverine 6.59.1 enables confirms in
+`ServerlessWithOutbox` and forces RabbitMQ endpoints to durable mode, so that mode fails the inline check.
+The publisher holds sends until those checks pass. A failure on a sending endpoint that reports a disconnected or
+reconnecting state returns `Unavailable`. A fresh batch with no confirmed sends pauses dispatch and spends no retry.
+
+RabbitMQ can confirm an unroutable message when Wolverine sends without `mandatory`. Wolverine sets `mandatory`
+for queue endpoints in `ServerlessWithOutbox`. Use the direct RabbitMQ publisher with a Wolverine wire format when you
+need unroutable publishes reported as failures.
+
 ### MassTransit and Wolverine consumers
 
 `RabbitMqOutboxPublisherOptions.WireFormats` sends chosen message types in the shape a MassTransit 8 or Wolverine 6
@@ -408,13 +427,16 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
 - **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
   `correlationId` when stored, `messageType` (the type's URN, then its base classes and interfaces, so interface
   consumers match), the stored JSON unchanged as `message`, and `sentTime` (the time in the row id, so every attempt sends
-  the same bytes). The trace goes in `MT-Activity-Id` for MassTransit and `parent-id` for Wolverine, next to `traceparent`.
+  the same bytes). MassTransit and Wolverine's MassTransit interop mode read `MT-Activity-Id`, and Wolverine native
+  reads `parent-id`. Wolverine raw JSON carries the standard `traceparent` header only, so Wolverine does not populate
+  the envelope's parent in that mode.
   `message-id` and `correlation-id` are the row's on every format. Names are computed for top-level, non-generic types
   without a naming attribute; any other type throws at registration and names the override (`Urns`, `EntityName`,
   `TypeName`). Queue names are never computed: pass the consumer's.
-- **The consumer's side.** A MassTransit consumer of an interface receives a `Publish()`ed type only once its exchange
-  is bound to the interface's: MassTransit's publisher makes that binding, so set `DeployPublishTopology` on the
-  consuming bus (read from MassTransit's source; no test here checks it yet). A raw JSON format needs `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
+- **The consumer's side.** A MassTransit consumer of an interface needs the concrete type's exchange bound to the
+  interface exchange. Set `DeployPublishTopology = true` and register the concrete publish topology with
+  `cfg.Publish<ConcreteMessage>(_ => { })` on the consuming bus. A MassTransit raw JSON format needs
+  `UseRawJsonDeserializer()` on the endpoint, and MassTransit then decodes
   `SentTime` from the message id, which is wrong for outbox ids. `MassTransitInterop()` needs `UseMassTransitInterop()` on
   the Wolverine listener, and `RawJson()` needs `DefaultIncomingMessage<T>()`.
 - **The stored JSON.** The bytes reach the consumer unchanged, so they must be what it reads. Both frameworks read
@@ -442,6 +464,23 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   (attempts - 1) × delay, for example 40 minutes with 5 attempts and 10 minutes; a consumer later than that leaves dead
   letters to replay.
 
+### Wire formats on Kafka and NATS
+
+The Confluent and Dekaf Kafka publishers accept `WireFormats` for MassTransit rider and Wolverine consumers. A format topic
+takes priority over `TopicForType` and the default topic on batch, single and isolated sends. The body is the stored JSON.
+Confluent disables automatic topic creation when a registry is supplied, unless the caller has explicitly configured it.
+An explicit unknown-topic error is `Failed` for a format topic. Before Confluent knows a topic is missing, sends can time
+out as `Unavailable`. Dekaf treats a missing topic and a metadata timeout for an unseen format topic while every broker
+is down as `Failed`.
+
+With `NatsOutboxPublisherOptions.WireFormats`, a Wolverine format can set a subject and sends Wolverine's
+`message-type`, `id` and `parent-id` headers with the stored JSON. A format subject with no responders returns
+`Failed` while the connection is open. A wildcard stream that captures a mistyped subject still acknowledges it as
+`Published`.
+
+When a registry is supplied, an unregistered type id returns `UnknownType` and a formatted row stored with a non-JSON codec
+or encoding returns `Rejected`. A missing format destination uses `RetryMissingDestinationAfter` if supplied.
+
 ### Publishing over AMQP 1.0
 
 `RabbitMqAmqp10OutboxPublisher` (package `Princz.Outbox.Transport.RabbitMqAmqp10`, not measured) is a second direct publisher,
@@ -461,6 +500,10 @@ SASL ANONYMOUS; set `SaslMechanism.Plain` for a user with a password.
   queue (overflow `reject-publish`) refuses with its name, stored as the row's error: `Queue 'orders' is full (maxlen).`
   `QueueFullRetryDelay` gives such a row its own retry delay.
 - One sender link per routing key (`RoutingKeyForType`), so a target that grants no credit does not hold back the others.
+- `RabbitMqAmqp10OutboxPublisherOptions.WireFormats` supports the [MassTransit and Wolverine formats](#masstransit-and-wolverine-consumers).
+  A configured destination takes priority and gets a separate sender link by address. Formatted rows use text GUIDs even
+  with `IdFormat = Uuid`. With a registry, unregistered type ids return `UnknownType`, and a missing format destination or
+  binding returns `Failed`, with `RetryMissingDestinationAfter` when set. A broker outage leaves those rows uncharged.
 - Delayed delivery: `DeliveryDelayForType` holds a message type back for a time counted from the publish. It needs a quorum queue
   on RabbitMQ 4.4 or later; a classic queue ignores the delay and delivers at once.
 - `subject` (the type id) and application properties, which a stream consumer can filter on the server (RabbitMQ 4.1 and 4.2).
@@ -488,7 +531,8 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - **A message over the broker's size limit must never be sent.** RabbitMQ 4.4 answers it by ending the AMQP session, which
   `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. Every publish is then an outage until
   the host replaces the connection and the publisher, and the same row would end the next session. `MaxMessageBytes` dead-letters
-  a larger row without sending it. Its default, 16 MiB less 64 KiB, fits a broker with the default `max_message_size`; set it
+  a larger row without sending it, counting the MassTransit envelope when used. Its default, 16 MiB less 64 KiB,
+  fits a broker with the default `max_message_size`. Set it
   a little below your broker's limit when that differs.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
   missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one

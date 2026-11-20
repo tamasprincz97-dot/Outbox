@@ -172,6 +172,25 @@ Local preview only. This preview breaks the dispatch API.
 
 Deployment: stop all lease-based workers before starting this version; mixed versions do not coordinate. The squashed schema has no `locked_by` or `leased_until` column, so an old worker cannot run against it; recreate the schema as described above. The `OutboxMessageEntity.LockedBy` and `LeasedUntil` properties are removed. Each active batch holds one connection while publishing, so size the dispatch pool for `ConcurrentBatches` and keep `idle_in_transaction_session_timeout` above `PublishBatchTimeout`.
 
+- New: `Princz.Outbox.Transport.Wolverine` sends stored JSON through explicitly configured Wolverine RabbitMQ endpoints.
+  `AddWolverineOutboxPublisher` validates the RabbitMQ sender, inline sending, synchronous retry, publisher confirmations and registered types when the host
+  starts. Wolverine 6.59.1 forces durable RabbitMQ endpoints in `ServerlessWithOutbox`, so the inline check refuses that mode.
+  `EndpointForType` overrides `DefaultEndpoint`. Sends before validation return `Outage`. A send failure returns
+  `Unavailable` when the sending endpoint reports a disconnected or reconnecting state. The publisher copies the body once so a canceled wait can safely release the outbox batch. A missing queue
+  can still be confirmed and dropped when Wolverine sends without `mandatory`. Performance is not measured.
+- New, not measured (I04 to I06): Kafka (Confluent and Dekaf) and NATS publishers support `WireFormats`. A format
+  topic or subject overrides publisher routing. Registered format rows need unencoded JSON. Unknown type ids with the
+  registry enabled return `UnknownType`. Known missing format destinations return `Failed` with the configured format retry delay.
+  - Confluent defaults `allow.auto.create.topics` to false when a registry is supplied. Explicit configuration wins. Initial
+    sends to a missing topic can time out as `Unavailable` before the client reports that it is unknown.
+  - Dekaf treats missing metadata for an unseen topic as missing even when all brokers are down. Cached missing-topic
+    results retain the failure classification and retry delay of each formatted row.
+  - NATS keeps a closed connection as an outage. No responders with an open connection is `Failed` for a format subject,
+    and a wildcard stream that captures a typo can acknowledge it as `Published`.
+- New, not measured (I03): `RabbitMqAmqp10OutboxPublisherOptions.WireFormats` supports MassTransit and Wolverine
+  consumers. Formatted rows override `IdFormat` with text GUIDs and use a separate sender link per format address.
+  Missing format destinations and bindings return `Failed`; connection outages take precedence. An unknown type id
+  returns `UnknownType` when a registry is set. `MaxMessageBytes` includes the full envelope body when one is used.
 - New, not measured: per-type serializers, step 1 of the MassTransit and Wolverine interop design
   (`docs/superpowers/specs/2026-11-18-masstransit-wolverine-interop-design.md`, section 9). `OutboxSerializers` is a
   default serializer plus a serializer per message type (`OutboxSerializersBuilder.For<T>`), registered with
@@ -193,7 +212,7 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
     and the Array writer keeps a format per row and scans them once per commit. Micro item `N22_PerTypeSerializerWrite`
     measures what a selector costs the Array writer; neither of its arms is the code before this change, so the
     write-path allocation gates and the producer comparison lanes are the check against it.
-- New, not yet used by any publisher: wire formats for MassTransit and Wolverine consumers, step 2 of the same design
+- New: wire formats for MassTransit and Wolverine consumers, step 2 of the same design
   (sections 2 to 4). `OutboxWireFormats` registers per message type how it goes on the wire:
   `.MassTransit<T>(m => ...)` (`MassTransitWireFormat`: `SendToQueue`, `Publish`, `ToExchange`, `ToTopic`, `RawJson`,
   `Urns`, `EntityName`, `RetryMissingDestinationAfter`) and `.Wolverine<T>(w => ...)` (`WolverineWireFormat`:
@@ -232,8 +251,10 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
     properties; `RabbitMqPublisherFastPathTests` bounds both at the plain path's bound. Not measured: micro items `I01_MassTransitEnvelopeWrite` and `I02_FormattedPublishSetup` measure the
     envelope writer and the per-message setup of a formatted send against a plain one.
   - Tests: `RabbitMqWireFormatTests` (wire level) and `RabbitMqWireFormatEndToEndTests` (a MassTransit 8.5.12 bus, by
-    queue, by the type exchange and as raw JSON). Wolverine listeners are checked at wire level only: a Wolverine handler
-    needs runtime code generation, and the test project has no runtime compiler package yet.
+    queue, by the type exchange and as raw JSON). An interface-only MassTransit consumer also needs the concrete
+    publish topology registered on the consuming bus. Wolverine listener tests use the test-only
+    `WolverineFx.RuntimeCompilation` 6.59.1 package and cover queue, conventional exchange, raw JSON,
+    MassTransit interop and the merged registration.
 - Fixes after the review of steps 0 to 3 of the same design (2026-11-19). Not measured.
   - Behaviour change on the AMQP 0.9.1 publisher with `WireFormats`: once the mark on a missing format exchange has
     expired (`MissingExchangeRetryDelay`), every message of that exchange is sent again, as the design says. Step 3 let

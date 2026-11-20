@@ -44,6 +44,10 @@
     <PackageVersion Include="MassTransit.RabbitMQ" Version="8.5.12" />
     <PackageVersion Include="WolverineFx" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.RabbitMQ" Version="6.59.1" />
+    <PackageVersion Include="WolverineFx.RuntimeCompilation" Version="6.59.1" />
+    <PackageVersion Include="MassTransit.Kafka" Version="8.5.12" />
+    <PackageVersion Include="WolverineFx.Kafka" Version="6.59.1" />
+    <PackageVersion Include="WolverineFx.Nats" Version="6.59.1" />
     <PackageVersion Include="RabbitMQ.Client" Version="7.3.0-beta.0" />
     <PackageVersion Include="RabbitMQ.AMQP.Client" Version="1.4.1" />
     <PackageVersion Include="Confluent.Kafka" Version="2.16.0" />

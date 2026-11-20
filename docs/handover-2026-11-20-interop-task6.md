@@ -1,7 +1,10 @@
 # Handover 2026-11-20: interop Task 6 done, D1 to D4 decided, Tasks 1 to 5 and 7 are next
 
-Start here to resume the MassTransit and Wolverine interop work. This file stands without the conversation that wrote
+This handover records the state at `c655f39`. This file stands without the conversation that wrote
 it. It says where the branch stands, what the owner still has to answer, and what to do next.
+
+The [continuation status](superpowers/plans/2026-11-19-interop-steps-4-to-6.md#continuation-on-2026-11-20)
+records the work after c655f39.
 
 - Design (binding): `docs/superpowers/specs/2026-11-18-masstransit-wolverine-interop-design.md`.
 - Plan: `docs/superpowers/plans/2026-11-19-interop-steps-4-to-6.md`. Its tasks and their tests are the work list.
@@ -9,7 +12,7 @@ it. It says where the branch stands, what the owner still has to answer, and wha
   `docs/handover-2026-11-19-interop-step3.md` (step 3 and section 5a).
 - Branch: `feat/masstransit-wolverine-interop`, in the worktree `Outbox-wt/interop`. No pull request is open.
 
-## 1. Where the branch stands
+## 1. Branch state at `c655f39`
 
 | Commit | Content | On the remote |
 |---|---|---|
@@ -17,7 +20,7 @@ it. It says where the branch stands, what the owner still has to answer, and wha
 | `243994c` | The review fixes, `OutboxWireCache<TWire>`, the corrected plan. | no |
 | `2bae26a` | The pre-work handover. | no |
 | `2a7bf51` | The owner's handover for the skills research (not library work). | no |
-| this commit | Task 6, the decisions D1 to D4, this handover. | no |
+| `c655f39` | Task 6, the decisions D1 to D4, this handover. | no |
 
 The branch is four commits ahead of `origin`. The owner pushes: a session cannot sign in to GitHub on this machine. The
 working tree is clean after this commit, which holds:

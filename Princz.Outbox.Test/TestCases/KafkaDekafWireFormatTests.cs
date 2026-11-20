@@ -1,0 +1,121 @@
+using System.Text;
+using Dekaf.Errors;
+using Dekaf.Producer;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+public sealed record DekafTransitOrder(int Number);
+public sealed record DekafWolverineOrder(int Number);
+public sealed record DekafPlainOrder(int Number);
+
+[Collection(KafkaPublisherFixture.Collection)]
+public sealed class KafkaDekafWireFormatTests(KafkaPublisherFixture fixture)
+{
+    private const int TransitType = 9781, WolverineType = 9782, PlainType = 9783, UnknownType = 9789;
+    private const string Trace = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+    static KafkaDekafWireFormatTests()
+    {
+        MessageTypeHelper.Add(TransitType, typeof(DekafTransitOrder));
+        MessageTypeHelper.Add(WolverineType, typeof(DekafWolverineOrder));
+        MessageTypeHelper.Add(PlainType, typeof(DekafPlainOrder));
+    }
+
+    private static OutboxStoredMessage Row(int type, bool correlated = true) =>
+        new(OutboxMessageIds.New(), type, "{}"u8.ToArray(), 0, OutboxContentFormat.Json, OutboxContentEncoding.None,
+            Encoding.ASCII.GetBytes(Trace), correlated ? Guid.NewGuid() : null);
+
+    [Fact]
+    public async Task BothWireFormats_UseTheConfiguredTopicAndHeaders_OnSingleBatchAndAlone()
+    {
+        var own = await fixture.CreateTopicAsync();
+        var target = await fixture.CreateTopicAsync();
+        var formats = new OutboxWireFormats().MassTransit<DekafTransitOrder>(m => m.ToTopic(target))
+            .Wolverine<DekafWolverineOrder>(w => w.ToTopic(target));
+        await using var publisher = fixture.Publisher(own, options =>
+        {
+            options.TopicForType = _ => own;
+            options.WireFormats = formats;
+        });
+        var transit = Row(TransitType);
+        var noCorrelation = Row(TransitType, correlated: false);
+        var wolverine = Row(WolverineType);
+        var isolated = Row(WolverineType);
+        var results = KafkaPublisherFixture.Unset(2);
+        await publisher.PublishBatchAsync([transit, wolverine], results, maxInFlight: 2);
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Published, result.Status));
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(noCorrelation)).Status);
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAloneAsync(isolated)).Status);
+        Assert.Equal(OutboxPublishStatus.UnknownType, (await publisher.PublishAsync(Row(UnknownType))).Status);
+        Assert.Equal(OutboxPublishStatus.Rejected,
+            (await publisher.PublishAsync(Row(TransitType) with { Format = OutboxContentFormat.Raw })).Status);
+
+        var received = fixture.Read(target).ToDictionary(record => Guid.Parse(KafkaPublisherFixture.Header(record, "message-id")!));
+        Assert.Equal(4, received.Count);
+        Assert.Empty(fixture.Read(own));
+        foreach (var row in new[] { transit, noCorrelation })
+        {
+            var record = received[row.Id];
+            Assert.Equal(row.Id.ToString("D"), KafkaPublisherFixture.Header(record, "MessageId"));
+            Assert.Equal(row.CorrelationId?.ToString("D"), KafkaPublisherFixture.Header(record, "CorrelationId"));
+            Assert.Equal(Trace, KafkaPublisherFixture.Header(record, "MT-Activity-Id"));
+        }
+        foreach (var row in new[] { wolverine, isolated })
+        {
+            var record = received[row.Id];
+            Assert.Equal(row.Id.ToString("D"), KafkaPublisherFixture.Header(record, "id"));
+            Assert.Equal(typeof(DekafWolverineOrder).FullName, KafkaPublisherFixture.Header(record, "message-type"));
+            Assert.Equal(Trace, KafkaPublisherFixture.Header(record, "parent-id"));
+        }
+    }
+
+    [Fact]
+    public async Task CachedMissingTopic_PreservesEachRowsOwnFailureClassification()
+    {
+        var own = await fixture.CreateTopicAsync();
+        var missing = $"outbox-missing-{Guid.NewGuid():N}";
+        var transitRetry = TimeSpan.FromMinutes(2);
+        var wolverineRetry = TimeSpan.FromMinutes(3);
+        var formats = new OutboxWireFormats()
+            .MassTransit<DekafTransitOrder>(m => m.ToTopic(missing).RetryMissingDestinationAfter(transitRetry))
+            .Wolverine<DekafWolverineOrder>(w => w.ToTopic(missing).RetryMissingDestinationAfter(wolverineRetry));
+        var attempted = 0;
+        var error = new KafkaTimeoutException(TimeoutKind.Metadata, TimeSpan.Zero, TimeSpan.Zero, "no metadata");
+        await using var publisher = fixture.Publisher(own, options =>
+        {
+            options.TopicForType = _ => missing;
+            options.WireFormats = formats;
+        }, produce: (_, _, _, _, _, _) =>
+        {
+            attempted++;
+            return ValueTask.FromException<RecordMetadata>(error);
+        });
+
+        var first = await publisher.PublishAsync(Row(TransitType));
+        var second = await publisher.PublishAsync(Row(WolverineType));
+        var unformatted = await publisher.PublishAsync(Row(PlainType));
+
+        Assert.Equal(OutboxPublishStatus.Failed, first.Status);
+        Assert.Equal(OutboxPublishStatus.Failed, second.Status);
+        Assert.Equal(transitRetry, first.RetryAfter);
+        Assert.Equal(wolverineRetry, second.RetryAfter);
+        Assert.Equal(OutboxPublishStatus.Unavailable, unformatted.Status);
+        Assert.Equal(1, attempted);
+    }
+
+    [Fact]
+    public async Task MissingFormatTopic_FailsOnlyItsRowsInAMixedBatch()
+    {
+        var own = await fixture.CreateTopicAsync();
+        var missing = $"outbox-missing-{Guid.NewGuid():N}";
+        var formats = new OutboxWireFormats().Wolverine<DekafWolverineOrder>(w => w.ToTopic(missing));
+        await using var publisher = fixture.Publisher(own, options => options.WireFormats = formats);
+        var results = KafkaPublisherFixture.Unset(4);
+        await publisher.PublishBatchAsync([Row(PlainType), Row(WolverineType), Row(PlainType), Row(WolverineType)], results, maxInFlight: 4);
+        Assert.Equal([OutboxPublishStatus.Published, OutboxPublishStatus.Failed, OutboxPublishStatus.Published, OutboxPublishStatus.Failed],
+            results.Select(result => result.Status));
+        Assert.Equal(2, fixture.Read(own).Count);
+        Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAloneAsync(Row(WolverineType))).Status);
+    }
+}

@@ -178,10 +178,11 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 
 | Option | Default | What it does | Measurement |
 |---|---|---|---|
-| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text, which is what the AMQP 0.9.1 publisher sends. `Uuid` sends AMQP 1.0 UUIDs: an AMQP 1.0 reader gets a Guid, an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `IdFormat` | `Text` | `Text` sends the row id and the correlation id as "D" text. For plain rows, `Uuid` sends AMQP 1.0 UUIDs. An AMQP 1.0 reader gets a Guid and an AMQP 0.9.1 reader gets `urn:uuid:` and the id | none |
+| `WireFormats` | none | MassTransit and Wolverine rows use "D" text ids and any format destination takes priority. Unknown type ids return `UnknownType`. A missing format destination or binding returns `Failed` with the format's retry delay if specified. A connection outage remains `Outage` | I03, not measured |
 | `DeliveryDelayForType` | none | A delay per type id, counted from the publish. The delegate is asked when a type id is first published and its answer is kept, so it must give the same answer for the same type id (two first publishes at once can both ask). A quorum queue on RabbitMQ 4.4 or later holds the message back; a classic queue ignores the delay and delivers the message at once. A negative delay throws on every publish of that type | none |
 | `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
-| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more content bytes is dead-lettered without being sent. Null sends everything | none |
+| `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more body bytes is dead-lettered without being sent. The body includes the MassTransit envelope if one is used. Null sends everything | none |
 
 Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it: every publish on that connection is then an outage until the host replaces the connection and the publisher. `AnOversizedMessage_WithNoLocalLimit_EndsTheSession_AndEveryLaterPublishOnTheConnectionIsAnOutage` pins this; when it fails, the client or the broker has changed and the limit can be optional again.
 
@@ -198,6 +199,15 @@ What the publisher does about a link that stops working. These are fixed, not op
 Leads, not measurements: a probe on 2026-11-14 (16 publishes in flight, 512-byte bodies, one link) showed about 9,100 messages per second and about 3.2 KB allocated per message, and a smoke run of the publishers lane on 2026-11-15 showed about 4 KB plus the payload size per message. Both were one run on a shared VM. The `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` rows of the publishers lane measure it against `RabbitMQ.Client-confirmed-raw-p16` and `-p64`. The owner decides from them whether the package ships and whether it needs a batch path first.
 
 ## Kafka and NATS JetStream publishers
+
+- `WireFormats` is optional on the Confluent, Dekaf and NATS options. A format named topic or subject overrides the
+  publisher's selector and default. With the registry set, a missing type id returns `UnknownType`.
+- For a missing format destination, `Failed` carries `RetryMissingDestinationAfter` when set. Confluent changes only explicit
+  unknown-topic or unknown-partition results. With default metadata timing, the first sends may time out as `Unavailable`.
+  With `WireFormats`, Confluent disables automatic topic creation unless its configuration explicitly specifies it.
+  Dekaf treats missing-topic metadata and a metadata timeout for an unseen topic with no brokers reachable the same.
+  NATS applies the format failure only when the connection is open and no responder captures the subject.
+- I04 to I06 compare plain and formatted header setup over the same input. Performance is not measured.
 
 Register one publisher as `IOutboxPublisher`. `OutboxOptions.BatchPublish` enables its batch path, and `PublishParallelism` caps outstanding deliveries per dispatch batch. The optional `TopicForType` and `SubjectForType` callbacks can run more than once during concurrent first use of a type id. Keep them deterministic and free of side effects. `ContentType` overrides the stored format's mapping, and `Serializer` supplies the mapping for custom formats.
 

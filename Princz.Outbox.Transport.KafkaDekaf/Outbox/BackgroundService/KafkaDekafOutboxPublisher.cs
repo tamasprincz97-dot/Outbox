@@ -107,6 +107,8 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 #pragma warning restore CA2213
     private readonly Topic _topic;
     private readonly Func<int, string?>? _topicForType;
+    private readonly OutboxWireFormats? _wireFormats;
+    private readonly OutboxWireCache<KafkaDekafWireFormat>? _wires;
     // Resolved once per type id; types that share a topic share its state.
     private readonly ConcurrentDictionary<int, Topic> _topicsByType = new();
     private readonly ConcurrentDictionary<string, Topic> _topics = new(StringComparer.Ordinal);
@@ -164,6 +166,9 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             producer.FireAsync(topic, key, value, headers, partition: null, timestamp: null, handler));
         _topic = _topics.GetOrAdd(options.Topic, static name => new Topic(name));
         _topicForType = options.TopicForType;
+        _wireFormats = options.WireFormats;
+        _wires = _wireFormats is { } formats
+            ? new(formats, OutboxWireTransport.Kafka, static format => new KafkaDekafWireFormat(format)) : null;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         _keyByCorrelationId = options.KeyByCorrelationId;
@@ -205,7 +210,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
                 created = new KafkaDekafOutboxPublisher(_configure, new KafkaDekafOutboxPublisherOptions
                 {
                     Topic = _topic.Name, TopicForType = _topicForType, ContentType = _contentType, Serializer = _serializer,
-                    KeyByCorrelationId = _keyByCorrelationId, MaxMessageBytes = _maxMessageBytes,
+                    KeyByCorrelationId = _keyByCorrelationId, MaxMessageBytes = _maxMessageBytes, WireFormats = _wireFormats,
                 }, _produce, _fire, _drainTimeout, isolated: true);
             }
             catch (Exception ex) { return ValueTask.FromResult(OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))); }
@@ -230,7 +235,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         if (Volatile.Read(ref _disposed)) return Disposed;
         if (!Volatile.Read(ref _started) && await StartAsync(ct) is { } notStarted) return notStarted;
         if (Isolated) return await PublishOneAtATimeAsync(message, ct);
-        if (Admit(message, out var topic, out var probe) is { } refused) return refused;
+        if (Admit(message, out var topic, out var probe, out var wire) is { } refused) return refused;
         var headers = RentHeaders();
         Exception? error = null;
         // Whether the client answered: only then does the end of this send say something about the topic.
@@ -242,7 +247,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
             // The client refuses the call itself when it is disposed: nothing was sent.
             try
             {
-                var filled = FillHeaders(ref headers, message, out var key);
+                var filled = FillHeaders(ref headers, message, wire, out var key);
                 pending = _produce(_producer, topic.Name, key, message.Content, filled, ct);
             }
             catch (ObjectDisposedException) { return Disposed; }
@@ -258,7 +263,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         {
             answered = true;
             error = ex;
-            result = Classify(ex, isolated: false);
+            result = Classify(ex, isolated: false, destination: FormatDestination(wire));
         }
         finally { Left(topic, probe, error, answered); }
         return result;
@@ -383,11 +388,11 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// </summary>
     private KafkaDekafDeliveryWaiter? TryFire(in OutboxStoredMessage message, out Appended appended)
     {
-        if (Admit(message, out var topic, out var probe) is { } refused) return NotFired(refused, out appended);
-        var waiter = Rent(topic, probe);
+        if (Admit(message, out var topic, out var probe, out var wire) is { } refused) return NotFired(refused, out appended);
+        var waiter = Rent(topic, probe, FormatDestination(wire));
         try
         {
-            var headers = FillHeaders(ref waiter.Headers, message, out var key);
+            var headers = FillHeaders(ref waiter.Headers, message, wire, out var key);
             appended = new Appended(_fire(_producer, topic.Name, key, message.Content, headers, waiter.OnReport), default);
             return waiter;
         }
@@ -395,7 +400,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         // The waiter gets the result as from a report, so the caller reads it the usual way.
         catch (Exception ex)
         {
-            waiter.Settle(ex, ex is ObjectDisposedException ? Disposed : Classify(ex, Isolated));
+            waiter.Settle(ex, ex is ObjectDisposedException ? Disposed : Classify(ex, Isolated, waiter.FormatDestination));
             appended = default;
             return waiter;
         }
@@ -405,15 +410,23 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// Counts one message in and returns null with its topic; otherwise the result of a message that is not sent, which is
     /// counted out again. With <paramref name="probe"/> this send finds out whether a topic that failed is back.
     /// </summary>
-    private OutboxPublishResult? Admit(in OutboxStoredMessage message, out Topic topic, out bool probe)
+    private OutboxPublishResult? Admit(in OutboxStoredMessage message, out Topic topic, out bool probe, out KafkaDekafWireFormat? wire)
     {
         // Counted before the check, so disposal either sees this send or this send sees disposal.
         Interlocked.Increment(ref _inFlight);
         OutboxPublishResult? refused;
+        wire = null;
         try
         {
-            topic = TopicFor(message.TypeId);
-            refused = Refusal(message, topic, out probe);
+            if (_wires is not null && !_wires.TryGet(message, out wire, out var rejection))
+            {
+                topic = _topic;
+                probe = false;
+                Left(topic, probe: false, reachedClient: false);
+                return rejection;
+            }
+            topic = wire?.Topic is { } name ? _topics.GetOrAdd(name, static name => new Topic(name)) : TopicFor(message.TypeId);
+            refused = Refusal(message, topic, FormatDestination(wire), out probe);
         }
         // The host's TopicForType threw. That is this message's own failure: counted out like any message that is not
         // sent, so the isolated producer's turn is given back and a batch goes on with its other messages.
@@ -427,7 +440,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         return refused;
     }
 
-    private OutboxPublishResult? Refusal(in OutboxStoredMessage message, Topic topic, out bool probe)
+    private OutboxPublishResult? Refusal(in OutboxStoredMessage message, Topic topic, KafkaDekafWireFormat? destination, out bool probe)
     {
         probe = false;
         if (Volatile.Read(ref _disposed)) return Disposed;
@@ -438,14 +451,19 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         }
         if (Volatile.Read(ref topic.Failed) is not { } failed) return null;
         // While the failure is fresh, and while another send asks again, every send shares it.
-        if (failed.IsRecent || Interlocked.CompareExchange(ref topic.Probing, 1, 0) != 0) return failed.Result;
+        if (failed.IsRecent || Interlocked.CompareExchange(ref topic.Probing, 1, 0) != 0)
+            return destination is null ? failed.Result : destination.Missing(failed.Result.Error ?? "The formatted Kafka topic is missing.");
         probe = true;
         return null;
     }
 
-    private Headers FillHeaders(ref KafkaDekafRecordHeaders headers, in OutboxStoredMessage message, out byte[]? key) =>
-        headers.Fill(message, _keyByCorrelationId, OutboxWireText.TypeNameUtf8(message.TypeId),
-            OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format), OutboxWireText.ContentEncodingUtf8(message.Encoding), out key);
+    private static KafkaDekafWireFormat? FormatDestination(KafkaDekafWireFormat? wire) => wire?.Topic is null ? null : wire;
+
+    private Headers FillHeaders(ref KafkaDekafRecordHeaders headers, in OutboxStoredMessage message, KafkaDekafWireFormat? wire,
+        out byte[]? key) =>
+        headers.Fill(message, _keyByCorrelationId, wire?.TypeName ?? OutboxWireText.TypeNameUtf8(message.TypeId),
+            OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format), OutboxWireText.ContentEncodingUtf8(message.Encoding),
+            out key, wire);
 
     /// <summary>
     /// Seals the client's open batches and waits until the batches it holds now have left it. Only a nudge and a wait: the
@@ -482,7 +500,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     {
         try { await pending; }
         // Not expected: the client gives a failed append to the handler. Counted here once if it did not.
-        catch (Exception ex) { waiter.Settle(ex, Classify(ex, waiter.IsolatedOwner)); }
+        catch (Exception ex) { waiter.Settle(ex, Classify(ex, waiter.IsolatedOwner, waiter.FormatDestination)); }
     }
 
     /// <summary>
@@ -551,7 +569,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         lock (_poolGate) _freeHeaders.Push(headers);
     }
 
-    private KafkaDekafDeliveryWaiter Rent(Topic topic, bool probe)
+    private KafkaDekafDeliveryWaiter Rent(Topic topic, bool probe, KafkaDekafWireFormat? destination)
     {
         KafkaDekafDeliveryWaiter? waiter;
         lock (_poolGate)
@@ -562,7 +580,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
                 _waiters.Add(waiter);
             }
         }
-        waiter.Arm(topic, probe);
+        waiter.Arm(topic, probe, destination);
         return waiter;
     }
 
@@ -585,9 +603,12 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
         or ProduceException { ErrorCode: null, Kind: ProduceErrorKind.None };
 
     /// <summary>The outcome a delivery's error stands for; null is a delivered record. With <paramref name="isolated"/> the record was alone in its batch.</summary>
-    internal static OutboxPublishResult Classify(Exception? error, bool isolated)
+    internal static OutboxPublishResult Classify(Exception? error, bool isolated, KafkaDekafWireFormat? destination = null)
     {
         if (error is null) return OutboxPublishResult.Published;
+        // ponytail: metadata timeout also means all brokers are down for an unseen topic. Keep the format's missing-topic
+        // result until Dekaf provides a way to distinguish the two.
+        if (destination is not null && IsTopicNotFound(error)) return destination.Missing(OutboxErrorText.Describe(error));
         var status = error switch
         {
             // The client splits a batch the broker found too large and fails only the record that is too large by itself,

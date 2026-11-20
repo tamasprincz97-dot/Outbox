@@ -12,6 +12,29 @@
 
 This plan was reviewed on 2026-11-19 against the code, and corrected. Line numbers are those of that day; find the member by name when they have moved.
 
+## Continuation on 2026-11-20
+
+The continuation is in the existing interop worktree on top of `c655f39`. Tasks 1–5 now have transport and consumer coverage. The release build includes Task 7's Wolverine package. Both full storage-layout suites run against the integrated checkout.
+
+- RabbitMQ consumer tests cover Wolverine native, conventional routing, raw JSON, MassTransit interop and a merged registration. Every Wolverine test includes an enum, a decimal and a GUID. Disabling the registry failed the native publish assertion. A MassTransit interface-only consumer must register the concrete type's publish topology in addition to setting `DeployPublishTopology`. Wolverine raw JSON leaves the envelope parent unset by design.
+- AMQP 1.0 uses separate links for format addresses and checks the full envelope size before opening a link. Confluent, Dekaf and NATS preserve the selected format through their normal send paths. The Kafka rider and Wolverine tests consume real broker records. The NATS dispatcher test charges a missing format subject without pausing the batch.
+- Wolverine 6.59.1 replaces the raw-send callback's parent during correlation. The adapter restores the stored parent in a metadata rule scoped to its own bus. The public sending endpoint health reports disconnects, which the adapter maps to `Unavailable`. `ServerlessWithOutbox` enables confirms and forces RabbitMQ endpoints to durable mode in this version, so the inline guard refuses it. The live tests also pin cancellation before confirmation and confirmed drops from an unroutable queue.
+- I03–I06 are registered as construction and header setup benchmarks. Performance measurements and CI are pending.
+
+### Verification of the continuation
+
+| Check | Result |
+|---|---|
+| Release solution | 0 errors |
+| Benchmark harnesses | Tuning, Comparisons, Gates, e12 and e17 built. The micro runner passed 19 checks |
+| SingleTable first run | 1345 of 1346 passed. The existing MemoryPack byte comparison failed. All six payload cases passed in isolation |
+| SingleTable first retry | Timed out after 40 minutes before writing a test report |
+| SingleTable retry with per-test hang detection | 1348 of 1348 passed |
+| Split | 1346 of 1346 passed, before the final live-sender guard refinement. Final build: 1348 of 1348 passed |
+| Final Wolverine guard and package checks | 35 of 35 passed, including stubbed transports and a type registered after startup |
+
+CI and benchmark measurements are pending.
+
 ## Owner decisions that block a task
 
 **Decided by the owner on 2026-11-19, all four as the plan's default:** D1 all four packages may be added (test project
@@ -83,7 +106,7 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 
 ---
 
-### Task 0: Pre-work after the review (done 2026-11-19, uncommitted)
+### Task 0: Pre-work after the review (done in `243994c`)
 
 - `OutboxWireCache<TWire>` in the core, with container-free tests in `OutboxWireFormatsTests`; `RabbitMqOutboxPublisher.TryWire` uses it.
 - AMQP 0.9.1: once a missing-exchange mark has expired, every message of the exchange is sent again (spec section 5). Before, one message probed and the others failed without a send.
@@ -101,8 +124,8 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 **Interfaces:**
 - Consumes: `RabbitMqOutboxPublisherOptions.WireFormats`; `RabbitMqPublisherFixture`; new contracts in namespace `Princz.Outbox.Test.RabbitWireContracts`.
 
-- [ ] **Step 1: Add the package; check `Princz.Outbox.Test` and `Princz.Outbox.Benchmark` restore and build** (NewId CS0433 is already aliased in the benchmark project).
-- [ ] **Step 2: Write the tests.** One Wolverine host per test (`Host.CreateDefaultBuilder().UseWolverine(o => o.UseRabbitMq(uri)...)`). The handler is a static class with `Handle(T message, Envelope envelope)` that completes a `TaskCompletionSource`. Each host sets `opts.Discovery.DisableConventionalDiscovery().IncludeType(...)` for its own handler; otherwise every host finds every test handler.
+- [x] **Step 1: Add the package; check `Princz.Outbox.Test` and `Princz.Outbox.Benchmark` restore and build** (NewId CS0433 is already aliased in the benchmark project).
+- [x] **Step 2: Write the tests.** One Wolverine host per test (`Host.CreateDefaultBuilder().UseWolverine(o => o.UseRabbitMq(uri)...)`). The handler is a static class with `Handle(T message, Envelope envelope)` that completes a `TaskCompletionSource`. Each host sets `opts.Discovery.DisableConventionalDiscovery().IncludeType(...)` for its own handler; otherwise every host finds every test handler.
   - `WolverineNative_ToAQueue_IsHandled`: `.Wolverine<T>(w => w.SendToQueue(q))`, listener `o.ListenToRabbitQueue(q)`. Assert values equal, `Envelope.Id == row.Id`, `Envelope.CorrelationId == stored`, `Envelope.ParentId` (or `Activity.Current.ParentId`) carries the stored trace id.
   - `WolverineNative_PublishedToTheConventionalExchange_IsHandled`: `.Wolverine<T>(w => w.Publish())`, host with `UseConventionalRouting()`; start the host before publishing.
   - `WolverineRawJson_ToADefaultIncomingMessageListener_IsHandled`: `.RawJson().SendToQueue(q)`, listener `.DefaultIncomingMessage<T>()`.
@@ -110,9 +133,9 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
   - `MergedRegistration_IsHandledByAMassTransitRawEndpointAndAWolverineListener`: `.MassTransit<T>(m => m.ToExchange(x).RawJson()).Wolverine<T>(w => w.ToExchange(x))` with a fanout exchange `x` bound to both queues (the test declares it).
   - `AnEnumADecimalAndAGuid_ArriveEqual_InAWolverineHandler`.
   - Each test asserts `wolverine-dead-letter-queue` stays empty (passive declare; 404 = empty, as in `RabbitMqWireFormatEndToEndTests.MessageCountAsync`).
-- [ ] **Step 3: Run** `dotnet test Princz.Outbox.Test -c Release --filter "FullyQualifiedName~RabbitMqWireFormatWolverineTests"`. Expected: PASS. Then prove the tests can fail: rerun once with `WireFormats = null` (expected: FAIL, the handler is never called), and restore.
-- [ ] **Step 4: Also add** `MassTransitInterfaceConsumer_ReceivesAPublishedType_WhenItsBusDeploysPublishTopology` to `RabbitMqWireFormatEndToEndTests` (spec section 10, "Interface consumer"). If `DeployPublishTopology` is not enough, pin the step that works and fix the README sentence.
-- [ ] **Step 5: Release notes** (record the package).
+- [x] **Step 3: Run** `dotnet test Princz.Outbox.Test -c Release --filter "FullyQualifiedName~RabbitMqWireFormatWolverineTests"`. Expected: PASS. Then prove the tests can fail: rerun once with `WireFormats = null` (expected: FAIL, the handler is never called), and restore.
+- [x] **Step 4: Also add** `MassTransitInterfaceConsumer_ReceivesAPublishedType_WhenItsBusDeploysPublishTopology` to `RabbitMqWireFormatEndToEndTests` (spec section 10, "Interface consumer"). If `DeployPublishTopology` is not enough, pin the step that works and fix the README sentence.
+- [x] **Step 5: Release notes** (record the package).
 
 ### Task 2: AMQP 1.0 publisher (`Princz.Outbox.Transport.RabbitMqAmqp10`)
 
@@ -126,7 +149,7 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 - Consumes: `new OutboxWireCache<Amqp10WireFormat>(formats, format => new Amqp10WireFormat(format))` and its `TryGet`; `MassTransitEnvelope.GetLength/Write`.
 - Produces: `internal sealed class Amqp10WireFormat(OutboxAmqpWireFormat format)` with the exchange and key (or the queue), the `x-basic-type` annotation value, content type, header names and constants, envelope, `Missing(string error)` returning `Failed(error, RetryAfter)`.
 
-- [ ] **Step 1: Write failing tests**, reading back over AMQP 0.9.1 with `BasicGet` (`Amqp10TestBroker` gives both protocols). RED is a behaviour failure once the inert property exists: the plain body and headers arrive, and a missing format queue is `Unavailable`.
+- [x] **Step 1: Write failing tests**, reading back over AMQP 0.9.1 with `BasicGet` (`Amqp10TestBroker` gives both protocols). RED is a behaviour failure once the inert property exists: the plain body and headers arrive, and a missing format queue is `Unavailable`.
   - `Envelope_ToAQueue_ArrivesAsTheEnvelopeBytes_WithTextIds`: body equals `MassTransitEnvelope.Write`, `message_id` equals `row.Id.ToString("D")`, also with `IdFormat = Uuid` on the options; `correlation_id` and `content_type` asserted.
   - `WolverineNative_SetsTheBasicTypeAnnotation_AndParentIdAsAStringProperty`: 0.9.1 `type` equals the full name, header `parent-id` equals the traceparent.
   - `AFormatLink_IsKeyedByItsAddress_NotByTheTypeId`: two types, same publisher exchange, different format queues: each arrives in its own queue, and a catch-all queue on the publisher's own exchange stays empty.
@@ -139,14 +162,14 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
   - `Envelopes_UnderConcurrentPublishes_ArriveIntact` (the pooled buffer).
   - `UnknownType_AndRejected_AsOnRabbitMq091`, and `Create_RefusesARegistryWithATypeItCannotSend`.
   - End to end with a MassTransit default endpoint (copy the harness of `RabbitMqWireFormatEndToEndTests.RunAsync`), and Wolverine-native end to end when Task 1's package is there.
-- [ ] **Step 2: Run them**, expected FAIL for the reasons above.
-- [ ] **Step 3: Implement.**
+- [x] **Step 2: Run them**, expected FAIL for the reasons above.
+- [x] **Step 3: Implement.**
   - Format destinations get links in a separate dictionary keyed by exchange and key (or queue); open them with the client's address builder, `.Exchange(x).Key(k)` or `.Queue(q)`, as `OpenAsync` does today (check that the builder encodes `Ns:Type`). The publisher's own target keeps its keying, and the one-target outage rule counts the own target only (spec section 5, "AMQP 1.0"). Format links are closed in `DisposeCoreAsync` and counted in `LinkCount`.
   - For a format link, only a target-gone code (`Amqp10Outcomes.IsTargetGone`, also in the open-failed path) and a Released outcome become `wire.Missing(...)`. A connection that is not open, an ended session and the client's own refusal keep today's result.
   - Bodies: a pooled envelope buffer returned after the synchronous encode (spec section 6). Compare `Envelope.GetLength(message)` with `MaxMessageBytes`, not the content length alone: an oversized body ends the session.
   - Application properties as strings only (uuid and decimal are dropped or unencodable, research 5).
-- [ ] **Step 4: Run** the new class and `RabbitMqAmqp10OutboxPublisherTests`, `RabbitMqAmqp10MessageTests`, `Amqp10MessagesTests`, `Amqp10OutcomesTests`. Expected: PASS.
-- [ ] **Step 5: Docs** (README AMQP 1.0 section, `options.md`, release notes: text ids for formatted types override `IdFormat`) and micro item `I03`.
+- [x] **Step 4: Run** the new class and `RabbitMqAmqp10OutboxPublisherTests`, `RabbitMqAmqp10MessageTests`, `Amqp10MessagesTests`, `Amqp10OutcomesTests`. Expected: PASS.
+- [x] **Step 5: Docs** (README AMQP 1.0 section, `options.md`, release notes: text ids for formatted types override `IdFormat`) and micro item `I03`.
 
 ### Task 3: Kafka Confluent publisher (`Princz.Outbox.Transport.Kafka`) (needs D1 for the end-to-end tests, D3)
 
@@ -160,7 +183,7 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 - Consumes: `new OutboxWireCache<KafkaWireFormat>(formats, OutboxWireTransport.Kafka, format => new KafkaWireFormat(format))` and its `TryGet`.
 - Produces: `internal sealed class KafkaWireFormat(OutboxHeaderWireFormat format)`: topic (null = the publisher's own), header names and constant values as `byte[]`, `TypeName` bytes, `Missing(string)`. **Constants only.** The `Headers` lists live in the thread's `KafkaMessageScratch`, keyed by the `KafkaWireFormat` reference (not the type id: two publishers in one process share the scratch) and by the optional-header combination, and they reuse the scratch's id, correlation id and traceparent arrays.
 
-- [ ] **Step 1: Failing tests.** RED once the inert property exists: the format's headers are absent, the record is in the publisher's own topic, a missing format topic is `Unavailable`. The tests set `TopicMetadataPropagationMaxMs = 1000`, as the existing unknown-topic tests do.
+- [x] **Step 1: Failing tests.** RED once the inert property exists: the format's headers are absent, the record is in the publisher's own topic, a missing format topic is `Unavailable`. The tests set `TopicMetadataPropagationMaxMs = 1000`, as the existing unknown-topic tests do.
   - `MassTransitRider_Headers_AreMessageIdCorrelationIdAndActivityId` (values: row id `D`, stored correlation `D`, traceparent).
   - `WolverineNative_Headers_AreMessageTypeIdAndParentId` (`message-type` = full name, `id` = row id).
   - `ARowWithoutACorrelationId_AfterOneWithIt_OnTheSameThread_HasNoCorrelationIdHeader`.
@@ -174,10 +197,10 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
   - `UnknownType_UntilTheIdIsRegistered_AndRejected_ForARowThatIsNotPlainJson`, on the single, batch and alone paths.
   - `Create_RefusesWolverineMassTransitInterop_AndATypeWithOnlyARabbitMqDestination`.
   - End to end, when D1 allows: a MassTransit rider `TopicEndpoint<T>` (`MassTransit.Kafka`) and a Wolverine Kafka listener (`WolverineFx.Kafka`).
-- [ ] **Step 2: Run**, expected FAIL for the reasons above.
-- [ ] **Step 3: Implement.** Only `UnknownTopicOrPart`, `Local_UnknownTopic` and `Local_UnknownPartition` become `Failed` for a flagged message. `Local_MsgTimedOut`, `TopicAuthorizationFailed` and every other code keep today's result. There is no missing-topic mark in this change.
-- [ ] **Step 4: Run** the new class and `KafkaOutboxPublisherTests`, `KafkaBatchPublishTests`, `KafkaOutboxPublisherBookkeepingTests`. Expected: PASS.
-- [ ] **Step 5: Docs** and micro item `I04`. Release notes: `AllowAutoCreateTopics` off with `WireFormats` is a behaviour change for the whole producer; with default client settings the first sends to a missing format topic time out as `Unavailable` (`message.timeout.ms` is 20 s here, and the client waits for topic metadata before it reports an unknown topic), so a batch of only those pauses dispatch until the client reports the topic unknown (D3; not measured).
+- [x] **Step 2: Run**, expected FAIL for the reasons above.
+- [x] **Step 3: Implement.** Only `UnknownTopicOrPart`, `Local_UnknownTopic` and `Local_UnknownPartition` become `Failed` for a flagged message. `Local_MsgTimedOut`, `TopicAuthorizationFailed` and every other code keep today's result. There is no missing-topic mark in this change.
+- [x] **Step 4: Run** the new class and `KafkaOutboxPublisherTests`, `KafkaBatchPublishTests`, `KafkaOutboxPublisherBookkeepingTests`. Expected: PASS.
+- [x] **Step 5: Docs** and micro item `I04`. Release notes: `AllowAutoCreateTopics` off with `WireFormats` is a behaviour change for the whole producer; with default client settings the first sends to a missing format topic time out as `Unavailable` (`message.timeout.ms` is 20 s here, and the client waits for topic metadata before it reports an unknown topic), so a batch of only those pauses dispatch until the client reports the topic unknown (D3; not measured).
 
 ### Task 4: Kafka Dekaf publisher (`Princz.Outbox.Transport.KafkaDekaf`) (after Task 3; needs D4)
 
@@ -189,13 +212,13 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 
 **Interfaces:** as Task 3, with Dekaf header sets and the same "constants only" rule. The body stays the stored content, so size checks and buffer lifetime rules do not change.
 
-- [ ] **Step 1: Failing tests:** those of Task 3 except auto-creation, with the class prefix, and:
+- [x] **Step 1: Failing tests:** those of Task 3 except auto-creation, with the class prefix, and:
   - `ASecondFormattedMessageInsideTheWindow_IsAlsoFailed`, the twin of the cached-failure test in `KafkaDekafOutboxPublisherTests` (Review Focus 7). RED: the second message is `Unavailable`.
   - `APlainMessageInsideTheWindow_KeepsTheCachedResult`.
-- [ ] **Step 2: Run**, expected FAIL: headers absent, own topic, `Unavailable` for a missing format topic.
-- [ ] **Step 3: Implement.** `Left` stores one classified result per topic and `Refusal` hands it to every later send, so changing `Classify` alone leaves every message after the first with the cached `Unavailable`. Carry the format to the waiter (`Arm(topic, probe, wire)`), and let `Refusal` map a cached not-found result to `wire.Missing(...)` for a flagged message and leave it for a plain one. `IsTopicNotFound` also matches brokers that are all down for a topic not seen yet (D4): say so in a `ponytail:` comment.
-- [ ] **Step 4: Run** the new class and `KafkaDekafOutboxPublisherTests`. Expected: PASS.
-- [ ] **Step 5: Docs** (including the D4 limit) and micro item `I05`.
+- [x] **Step 2: Run**, expected FAIL: headers absent, own topic, `Unavailable` for a missing format topic.
+- [x] **Step 3: Implement.** `Left` stores one classified result per topic and `Refusal` hands it to every later send, so changing `Classify` alone leaves every message after the first with the cached `Unavailable`. Carry the format to the waiter (`Arm(topic, probe, wire)`), and let `Refusal` map a cached not-found result to `wire.Missing(...)` for a flagged message and leave it for a plain one. `IsTopicNotFound` also matches brokers that are all down for a topic not seen yet (D4): say so in a `ponytail:` comment.
+- [x] **Step 4: Run** the new class and `KafkaDekafOutboxPublisherTests`. Expected: PASS.
+- [x] **Step 5: Docs** (including the D4 limit) and micro item `I05`.
 
 ### Task 5: NATS JetStream publisher (`Princz.Outbox.Transport.Nats`) (needs D1 for the listener test)
 
@@ -206,7 +229,7 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
 
 **Interfaces:** `new OutboxWireCache<NatsWireFormat>(formats, OutboxWireTransport.Nats, format => new NatsWireFormat(format))`; header values as strings.
 
-- [ ] **Step 1: Failing tests.** RED: headers absent, own subject, `Unavailable` for a subject with no stream.
+- [x] **Step 1: Failing tests.** RED: headers absent, own subject, `Unavailable` for a subject with no stream.
   - `WolverineNative_Headers_AreMessageTypeIdAndParentId`.
   - `AFormatSubjectWithNoStream_IsFailed`, also with `RetryMissingDestinationAfter`.
   - `AFormatSubject_WhileTheConnectionIsClosed_IsAnOutage` (D2).
@@ -215,14 +238,14 @@ In use already: 9301, 9501, 9701 to 9704, 9721 to 9727, 9731 to 9733, 9741, 9742
   - `ATypeWithATopicAndASubject_GoesToTheSubject` (catches `OutboxWireTransport.Kafka` copied from Task 3).
   - `UnknownType_UntilTheIdIsRegistered_AndRejected_ForARowThatIsNotPlainJson`.
   - `Create_RefusesMassTransit`.
-- [ ] **Step 2: Run**, expected FAIL for the reasons above.
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** the new class and `NatsOutboxPublisherTests`, `NatsBatchPublishTests`, `NatsDispatchTests`. Expected: PASS. A Wolverine NATS listener test follows spec section 10 and needs `WolverineFx.Nats` and Task 1's package (D1). Try it in process first. A child-process console project is a new project: ask the owner before adding one.
-- [ ] **Step 5: Docs** and micro item `I06`. README: a mistyped subject that a wildcard stream captures is `Published`.
+- [x] **Step 2: Run**, expected FAIL for the reasons above.
+- [x] **Step 3: Implement.**
+- [x] **Step 4: Run** the new class and `NatsOutboxPublisherTests`, `NatsBatchPublishTests`, `NatsDispatchTests`. Expected: PASS. A Wolverine NATS listener test follows spec section 10 and needs `WolverineFx.Nats` and Task 1's package (D1). Try it in process first. A child-process console project is a new project: ask the owner before adding one.
+- [x] **Step 5: Docs** and micro item `I06`. README: a mistyped subject that a wildcard stream captures is `Published`.
 
 ### Task 6: `MassTransitOutboxPublisher` (step 5, section 7)
 
-**Done 2026-11-19, uncommitted.** Result: neither outage case throws in MassTransit 8.5.12 (the publish waits until its
+**Done in `c655f39`.** Result: neither outage case throws in MassTransit 8.5.12 (the publish waits until its
 token ends), so no outage code changed; the tests pin that. The trace needed both ways: the `MT-Activity-Id` header in the
 pipe (no listener) and an activity started from the stored traceparent around `Publish` (listener), about 464 B per traced
 row. Tests: `MassTransitOutboxPublisherTests`, 7 cases.
@@ -259,20 +282,20 @@ No new package: `WolverineFx` and `WolverineFx.RabbitMQ` 6.59.1 are pinned alrea
 - Produces: `public sealed class WolverineOutboxPublisherOptions { public IDictionary<Type, string> EndpointForType { get; } ; public string? DefaultEndpoint { get; set; } }` (names or `Uri` strings; the builder may add `Uri` overloads), `public sealed class WolverineOutboxPublisher : IOutboxPublisher`, `services.AddWolverineOutboxPublisher(Action<WolverineOutboxPublisherOptions>)`.
 - Send path: `IMessageBus.EndpointFor(name).SendRawMessageAsync(byte[], Type, e => { e.Id = row.Id; e.CorrelationId = ...; e.ParentId = traceparent; })`, one `byte[]` copy per message (spec section 8). `SendRawMessageAsync` takes no token: await it with `WaitAsync(ct)`, let the `OperationCanceledException` out, and observe the abandoned task's fault.
 
-- [ ] **Step 1: Failing tests** (spec section 10, "WolverineOutboxPublisher"):
+- [x] **Step 1: Failing tests** (spec section 10, "WolverineOutboxPublisher"):
   - `APerTypeEndpointAndTheDefaultEndpoint_KeepTheRowId_TheCorrelationIdAndTheParentId`.
   - Start-up refused, one test each: `ANonInlineEndpoint`, `UseSyncRetryBlockOff`, `PublisherConfirmsOff`, `ANonRabbitMqEndpoint` (a local queue; no new package), `ARegisteredTypeWithNoEndpointAndNoDefault`, `AnEndpointTheHostDidNotConfigure` (by name and by URI: check first whether `EndpointFor` builds an endpoint on demand in 6.59.1, which with `AutoProvision` would declare a mistyped queue). The message names the endpoint and the fixing setting.
-  - `ServerlessWithOutbox_CountsAsConfirmsOn` (the guard reads both the options and the mode).
+  - `ServerlessWithOutbox_RefusesADurableEndpointEvenWithAutomaticConfirms`. Wolverine 6.59.1 enforces durable RabbitMQ endpoints in that mode.
   - `BeforeTheGuardHasPassed_EveryMessageIsOutage_AndNothingIsSent` (outbox registered before Wolverine).
   - `ABrokerThatDoesNotConfirm_IsNotPublished` (`PausableTcpProxy`).
-  - `AStoppedBroker_IsNotCharged`: look for a public outage signal on `IWolverineRuntime` and the RabbitMQ transport for at most one hour. If there is none, pin `Failed` and record open call 1 of the spec.
+  - `AStoppedBroker_IsUnavailable_WhenTheSendingEndpointReportsDisconnected`. The pinned runtime exposes the state publicly on its sending health snapshot.
   - `ASendToAMissingQueueOutsideServerlessWithOutbox_IsConfirmedAndDropped` (pins the documented trap).
   - `UnknownType_ForAnUnregisteredTypeId`, and `ATypeRegisteredAfterTheGuardWithNoEndpoint_IsUnknownType`.
   - `ARowThatIsNotPlainJson_IsRejected`, with an error text of its own (`RejectReason` says "has a wire format", which is wrong here).
-- [ ] **Step 2: Run**, expected FAIL (the type does not exist: compile error first, then behaviour failures).
-- [ ] **Step 3: Implement** per spec section 8. The guard reads public members only (`IWolverineRuntime.DurabilitySettings`, `IWolverineRuntime.Endpoints`, `Endpoint.Mode`, `WolverineOptions.Transports`, `RabbitMqTransport.ChannelCreationOptions`); a setting it cannot read fails the check. 6.59.1 needs `TypeLoadMode.Static` with no handlers in hosts without the runtime compiler (research 3.5).
-- [ ] **Step 4: Run** the new class and `PackageBoundaryTests`. Expected: PASS.
-- [ ] **Step 5: Docs, then the whole suite on both layouts.** README: the guard settings and the losses Wolverine cannot prevent; recommend the raw publisher with the Wolverine format where `mandatory` matters.
+- [x] **Step 2: Run.** Initial live tests caught the lost stored trace and the forced durable mode despite explicit inline configuration.
+- [x] **Step 3: Implement** per spec section 8. The guard reads public members only (`IWolverineRuntime.DurabilitySettings`, `IWolverineRuntime.Endpoints`, `Endpoint.Mode`, `WolverineOptions.Transports`, `RabbitMqTransport.ChannelCreationOptions`); a setting it cannot read fails the check. 6.59.1 needs `TypeLoadMode.Static` with no handlers in hosts without the runtime compiler (research 3.5).
+- [x] **Step 4: Run** the new class and `PackageBoundaryTests`. Expected: PASS.
+- [x] **Step 5: Docs, then the whole suite on both layouts.** README: the guard settings and the losses Wolverine cannot prevent; recommend the raw publisher with the Wolverine format where `mandatory` matters.
 
 ### Task 8: Deferred minors from the step 3 review
 

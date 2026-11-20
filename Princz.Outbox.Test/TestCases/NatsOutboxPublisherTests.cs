@@ -745,6 +745,32 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
         finally { await server.DisposeAsync(); }
     }
 
+    [Fact]
+    public async Task MissingFormatSubject_ChargesTheRowWithoutPausingDispatch()
+    {
+        await using var server = NatsTestServer.Create();
+        await server.StartAsync();
+        await using var connection = await NatsTestServer.ConnectAsync(server.GetConnectionString());
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        var formats = new OutboxWireFormats().Wolverine<ProductAddedEvent>(w =>
+            w.ToSubject($"missing_{Guid.NewGuid():N}").RetryMissingDestinationAfter(TimeSpan.FromMinutes(2)));
+        await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject, WireFormats = formats });
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        await SeedAsync(1);
+
+        var result = await Dispatcher(store, publisher, batchPublish: true).DispatchAsync();
+
+        Assert.Equal(0, result.Acknowledged);
+        Assert.Equal(1, result.Retried);
+        Assert.False(result.PublisherUnavailable);
+        Assert.Equal(0, await NatsTestServer.CountAsync(stream));
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var row = Assert.Single(await db.OutboxMessages.ToListAsync());
+        Assert.Equal(1, row.RetryCount);
+        Assert.Null(row.ProcessedOnUtc);
+    }
+
     private async Task SeedAsync(int count)
     {
         await using var db = TestDbContextFactory.CreateDbContext();

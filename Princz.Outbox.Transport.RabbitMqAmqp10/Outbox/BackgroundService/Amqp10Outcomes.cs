@@ -30,7 +30,7 @@ internal static class Amqp10Outcomes
     /// be sent. <paramref name="linkDead"/>: the link must be replaced before the next send.
     /// </summary>
     internal static OutboxPublishResult Classify(PublishOutcome outcome, bool alone, bool open, bool onlyTarget,
-        TimeSpan? queueFullRetryDelay, out bool linkDead)
+        TimeSpan? queueFullRetryDelay, out bool linkDead, Amqp10WireFormat? destination = null, bool connectionOpen = true)
     {
         linkDead = false;
         switch (outcome.State)
@@ -40,7 +40,9 @@ internal static class Amqp10Outcomes
             // The exchange and routing key are fixed, so a missing binding releases every message. As with a basic.return on
             // AMQP 0.9.1, the dispatcher charges it only when another message of the batch was published.
             case OutcomeState.Released:
-                return Released;
+                if (destination is null) return Released;
+                return open ? destination.Missing("No queue is bound for the formatted message.")
+                    : OutboxPublishResult.Outage("The AMQP connection or sender closed before the broker answered.");
         }
         // A queue's own refusal says nothing about the link or the broker.
         switch (outcome.Exception?.Reason)
@@ -51,9 +53,14 @@ internal static class Amqp10Outcomes
                 return OutboxPublishResult.Unavailable($"Queue '{outcome.Exception.RejectedBy}' is unavailable.");
         }
         var text = Describe(outcome.Error);
+        var code = outcome.Error?.ErrorCode ?? string.Empty;
+        if (destination is not null && connectionOpen && IsTargetGone(code))
+        {
+            linkDead = true;
+            return destination.Missing(text);
+        }
         // No message can be sent, whatever the broker said about this one, so this must not charge it.
         if (!open) return OutboxPublishResult.Outage(text);
-        var code = outcome.Error?.ErrorCode ?? string.Empty;
         if (IsTargetGone(code))
         {
             linkDead = true;

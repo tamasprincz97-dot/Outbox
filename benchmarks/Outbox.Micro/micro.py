@@ -85,6 +85,10 @@ ITEMS = {
     "N22": ("Per-type serializers: what a selector costs the Array writer", "new"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
+    "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
+    "I04": ("Interop: Confluent Kafka MassTransit rider header setup against plain JSON", "new"),
+    "I05": ("Interop: Dekaf Kafka MassTransit rider header setup against plain JSON", "new"),
+    "I06": ("Interop: NATS Wolverine-native header setup against plain JSON", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}

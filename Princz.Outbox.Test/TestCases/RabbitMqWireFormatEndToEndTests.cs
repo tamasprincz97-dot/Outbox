@@ -5,6 +5,7 @@ using MassTransit;
 using Princz.Outbox.Test.RabbitWireContracts;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Transport.RabbitMq;
+using Princz.Outbox.Transport.RabbitMqAmqp10;
 using RabbitMQ.Client.Exceptions;
 using Xunit;
 
@@ -15,6 +16,15 @@ namespace Princz.Outbox.Test.RabbitWireContracts
     public sealed record WireOrder(Guid OrderId, decimal Amount, WireTier Tier);
     public sealed record WirePublishedOrder(Guid OrderId, decimal Amount, WireTier Tier);
     public sealed record WireRawOrder(Guid OrderId, decimal Amount, WireTier Tier);
+
+    public interface IWireInterfaceOrder
+    {
+        Guid OrderId { get; }
+        decimal Amount { get; }
+        WireTier Tier { get; }
+    }
+
+    public sealed record WireInterfaceOrder(Guid OrderId, decimal Amount, WireTier Tier) : IWireInterfaceOrder;
 }
 
 namespace Princz.Outbox.Test.TestCases
@@ -26,7 +36,7 @@ namespace Princz.Outbox.Test.TestCases
     /// </summary>
     public sealed class RabbitMqWireFormatEndToEndTests(RabbitMqPublisherFixture fixture) : IClassFixture<RabbitMqPublisherFixture>
     {
-        private const int OrderId = 9731, PublishedOrderId = 9732, RawOrderId = 9733;
+        private const int OrderId = 9731, PublishedOrderId = 9732, RawOrderId = 9733, InterfaceOrderId = 9752;
         private const string TraceId = "0af7651916cd43dd8448eb211c80319c";
         private const string TraceParent = $"00-{TraceId}-b7ad6b7169203331-01";
         private static readonly TimeSpan Patience = TimeSpan.FromSeconds(20);
@@ -36,6 +46,7 @@ namespace Princz.Outbox.Test.TestCases
             MessageTypeHelper.Add(OrderId, typeof(WireOrder));
             MessageTypeHelper.Add(PublishedOrderId, typeof(WirePublishedOrder));
             MessageTypeHelper.Add(RawOrderId, typeof(WireRawOrder));
+            MessageTypeHelper.Add(InterfaceOrderId, typeof(WireInterfaceOrder));
         }
 
         private sealed record Received<T>(T Message, Guid? MessageId, Guid? CorrelationId, ActivityTraceId? TraceId);
@@ -49,7 +60,8 @@ namespace Princz.Outbox.Test.TestCases
         }
 
         private async Task RunAsync<T>(Action<IRabbitMqReceiveEndpointConfigurator> endpoint, string queue, Func<string, OutboxWireFormats> formats,
-            int typeId, T value) where T : class
+            int typeId, T value, Action<IRabbitMqBusFactoryConfigurator>? configure = null,
+            Action<T, T>? assertMessage = null, bool amqp10 = false) where T : class
         {
             // MassTransit starts a consume activity only when its source is listened to.
             using var listener = new ActivityListener
@@ -62,6 +74,7 @@ namespace Princz.Outbox.Test.TestCases
             var bus = Bus.Factory.CreateUsingRabbitMq(cfg =>
             {
                 cfg.Host(new Uri(fixture.ConnectionString));
+                configure?.Invoke(cfg);
                 cfg.ReceiveEndpoint(queue, e =>
                 {
                     endpoint(e);
@@ -76,17 +89,14 @@ namespace Princz.Outbox.Test.TestCases
             try
             {
                 await using var connection = await fixture.ConnectAmqp091Async();
-                await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
-                {
-                    RoutingKey = "nowhere", WireFormats = formats(queue),
-                });
                 var correlation = Guid.NewGuid();
                 var row = Row(typeId, value, correlation);
-
-                Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(row)).Status);
+                Assert.Equal(OutboxPublishStatus.Published, (await PublishAsync(fixture.ConnectionString, connection,
+                    queue, formats(queue), row, amqp10)).Status);
 
                 var got = await received.Task.WaitAsync(Patience);
-                Assert.Equal(value, got.Message);
+                if (assertMessage is null) Assert.Equal(value, got.Message);
+                else assertMessage(value, got.Message);
                 Assert.Equal(row.Id, got.MessageId);
                 Assert.Equal(correlation, got.CorrelationId);
                 Assert.Equal(TraceId, got.TraceId?.ToHexString());
@@ -96,8 +106,31 @@ namespace Princz.Outbox.Test.TestCases
             finally { await bus.StopAsync(); }
         }
 
+        internal static async Task<OutboxPublishResult> PublishAsync(string connectionString, RabbitMQ.Client.IConnection connection,
+            string queue, OutboxWireFormats formats, OutboxStoredMessage row, bool amqp10, CancellationToken ct = default)
+        {
+            if (!amqp10)
+            {
+                await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
+                    new RabbitMqOutboxPublisherOptions { RoutingKey = "nowhere", WireFormats = formats });
+                return await publisher.PublishAsync(row, ct);
+            }
+
+            var connection10 = await RabbitMqPublisherFixture.ConnectAmqp10Async(connectionString);
+            try
+            {
+                await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(connection10,
+                    new RabbitMqAmqp10OutboxPublisherOptions
+                    {
+                        RoutingKey = queue, WireFormats = formats, IdFormat = RabbitMqAmqp10IdFormat.Uuid,
+                    }, ct);
+                return await publisher.PublishAsync(row, ct);
+            }
+            finally { await connection10.CloseAsync(); }
+        }
+
         /// <summary>The queue's count, or 0 when it was never created (MassTransit creates <c>_skipped</c> and <c>_error</c> on first use).</summary>
-        private static async Task<uint> MessageCountAsync(RabbitMQ.Client.IConnection connection, string queue)
+        internal static async Task<uint> MessageCountAsync(RabbitMQ.Client.IConnection connection, string queue)
         {
             // A 404 closes the channel, so each check gets its own.
             await using var channel = await connection.CreateChannelAsync();
@@ -105,17 +138,36 @@ namespace Princz.Outbox.Test.TestCases
             catch (OperationInterruptedException ex) when (ex.ShutdownReason?.ReplyCode == 404) { return 0; }
         }
 
-        [Fact]
-        public Task Envelope_ToTheConsumersQueue_IsConsumedByADefaultEndpoint() =>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public Task Envelope_ToTheConsumersQueue_IsConsumedByADefaultEndpoint(bool amqp10) =>
             RunAsync<WireOrder>(_ => { }, $"wire-e2e-queue-{Guid.NewGuid():N}",
                 queue => new OutboxWireFormats().MassTransit<WireOrder>(m => m.SendToQueue(queue)),
-                OrderId, new WireOrder(Guid.NewGuid(), 1234.5600m, WireTier.Gold));
+                OrderId, new WireOrder(Guid.NewGuid(), 1234.5600m, WireTier.Gold), amqp10: amqp10);
 
         [Fact]
         public Task Envelope_PublishedToTheTypeExchange_ReachesASubscribedConsumer() =>
             RunAsync<WirePublishedOrder>(_ => { }, $"wire-e2e-publish-{Guid.NewGuid():N}",
                 _ => new OutboxWireFormats().MassTransit<WirePublishedOrder>(m => m.Publish()),
                 PublishedOrderId, new WirePublishedOrder(Guid.NewGuid(), 0.0001m, WireTier.Silver));
+
+        [Fact]
+        public Task MassTransitInterfaceConsumer_ReceivesAPublishedType_WhenItsBusDeploysPublishTopology() =>
+            RunAsync<IWireInterfaceOrder>(_ => { }, $"wire-e2e-interface-{Guid.NewGuid():N}",
+                _ => new OutboxWireFormats().MassTransit<WireInterfaceOrder>(m => m.Publish()),
+                InterfaceOrderId, new WireInterfaceOrder(Guid.NewGuid(), 25.125m, WireTier.Bronze),
+                cfg =>
+                {
+                    cfg.DeployPublishTopology = true;
+                    cfg.Publish<WireInterfaceOrder>(_ => { });
+                },
+                (expected, received) =>
+                {
+                    Assert.Equal(expected.OrderId, received.OrderId);
+                    Assert.Equal(expected.Amount, received.Amount);
+                    Assert.Equal(expected.Tier, received.Tier);
+                });
 
         [Fact]
         public Task RawJson_ToARawEndpoint_IsConsumed() =>

@@ -5,6 +5,8 @@ public sealed class KafkaDekafOutboxPublisherOptions
 {
     /// <summary>The topic every message goes to unless <see cref="TopicForType"/> names another. Required, not empty.</summary>
     public string Topic { get; set; } = string.Empty;
+    /// <summary>Optional MassTransit and Wolverine wire formats. A format topic overrides this publisher's topic selection.</summary>
+    public OutboxWireFormats? WireFormats { get; set; }
     /// <summary>
     /// Optional topic per message type id. The result is cached. Concurrent first sends can call the selector more than
     /// once for the same type, so it must be deterministic and free of side effects. Null (or no map) means <see cref="Topic"/>.
