@@ -10,6 +10,8 @@ internal sealed class OutboxPublishConcurrency(int parallelism) : IDisposable
     private readonly SemaphoreSlim _publishSlots = new(parallelism, parallelism);
     private readonly SemaphoreSlim _isolatedPublish = new(1, 1);
 
+    internal int Parallelism => parallelism;
+
     internal ValueTask PublishAsync(IOutboxPublisher publisher, OutboxStoredMessage message, bool isolated, CancellationToken ct) =>
         isolated ? PublishIsolatedAsync(publisher, message, ct) : PublishWithSlotAsync(publisher, message, ct);
 

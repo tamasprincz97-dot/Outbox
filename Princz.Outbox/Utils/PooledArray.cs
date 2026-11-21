@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Princz.Outbox.Utils
@@ -29,6 +30,10 @@ namespace Princz.Outbox.Utils
 
         public T[] Array => _array;
 
-        public void Dispose() => ArrayPool<T>.Shared.Return(_array);
+        public void Dispose()
+        {
+            if (_array is { Length: > 0 })
+                ArrayPool<T>.Shared.Return(_array, clearArray: RuntimeHelpers.IsReferenceOrContainsReferences<T>());
+        }
     }
 }

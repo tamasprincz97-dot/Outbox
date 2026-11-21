@@ -2,6 +2,7 @@
 using Princz.Outbox.Outbox.BackgroundService;
 using Princz.Outbox.Outbox.GetUnprocessedMessages;
 using Princz.Outbox.Outbox.OutboxMessage;
+using Princz.Outbox.Outbox.Storage;
 using Princz.Outbox.Telemetry;
 using Princz.Outbox.Utils;
 using Npgsql;
@@ -21,6 +22,8 @@ namespace Princz.Outbox.Outbox.Database
             LIMIT $1
             FOR UPDATE SKIP LOCKED
             """;
+        private static readonly NpgsqlCommandPool Reads = new(static () =>
+            NpgsqlOutboxStore.Command(NpgsqlQuerySql, new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer }));
 
         public static async Task<SlicedMemoryOwner<OutboxMessageDto>> QueryUnprocessedOutboxMessages(
             OutboxDbContext dbContext,
@@ -79,21 +82,20 @@ namespace Princz.Outbox.Outbox.Database
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
             await using var connection = await dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-            await using var command = connection.CreateCommand();
-            command.CommandText = NpgsqlQuerySql;
-            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = batchSize });
-            await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
-
-            var sw = Stopwatch.GetTimestamp();
+            var command = Reads.Rent(connection);
+            try
             {
+                ((NpgsqlParameter<int>)command.Parameters[0]).TypedValue = batchSize;
+                await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
+                var sw = Stopwatch.GetTimestamp();
                 var buffer = MemoryOwner<PooledOutboxMessageDto>.Allocate(batchSize);
 
                 int actualCount = 0;
                 try
                 {
-                    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken))
+                    await using (var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken).ConfigureAwait(false))
                     {
-                        while (await reader.ReadAsync(cancellationToken))
+                        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
                         {
                             var guid = reader.GetGuid(0);
                             var typeId = reader.GetInt32(1);
@@ -127,6 +129,7 @@ namespace Princz.Outbox.Outbox.Database
                     throw;
                 }
             }
+            finally { Reads.Return(command); }
         }
 
         /// <summary>Compatibility hook. Connections are now returned to their owning data source after each operation.</summary>

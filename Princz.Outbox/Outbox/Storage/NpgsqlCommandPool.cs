@@ -25,8 +25,10 @@ internal sealed class NpgsqlCommandPool(Func<NpgsqlCommand> factory) : IDisposab
         command.Transaction = null;
         command.Connection = null;
         var retain = true;
-        foreach (NpgsqlParameter parameter in command.Parameters)
+        var parameters = command.Parameters;
+        for (var i = 0; i < parameters.Count; i++)
         {
+            var parameter = parameters[i];
             if (parameter is NpgsqlParameter<List<Guid>> ids) retain &= Reset(ids.TypedValue!);
             else if (parameter is NpgsqlParameter<List<int>> counts) retain &= Reset(counts.TypedValue!);
             else if (parameter is NpgsqlParameter<List<string>> errors) retain &= Reset(errors.TypedValue!);

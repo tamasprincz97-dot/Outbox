@@ -81,13 +81,14 @@ namespace Princz.Outbox.Outbox.Cleanup
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private static async ValueTask<int> BatchDeleteAsync(DbContext db, string sql, DateTime cutoff, CancellationToken ct)
         {
+            object[] parameters = [cutoff, DeleteBatchSize];
             int total = 0;
             int deleted;
             do
             {
                 deleted = await db.Database.ExecuteSqlRawAsync(
                     sql,
-                    parameters: new object[] { cutoff, DeleteBatchSize },
+                    parameters,
                     cancellationToken: ct);
                 total += deleted;
             }

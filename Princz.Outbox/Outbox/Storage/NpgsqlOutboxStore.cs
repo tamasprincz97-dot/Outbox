@@ -27,7 +27,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         _contextOwner = contextOwner;
     }
 
-    private readonly struct ConnectionLease(NpgsqlConnection connection, bool owns, bool opened) : IAsyncDisposable
+    internal readonly struct ConnectionLease(NpgsqlConnection connection, bool owns, bool opened) : IAsyncDisposable
     {
         internal NpgsqlConnection Connection => connection;
         public ValueTask DisposeAsync() => owns ? connection.DisposeAsync()
@@ -61,15 +61,14 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
         ThrowIfDisposed();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
         EnterScopedBatch();
-        NpgsqlOutboxReadBatch? owner = null;
         ConnectionLease lease = default;
         NpgsqlTransaction? transaction = null;
         OutboxMessageBatch? messages = null;
+        var released = false;
         try
         {
             lease = await OpenAsync(ct).ConfigureAwait(false);
             transaction = await lease.Connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct).ConfigureAwait(false);
-            messages = new OutboxMessageBatch(batchSize);
             var command = _read.Rent(lease.Connection);
             try
             {
@@ -77,19 +76,25 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 ((NpgsqlParameter<int>)command.Parameters[0]).TypedValue = batchSize;
                 await command.PrepareAsync(ct).ConfigureAwait(false);
                 await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct).ConfigureAwait(false);
-                await ReadMessagesAsync(reader, messages, ct).ConfigureAwait(false);
+                if (await reader.ReadAsync(ct).ConfigureAwait(false))
+                {
+                    messages = new OutboxMessageBatch(batchSize);
+                    await ReadMessagesAsync(reader, messages, ct).ConfigureAwait(false);
+                }
             }
             finally { _read.Return(command); }
-            var held = lease;
-            owner = new NpgsqlOutboxReadBatch(lease.Connection, transaction, messages, () => ReleaseAsync(held));
-            // With nothing to publish, there is no reason to hold a connection until the caller disposes.
-            if (messages.Count == 0) await owner.DisposeAsync().ConfigureAwait(false);
-            return owner;
+            if (messages is not null)
+                return new NpgsqlOutboxReadBatch(this, lease, transaction, messages);
+
+            // An empty read owns no payloads and releases the connection before returning.
+            released = true;
+            try { await transaction.DisposeAsync().ConfigureAwait(false); }
+            finally { await ReleaseAsync(lease).ConfigureAwait(false); }
+            return EmptyReadBatch.Instance;
         }
         catch
         {
-            if (owner is not null) await owner.DisposeAsync().ConfigureAwait(false);
-            else
+            if (!released)
             {
                 try { if (transaction is not null) await transaction.DisposeAsync().ConfigureAwait(false); }
                 finally
@@ -103,7 +108,7 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask ReleaseAsync(ConnectionLease lease)
+    internal async ValueTask ReleaseAsync(ConnectionLease lease)
     {
         try { if (lease.Connection is not null) await lease.DisposeAsync().ConfigureAwait(false); }
         finally { Volatile.Write(ref _scopedBatchActive, 0); }
@@ -116,11 +121,11 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
             ThrowHelper.ThrowInvalidOperationException("This scoped outbox store already holds a batch. Use one scope per batch.");
     }
 
-    /// <summary>Reads id, type id, retry count, content length and content, in that order.</summary>
+    /// <summary>Reads the current row and any remaining rows, with content read last.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
+    private static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct)
     {
-        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        do
         {
             var id = reader.GetGuid(0);
             var typeId = reader.GetInt32(1);
@@ -134,7 +139,20 @@ public sealed class NpgsqlOutboxStore : IOutboxStore, IDisposable, IAsyncDisposa
                 batch.Add(id, typeId, buffer, size, retryCount);
             }
             catch { ArrayPool<byte>.Shared.Return(buffer); throw; }
-        }
+        } while (await reader.ReadAsync(ct).ConfigureAwait(false));
+    }
+
+    private sealed class EmptyReadBatch : IOutboxReadBatch
+    {
+        internal static readonly EmptyReadBatch Instance = new();
+
+        public IReadOnlyList<OutboxStoredMessage> Messages => Array.Empty<OutboxStoredMessage>();
+
+        public ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
+            TimeSpan[] retryIntervals, CancellationToken ct = default) =>
+            ValueTask.FromException<OutboxSavedOutcomes>(new ObjectDisposedException(typeof(NpgsqlOutboxReadBatch).FullName));
+
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]

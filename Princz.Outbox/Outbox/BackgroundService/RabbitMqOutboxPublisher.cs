@@ -39,7 +39,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxPublisher, IAsyncDisposable
     private readonly CachedString _routingKey;
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
-    private readonly object _gate = new();
+    private readonly Lock _gate = new();
     private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextSlot;
     private int _active;

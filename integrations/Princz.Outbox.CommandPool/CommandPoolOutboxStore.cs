@@ -227,8 +227,7 @@ public sealed class CommandPoolOutboxStore : IOutboxStore, IDisposable, IAsyncDi
         }
         public void Bind(ReadOnlyMemory<Guid> ids, string token)
         {
-            _ids.EnsureCapacity(ids.Length);
-            foreach (var id in ids.Span) _ids.Add(id);
+            _ids.AddRange(ids.Span);
             _idsParameter.TypedValue = _ids;
             _token.TypedValue = token;
         }

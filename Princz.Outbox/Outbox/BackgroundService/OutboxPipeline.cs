@@ -1,4 +1,5 @@
 using CommunityToolkit.Diagnostics;
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Microsoft.Extensions.DependencyInjection;
@@ -15,6 +16,8 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 {
     // ponytail: bounds one drain so the worker still reports progress under sustained load; each boundary is one short barrier.
     private const int BatchesPerDrain = 64;
+    private OutboxPublishConcurrency? _idleConcurrency;
+    private Drain? _idleDrain;
 
     /// <summary>Runs one finite wave of <see cref="OutboxOptions.ConcurrentBatches"/> cycles. The background worker uses a drain instead.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -25,28 +28,37 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         if (settings.ConcurrentBatches == 1)
             return await RunBatchAsync(null, ct).ConfigureAwait(false);
 
-        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
-        var batches = new (OutboxDispatchResult Result, Exception? Error)[settings.ConcurrentBatches];
-        // Capture batch failures inside the loop so the other batches can finish using the shared limiter.
-        await Parallel.ForAsync(0, batches.Length, new ParallelOptions { MaxDegreeOfParallelism = batches.Length }, async (index, _) =>
-        {
-            try
-            {
-                batches[index].Result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                batches[index].Error = ex;
-            }
-        }).ConfigureAwait(false);
-
+        var count = settings.ConcurrentBatches;
+        var batches = ArrayPool<ValueTask<OutboxDispatchResult>>.Shared.Rent(count);
+        var publishConcurrency = RentConcurrency(settings.OutboxProcessorMaxParalleism);
         Exception? error = null;
         var total = default(OutboxDispatchResult);
-        foreach (var batch in batches)
+        try
         {
-            total = Add(total, batch.Result);
-            if (batch.Error is not null && (error is null || (error is OperationCanceledException && batch.Error is not OperationCanceledException)))
-                error = batch.Error;
+            // Each batch can suspend on I/O. Start them before joining so no scheduling hop is needed.
+#pragma warning disable CA2012 // Each rented slot is awaited exactly once below.
+            for (var i = 0; i < count; i++)
+                batches[i] = RunBatchAsync(publishConcurrency, ct);
+#pragma warning restore CA2012
+
+            for (var i = 0; i < count; i++)
+            {
+                try
+                {
+                    total = Add(total, await batches[i].ConfigureAwait(false));
+                }
+                catch (Exception ex)
+                {
+                    if (error is null || (error is OperationCanceledException && ex is not OperationCanceledException))
+                        error = ex;
+                }
+            }
+        }
+        finally
+        {
+            batches.AsSpan(0, count).Clear();
+            ArrayPool<ValueTask<OutboxDispatchResult>>.Shared.Return(batches);
+            ReturnConcurrency(publishConcurrency);
         }
 
         if (error is not null)
@@ -59,77 +71,143 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     /// Keeps up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes reading while batches come back full, so a slow
     /// message delays only its own lane and sparse traffic costs one read. Every lane records its outcome before an error surfaces.
     /// </summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct)
+    internal ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct) =>
+        (Interlocked.Exchange(ref _idleDrain, null) ?? new Drain(this)).RunAsync(options.Value, ct);
+
+    private OutboxPublishConcurrency RentConcurrency(int parallelism)
     {
-        var settings = options.Value;
-        using var publishConcurrency = new OutboxPublishConcurrency(settings.OutboxProcessorMaxParalleism);
-        var drainLock = new Lock();
-        var total = default(OutboxDispatchResult);
-        var remainingBatches = BatchesPerDrain;
-        var needsAnotherPass = false;
-        var stopStartingBatches = false;
-        List<Exception>? errors = null;
+        var cached = Interlocked.Exchange(ref _idleConcurrency, null);
+        if (cached?.Parallelism == parallelism)
+            return cached;
+
+        cached?.Dispose();
+        return new OutboxPublishConcurrency(parallelism);
+    }
+
+    private void ReturnConcurrency(OutboxPublishConcurrency concurrency)
+    {
+        if (Interlocked.CompareExchange(ref _idleConcurrency, concurrency, null) is not null)
+            concurrency.Dispose();
+    }
+
+    private sealed class Drain(OutboxPipeline pipeline)
+    {
+        private readonly Lock _gate = new();
+        private OutboxDispatchResult _total;
+        private int _remaining;
+        private bool _stop;
+        private bool _needsAnotherPass;
+        private Exception? _firstError;
+        private List<Exception>? _errors;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        async ValueTask<bool> TryDispatchNextBatchAsync()
+        internal async ValueTask<OutboxDrainResult> RunAsync(OutboxOptions settings, CancellationToken ct)
         {
+            _remaining = BatchesPerDrain - 1;
             try
             {
-                lock (drainLock)
+                // The first batch runs alone. Sparse traffic never needs the shared publish limiter.
+                OutboxDispatchResult first;
+                try
                 {
-                    if (stopStartingBatches || remainingBatches == 0)
-                        return false;
-
-                    remainingBatches--;
+                    first = await pipeline.RunBatchAsync(null, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    return new OutboxDrainResult(default, false, ex);
                 }
 
-                var result = await RunBatchAsync(publishConcurrency, ct).ConfigureAwait(false);
-                lock (drainLock)
-                {
-                    total = Add(total, result);
-                    needsAnotherPass |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
-                    stopStartingBatches |= result.PublisherUnavailable;
-                }
+                if (RecordResult(first, settings.OutboxProcessorBatchSize))
+                    await RunLanesAsync(settings, ct).ConfigureAwait(false);
 
-                return !result.PublisherUnavailable && MayHaveMore(result, settings.OutboxProcessorBatchSize);
+                var error = _errors is { Count: > 0 } ? new AggregateException(_errors) : _firstError;
+                return new OutboxDrainResult(_total, _needsAnotherPass || _remaining == 0, error);
             }
-            catch (Exception ex)
+            finally
             {
-                lock (drainLock)
-                {
-                    (errors ??= []).Add(ex);
-                    stopStartingBatches = true;
-                }
-
-                return false;
+                _total = default;
+                _stop = false;
+                _needsAnotherPass = false;
+                _firstError = null;
+                _errors?.Clear();
+                Interlocked.CompareExchange(ref pipeline._idleDrain, this, null);
             }
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        async ValueTask RunLaneAsync()
+        private async ValueTask RunLanesAsync(OutboxOptions settings, CancellationToken ct)
         {
-            while (await TryDispatchNextBatchAsync().ConfigureAwait(false))
+            var concurrency = pipeline.RentConcurrency(settings.OutboxProcessorMaxParalleism);
+            var count = settings.ConcurrentBatches;
+            var lanes = ArrayPool<ValueTask>.Shared.Rent(count);
+            try
             {
+#pragma warning disable CA2012 // Each rented slot is awaited exactly once below.
+                for (var i = 0; i < count; i++)
+                    lanes[i] = RunLaneAsync(concurrency, settings.OutboxProcessorBatchSize, ct);
+#pragma warning restore CA2012
+                for (var i = 0; i < count; i++)
+                    await lanes[i].ConfigureAwait(false);
+            }
+            finally
+            {
+                lanes.AsSpan(0, count).Clear();
+                ArrayPool<ValueTask>.Shared.Return(lanes);
+                pipeline.ReturnConcurrency(concurrency);
             }
         }
 
-        // A partial batch without retries or releases needs no parallel follow-up reads.
-        if (await TryDispatchNextBatchAsync().ConfigureAwait(false))
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask RunLaneAsync(OutboxPublishConcurrency concurrency, int batchSize, CancellationToken ct)
         {
-            // Each lane reports batch failures through the drain state and completes successfully.
-            await Parallel.ForAsync(0, settings.ConcurrentBatches,
-                new ParallelOptions { MaxDegreeOfParallelism = settings.ConcurrentBatches },
-                (_, _) => RunLaneAsync()).ConfigureAwait(false);
+            try
+            {
+                while (TryStartBatch())
+                {
+                    var result = await pipeline.RunBatchAsync(concurrency, ct).ConfigureAwait(false);
+                    lock (_gate)
+                    {
+                        if (!RecordResult(result, batchSize))
+                            return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_gate)
+                {
+                    _stop = true;
+                    if (_firstError is null)
+                        _firstError = ex;
+                    else
+                    {
+                        _errors ??= [];
+                        if (_errors.Count == 0)
+                            _errors.Add(_firstError);
+                        _errors.Add(ex);
+                    }
+                }
+            }
         }
 
-        var error = errors switch
+        private bool TryStartBatch()
         {
-            null => null,
-            { Count: 1 } => errors[0],
-            _ => new AggregateException(errors)
-        };
-        return new OutboxDrainResult(total, needsAnotherPass || remainingBatches == 0, error);
+            lock (_gate)
+            {
+                if (_stop || _remaining == 0)
+                    return false;
+                _remaining--;
+                return true;
+            }
+        }
+
+        private bool RecordResult(in OutboxDispatchResult result, int batchSize)
+        {
+            _total = Add(_total, result);
+            _needsAnotherPass |= result.Released > 0 || result.Retried > 0 || result.PublisherUnavailable;
+            _stop |= result.PublisherUnavailable;
+            return !result.PublisherUnavailable && MayHaveMore(result, batchSize);
+        }
     }
 
     /// <summary>

@@ -129,10 +129,17 @@ public sealed class OutboxDrainAndMetricsTests
         var store = new Store(10) { FailSaveAt = 3 };
         await using var provider = Worker(store, new Publisher(), o => { o.ConcurrentBatches = 2; o.OutboxProcessorBatchSize = 1; });
 
-        var result = await provider.GetRequiredService<OutboxPipeline>().DrainAsync(default);
+        var pipeline = provider.GetRequiredService<OutboxPipeline>();
+        var result = await pipeline.DrainAsync(default);
 
         Assert.IsType<InvalidOperationException>(result.Error);
         Assert.True(result.Result.Acknowledged >= 2, $"Acknowledged {result.Result.Acknowledged}");
+
+        var acquired = store.Batches.Sum(batch => batch.Messages.Count);
+        store.Add(1);
+        var next = await pipeline.DrainAsync(default);
+        Assert.Null(next.Error);
+        Assert.Equal(11 - acquired, next.Result.Acknowledged);
     }
 
     [Theory]

@@ -79,6 +79,64 @@ public sealed class OutboxDispatcherAllocationTests
     }
 
     [Fact]
+    public async Task ParallelDispatch_ReusesFreeSlotWhileFirstPublishIsStillPending()
+    {
+        const int count = 8;
+        var store = new MemoryStore(count);
+        var releaseFirst = Signal();
+        var completedOthers = Signal();
+        var active = 0;
+        var finished = 0;
+        var publisher = new DelegatePublisher(async (message, ct) =>
+        {
+            try
+            {
+                Assert.InRange(Interlocked.Increment(ref active), 1, 2);
+                if (message.Content.Span[0] == 0)
+                    await releaseFirst.Task.WaitAsync(ct);
+                else if (Interlocked.Increment(ref finished) == count - 1)
+                    completedOthers.SetResult();
+            }
+            finally
+            {
+                Interlocked.Decrement(ref active);
+            }
+        });
+
+        var dispatch = Dispatcher(store, publisher, parallelism: 2).DispatchAsync().AsTask();
+        try
+        {
+            await completedOthers.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(dispatch.IsCompleted);
+            Assert.False(Assert.Single(store.Batches).Disposed);
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+        }
+
+        Assert.Equal(count, (await dispatch.WaitAsync(TimeSpan.FromSeconds(5))).Acknowledged);
+    }
+
+    [Fact]
+    public async Task CustomStoreReceivesAFreshSaveTokenForEachDispatch()
+    {
+        var tokens = new List<CancellationToken>();
+        var store = new MemoryStore(1, (_, ct) =>
+        {
+            tokens.Add(ct);
+            return ValueTask.CompletedTask;
+        });
+        var dispatcher = Dispatcher(store, new DelegatePublisher((_, _) => ValueTask.CompletedTask));
+
+        await dispatcher.DispatchAsync();
+        await dispatcher.DispatchAsync();
+
+        Assert.Equal(2, tokens.Count);
+        Assert.NotEqual(tokens[0], tokens[1]);
+    }
+
+    [Fact]
     public async Task SequentialDispatch_KeepsIsolatedRetriesAndReleasesDeferredMessages()
     {
         var store = new MemoryStore(3);
@@ -145,7 +203,7 @@ public sealed class OutboxDispatcherAllocationTests
         public ValueTask PublishIsolatedAsync(OutboxStoredMessage message, CancellationToken ct = default) => (isolated ?? publish)(message, ct);
     }
 
-    private sealed class MemoryStore(int count) : IOutboxStore
+    private sealed class MemoryStore(int count, Func<FakeOutboxReadBatch, CancellationToken, ValueTask>? onSave = null) : IOutboxStore
     {
         internal OutboxStoredMessage[] Messages { get; } = Enumerable.Range(0, count)
             .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0)).ToArray();
@@ -153,7 +211,7 @@ public sealed class OutboxDispatcherAllocationTests
 
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, CancellationToken ct = default)
         {
-            var batch = new FakeOutboxReadBatch(Messages);
+            var batch = new FakeOutboxReadBatch(Messages, onSave);
             Batches.Add(batch);
             return ValueTask.FromResult<IOutboxReadBatch>(batch);
         }

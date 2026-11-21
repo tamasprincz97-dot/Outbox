@@ -95,16 +95,17 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                     else if (_outboxMessagesCount > 0)
                     {
                         ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
+                        using var rentedCommands = new PooledArray<(NpgsqlBatchCommand Holder, NpgsqlBatchCommand Execution)>(_outboxMessagesCount);
+                        var rentedCount = 0;
                         var batch = connection.CreateBatch();
-                        var rentedCommands = new List<(NpgsqlBatchCommand Holder, NpgsqlBatchCommand Execution)>(_outboxMessagesCount);
                         try
                         {
                             foreach (ref readonly var message in _outboxMessages.AsSpan(0, _outboxMessagesCount))
                             {
-                                var holder = _commands.Get();
                                 var command = batch.CreateBatchCommand();
+                                var holder = _commands.Get();
+                                rentedCommands.Span[rentedCount++] = (holder, command);
                                 command.CommandText = holder.CommandText;
-                                rentedCommands.Add((holder, command));
                                 // Prepared-statement state belongs to the connector, so only the
                                 // typed parameters cross execution boundaries, never a prepared command.
                                 while (holder.Parameters.Count > 0)
@@ -132,12 +133,14 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                             }
                             finally
                             {
-                                foreach (var (holder, command) in rentedCommands)
+                                for (var i = 0; i < rentedCount; i++)
                                 {
-                                    ((NpgsqlParameter<ReadOnlyMemory<byte>>)command.Parameters[3]).TypedValue = default;
+                                    var (holder, command) = rentedCommands.Span[i];
                                     while (command.Parameters.Count > 0)
                                     {
                                         var parameter = command.Parameters[0];
+                                        if (parameter is NpgsqlParameter<ReadOnlyMemory<byte>> content)
+                                            content.TypedValue = default;
                                         command.Parameters.RemoveAt(0);
                                         holder.Parameters.Add(parameter);
                                     }

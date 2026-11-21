@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using DotNext.Buffers;
+using Microsoft.Extensions.ObjectPool;
 using Princz.Outbox.Outbox.Interface;
 using Princz.Outbox.Outbox.OutboxMessage.GenerateOutboxMessageId;
 using Princz.Outbox.Serialization;
@@ -19,7 +20,9 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
         TimeProvider timeProvider,
         IOutboxNotifier? notifier = null) : INpgsqlOutboxUnitOfWork
     {
-        private readonly List<OutboxContentMetadata> _outboxMessages = new();
+        private static readonly ObjectPool<List<OutboxContentMetadata>> Metadata =
+            new DefaultObjectPool<List<OutboxContentMetadata>>(new MetadataPolicy());
+        private List<OutboxContentMetadata>? _outboxMessages;
 
         private readonly OutboxWriterLifetime _lifetime = new();
 
@@ -43,7 +46,7 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
 
             var size = bufferWriter.WrittenCount - offset;
 
-            _outboxMessages.Add(new OutboxContentMetadata(
+            (_outboxMessages ??= Metadata.Get()).Add(new OutboxContentMetadata(
                 messageId: messageIdGenerator.GenerateNewMessageId(timestamp),
                 timeStamp: timestamp,
                 typeId: MessageTypeHelper.GetIdFromType<T>(),
@@ -60,11 +63,13 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 _lifetime.BeginCommit();
                 try
                 {
-                    if (_outboxMessages.Count > 0)
+                    var messages = _outboxMessages;
+                    var hasMessages = messages is { Count: > 0 };
+                    if (hasMessages)
                     {
                         ReadOnlyMemory<byte> totalBuffer = bufferWriter.WrittenMemory;
                         await using var batch = connection.CreateBatch();
-                        foreach (var message in _outboxMessages)
+                        foreach (var message in messages!)
                         {
                             var command = batch.CreateBatchCommand();
                             command.CommandText = _insertSql;
@@ -82,8 +87,8 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                         await batch.PrepareAsync(ct);
                         await batch.ExecuteNonQueryAsync(ct);
                     }
-                    if (!CommitWithInsert || _outboxMessages.Count == 0) await transaction.CommitAsync(ct);
-                    _lifetime.Committed(notifier, _outboxMessages.Count > 0);
+                    if (!CommitWithInsert || !hasMessages) await transaction.CommitAsync(ct);
+                    _lifetime.Committed(notifier, hasMessages);
                 }
                 catch
                 {
@@ -105,10 +110,32 @@ namespace Princz.Outbox.Outbox.UnitOfWork.Npgsql
                 finally
                 {
                     try { await connection.DisposeAsync(); }
-                    finally { (bufferWriter as IDisposable)?.Dispose(); }
+                    finally
+                    {
+                        try { (bufferWriter as IDisposable)?.Dispose(); }
+                        finally
+                        {
+                            if (_outboxMessages is { } messages)
+                            {
+                                _outboxMessages = null;
+                                Metadata.Return(messages);
+                            }
+                        }
+                    }
                 }
             }
             finally { _lifetime.Operation.Release(); }
+        }
+
+        private sealed class MetadataPolicy : PooledObjectPolicy<List<OutboxContentMetadata>>
+        {
+            public override List<OutboxContentMetadata> Create() => new(16);
+
+            public override bool Return(List<OutboxContentMetadata> messages)
+            {
+                messages.Clear();
+                return messages.Capacity <= 4096;
+            }
         }
     }
 }

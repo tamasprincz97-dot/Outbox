@@ -4,6 +4,7 @@ using MessagePack;
 using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox.Serialization.MessagePack;
 
@@ -13,6 +14,8 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     public const string ContentType = "application/vnd.princz.outbox.messagepack";
     private static ReadOnlySpan<byte> Magic => "PBOXMPK\0"u8;
     private const int HeaderLength = 10;
+    private static readonly ObjectPool<ArrayBufferWriter<byte>> Writers =
+        new DefaultObjectPool<ArrayBufferWriter<byte>>(new WriterPolicy());
     // The default scratch pool does not retain large UTF-8 size hints.
     private static readonly MessagePackSerializerOptions RabbitMqDefaults = ContractlessStandardResolver.Options
         .WithPool(new SequencePool(Environment.ProcessorCount * 2, ArrayPool<byte>.Shared));
@@ -48,32 +51,53 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 
     public byte[] Serialize<T>(T payload)
     {
-        var writer = new ArrayBufferWriter<byte>();
-        Serialize(payload, writer);
-        return writer.WrittenSpan.ToArray();
+        var writer = Writers.Get();
+        try
+        {
+            Serialize(payload, writer);
+            return writer.WrittenSpan.ToArray();
+        }
+        finally { Writers.Return(writer); }
     }
 
     public void Serialize<T>(T payload, IBufferWriter<byte> writer)
     {
-        FillHeader(writer.GetSpan(HeaderLength));
-        writer.Advance(HeaderLength);
+        WriteHeader(writer);
         MessagePackSerializer.Serialize(writer, payload, WriteOptions);
     }
 
     public byte[] Serialize(object message, Type type)
     {
-        var payload = MessagePackSerializer.Serialize(type, message, WriteOptions);
-        var result = new byte[HeaderLength + payload.Length];
-        FillHeader(result);
-        payload.CopyTo(result, HeaderLength);
-        return result;
+        var writer = Writers.Get();
+        try
+        {
+            WriteHeader(writer);
+            MessagePackSerializer.Serialize(type, writer, message, WriteOptions);
+            return writer.WrittenSpan.ToArray();
+        }
+        finally { Writers.Return(writer); }
     }
 
-    private void FillHeader(Span<byte> header)
+    private void WriteHeader(IBufferWriter<byte> writer)
     {
+        var header = writer.GetSpan(HeaderLength);
         Magic.CopyTo(header);
         header[8] = 1;
         header[9] = _useCompression ? (byte)1 : (byte)0;
+        writer.Advance(HeaderLength);
+    }
+
+    private sealed class WriterPolicy : PooledObjectPolicy<ArrayBufferWriter<byte>>
+    {
+        public override ArrayBufferWriter<byte> Create() => new();
+
+        public override bool Return(ArrayBufferWriter<byte> writer)
+        {
+            if (writer.Capacity > 64 * 1024)
+                return false;
+            writer.Clear();
+            return true;
+        }
     }
 
     public object? Deserialize(ReadOnlySpan<byte> data, Type type) => DeserializeMemory(data.ToArray(), type);

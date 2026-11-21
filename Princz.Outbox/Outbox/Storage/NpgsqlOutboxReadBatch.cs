@@ -8,8 +8,8 @@ using NpgsqlTypes;
 namespace Princz.Outbox.Outbox.Storage;
 
 /// <summary>Holds the row locks of one read. The reading connection and transaction are the only way to save its outcomes.</summary>
-internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlTransaction transaction, OutboxMessageBatch messages,
-    Func<ValueTask> releaseConnection) : IOutboxReadBatch
+internal sealed class NpgsqlOutboxReadBatch(NpgsqlOutboxStore store, NpgsqlOutboxStore.ConnectionLease lease,
+    NpgsqlTransaction transaction, OutboxMessageBatch messages) : IOutboxReadBatch
 {
     // Dividing by zero raises an error inside the transaction, so the COMMIT later in the same batch never runs.
     internal const string CompleteSql = """
@@ -36,11 +36,12 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
 
     private const int Open = 0, Finished = 1, Disposed = 2;
     private static readonly ObjectPool<List<Guid>> CompletionIds = new DefaultObjectPool<List<Guid>>(new CompletionIdsPolicy());
+    private static readonly ObjectPool<RetryParameters> RetryBuffers = new DefaultObjectPool<RetryParameters>(new RetryParametersPolicy());
     private int _state;
 
     public IReadOnlyList<OutboxStoredMessage> Messages => messages;
     /// <summary>For failure tests only: never use it to replace or reconnect the owning session.</summary>
-    internal NpgsqlConnection Connection => connection;
+    internal NpgsqlConnection Connection => lease.Connection;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
@@ -57,16 +58,21 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         RequireOwned(confirmed.Span, failures.Span);
 
         List<Guid>? ids = null;
+        RetryParameters? retries = null;
         try
         {
-            await using var batch = new NpgsqlBatch(connection, transaction);
+            await using var batch = new NpgsqlBatch(lease.Connection, transaction);
             if (!confirmed.IsEmpty)
             {
                 ids = CompletionIds.Get();
                 ids.AddRange(confirmed.Span);
                 batch.BatchCommands.Add(CompleteCommand(ids));
             }
-            if (!failures.IsEmpty) batch.BatchCommands.Add(RetryCommand(failures.Span, retryIntervals));
+            if (!failures.IsEmpty)
+            {
+                retries = RetryBuffers.Get();
+                batch.BatchCommands.Add(retries.CreateCommand(failures.Span, retryIntervals));
+            }
             // Without an outcome statement, probe first so an aborted transaction cannot silently roll back at COMMIT.
             if (batch.BatchCommands.Count == 0) batch.BatchCommands.Add(new NpgsqlBatchCommand("SELECT 1"));
             batch.BatchCommands.Add(new NpgsqlBatchCommand("COMMIT"));
@@ -80,6 +86,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         finally
         {
             if (ids is not null) CompletionIds.Return(ids);
+            if (retries is not null) RetryBuffers.Return(retries);
         }
         return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
     }
@@ -102,28 +109,54 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         }
     }
 
-    private static NpgsqlBatchCommand RetryCommand(ReadOnlySpan<OutboxRetry> failures, TimeSpan[] retryIntervals)
+    private sealed class RetryParameters
     {
-        var ids = new Guid[failures.Length];
-        var counts = new int[failures.Length];
-        var errors = new string[failures.Length];
-        var delays = new TimeSpan[failures.Length];
-        for (var i = 0; i < failures.Length; i++)
+        private Guid[] _ids = [];
+        private int[] _counts = [];
+        private string[] _errors = [];
+        private TimeSpan[] _delays = [];
+
+        internal NpgsqlBatchCommand CreateCommand(ReadOnlySpan<OutboxRetry> failures, TimeSpan[] retryIntervals)
         {
-            ArgumentOutOfRangeException.ThrowIfNegative(failures[i].RetryCount);
-            ArgumentNullException.ThrowIfNull(failures[i].Error);
-            ids[i] = failures[i].Id;
-            counts[i] = failures[i].RetryCount;
-            errors[i] = OutboxErrorText.ForStorage(failures[i].Error);
-            delays[i] = retryIntervals[Math.Min(failures[i].RetryCount, retryIntervals.Length - 1)];
+            var count = failures.Length;
+            // Npgsql writes entire arrays, so only reuse a set when its length matches the batch.
+            if (_ids.Length != count)
+            {
+                // Every value slot is written before a command sees the arrays.
+                (_ids, _counts, _errors, _delays) = (GC.AllocateUninitializedArray<Guid>(count),
+                    GC.AllocateUninitializedArray<int>(count), new string[count], GC.AllocateUninitializedArray<TimeSpan>(count));
+            }
+
+            for (var i = 0; i < count; i++)
+            {
+                ref readonly var failure = ref failures[i];
+                ArgumentOutOfRangeException.ThrowIfNegative(failure.RetryCount);
+                ArgumentNullException.ThrowIfNull(failure.Error);
+                _ids[i] = failure.Id;
+                _counts[i] = failure.RetryCount;
+                _errors[i] = OutboxErrorText.ForStorage(failure.Error);
+                _delays[i] = retryIntervals[Math.Min(failure.RetryCount, retryIntervals.Length - 1)];
+            }
+            var command = new NpgsqlBatchCommand(RetrySql);
+            command.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = _ids });
+            command.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = _counts });
+            command.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = _errors });
+            command.Parameters.Add(new NpgsqlParameter<TimeSpan[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = _delays });
+            command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = retryIntervals.Length });
+            return command;
         }
-        var command = new NpgsqlBatchCommand(RetrySql);
-        command.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
-        command.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = counts });
-        command.Parameters.Add(new NpgsqlParameter<string[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Text, TypedValue = errors });
-        command.Parameters.Add(new NpgsqlParameter<TimeSpan[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Interval, TypedValue = delays });
-        command.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = retryIntervals.Length });
-        return command;
+
+        internal bool Reset()
+        {
+            _errors.AsSpan().Clear();
+            return _ids.Length <= 4096;
+        }
+    }
+
+    private sealed class RetryParametersPolicy : PooledObjectPolicy<RetryParameters>
+    {
+        public override RetryParameters Create() => new();
+        public override bool Return(RetryParameters parameters) => parameters.Reset();
     }
 
     /// <summary>Sorted comparison, so validating a batch rents scratch space instead of allocating a set.</summary>
@@ -131,6 +164,14 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     {
         var total = confirmed.Length + failures.Length;
         if (total == 0) return;
+        // The reader supplies unique primary keys. A fully successful dispatch preserves their order.
+        if (failures.IsEmpty && confirmed.Length == messages.Count)
+        {
+            var i = 0;
+            while (i < confirmed.Length && confirmed[i] == messages[i].Id) i++;
+            if (i == confirmed.Length)
+                return;
+        }
         var rented = ArrayPool<Guid>.Shared.Rent(total + messages.Count);
         try
         {
@@ -160,7 +201,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
         {
             // Rolls back unless the COMMIT above already ended the transaction.
             try { await transaction.DisposeAsync().ConfigureAwait(false); }
-            finally { await releaseConnection().ConfigureAwait(false); }
+            finally { await store.ReleaseAsync(lease).ConfigureAwait(false); }
         }
         finally { messages.Dispose(); }
     }

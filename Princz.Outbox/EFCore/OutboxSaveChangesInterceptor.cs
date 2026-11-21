@@ -7,6 +7,7 @@ using Princz.Outbox.Serialization;
 using Princz.Outbox.Utils;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox.EFCore
 {
@@ -21,6 +22,8 @@ namespace Princz.Outbox.EFCore
         // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
         private static readonly AsyncLocal<AmbientNode?> Pending = new();
         private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
+        private static readonly ObjectPool<List<PendingMessage>> AmbientSnapshots =
+            new DefaultObjectPool<List<PendingMessage>>(new AmbientSnapshotPolicy());
 
         private readonly IOutboxSerializer _serializer;
         private readonly TimeProvider _timeProvider;
@@ -153,11 +156,15 @@ namespace Princz.Outbox.EFCore
 
                 if (ambientHead is not null)
                 {
-                    var ambient = new List<PendingMessage>();
-                    for (var node = ambientHead; node is not null; node = node.Previous)
-                        ambient.Add(node.Message);
-                    for (var i = ambient.Count - 1; i >= 0; i--)
-                        attempt.Claim(ambient[i]);
+                    var ambient = AmbientSnapshots.Get();
+                    try
+                    {
+                        for (var node = ambientHead; node is not null; node = node.Previous)
+                            ambient.Add(node.Message);
+                        for (var i = ambient.Count - 1; i >= 0; i--)
+                            attempt.Claim(ambient[i]);
+                    }
+                    finally { AmbientSnapshots.Return(ambient); }
                 }
                 if (attempt.Messages.Count == 0)
                     return;
@@ -229,6 +236,17 @@ namespace Princz.Outbox.EFCore
 
         private sealed record AmbientNode(PendingMessage Message, AmbientNode? Previous);
 
+        private sealed class AmbientSnapshotPolicy : PooledObjectPolicy<List<PendingMessage>>
+        {
+            public override List<PendingMessage> Create() => new();
+
+            public override bool Return(List<PendingMessage> snapshot)
+            {
+                snapshot.Clear();
+                return snapshot.Capacity <= 4096;
+            }
+        }
+
         private sealed class ContextPendingMessages(DbContextId contextId)
         {
             private DbContextId _contextId = contextId;
@@ -259,7 +277,7 @@ namespace Princz.Outbox.EFCore
             public void Claim(PendingMessage pending)
             {
                 if (pending.TryClaim(this, out var message))
-                    Messages.Add((pending, message!));
+                    Messages.Add((pending, message));
             }
         }
 
@@ -267,15 +285,15 @@ namespace Princz.Outbox.EFCore
         {
             private static readonly object Consumed = new();
             private object? _owner;
-            private OutboxPendingMessage? _message = message;
+            private OutboxPendingMessage _message = message;
 
             public bool IsConsumed => ReferenceEquals(Volatile.Read(ref _owner), Consumed);
 
-            public bool TryClaim(SaveAttempt owner, out OutboxPendingMessage? pending)
+            public bool TryClaim(SaveAttempt owner, out OutboxPendingMessage pending)
             {
                 if (Interlocked.CompareExchange(ref _owner, owner, null) is not null)
                 {
-                    pending = null;
+                    pending = default;
                     return false;
                 }
                 pending = _message;
@@ -286,7 +304,7 @@ namespace Princz.Outbox.EFCore
             {
                 if (!ReferenceEquals(Volatile.Read(ref _owner), owner))
                     return;
-                _message = null; // A restored parent node must not retain the consumed payload.
+                _message = default; // A restored parent node must not retain the consumed payload.
                 Interlocked.Exchange(ref _owner, Consumed);
             }
 
@@ -294,5 +312,6 @@ namespace Princz.Outbox.EFCore
         }
     }
 
-    internal sealed record OutboxPendingMessage(Type MessageType, object Message);
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
+    internal readonly record struct OutboxPendingMessage(Type MessageType, object Message);
 }

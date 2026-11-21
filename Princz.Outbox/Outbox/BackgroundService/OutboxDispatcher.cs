@@ -3,7 +3,10 @@ using Princz.Outbox.Logging;
 using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.ObjectPool;
 using Microsoft.Extensions.Options;
 using Polly;
 using Polly.Retry;
@@ -24,8 +27,8 @@ public sealed class OutboxDispatcher(
     ILogger<OutboxDispatcher> logger)
 {
     private readonly OutboxOptions _options = options.Value;
-    private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
+    private static readonly ObjectPool<PublishWork> PublishWorkers =
+        new DefaultObjectPool<PublishWork>(new DefaultPooledObjectPolicy<PublishWork>());
     private static readonly ResiliencePipeline<PublishState> IsolatedPublishRetry =
         new ResiliencePipelineBuilder<PublishState>()
             .AddRetry(new RetryStrategyOptions<PublishState>
@@ -39,6 +42,7 @@ public sealed class OutboxDispatcher(
             .Build();
 
     private enum PublishState : byte { Unfinished, Published, Failed, Unavailable, Outage, Interrupted }
+    [StructLayout(LayoutKind.Auto)]
     private readonly record struct PublishResult(PublishState State, string? Error);
 
     /// <summary>Await the returned value exactly once.</summary>
@@ -69,19 +73,26 @@ public sealed class OutboxDispatcher(
             // for what is in flight and leaves the rest of the batch unspent.
             using var publishLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
             publishLifetime.CancelAfter(_options.PublishBatchTimeout);
+            var publishToken = publishLifetime.Token;
             var started = Stopwatch.GetTimestamp();
             try
             {
-                if (count == 1 || _options.OutboxProcessorMaxParalleism == 1)
+                var parallelism = _options.OutboxProcessorMaxParalleism;
+                if (count > 1)
+                    ArgumentOutOfRangeException.ThrowIfNegativeOrZero(parallelism);
+
+                // A completed publish leaves no outstanding work. Start the other lanes at the first suspension.
+                for (var index = 0; index < count && !publishToken.IsCancellationRequested; index++)
                 {
-                    for (var index = 0; index < count; index++)
-                        await PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false).ConfigureAwait(false);
-                }
-                else
-                {
-                    await Parallel.ForAsync(0, count,
-                        new ParallelOptions { MaxDegreeOfParallelism = _options.OutboxProcessorMaxParalleism },
-                        (index, _) => PublishAtAsync(index, batch, outcomes, publishConcurrency, publishLifetime.Token, ct, alone: false)).ConfigureAwait(false);
+                    var pending = PublishAtAsync(index, batch, outcomes, publishConcurrency, publishToken, ct, alone: false);
+                    if (parallelism > 1 && index < count - 1 && !pending.IsCompleted)
+                    {
+                        await PublishConcurrentlyAsync(pending, index, count, batch, outcomes, publishConcurrency, parallelism,
+                            ct, publishToken).ConfigureAwait(false);
+                        break;
+                    }
+
+                    await pending.ConfigureAwait(false);
                 }
 
                 // An interrupted message shared a channel with whatever closed it. Republished alone,
@@ -91,7 +102,7 @@ public sealed class OutboxDispatcher(
                 {
                     if (outcomes[i].State != PublishState.Interrupted) continue;
                     if (publishLifetime.IsCancellationRequested) break;
-                    await RetryInterruptedPublishAsync(i, batch, outcomes, publishConcurrency, publishLifetime.Token, ct)
+                    await RetryInterruptedPublishAsync(i, batch, outcomes, publishConcurrency, publishToken, ct)
                         .ConfigureAwait(false);
                     if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
                 }
@@ -124,8 +135,8 @@ public sealed class OutboxDispatcher(
             OutboxInstrumentation.MessagesPublished.Add(successful);
 
             // Outcomes must survive a host stop, because an unrecorded publish is sent again.
-            using var saveLifetime = new CancellationTokenSource(SaveTimeout);
-            using var hostStop = ct.Register(static state => ((CancellationTokenSource)state!).CancelAfter(OutcomeGracePeriod), saveLifetime);
+            // Only the built-in save implementation has a known, call-scoped token lifetime.
+            using var saveLifetime = new OutcomeDeadline(reusable: owned is NpgsqlOutboxReadBatch, ct);
             var saveStarted = Stopwatch.GetTimestamp();
             OutboxSavedOutcomes outcome;
             try
@@ -153,6 +164,105 @@ public sealed class OutboxDispatcher(
                 ArrayPool<Guid>.Shared.Return(successes);
                 if (failures is not null) ArrayPool<OutboxRetry>.Shared.Return(failures, clearArray: true);
             }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask PublishConcurrentlyAsync(ValueTask first, int index, int messageCount, IReadOnlyList<OutboxStoredMessage> batch,
+        PublishResult[] outcomes, OutboxPublishConcurrency? concurrency, int parallelism, CancellationToken abandonToken, CancellationToken ct)
+    {
+        var count = Math.Min(parallelism, messageCount - index);
+        ValueTask[]? lanes = null;
+        PublishWork? work = null;
+        Exception? error = null;
+        try
+        {
+            lanes = ArrayPool<ValueTask>.Shared.Rent(count);
+            work = PublishWorkers.Get();
+            work.Dispatcher = this;
+            work.Batch = batch;
+            work.Outcomes = outcomes;
+            work.Concurrency = concurrency;
+            work.AbandonToken = abandonToken;
+            work.LastStarted = index;
+            work.MessageCount = messageCount;
+
+#pragma warning disable CA2012 // Each rented slot is awaited exactly once below.
+            lanes[0] = work.RunAsync(first, ct);
+            for (var lane = 1; lane < count; lane++)
+                lanes[lane] = work.RunAsync(default, ct);
+#pragma warning restore CA2012
+
+            for (var lane = 0; lane < count; lane++)
+            {
+                try { await lanes[lane].ConfigureAwait(false); }
+                catch (Exception ex) { error ??= ex; }
+            }
+        }
+        finally
+        {
+            if (lanes is not null)
+            {
+                lanes.AsSpan(0, count).Clear();
+                ArrayPool<ValueTask>.Shared.Return(lanes);
+            }
+
+            if (work is not null)
+            {
+                work.Clear();
+                PublishWorkers.Return(work);
+            }
+            else
+            {
+                // If worker setup failed, the first publish still owns its payload.
+                await first.ConfigureAwait(false);
+            }
+        }
+
+        if (error is not null)
+            ExceptionDispatchInfo.Throw(error);
+    }
+
+    private sealed class PublishWork
+    {
+        internal OutboxDispatcher? Dispatcher;
+        internal IReadOnlyList<OutboxStoredMessage>? Batch;
+        internal PublishResult[]? Outcomes;
+        internal OutboxPublishConcurrency? Concurrency;
+        internal CancellationToken AbandonToken;
+        internal int LastStarted;
+        internal int MessageCount;
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        internal async ValueTask RunAsync(ValueTask first, CancellationToken ct)
+        {
+            try
+            {
+                await first.ConfigureAwait(false);
+                while (!ct.IsCancellationRequested)
+                {
+                    var index = Interlocked.Increment(ref LastStarted);
+                    if (index >= MessageCount)
+                        break;
+
+                    await Dispatcher!.PublishAtAsync(index, Batch!, Outcomes!, Concurrency, ct, AbandonToken, alone: false)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref LastStarted, MessageCount);
+                throw;
+            }
+        }
+
+        internal void Clear()
+        {
+            Dispatcher = null;
+            Batch = null;
+            Outcomes = null;
+            Concurrency = null;
+            AbandonToken = default;
         }
     }
 
