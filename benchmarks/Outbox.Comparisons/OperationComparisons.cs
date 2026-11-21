@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Text.Json;
 using EricksonLopez.Outbox;
@@ -277,14 +278,14 @@ internal static class ProcessComparison
     {
         public ValueTask<IReadOnlyList<EricksonMessage>> FetchPendingAsync(int batchSize, CancellationToken ct = default) => new(rows);
         public ValueTask MarkAsDispatchedAsync(IReadOnlyList<EricksonMessage> messages, CancellationToken ct = default) => default;
-        public ValueTask InsertAsync(EricksonMessage message, IOutboxTransactionContext transaction, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask InsertBatchAsync(ReadOnlyMemory<EricksonMessage> messages, IOutboxTransactionContext transaction, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask MarkAsFailedAsync(IReadOnlyList<EricksonMessage> messages, string error, bool retryable, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<int> ReclaimStaleMessagesAsync(TimeSpan olderThan, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<long> GetPendingCountAsync(CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, DateTimeOffset? createdAt, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<int> PurgeDispatchedMessagesAsync(DateTimeOffset olderThan, int batchSize, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask InsertAsync(EricksonMessage message, IOutboxTransactionContext transaction, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask>();
+        public ValueTask InsertBatchAsync(ReadOnlyMemory<EricksonMessage> messages, IOutboxTransactionContext transaction, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask>();
+        public ValueTask MarkAsFailedAsync(IReadOnlyList<EricksonMessage> messages, string error, bool retryable, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask>();
+        public ValueTask<int> ReclaimStaleMessagesAsync(TimeSpan olderThan, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask<int>>();
+        public ValueTask<long> GetPendingCountAsync(CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask<long>>();
+        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask<EricksonMessage?>>();
+        public ValueTask<EricksonMessage?> GetMessageAsync(Guid id, DateTimeOffset? createdAt, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask<EricksonMessage?>>();
+        public ValueTask<int> PurgeDispatchedMessagesAsync(DateTimeOffset olderThan, int batchSize, CancellationToken ct = default) => ThrowHelper.ThrowNotSupportedException<ValueTask<int>>();
     }
 }
 
@@ -346,7 +347,7 @@ internal static class InboxComparison
             {
                 try { await wolverine.Store.Inbox.StoreIncomingAsync(Incoming(id, body)); }
                 catch (DuplicateIncomingEnvelopeException) { return; }
-                throw new InvalidOperationException("Wolverine: duplicate accepted");
+                ThrowHelper.ThrowInvalidOperationException("Wolverine: duplicate accepted");
             }),
             ("Princz-consumer-inmemory", "outbox.inbox_messages", id => Deliver(princzEndpoint, observer, id, text, PrinczInboxConsumer.Calls, 1), id => Deliver(princzEndpoint, observer, id, text, PrinczInboxConsumer.Calls, 0)),
             ("MassTransit-consumer-inmemory", "masstransit.\"InboxState\"", id => Deliver(massTransitEndpoint, observer, id, text, MassTransitInboxConsumer.Calls, 1), id => Deliver(massTransitEndpoint, observer, id, text, MassTransitInboxConsumer.Calls, 0)),
@@ -433,8 +434,8 @@ internal static class InboxComparison
         private Exception? _fault;
         internal async Task Wait()
         {
-            if (!await _received.WaitAsync(TimeSpan.FromSeconds(30))) throw new TimeoutException("Delivery did not finish");
-            if (Interlocked.Exchange(ref _fault, null) is { } fault) throw new InvalidOperationException("Delivery failed", fault);
+            if (!await _received.WaitAsync(TimeSpan.FromSeconds(30))) ThrowHelper.ThrowTimeoutException("Delivery did not finish");
+            if (Interlocked.Exchange(ref _fault, null) is { } fault) ThrowHelper.ThrowInvalidOperationException("Delivery failed", fault);
         }
         public Task PreReceive(ReceiveContext context) => Task.CompletedTask;
         public Task PostReceive(ReceiveContext context) { _received.Release(); return Task.CompletedTask; }

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -175,9 +176,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         var settings = new Dictionary<string, string>(config, StringComparer.Ordinal);
         if (settings.ContainsKey("transactional.id"))
-            throw new ArgumentException("The outbox publisher does not support transactional.id.", nameof(config));
+            ThrowHelper.ThrowArgumentException(nameof(config), "The outbox publisher does not support transactional.id.");
         if (DisablesAcknowledgements(settings, "acks") || DisablesAcknowledgements(settings, "request.required.acks"))
-            throw new ArgumentException("The outbox publisher requires broker acknowledgements (acks=all or acks=1).", nameof(config));
+            ThrowHelper.ThrowArgumentException(nameof(config), "The outbox publisher requires broker acknowledgements (acks=all or acks=1).");
         if (!settings.ContainsKey("acks") && !settings.ContainsKey("request.required.acks")) settings["acks"] = "all";
         settings.TryAdd("enable.idempotence", "true");
         if (options.WireFormats is not null) settings.TryAdd("allow.auto.create.topics", "false");
@@ -563,7 +564,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
 
     private async Task DisposeCoreAsync()
     {
-        var isolatedDisposal = _isolatedPublisher?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+        var isolatedDisposal = _isolatedPublisher?.DisposeAsync() ?? ValueTask.CompletedTask;
         try
         {
             try { await _drained.Task.WaitAsync(_drainTimeout); }

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Threading.Tasks.Sources;
 using Dekaf.Producer;
 using Dekaf.Serialization;
@@ -62,7 +63,7 @@ internal struct KafkaDekafRecordHeaders
                     OutboxWireValue.RowId => _id,
                     OutboxWireValue.CorrelationId => stored.CorrelationId is null ? default : _correlationId,
                     OutboxWireValue.TraceParent => _traceParent.AsMemory(0, traceParent.Length),
-                    _ => throw new ArgumentOutOfRangeException(nameof(wire)),
+                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<ReadOnlyMemory<byte>>(nameof(wire)),
                 };
                 if (!value.IsEmpty) _headers.Add(new Header(header.Name, value));
             }

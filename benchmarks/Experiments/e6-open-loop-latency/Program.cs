@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime;
@@ -124,9 +125,9 @@ internal static class Program
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
         try { await process.WaitForExitAsync(timeout.Token); }
-        catch (OperationCanceledException) { process.Kill(true); throw new TimeoutException($"{name} did not finish in 5 minutes."); }
+        catch (OperationCanceledException) { process.Kill(true); ThrowHelper.ThrowTimeoutException($"{name} did not finish in 5 minutes."); }
         await File.WriteAllTextAsync(Path.Combine(runDir, "raw", name + ".log"), await stdout + await stderr);
-        if (!File.Exists(output)) throw new InvalidOperationException($"{name} exited with {process.ExitCode} and no summary:\n{await stderr}");
+        if (!File.Exists(output)) ThrowHelper.ThrowInvalidOperationException($"{name} exited with {process.ExitCode} and no summary:\n{await stderr}");
         var summary = JsonSerializer.Deserialize<ChildSummary>(await File.ReadAllTextAsync(output), Json)!;
         Console.WriteLine($"    offered={summary.OfferedRate:F0} received={summary.ReceivedRate:F0} e2e p50={summary.E2e?.P50:F2} p99={summary.E2e?.P99:F2} p99.9={summary.E2e?.P999:F2} ms" +
                           (process.ExitCode != 0 ? $"  INVALID (missing={summary.Missing} dup={summary.Duplicates} failures={summary.Failures} {summary.FirstError})" : ""));
@@ -143,7 +144,7 @@ internal static class Program
         await using (var reader = await command.ExecuteReaderAsync())
             while (await reader.ReadAsync()) settings[reader.GetString(0)] = reader.GetString(1);
         if (settings["synchronous_commit"] != "on" || settings["fsync"] != "on")
-            throw new InvalidOperationException("E6 requires synchronous_commit=on and fsync=on for durable producer saves.");
+            ThrowHelper.ThrowInvalidOperationException("E6 requires synchronous_commit=on and fsync=on for durable producer saves.");
 
         // Same schema path as benchmarks/Outbox.Tuning/TuningDatabase.cs: the library's own migrations.
         await using (var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(source).Options))
@@ -385,7 +386,7 @@ internal static class Program
                 if (groupStart >= measureStart) groupLatencies.Add((Stopwatch.GetTimestamp() - groupStart) * 1000 / Freq);
             }
         }
-        else throw new ArgumentException("Unknown mode " + mode);
+        else ThrowHelper.ThrowArgumentException("Unknown mode " + mode);
 
         var drain = Stopwatch.StartNew();
         if (mode != "capacity")

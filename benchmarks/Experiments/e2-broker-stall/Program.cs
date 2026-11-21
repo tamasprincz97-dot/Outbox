@@ -5,6 +5,7 @@
 // Writes results/results.md, runs.csv, timeseries.csv, environment.json, pg_test_fsync.txt and raw/run-NN.json.
 // The parent process prepares the database, starts a private RabbitMQ container, then runs every (ConcurrentBatches, stall) arm
 // as a fresh child process (this same executable with --child), interleaved per repetition, and aggregates the results.
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
@@ -157,7 +158,7 @@ internal static class Program
     {
         var sync = await Scalar(admin, "SHOW synchronous_commit");
         var fsync = await Scalar(admin, "SHOW fsync");
-        if (sync != "on" || fsync != "on") throw new InvalidOperationException($"Needs synchronous_commit=on and fsync=on for durable producer commits (got {sync}/{fsync}).");
+        if (sync != "on" || fsync != "on") ThrowHelper.ThrowInvalidOperationException($"Needs synchronous_commit=on and fsync=on for durable producer commits (got {sync}/{fsync}).");
         // The library's own migrations, as Outbox.Tuning does.
         await using (var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(admin).Options))
             await context.Database.MigrateAsync();
@@ -688,7 +689,7 @@ internal static class Program
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
+        if (process.ExitCode != 0) ThrowHelper.ThrowInvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
         return (await stdout).Trim();
     }
 }

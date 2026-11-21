@@ -672,7 +672,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     private async Task DisposeCoreAsync()
     {
-        var isolatedDisposal = _isolatedPublisher?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+        var isolatedDisposal = _isolatedPublisher?.DisposeAsync() ?? ValueTask.CompletedTask;
         try
         {
             try { await _drained.Task.WaitAsync(_drainTimeout); }

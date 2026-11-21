@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Immutable;
 using System.Globalization;
 using BenchmarkDotNet.Columns;
@@ -30,14 +31,14 @@ internal static class Program
         var paired = rounds > 1 && !string.IsNullOrEmpty(baseRoot);
         var launches = paired ? 1 : int.Parse(Environment.GetEnvironmentVariable("OUTBOX_GATES_LAUNCHES") ?? "3");
         var threshold = Environment.GetEnvironmentVariable("OUTBOX_GATES_THRESHOLD") ?? "3%";
-        var template = (Environment.GetEnvironmentVariable("OUTBOX_GATES_JOB") ?? "default").ToLowerInvariant() switch { "dry" => Job.Dry, "short" => Job.ShortRun, "default" => Job.Default.WithLaunchCount(launches), var other => throw new ArgumentException($"OUTBOX_GATES_JOB takes dry, short or default, not {other}.") };
+        var template = (Environment.GetEnvironmentVariable("OUTBOX_GATES_JOB") ?? "default").ToLowerInvariant() switch { "dry" => Job.Dry, "short" => Job.ShortRun, "default" => Job.Default.WithLaunchCount(launches), var other => ThrowHelper.ThrowArgumentException<Job>($"OUTBOX_GATES_JOB takes dry, short or default, not {other}.") };
         var head = template.WithId("head");
         // The Job column already says base or head; Arguments would repeat it as the path of the base checkout.
         var config = DefaultConfig.Instance.AddDiagnoser(MemoryDiagnoser.Default).AddExporter(JsonExporter.Full).HideColumns("Arguments");
         if (!string.IsNullOrEmpty(baseRoot))
         {
             var root = Path.GetFullPath(baseRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-            if (!File.Exists(Path.Combine(root, "Princz.Outbox", "Princz.Outbox.csproj"))) throw new ArgumentException($"OUTBOX_GATES_BASE_ROOT has no library project: {root}");
+            if (!File.Exists(Path.Combine(root, "Princz.Outbox", "Princz.Outbox.csproj"))) ThrowHelper.ThrowArgumentException($"OUTBOX_GATES_BASE_ROOT has no library project: {root}");
             config = config
                 .AddJob(template.WithMsBuildArguments($"/p:OutboxLibraryRoot={root}").WithId("base").AsBaseline())
                 .AddJob(head)

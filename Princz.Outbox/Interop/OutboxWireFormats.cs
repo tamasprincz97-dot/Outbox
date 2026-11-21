@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Frozen;
 
 namespace Princz.Outbox;
@@ -43,7 +44,7 @@ public sealed class OutboxWireFormats
         lock (_gate)
         {
             if (_resolved is not null)
-                throw new InvalidOperationException($"The wire formats are in use by a publisher, so {type} cannot be registered now. Register every type before the publishers are created.");
+                ThrowHelper.ThrowInvalidOperationException($"The wire formats are in use by a publisher, so {type} cannot be registered now. Register every type before the publishers are created.");
             _registrations[type] = _registrations.TryGetValue(type, out var first) ? OutboxWireRegistration.Merge(type, first, registration) : registration;
         }
         return this;
@@ -69,7 +70,7 @@ public sealed class OutboxWireFormats
         format = null;
         if (!MessageTypeHelper.TryGetTypeFromId(typeId, out var type)) return OutboxWireResolution.UnknownType;
         if (!ByType.TryGetValue(type, out var resolved)) return OutboxWireResolution.None;
-        format = resolved.Amqp ?? throw new InvalidOperationException(resolved.AmqpError);
+        format = resolved.Amqp ?? ThrowHelper.ThrowInvalidOperationException<OutboxAmqpWireFormat>(resolved.AmqpError);
         return OutboxWireResolution.Format;
     }
 
@@ -80,7 +81,7 @@ public sealed class OutboxWireFormats
         if (!MessageTypeHelper.TryGetTypeFromId(typeId, out var type)) return OutboxWireResolution.UnknownType;
         if (!ByType.TryGetValue(type, out var resolved)) return OutboxWireResolution.None;
         var (headers, error) = resolved.ForHeaders(transport);
-        format = headers ?? throw new InvalidOperationException(error);
+        format = headers ?? ThrowHelper.ThrowInvalidOperationException<OutboxHeaderWireFormat>(error);
         return OutboxWireResolution.Format;
     }
 
@@ -88,7 +89,7 @@ public sealed class OutboxWireFormats
     internal void Validate(OutboxWireTransport transport)
     {
         foreach (var resolved in ByType.Values)
-            if (resolved.Error(transport) is { } error) throw new InvalidOperationException(error);
+            if (resolved.Error(transport) is { } error) ThrowHelper.ThrowInvalidOperationException(error);
     }
 
     /// <summary>One line on what <paramref name="type"/> sends, for the start-up log.</summary>
@@ -138,7 +139,7 @@ public sealed class OutboxWireFormats
         {
             OutboxWireTransport.Kafka => (Kafka, KafkaError),
             OutboxWireTransport.Nats => (Nats, NatsError),
-            _ => throw new ArgumentOutOfRangeException(nameof(transport)),
+            _ => ThrowHelper.ThrowArgumentOutOfRangeException<(OutboxHeaderWireFormat?, string?)>(nameof(transport)),
         };
 
         public string? Error(OutboxWireTransport transport) =>
@@ -177,7 +178,7 @@ internal sealed record OutboxWireRegistration(
     public static OutboxWireRegistration Merge(Type type, OutboxWireRegistration first, OutboxWireRegistration second)
     {
         if (first.Framework == second.Framework)
-            throw new ArgumentException($"{type} already has a {first.Framework} wire format.");
+            ThrowHelper.ThrowArgumentException($"{type} already has a {first.Framework} wire format.");
         // The body and content type matter only where RabbitMQ can be reached: Kafka and NATS send the stored JSON as it is.
         var rabbitMq = first.Destination.Exchange is not null || first.Destination.IsEmpty;
         string? differs =
@@ -188,7 +189,7 @@ internal sealed record OutboxWireRegistration(
             : first.RetryMissingDestinationAfter is { } a && second.RetryMissingDestinationAfter is { } b && a != b ? "RetryMissingDestinationAfter"
             : null;
         if (differs is not null)
-            throw new ArgumentException($"{type}: its {second.Framework} wire format differs from its {first.Framework} one in the {differs}. " +
+            ThrowHelper.ThrowArgumentException($"{type}: its {second.Framework} wire format differs from its {first.Framework} one in the {differs}. " +
                                         "One type is one message on the wire, so both must agree.");
         var (massTransit, wolverine) = first.Framework == "MassTransit" ? (first, second) : (second, first);
         return massTransit with

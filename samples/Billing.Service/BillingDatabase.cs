@@ -10,7 +10,7 @@ namespace Samples.Billing.Service;
 /// <c>payments</c> table. Layout and partitioning are fixed when the database is created; there is no conversion.
 /// ponytail: a sample shortcut, production runs these scripts as a deploy step.
 /// </summary>
-public static class BillingDatabase
+public static partial class BillingDatabase
 {
     public const string PaymentsSql = """
         CREATE TABLE IF NOT EXISTS payments (
@@ -34,7 +34,7 @@ public static class BillingDatabase
             {
                 await using var create = new NpgsqlCommand($"CREATE DATABASE \"{target.Database}\"", connection);
                 await create.ExecuteNonQueryAsync(ct);
-                logger.LogInformation("Created database {Database}", target.Database);
+                LogDatabaseCreated(logger, target.Database);
             }
         }
 
@@ -48,6 +48,12 @@ public static class BillingDatabase
         var partitioning = OutboxPartitioning.EnableSql(OutboxStorageLayout.Split); // daily partitions, 7 ahead (the defaults)
         await using var setup = new NpgsqlCommand(script + "\n" + partitioning + "\n" + PaymentsSql, db);
         await setup.ExecuteNonQueryAsync(ct);
-        logger.LogInformation("Created the Split outbox layout, partitioned by id, and the payments table");
+        LogLayoutCreated(logger);
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Created database {Database}")]
+    private static partial void LogDatabaseCreated(ILogger logger, string? database);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Created the Split outbox layout, partitioned by id, and the payments table")]
+    private static partial void LogLayoutCreated(ILogger logger);
 }

@@ -6,4 +6,5 @@
   </PropertyGroup>
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup><PackageReference Include="BenchmarkDotNet" Version="0.15.8" /></ItemGroup>
+  <ItemGroup><PackageReference Include="CommunityToolkit.Diagnostics" Version="8.4.2" /></ItemGroup>
 </Project>

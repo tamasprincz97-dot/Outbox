@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 
 namespace Princz.Outbox;
@@ -29,7 +30,7 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
     /// <summary>For a Kafka or NATS publisher. No format changes the body there.</summary>
     public OutboxWireCache(OutboxWireFormats formats, OutboxWireTransport transport, Func<OutboxHeaderWireFormat, TWire> create)
     {
-        if (transport == OutboxWireTransport.RabbitMq) throw new ArgumentOutOfRangeException(nameof(transport));
+        if (transport == OutboxWireTransport.RabbitMq) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(transport));
         formats.Validate(transport);
         _resolve = typeId =>
         {

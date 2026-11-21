@@ -18,6 +18,7 @@
 //   read                 library NpgsqlPooledOutboxStore.ReadBatchAsync, then rollback: adds the OutboxMessageBatch slab policy
 //   dispatch-noop        library OutboxDispatcher with a no-op publisher: adds dispatcher + outcome save
 //   dispatch-rabbit      library OutboxDispatcher + RabbitMqOutboxPublisher to a queue with no consumer: adds the publisher
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Data;
 using System.Diagnostics;
@@ -56,8 +57,8 @@ internal sealed record Settings(int Payload, int Batch, int Rows, int Warmup, in
             A("--arms", string.Join(',', AllArms)).Split(',', StringSplitOptions.RemoveEmptyEntries),
             Array.IndexOf(args, "--child") >= 0 ? A("--child", "") : null, I("--run", 0), A("--output", ""));
         if (s.Payload <= 0 || s.Batch <= 0 || s.Rows <= 0 || s.Rows % s.Batch != 0 || s.Waves <= 0 || s.TraceWaves < 0 || s.Rounds <= 0)
-            throw new ArgumentException("Positive sizes required, and --rows must be a multiple of --batch.");
-        if (s.Arms.Except(AllArms).FirstOrDefault() is { } bad) throw new ArgumentException($"Unknown arm {bad}.");
+            ThrowHelper.ThrowArgumentException("Positive sizes required, and --rows must be a multiple of --batch.");
+        if (s.Arms.Except(AllArms).FirstOrDefault() is { } bad) ThrowHelper.ThrowArgumentException($"Unknown arm {bad}.");
         return s;
     }
 }
@@ -156,9 +157,9 @@ internal static class Program
         catch (OperationCanceledException)
         {
             process.Kill(entireProcessTree: true);
-            throw new TimeoutException($"{arm} #{run} ran over 5 minutes.");
+            ThrowHelper.ThrowTimeoutException($"{arm} #{run} ran over 5 minutes.");
         }
-        if (process.ExitCode != 0 || result is null) throw new InvalidOperationException($"{arm} #{run} exited {process.ExitCode}: {await stderr}");
+        if (process.ExitCode != 0 || result is null) ThrowHelper.ThrowInvalidOperationException($"{arm} #{run} exited {process.ExitCode}: {await stderr}");
         return result;
     }
 
@@ -244,7 +245,7 @@ internal static class Child
                     for (var i = 0; i < batches; i++)
                     {
                         await using var read = await store.ReadBatchAsync(s.Batch);
-                        if (read.Messages.Count != s.Batch) throw new InvalidOperationException($"Read {read.Messages.Count} rows.");
+                        if (read.Messages.Count != s.Batch) ThrowHelper.ThrowInvalidOperationException($"Read {read.Messages.Count} rows.");
                         messages += read.Messages.Count;
                     }
                     break;
@@ -256,7 +257,7 @@ internal static class Child
                     {
                         var result = await dispatcher.DispatchAsync();
                         if (result.Acquired == 0 || result.Acknowledged != result.Acquired || result.PublisherUnavailable)
-                            throw new InvalidOperationException($"Dispatch broke the workload contract: {result}.");
+                            ThrowHelper.ThrowInvalidOperationException($"Dispatch broke the workload contract: {result}.");
                         messages += result.Acknowledged;
                     }
                     break;
@@ -385,7 +386,7 @@ internal sealed class RetainedSlabReader(NpgsqlDataSource source, int batch, int
             }
         }
         await transaction.RollbackAsync();
-        if (count != batch) throw new InvalidOperationException($"Read {count} rows.");
+        if (count != batch) ThrowHelper.ThrowInvalidOperationException($"Read {count} rows.");
         return count;
     }
 

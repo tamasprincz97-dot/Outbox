@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using CommunityToolkit.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
@@ -59,7 +60,7 @@ public static class OutboxServiceCollectionExtensions
         Action<OutboxSerializersBuilder> configure)
     {
         if (services.Any(d => d.ServiceType == typeof(IOutboxSerializer)))
-            throw new InvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Call {nameof(AddOutboxSerializers)} " +
+            ThrowHelper.ThrowInvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Call {nameof(AddOutboxSerializers)} " +
                 "instead of the other serializer registration, and pass that serializer as the default or as a type's serializer.");
         services.AddSingleton<IOutboxSerializer>(new OutboxSerializers(defaultSerializer, configure));
         return services;

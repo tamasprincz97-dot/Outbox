@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using DotNext.Buffers;
 using Microsoft.Extensions.ObjectPool;
@@ -71,7 +72,7 @@ internal sealed class ArrayCommitPrototype(NpgsqlDataSource source, IOutboxSeria
                     {
                         // COMMIT adds no rows, so the affected count is the insert's in both shapes.
                         var inserted = await _buffer.Bind(connection, transaction, writer.WrittenMemory, oneTrip).ExecuteNonQueryAsync(ct);
-                        if (inserted != _buffer.Count) throw new InvalidOperationException("Insert count mismatch.");
+                        if (inserted != _buffer.Count) ThrowHelper.ThrowInvalidOperationException("Insert count mismatch.");
                         if (!oneTrip) await transaction.CommitAsync(ct);
                     }
                     _lifetime.Committed(null, _buffer.Count);

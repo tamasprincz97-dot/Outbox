@@ -1,7 +1,9 @@
 ﻿using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -26,6 +28,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
     private static readonly AsyncLocal<PendingMessage?> Pending = new();
     private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
+    private static readonly ObjectPool<SaveAttempt> Attempts = new DefaultObjectPool<SaveAttempt>(new SaveAttemptPolicy());
 
     private readonly IOutboxSerializer _serializer = serializer;
     private readonly TimeProvider _timeProvider = timeProvider;
@@ -191,22 +194,39 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
             if (state.Pending.Count == 0 && ambientHead is null)
                 return;
-            // Sized for every candidate, so neither list grows while the save runs.
-            var capacity = state.Pending.Count;
+            var ambientCount = 0;
             for (var node = ambientHead; node is not null; node = node.Previous)
-                capacity++;
-            attempt = new SaveAttempt(capacity);
-            // The bound entries are copied, not referenced: an add during the save may grow the list. They are claimed by
-            // their count, which stays a prefix because only this attempt's end or a new lease removes entries.
-            attempt.Messages.AddRange(state.Pending);
-            attempt.BoundCount = state.Pending.Count;
+                ambientCount++;
 
-            // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
-            for (var node = ambientHead; node is not null; node = node.Previous)
-                attempt.Claim(node);
-            attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
+            attempt = Attempts.Get();
+            try
+            {
+                attempt.BoundCount = state.Pending.Count;
+                var capacity = attempt.BoundCount + ambientCount;
+                // Reserve space before making any claims. The copied bound prefix can survive another add during the save.
+                attempt.Messages.EnsureCapacity(capacity);
+                attempt.AddedMessages.EnsureCapacity(capacity);
+                attempt.Ambient.EnsureCapacity(ambientCount);
+                attempt.Messages.AddRange(state.Pending);
+
+                // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
+                for (var node = ambientHead; node is not null; node = node.Previous)
+                    attempt.Claim(node);
+                attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
+            }
+            catch
+            {
+                foreach (var node in attempt.Ambient)
+                    node.Release(attempt);
+                Attempts.Return(attempt);
+                throw;
+            }
+
             if (attempt.Messages.Count == 0)
+            {
+                Attempts.Return(attempt);
                 return;
+            }
             state.Attempt = attempt;
         }
 
@@ -257,24 +277,28 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return 0;
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
-            foreach (var node in attempt.Ambient)
+            try
             {
+                foreach (var node in attempt.Ambient)
+                {
+                    if (succeeded)
+                        node.Complete(attempt);
+                    else
+                        node.Release(attempt);
+                }
                 if (succeeded)
-                    node.Complete(attempt);
+                {
+                    // Saved, not necessarily committed: an enclosing transaction may still roll back.
+                    OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
+                    state.Pending.RemoveRange(0, attempt.BoundCount);
+                }
                 else
-                    node.Release(attempt);
+                {
+                    foreach (var message in attempt.AddedMessages)
+                        dbContext.Entry(message).State = EntityState.Detached;
+                }
             }
-            if (succeeded)
-            {
-                // Saved, not necessarily committed: an enclosing transaction may still roll back.
-                OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
-                state.Pending.RemoveRange(0, attempt.BoundCount);
-            }
-            else
-            {
-                foreach (var message in attempt.AddedMessages)
-                    dbContext.Entry(message).State = EntityState.Detached;
-            }
+            finally { Attempts.Return(attempt); }
         }
         Pending.Value = TrimConsumedHead();
         return saved;
@@ -320,12 +344,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// One save's messages: the context's first <see cref="BoundCount"/> entries, then the ambient nodes it claimed, in add
     /// order, as copies, so the save reads no list another thread may grow.
     /// </summary>
-    private sealed class SaveAttempt(int capacity)
+    private sealed class SaveAttempt
     {
-        public List<PendingEntry> Messages { get; } = new(capacity);
+        public List<PendingEntry> Messages { get; } = [];
         public int BoundCount { get; set; }
         public List<PendingMessage> Ambient { get; } = [];
-        public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
+        public List<OutboxMessageEntity> AddedMessages { get; } = [];
 
         public void Claim(PendingMessage node)
         {
@@ -337,7 +361,26 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
+    private sealed class SaveAttemptPolicy : PooledObjectPolicy<SaveAttempt>
+    {
+        private const int MaxRetainedEntries = 1024;
+
+        public override SaveAttempt Create() => new();
+
+        public override bool Return(SaveAttempt attempt)
+        {
+            attempt.Messages.Clear();
+            attempt.AddedMessages.Clear();
+            attempt.Ambient.Clear();
+            attempt.BoundCount = 0;
+            return attempt.Messages.Capacity <= MaxRetainedEntries
+                && attempt.AddedMessages.Capacity <= MaxRetainedEntries
+                && attempt.Ambient.Capacity <= MaxRetainedEntries;
+        }
+    }
+
     /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
+    [StructLayout(LayoutKind.Auto)]
     private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);
 
     /// <summary>

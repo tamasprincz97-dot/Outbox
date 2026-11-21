@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Text.Json;
 using Princz.Outbox;
 using Princz.Outbox.Compression.Zstd;
@@ -40,7 +41,8 @@ public static class BillingSerializers
                 services.AddZstdDictionaryOutboxSerializer(new MemoryPackOutboxSerializer(), ReadDictionary());
                 break;
             default:
-                throw new InvalidOperationException($"Billing:Serializer '{name}' is not one of json, messagepack, messagepack-lz4, messagepack-native, memorypack, zstd-memorypack.");
+                ThrowHelper.ThrowInvalidOperationException($"Billing:Serializer '{name}' is not one of json, messagepack, messagepack-lz4, messagepack-native, memorypack, zstd-memorypack.");
+                break;
         }
     }
 

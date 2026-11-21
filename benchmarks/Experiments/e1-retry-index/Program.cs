@@ -4,6 +4,7 @@
 // ordered streams, fresh rows and due retries, claimed in one statement with a fixed share for retries ("twostream").
 // The orchestrator runs every (arm, waiting level, repetition) in its own fresh child process, interleaved, against a
 // freshly truncated and reseeded table, then writes results/summary.md plus raw CSV. See the header of summary.md.
+using CommunityToolkit.Diagnostics;
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
@@ -225,13 +226,13 @@ internal static class Program
             int.Parse(Arg("--reps", "3"), Inv), double.Parse(Arg("--retry-rate", "0.01"), Inv), int.Parse(Arg("--probes", "200"), Inv),
             int.Parse(Arg("--due", "100000"), Inv), !args.Contains("--no-fsync-test"), int.Parse(Arg("--retry-poll-ms", "50"), Inv));
         if (options.Seconds < 6 || options.Workers < 1 || options.Reps < 1 || options.Backlog < Batch)
-            throw new ArgumentOutOfRangeException(nameof(args), "Need --seconds >= 6, --workers >= 1, --reps >= 1, --backlog >= 100.");
+            ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args), "Need --seconds >= 6, --workers >= 1, --reps >= 1, --backlog >= 100.");
         var results = Path.GetFullPath(Arg("--results", Path.Combine(ProjectDir(), "results")));
         Directory.CreateDirectory(Path.Combine(results, "plans"));
         var trial = Arg("--trial", "");
         var armNames = Arg("--arms", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (armNames.Except(Arms.Select(a => a.Name)).FirstOrDefault() is { } unknown)
-            throw new ArgumentException($"Unknown arm '{unknown}'. Arms: {string.Join(", ", Arms.Select(a => a.Name))}.");
+            ThrowHelper.ThrowArgumentException($"Unknown arm '{unknown}'. Arms: {string.Join(", ", Arms.Select(a => a.Name))}.");
         var selected = armNames.Length == 0 ? Arms : Arms.Where(a => armNames.Contains(a.Name)).ToArray();
         return trial.Length > 0 ? await RunTrial(options, trial, results) : await Orchestrate(args, options, results, selected);
     }
@@ -302,7 +303,7 @@ internal static class Program
             else Console.WriteLine("    " + line);
         await process.WaitForExitAsync();
         if (process.ExitCode != 0 || result is null)
-            throw new InvalidOperationException($"Trial {spec} failed with exit code {process.ExitCode}.");
+            ThrowHelper.ThrowInvalidOperationException($"Trial {spec} failed with exit code {process.ExitCode}.");
         return result;
     }
 

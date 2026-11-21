@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
@@ -81,7 +82,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Subject);
         // The client rejects such a subject on every publish, which would charge every message.
         if (options.Subject.AsSpan().IndexOfAny(" \t\r\n") >= 0)
-            throw new ArgumentException("A NATS subject cannot contain whitespace.", nameof(options));
+            ThrowHelper.ThrowArgumentException(nameof(options), "A NATS subject cannot contain whitespace.");
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         if (options.AckTimeout is { } ackTimeout)
         {
@@ -249,7 +250,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 OutboxWireValue.RowId => id,
                 OutboxWireValue.CorrelationId => correlation,
                 OutboxWireValue.TraceParent => trace,
-                _ => throw new ArgumentOutOfRangeException(nameof(wire)),
+                _ => ThrowHelper.ThrowArgumentOutOfRangeException<string?>(nameof(wire)),
             };
             if (value is not null) headers[header.Name] = value;
         }

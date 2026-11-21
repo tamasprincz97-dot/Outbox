@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -33,7 +34,7 @@ internal static class Layout
     /// <summary>A layout benchmark measures nothing if the runtime lays the copies out differently, so it fails instead.</summary>
     internal static void Require<T>(int bytes)
     {
-        if (Unsafe.SizeOf<T>() != bytes) throw new InvalidOperationException($"{typeof(T).Name} is {Unsafe.SizeOf<T>()} bytes here, not {bytes}.");
+        if (Unsafe.SizeOf<T>() != bytes) ThrowHelper.ThrowInvalidOperationException($"{typeof(T).Name} is {Unsafe.SizeOf<T>()} bytes here, not {bytes}.");
     }
 }
 

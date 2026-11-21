@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -99,7 +100,7 @@ internal static class Amqp10Messages
                     OutboxWireValue.RowId => properties.MessageId,
                     OutboxWireValue.CorrelationId => properties.CorrelationId,
                     OutboxWireValue.TraceParent => trace,
-                    _ => throw new ArgumentOutOfRangeException(nameof(wire)),
+                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<object?>(nameof(wire)),
                 };
                 if (value is not null)
                     (native.ApplicationProperties ??= new ApplicationProperties())[header.Name] = value;

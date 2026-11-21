@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Text.Json;
 using MessagePack;
@@ -81,7 +82,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     public OutboxContentFormat Format { get; }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, System.Diagnostics.StackTraceHidden]
-    private static void ThrowInvalidData(string message) => throw new InvalidDataException(message);
+    private static void ThrowInvalidData(string message) => ThrowHelper.ThrowInvalidDataException(message);
 
     /// <summary>Known formats map through <see cref="OutboxContentTypes"/>; a custom format through the legacy serializer.</summary>
     public string GetContentType(OutboxContentFormat format) =>
@@ -93,10 +94,12 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     {
         // The row is written into per-thread output scratch and copied out once: the result is the only array allocated.
         var output = Rent(ref t_output);
-        var encoding = Serialize(payload, output);
-        var content = output.WrittenSpan.ToArray();
-        Return(ref t_output, output);
-        return new(content, encoding);
+        try
+        {
+            var encoding = Serialize(payload, output);
+            return new(output.WrittenSpan.ToArray(), encoding);
+        }
+        finally { Return(ref t_output, output); }
     }
 
     /// <inheritdoc />
@@ -110,20 +113,24 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         }
         // Compression depends on the body size, so serialize into per-thread scratch first.
         var scratch = Rent(ref t_scratch);
-        MessagePackSerializer.Serialize(scratch, payload, _plain);
-        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
-        Return(ref t_scratch, scratch);
-        return encoding;
+        try
+        {
+            MessagePackSerializer.Serialize(scratch, payload, _plain);
+            return WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), writer);
+        }
+        finally { Return(ref t_scratch, scratch); }
     }
 
     /// <inheritdoc />
     public OutboxSerializedContent Serialize(object message, Type type)
     {
         var output = Rent(ref t_output);
-        var encoding = Serialize(message, type, output);
-        var content = output.WrittenSpan.ToArray();
-        Return(ref t_output, output);
-        return new(content, encoding);
+        try
+        {
+            var encoding = Serialize(message, type, output);
+            return new(output.WrittenSpan.ToArray(), encoding);
+        }
+        finally { Return(ref t_output, output); }
     }
 
     /// <inheritdoc />
@@ -135,10 +142,12 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
             return OutboxContentEncoding.None;
         }
         var scratch = Rent(ref t_scratch);
-        MessagePackSerializer.Serialize(type, scratch, message, _plain);
-        var encoding = WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), bufferWriter);
-        Return(ref t_scratch, scratch);
-        return encoding;
+        try
+        {
+            MessagePackSerializer.Serialize(type, scratch, message, _plain);
+            return WriteBody(new ReadOnlySequence<byte>(scratch.WrittenMemory), bufferWriter);
+        }
+        finally { Return(ref t_scratch, scratch); }
     }
 
     // Per-thread buffers: the plain body (scratch) and the row the array overloads copy out (output). Serializing never
@@ -183,7 +192,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         {
             foreach (var segment in value.Bytes) writer.WriteRaw(segment.Span);
         }
-        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => throw new NotSupportedException();
+        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => ThrowHelper.ThrowNotSupportedException<RawBody>();
     }
 
     /// <inheritdoc />

@@ -81,9 +81,14 @@ public static class OutboxMessageIds
             Throw(id, ms, floor, upper);
 
 #pragma warning disable CA2208, S3928 // Every public writer takes the event as its "message" argument, and callers read that name.
-        static void Throw(Guid id, long ms, long floor, long upper) => throw new ArgumentException(
-            $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{AsTime(floor):O}, {AsTime(upper):O}]. " +
-            "Ids must be time-ordered: a ULID (OutboxMessageIds.New()) or a UUIDv7 (Guid.CreateVersion7()) made now.", "message");
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static void Throw(Guid id, long ms, long floor, long upper)
+        {
+            ArgumentException failure = new(
+                $"Outbox message id {id} carries the time {ms} ms since 1970, outside [{AsTime(floor):O}, {AsTime(upper):O}]. " +
+                "Ids must be time-ordered: a ULID (OutboxMessageIds.New()) or a UUIDv7 (Guid.CreateVersion7()) made now.", "message");
+            throw failure;
+        }
 #pragma warning restore CA2208, S3928
         static DateTimeOffset AsTime(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(Math.Clamp(ms, MinUnixMillisecondsOfDateTime, MaxUnixMilliseconds));
     }

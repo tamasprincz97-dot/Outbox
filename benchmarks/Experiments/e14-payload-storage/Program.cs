@@ -7,6 +7,7 @@
 // library's dispatcher drains with a publisher that does nothing (MarkProcessed, the default) for a bounded time.
 // One PostgreSQL container for the whole run with fsync=on and synchronous_commit=on. Rounds rotate the arm order.
 // Writes results/<stamp>/summary.md + raw.csv.
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime;
@@ -88,7 +89,7 @@ internal static class Program
         foreach (var name in new[] { "server_version", "fsync", "synchronous_commit", "full_page_writes", "shared_buffers", "default_toast_compression" })
             environment.Add((name, await Scalar(admin, $"SHOW {name}")));
         if (environment.Any(s => s is ("fsync" or "synchronous_commit", not "on")))
-            throw new InvalidOperationException("E14 needs fsync=on and synchronous_commit=on.");
+            ThrowHelper.ThrowInvalidOperationException("E14 needs fsync=on and synchronous_commit=on.");
 
         await using (var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(admin).Options))
             await context.Database.MigrateAsync();
@@ -212,7 +213,7 @@ internal static class Program
         {
             var result = await pipeline.DispatchAsync();
             if (result.Acquired == 0) break;
-            if (result.Acknowledged != result.Acquired) throw new InvalidOperationException($"Dispatch did not acknowledge every message: {result}.");
+            if (result.Acknowledged != result.Acquired) ThrowHelper.ThrowInvalidOperationException($"Dispatch did not acknowledge every message: {result}.");
             dispatched += result.Acknowledged;
         }
         var dispatchSeconds = Stopwatch.GetElapsedTime(dispatchStarted).TotalSeconds;

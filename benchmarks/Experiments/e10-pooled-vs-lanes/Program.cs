@@ -19,6 +19,7 @@
 // the orchestrator. Every arm runs in a fresh child process (this executable with --child); arm order is shuffled per repetition.
 // Phases per child: P1 warm drain, P2 open-loop trickle, P3 idle then burst, P4 pg_terminate_backend of the dispatch sessions
 // then burst, P5 server restart then burst. Writes environment.json, runs.csv, timeseries.csv, statements.csv, relations.csv, results.md.
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -92,7 +93,7 @@ internal static class Program
             IdleSeconds: int.Parse(Arg("--idle-seconds", smoke ? "5" : "45")), Burst: int.Parse(Arg("--burst", smoke ? "200" : "1000")),
             Restart: !args.Contains("--no-restart"), PgContainer: Arg("--pg-container", "outbox-comparisons-pg"),
             Output: Path.GetFullPath(Arg("--output", Path.Combine(SourceDir(), "results"))), Smoke: smoke);
-        if (s.Arms.Any(a => a.Mode is not ("pooled" or "lanes"))) throw new ArgumentException("--arms takes pooled:N or lanes:N entries.");
+        if (s.Arms.Any(a => a.Mode is not ("pooled" or "lanes"))) ThrowHelper.ThrowArgumentException("--arms takes pooled:N or lanes:N entries.");
         if (args.Contains("--child"))
         {
             var result = await Child(s, Arg("--run", "run"), int.Parse(Arg("--rep", "0")), int.Parse(Arg("--order", "0")),
@@ -127,7 +128,7 @@ internal static class Program
             held = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(Connection) { Pooling = false, ApplicationName = "e10-lock" }.ConnectionString);
             await held.OpenAsync();
             if (await Scalar(held, $"SELECT pg_try_advisory_lock({RunLock})") != "True")
-                throw new InvalidOperationException($"Another E10 run holds advisory lock {RunLock} on {Database}; aborting.");
+                ThrowHelper.ThrowInvalidOperationException($"Another E10 run holds advisory lock {RunLock} on {Database}; aborting.");
         }
         await HoldLock();
         await using var rabbit = new RabbitMqBuilder("rabbitmq:4-alpine").Build();
@@ -264,7 +265,7 @@ internal static class Program
         async Task NoOtherDispatcher()
         {
             var others = await Count(admin, "", "count(*)", $"pg_stat_activity WHERE application_name LIKE 'e10-dispatch-%' AND application_name <> '{dispatchApp}'");
-            if (others > 0) throw new InvalidOperationException($"{others} sessions of another e10 dispatcher are connected; its rows and ours would mix.");
+            if (others > 0) ThrowHelper.ThrowInvalidOperationException($"{others} sessions of another e10 dispatcher are connected; its rows and ours would mix.");
         }
         await NoOtherDispatcher();
         await Sql(admin, "TRUNCATE outbox.outbox_messages, outbox.inbox_messages");
@@ -976,7 +977,7 @@ internal static class Program
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
+        if (process.ExitCode != 0) ThrowHelper.ThrowInvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
         return (await stdout).Trim();
     }
 }

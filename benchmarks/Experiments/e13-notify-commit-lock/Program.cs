@@ -6,6 +6,7 @@
 // Closed loop: every producer commits as fast as it can. There is no dispatcher, so only the write path is measured.
 // One fresh PostgreSQL container for the whole run, with fsync=on, synchronous_commit=on and wal_level=logical in every arm.
 // Rounds rotate the arm order; each run truncates the table and checkpoints first. Writes results/<stamp>/summary.md + raw.csv.
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime;
@@ -67,7 +68,7 @@ internal static class Program
         foreach (var name in new[] { "server_version", "fsync", "synchronous_commit", "full_page_writes", "wal_level", "max_connections", "shared_buffers", "commit_delay" })
             environment.Add((name, await Scalar(admin, $"SHOW {name}")));
         if (environment.Any(s => s is ("fsync" or "synchronous_commit", not "on") or ("wal_level", not "logical")))
-            throw new InvalidOperationException("E13 needs fsync=on, synchronous_commit=on and wal_level=logical.");
+            ThrowHelper.ThrowInvalidOperationException("E13 needs fsync=on, synchronous_commit=on and wal_level=logical.");
 
         await using (var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(admin).Options))
             await context.Database.MigrateAsync();
@@ -199,7 +200,7 @@ internal static class Program
         if (listener is not null) await listener.DisposeAsync();
         if (watcher is not null) await watcher.DisposeAsync();
         if (arm != "off" && Interlocked.Read(ref wakes) == 0)
-            throw new InvalidOperationException($"The {arm} arm delivered no wake-up, so it did not measure that path.");
+            ThrowHelper.ThrowInvalidOperationException($"The {arm} arm delivered no wake-up, so it did not measure that path.");
 
         var sorted = latencies.SelectMany(l => l).Order().ToArray();
         return new Run(round, order, arm, counted / window, Percentile(sorted, 0.50), Percentile(sorted, 0.99), sorted[^1], Interlocked.Read(ref wakes),

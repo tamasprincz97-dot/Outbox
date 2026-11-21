@@ -7,6 +7,7 @@
 // reuses its event objects and allocates nothing per operation.
 // Run a stage under a profiler to see where its bytes come from:
 //   asynkron-profiler --memory -- dotnet bin/Release/net10.0/E15.PipelineAllocations.dll --stage dispatch-rabbit
+using CommunityToolkit.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
 using MemoryPack;
@@ -72,7 +73,7 @@ internal static class Program
                 "dispatch-noop" => await Dispatch(source, null, memoryPack, text, batch, iterations, warmup),
                 "dispatch-rabbit" => await Dispatch(source, Arg("--rabbit-image", "rabbitmq:4.4-alpine"), memoryPack, text, batch, iterations, warmup),
                 "inbox" => await Inbox(source, iterations, warmup),
-                _ => throw new ArgumentException($"Unknown stage {stage}."),
+                _ => ThrowHelper.ThrowArgumentException<(long Bytes, long Operations, long Messages)>($"Unknown stage {stage}."),
             };
             Console.WriteLine(string.Create(Inv, $"{stage,-16} {(double)bytes / operations,9:F1} B/operation  {(double)bytes / messages,8:F1} B/message  ({operations} operations, {messages} messages)"));
         }
@@ -157,7 +158,7 @@ internal static class Program
                 for (var b = 0; b < count; b++)
                 {
                     var result = await dispatcher.DispatchAsync();
-                    if (result.Acquired != batch || result.Acknowledged != batch) throw new InvalidOperationException($"Dispatch broke the workload: {result}.");
+                    if (result.Acquired != batch || result.Acknowledged != batch) ThrowHelper.ThrowInvalidOperationException($"Dispatch broke the workload: {result}.");
                 }
             }
 
@@ -189,7 +190,7 @@ internal static class Program
             for (var i = 0; i < count; i++)
             {
                 await using var session = await inbox.BeginProcessingAsync(OutboxMessageIds.New(), consumer);
-                if (session is null) throw new InvalidOperationException("A new delivery was reported as a duplicate.");
+                if (session is null) ThrowHelper.ThrowInvalidOperationException("A new delivery was reported as a duplicate.");
                 await session.CommitAsync();
             }
         }
@@ -204,6 +205,13 @@ internal static class Program
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Princz.Outbox.sln"))) directory = directory.Parent;
-        return directory?.FullName ?? throw new DirectoryNotFoundException("Princz.Outbox.sln was not found above the binary.");
+        return directory?.FullName ?? ThrowDirectoryNotFound("Princz.Outbox.sln was not found above the binary.");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static string ThrowDirectoryNotFound(string message)
+    {
+        DirectoryNotFoundException failure = new(message);
+        throw failure;
     }
 }

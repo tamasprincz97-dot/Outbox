@@ -3,6 +3,7 @@
 // consumes from RabbitMQ itself and measures e2e latency and the dispatcher's CPU. Library code is unchanged:
 // the "notify" arm adds a statement-level AFTER INSERT trigger calling pg_notify, and a LISTEN connection in the
 // dispatcher process that calls the library's public OutboxNotifier.SignalNewMessages(). Both arms keep the 5 s poll.
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -299,7 +300,7 @@ internal static class Program
         using var cts = new CancellationTokenSource(timeout);
         string? line;
         while ((line = await process.StandardOutput.ReadLineAsync(cts.Token)) != expected)
-            if (line is null) throw new InvalidOperationException($"Child exited (code {(process.HasExited ? process.ExitCode : -1)}) before '{expected}'.");
+            if (line is null) ThrowHelper.ThrowInvalidOperationException($"Child exited (code {(process.HasExited ? process.ExitCode : -1)}) before '{expected}'.");
     }
 
     // ---------------- setup, environment, report ----------------

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -17,8 +18,8 @@ public static class OutboxWireFormatsServiceCollectionExtensions
     public static IServiceCollection AddOutboxWireFormats(this IServiceCollection services, OutboxWireFormats formats)
     {
         ArgumentNullException.ThrowIfNull(formats);
-        if (services.Any(d => d.ServiceType == typeof(OutboxWireFormats)))
-            throw new InvalidOperationException("Wire formats are already registered; one outbox has one registry.");
+        if (services.Any(static d => d.ServiceType == typeof(OutboxWireFormats)))
+            ThrowHelper.ThrowInvalidOperationException("Wire formats are already registered; one outbox has one registry.");
         services.AddSingleton(formats);
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, OutboxWireFormatsCheck>());
         return services;
@@ -26,7 +27,7 @@ public static class OutboxWireFormatsServiceCollectionExtensions
 }
 
 /// <summary>The start-up check of <see cref="OutboxWireFormatsServiceCollectionExtensions.AddOutboxWireFormats"/>.</summary>
-internal sealed class OutboxWireFormatsCheck(OutboxWireFormats formats, IOutboxSerializer? serializer = null, ILogger<OutboxWireFormatsCheck>? logger = null)
+internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, IOutboxSerializer? serializer = null, ILogger<OutboxWireFormatsCheck>? logger = null)
     : IHostedService
 {
     private readonly ILogger _logger = logger ?? NullLogger<OutboxWireFormatsCheck>.Instance;
@@ -37,14 +38,21 @@ internal sealed class OutboxWireFormatsCheck(OutboxWireFormats formats, IOutboxS
         {
             // Exactly this serializer: a zstd wrapper reports its inner format, and a custom one cannot be read.
             if (serializer?.For(type) is { } writer and not SystemTextJsonOutboxSerializer)
-                throw new InvalidOperationException(
+                ThrowHelper.ThrowInvalidOperationException(
                     $"{type} has a wire format, which needs its rows stored as JSON with no encoding, but its serializer is " +
                     $"{writer.GetType().Name} ({writer.Format}). Register it with services.AddOutboxSerializers(defaultSerializer, " +
                     $"s => s.For<{type.Name}>(new SystemTextJsonOutboxSerializer(options))).");
-            _logger.LogInformation("Outbox wire format: {WireFormat}", formats.Describe(type));
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                var description = formats.Describe(type);
+                LogWireFormat(_logger, description);
+            }
         }
         return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    [LoggerMessage(EventId = 0, Level = LogLevel.Information, Message = "Outbox wire format: {WireFormat}", SkipEnabledCheck = true)]
+    private static partial void LogWireFormat(ILogger logger, string wireFormat);
 }

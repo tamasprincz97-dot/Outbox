@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Princz.Outbox;
@@ -69,7 +70,7 @@ public sealed class PaymentCapturedConsumer(IInboxRepository inbox, ILogger<Inbo
         var db = (ShippingDbContext)session.DbContext!;
         // Throwing rolls back the marker too, so MassTransit's redelivery tries again once the shipment exists.
         var shipment = await db.Shipments.FirstOrDefaultAsync(s => s.OrderId == message.OrderId, ct)
-            ?? throw new InvalidOperationException($"No shipment for order {message.OrderId} yet");
+            ?? ThrowHelper.ThrowInvalidOperationException<Shipment>($"No shipment for order {message.OrderId} yet");
         shipment.PaidAt = new DateTimeOffset(message.CapturedAtUtc, TimeSpan.Zero);
     }
 }

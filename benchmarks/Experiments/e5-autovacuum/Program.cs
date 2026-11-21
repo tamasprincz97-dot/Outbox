@@ -1,6 +1,7 @@
 // E5: sustained churn under default autovacuum vs per-table autovacuum_vacuum_scale_factor=0 + threshold.
 // Parent mode (default) records the environment, then runs fresh child processes ABBA-interleaved and writes
 // results/<stamp>/summary.md + raw.csv. Child mode (--child) runs one arm in one fresh PostgreSQL container.
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
@@ -184,7 +185,7 @@ internal static class Program
 
     private static async Task Child(Settings s, string arm, int index, int order, string output)
     {
-        if (arm is not ("default" or "tuned")) throw new ArgumentException("arm must be default or tuned");
+        if (arm is not ("default" or "tuned")) ThrowHelper.ThrowArgumentException("arm must be default or tuned");
         // The Testcontainers module defaults to fsync/synchronous_commit/full_page_writes off; later -c flags win, and SHOW checks it.
         var container = new PostgreSqlBuilder(s.Image)
             .WithCommand("-c", "fsync=on", "-c", "synchronous_commit=on", "-c", "full_page_writes=on",
@@ -216,8 +217,8 @@ internal static class Program
             while (await r.ReadAsync()) pg[r.GetString(0)] = r.GetString(1);
         }
         if (pg["fsync"] != "on" || pg["synchronous_commit"] != "on")
-            throw new InvalidOperationException("E5 requires fsync=on and synchronous_commit=on.");
-        if (pg["autovacuum_naptime"] != s.NaptimeSeconds + "s") throw new InvalidOperationException("autovacuum_naptime did not apply: " + pg["autovacuum_naptime"]);
+            ThrowHelper.ThrowInvalidOperationException("E5 requires fsync=on and synchronous_commit=on.");
+        if (pg["autovacuum_naptime"] != s.NaptimeSeconds + "s") ThrowHelper.ThrowInvalidOperationException("autovacuum_naptime did not apply: " + pg["autovacuum_naptime"]);
         var version = (await Scalar(admin, "SELECT version()"))!;
 
         // Production migrations, so the pending/processed/dead-letter partial indexes are the real ones.
@@ -300,7 +301,7 @@ internal static class Program
             while (!stop.IsCancellationRequested)
             {
                 var r = await dispatcher.DispatchAsync();
-                if (r.Retried != 0 || r.PublisherUnavailable) throw new InvalidOperationException("Dispatch retried with a null publisher.");
+                if (r.Retried != 0 || r.PublisherUnavailable) ThrowHelper.ThrowInvalidOperationException("Dispatch retried with a null publisher.");
                 Interlocked.Add(ref dispatched, r.Acknowledged);
                 if (r.Acquired == 0) await Task.Delay(10); // ponytail: fixed poll gap instead of the notifier; same for both arms
             }

@@ -10,6 +10,7 @@
 // PostgreSQL: OUTBOX_COMPARISON_CONNECTION (default 127.0.0.1:55432). Databases e12_single_tpl, e12_split_tpl (templates, rebuilt
 // at start) and e12_cell (one per cell, dropped after it). Writes environment.json, runs.csv, wal_records.csv, statements.csv,
 // relations.csv, timeseries.csv, io.csv, plans/ and results.md; README.md has the method and the decision rules.
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -71,12 +72,12 @@ internal static class Program
             Output: Path.GetFullPath(Arg("--output", Path.Combine(SourceDir(), "results"))), Smoke: smoke,
             SoakMinutes: soak, HoldSnapshot: args.Contains("--hold-snapshot"), ApplyServerSettings: args.Contains("--apply-server-settings"),
             PgContainer: Arg("--pg-container", "outbox-comparisons-pg"));
-        if (s.Profile is not ("standard" or "full")) throw new ArgumentException("--profile takes standard or full.");
+        if (s.Profile is not ("standard" or "full")) ThrowHelper.ThrowArgumentException("--profile takes standard or full.");
         MessageTypeHelper.Add(Settings.TypeId, typeof(E12Message));
 
         var arms = Arg("--arms", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var payloads = Arg("--payloads", "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var a in arms.Where(a => Arms.All.All(x => x.Name != a))) throw new ArgumentException($"Unknown arm {a}; arms: {string.Join(", ", Arms.All.Select(x => x.Name))}.");
+        foreach (var a in arms.Where(a => Arms.All.All(x => x.Name != a))) ThrowHelper.ThrowArgumentException($"Unknown arm {a}; arms: {string.Join(", ", Arms.All.Select(x => x.Name))}.");
         List<Cell> cells = smoke ? [new(Arms.L1U, "1k", 0, 1, "array"), new(Arms.SU, "1k", 0, 1, "array")]
             : soak > 0 ? (arms.Length > 0 ? arms : ["L1-U", "L1-D", "S-U", "L1-U-IC", "S-U-IC"])
                 .Select(a => new Cell(Arms.All.Single(x => x.Name == a), "M", 0, 1, "array")).ToList()
@@ -113,7 +114,7 @@ internal static class Program
         await held.OpenAsync();
         await using (var lockCommand = new NpgsqlCommand($"SELECT pg_try_advisory_lock({RunLock})", held))
             if (!(bool)(await lockCommand.ExecuteScalarAsync())!)
-                throw new InvalidOperationException("Another E12 run holds the run lock on this server; aborting.");
+                ThrowHelper.ThrowInvalidOperationException("Another E12 run holds the run lock on this server; aborting.");
 
         await using var root = NpgsqlDataSource.Create(BaseConnection);
         if (s.ApplyServerSettings)
@@ -623,7 +624,7 @@ internal static class Program
         // to create range partitions. Pin the store's cached mode to Plain so retention runs the library's row purge unchanged.
         if (arm.ListPartitioned)
             (typeof(NpgsqlOutboxStore).GetField("_mode", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
-                ?? throw new MissingFieldException("NpgsqlOutboxStore._mode is gone; update the L1-LP arm."))
+                ?? ThrowHelper.ThrowMissingFieldException<System.Reflection.FieldInfo>("NpgsqlOutboxStore._mode is gone; update the L1-LP arm."))
                 .SetValue(store, (int)OutboxPartitioning.Mode.Plain);
         return provider;
     }
@@ -735,7 +736,7 @@ internal static class Program
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
+        if (process.ExitCode != 0) ThrowHelper.ThrowInvalidOperationException($"{file} {string.Join(' ', args)}: {(await stderr).Trim()}");
         return (await stdout).Trim();
     }
 
