@@ -86,7 +86,8 @@ ITEMS = {
     "N23": ("Wolverine: wait for a pending send with Task.WaitAsync or ValueTaskSupplement WhenAny", "new"),
     "N24": ("Kafka: keep a second payload array for alternating lengths", "applied"),
     "N25": ("AMQP 1.0: count sends with interlocked operations instead of a read lock", "new"),
-    "N26": ("RabbitMQ 0.9.1: SemaphoreSlim instead of the DotNext send lock", "new"),
+    # Informational while the owner's decision K3 (keep the DotNext lock) stands: reported, never "apply".
+    "N26": ("RabbitMQ 0.9.1: SemaphoreSlim instead of the DotNext send lock", "informational"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -96,9 +97,13 @@ ITEMS = {
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
+# Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
+# runner's logical processors measures the scheduler, not the change, so it is reported and not judged.
+CONTENDED = {"N25": "Threads"}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"
+OVERSUBSCRIBED = "oversubscribed: not judged"
 STATES = {gates.MET: FASTER, gates.NOT_SHOWN: LEVEL, gates.UNCLEAR: LEVEL, gates.WORSE: SLOWER, gates.MISSING: MISSING}
 # Launch modes: every process steady (CV below MODE_CV), but the round medians apart by more than MODE_RATIO (max / min).
 MODE_CV, MODE_RATIO = 0.02, 1.15
@@ -113,13 +118,16 @@ Row = namedtuple("Row", "item case arm state text control candidate bytes_before
 def recommend(decision, speed, bytes_before, bytes_after, rounds):
     """What to do with one arm, given the audit's decision for its item and what the rounds showed.
 
-    decision: "applied" (already in the library), "follow-up", "left out" or "new" (candidates the library does not have).
+    decision: "applied" (already in the library), "follow-up", "left out", "new" (candidates the library does not have) or
+    "informational" (measured for the record while an owner decision stands: never "apply").
     speed: FASTER, LEVEL, SLOWER or MISSING. bytes_before, bytes_after: allocated bytes per operation, lowest sample.
     rounds: the rounds that measured both arms; keeping an applied item or reconsidering a left-out one needs DECIDING_ROUNDS.
     Returns a short text for the report's last column, or "" to leave the cell to the reader.
     """
     if speed == MISSING:
         return "measure again"
+    if decision == "informational":
+        return "informational: the owner's decision stands"
     known = bytes_before is not None and bytes_after is not None
     saves, costs = known and bytes_after < bytes_before, known and bytes_after > bytes_before
     if (speed == FASTER and costs) or (speed == SLOWER and saves):
@@ -186,8 +194,24 @@ def launch_modes(cell, threshold):
     return max(values) / min(values) > MODE_RATIO or any(abs(v / middle - 1) > threshold for v in values)
 
 
-def judge(cells, threshold, calibration=False):
-    """One Row per candidate arm and case, in item order; with calibration, one per A/A arm (ControlAgain) instead."""
+def oversubscribed(arm, processors):
+    """True when a case of a CONTENDED item runs more threads than the runner's logical processors (unknown: above one)."""
+    name = CONTENDED.get(arm.item)
+    match = name and re.search(rf"\b{name}=(\d+)", arm.case)
+    return bool(match) and int(match.group(1)) > (processors or 1)
+
+
+def processor_count(directory):
+    """The runner's logical processors, from the first full JSON's HostEnvironmentInfo; None when not recorded."""
+    return next((json.loads(p.read_text(encoding="utf-8")).get("HostEnvironmentInfo", {}).get("LogicalCoreCount")
+                 for p in sorted(Path(directory).glob("**/*-report-full.json"))), None)
+
+
+def judge(cells, threshold, calibration=False, processors=None):
+    """One Row per candidate arm and case, in item order; with calibration, one per A/A arm (ControlAgain) instead.
+
+    processors: the runner's logical processors; an oversubscribed case (see oversubscribed) gets OVERSUBSCRIBED.
+    """
     rows = []
     for arm in sorted(cells):
         if arm.method == CONTROL or (arm.method == CALIBRATION) != calibration:
@@ -202,7 +226,10 @@ def judge(cells, threshold, calibration=False):
         gains = [1 - candidate["ns"][r] / control["ns"][r] for r in shared]
         reaches = len(gains) > 1 and any(min(gains) < line <= max(gains) for line in (threshold, -threshold))
         modes = tuple(name for name, cell in ((CONTROL, control), (arm.method, candidate)) if reaches and launch_modes(cell, threshold))
-        rows.append(Row(arm.item, arm.case, arm.method, STATES[verdict.state], verdict.text, control["ns"], candidate["ns"], before, after, modes))
+        state, text = STATES[verdict.state], verdict.text
+        if oversubscribed(arm, processors):
+            state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} processors; {text}", ()
+        rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes))
     return rows
 
 
@@ -224,8 +251,11 @@ def judge_session(directory, threshold):
 
 
 def item_state(rows):
-    """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost."""
-    states = {row.state for row in rows}
+    """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost. Oversubscribed
+    cases do not count, unless they are all there is."""
+    states = {row.state for row in rows} - {OVERSUBSCRIBED} or {row.state for row in rows}
+    if states == {OVERSUBSCRIBED}:
+        return OVERSUBSCRIBED
     for state in (MISSING, FASTER):
         if state in states:
             return state
@@ -282,7 +312,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
     lines += [context, ""] if context else []
     lines += ["One operation is one batch (see each benchmark's summary), so read the change, not the absolute time. "
               f"**{FASTER}**: ahead in every round (nine of ten) by at least the threshold. **{SLOWER}**: behind in every round (nine of ten) by at least it. "
-              f"**{LEVEL}**: neither, on this host. **{MISSING}**: an arm or its control has fewer than {gates.MIN_SAMPLES} rounds.", "",
+              f"**{LEVEL}**: neither, on this host. **{MISSING}**: an arm or its control has fewer than {gates.MIN_SAMPLES} rounds. "
+              f"**{OVERSUBSCRIBED}**: a case with more contending threads than the runner's processors, shown but not judged.", "",
               f"**{LAUNCH_MODES}**: the arm or its control is steady within each process (CV below {MODE_CV:.0%}), but its round medians lie "
               f"more than {MODE_RATIO - 1:.0%} apart, or a round lies further than the threshold from the arm's median. Its processes landed in "
               "different speed modes, which the pairing by round does not cancel, so no recommendation is made. "
@@ -302,7 +333,7 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
               "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for row in rows:
         decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
-        advice = LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
+        advice = "not judged" if row.state == OVERSUBSCRIBED else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
     lines.append("")
@@ -348,7 +379,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
 def report(args):
     threshold = gates.HOST_CLASSES[args.host_class]
     cells, failures = load(args.results)
-    rows, calibration = judge(cells, threshold), judge(cells, threshold, calibration=True)
+    processors = processor_count(args.results)
+    rows, calibration = judge(cells, threshold, processors=processors), judge(cells, threshold, calibration=True)
     session = []
     if args.session:
         session, session_failures = judge_session(args.session, threshold)

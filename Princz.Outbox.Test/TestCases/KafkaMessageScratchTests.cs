@@ -6,7 +6,7 @@ namespace Princz.Outbox.Test.TestCases;
 /// <summary>The Confluent publisher's per-thread payload array: the alternate array is kept only when the option is on.</summary>
 public sealed class KafkaMessageScratchTests
 {
-    private static readonly byte[] Slab = new byte[2048];
+    private static readonly byte[] Slab = new byte[32 * 1024];
 
     private static OutboxStoredMessage Message(int length) => new(OutboxMessageIds.New(), 1, Slab.AsMemory(0, length), 0,
         OutboxContentFormat.Json, OutboxContentEncoding.None);
@@ -21,6 +21,16 @@ public sealed class KafkaMessageScratchTests
         var scratch = new KafkaMessageScratch();
         var first = Fill(scratch, 512, reuseAlternate: true);
         Fill(scratch, 2048, reuseAlternate: true);
+        Assert.Same(first, Fill(scratch, 512, reuseAlternate: true));
+    }
+
+    [Fact]
+    public void A_small_alternate_survives_a_large_array_when_on()
+    {
+        var scratch = new KafkaMessageScratch();
+        var first = Fill(scratch, 512, reuseAlternate: true);
+        Fill(scratch, 32 * 1024, reuseAlternate: true);
+        Fill(scratch, 1024, reuseAlternate: true);
         Assert.Same(first, Fill(scratch, 512, reuseAlternate: true));
     }
 

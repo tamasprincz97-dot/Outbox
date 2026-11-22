@@ -206,10 +206,19 @@ does not signal from `SavedChanges`: an outer transaction may still be uncommitt
 Prefer `AddPendingMessage(dbContext, message)` for explicit context ownership. The
 compatible ambient overload consumes its successful snapshot once. A caller retrying
 a rolled-back outer transaction must reconstruct its unit of work and events.
-Register `OutboxSaveChangesInterceptor` after any SaveChanges interceptor that suppresses or throws in `SavingChanges`.
-EF calls nothing back for a throw there, or in `DetectChanges`, so the outbox save attempt stays open until the context's
-next save ends it and retries its messages. A context discarded after such a throw, without another save, keeps its ambient
-messages claimed, and no other context writes them; context-bound messages end with their context, as on any discard.
+Register `OutboxSaveChangesInterceptor` after any SaveChanges interceptor that throws in `SavingChanges`; an interceptor
+that suppresses the save (`SuppressWithResult`, any count) may sit on either side, and its messages stay pending.
+EF calls nothing back for a throw in `SavingChanges` or `DetectChanges`, so the outbox save attempt stays open until the
+context's next save ends it and retries its messages. The interceptor marks messages saved only when EF wrote their rows
+(the outbox entities are `Unchanged` after the save), so nested saves from another interceptor's `SavingChanges` or
+`SavedChanges` write each message once. Limits:
+- A context discarded after a throw before EF's `try`, without another save, keeps its ambient messages claimed, and no
+  other context writes them; context-bound messages end with their context, as on any discard.
+- With `SaveChanges(acceptAllChangesOnSuccess: false)`, a nested save re-inserts every entity EF left `Added`, outbox rows
+  included, and fails with 23505: do not save again from `SavedChanges` in that mode.
+- With `acceptAllChangesOnSuccess: false`, a suppressor that returns a count at least as large as the outbox rows is read
+  as a save, and an interceptor that throws from `SavedChanges` after the write releases the ambient messages although
+  their rows were written.
 
 ## Inbox transactions
 

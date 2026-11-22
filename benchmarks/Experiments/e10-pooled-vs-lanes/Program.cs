@@ -866,7 +866,7 @@ internal static class Program
 
     private static readonly string[] FaultPhases = ["P4-backend-kill", "P5-restart"];
 
-    private static int[] Cbs(Settings s, List<ChildResult> results)
+    private static int[] Cbs(Settings s)
     {
         var arms = s.Arms.Distinct().ToArray();
         return arms.Select(a => a.Cb).Distinct().Order().Where(cb => arms.Contains(("pooled", cb)) && arms.Contains(("lanes", cb))).ToArray();
@@ -912,7 +912,7 @@ internal static class Program
         md.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|");
         var verdicts = new SortedDictionary<int, List<(double Delay, Row State)>>();
         foreach (var (delay, results) in sweep)
-            foreach (var cb in Cbs(s, results))
+            foreach (var cb in Cbs(s))
             {
                 PhaseResult[] Ok(string mode) => RunsOf(results, mode, cb, "P1-warm-drain").OfType<PhaseResult>().ToArray();
                 var (pooled, lanes) = (Ok("pooled"), Ok("lanes"));
@@ -1014,7 +1014,7 @@ internal static class Program
         md.AppendLine("| cb | 1a drain msg/s | 1b read p50 | 2a P4 lost | 2b P4 retries | 2c P4 recovery | 2a P5 lost | 2b P5 retries | 2c P5 recovery | verdict |");
         md.AppendLine("|---|---|---|---|---|---|---|---|---|---|");
         var allPass = true;
-        var cbs = Cbs(s, results);
+        var cbs = Cbs(s);
         PhaseResult?[] Runs(string mode, int cb, string phase) => RunsOf(results, mode, cb, phase);
         foreach (var cb in cbs)
         {

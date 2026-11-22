@@ -494,10 +494,11 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     private sealed class ThrowOnceInSavingChanges : SaveChangesInterceptor
     {
         private bool _throw = true;
+        public bool Enabled { get; set; } = true;
 
         public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
         {
-            if (!_throw)
+            if (!Enabled || !_throw)
                 return result;
             _throw = false;
             throw new InvalidOperationException("probe");
@@ -511,10 +512,228 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     private sealed class SuppressSave : SaveChangesInterceptor
     {
         public bool Suppress { get; set; }
+        public int SuppressedCount { get; init; }
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result) =>
+            Suppress ? InterceptionResult<int>.SuppressWithResult(SuppressedCount) : result;
 
         public override ValueTask<InterceptionResult<int>> SavingChangesAsync(
             DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(Suppress ? InterceptionResult<int>.SuppressWithResult(0) : result);
+            ValueTask.FromResult(SavingChanges(eventData, result));
+    }
+
+    [Fact]
+    public async Task SuppressedNestedSave_DoesNotDetachTheOuterSavesOutboxRows()
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave();
+        var nested = new SaveInSavingChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System), nested)
+            .Options);
+        nested.Run = async ct =>
+        {
+            suppressor.Suppress = true;
+            try { Assert.Equal(0, await context.SaveChangesAsync(ct)); }
+            finally { suppressor.Suppress = false; }
+        };
+        context.Products.Add(new Product { Id = 91, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        await context.SaveChangesAsync();
+
+        using var check = TestDbContextFactory.CreateDbContext();
+        Assert.True(await check.Products.AnyAsync(product => product.Id == 91));
+        Assert.Equal(new[] { "outer" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public void SyncSuppressedNestedSave_DoesNotDetachTheOuterSavesOutboxRows()
+    {
+        ResetAsync().GetAwaiter().GetResult();
+        var suppressor = new SuppressSave();
+        var nested = new SaveInSavingChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System), nested)
+            .Options);
+        nested.Run = _ =>
+        {
+            suppressor.Suppress = true;
+            try { Assert.Equal(0, context.SaveChanges()); }
+            finally { suppressor.Suppress = false; }
+            return Task.CompletedTask;
+        };
+        context.Products.Add(new Product { Id = 92, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        context.SaveChanges();
+
+        using var check = TestDbContextFactory.CreateDbContext();
+        Assert.True(check.Products.Any(product => product.Id == 92));
+        Assert.Equal(new[] { "outer" }, ReadNamesAsync().GetAwaiter().GetResult());
+    }
+
+    [Fact]
+    public async Task SuppressedNestedSave_FromSavedChangesOfAnEarlierInterceptor_LeavesTheOuterSaveSaved()
+    {
+        await ResetAsync();
+        var notifier = new CountingNotifier();
+        var suppressor = new SuppressSave();
+        var audit = new SaveAgainInSavedChanges();
+        await using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(suppressor, audit, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: notifier))
+            .Options);
+        audit.OnSaved = async ct =>
+        {
+            suppressor.Suppress = true;
+            try { Assert.Equal(0, await context.SaveChangesAsync(ct)); }
+            finally { suppressor.Suppress = false; }
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+
+        Assert.Equal(new[] { "outer" }, await ReadNamesAsync());
+        Assert.Equal(1, notifier.Signals);
+    }
+
+    [Fact]
+    public async Task SwallowedNestedFailure_KeepsItsMessagesForTheRetry()
+    {
+        await ResetAsync();
+        var audit = new SaveAgainInSavedChanges();
+        var thrower = new ThrowOnceInSavingChanges { Enabled = false };
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(audit, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System), thrower)
+            .Options);
+        var nestedThrew = false;
+        audit.OnSaved = async ct =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            thrower.Enabled = true;
+            try { await context.SaveChangesAsync(ct); }
+            catch (InvalidOperationException e) when (e.Message == "probe") { nestedThrew = true; }
+            finally { thrower.Enabled = false; }
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await context.SaveChangesAsync();
+        Assert.True(nestedThrew);
+        Assert.Equal(new[] { "outer" }, await ReadNamesAsync());
+        context.ChangeTracker.Clear();
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "nested", "outer" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public async Task SaveAnsweredWithAPositiveCount_KeepsAmbientAndBoundMessages()
+    {
+        await ResetAsync();
+        var suppressor = new SuppressSave { Suppress = true, SuppressedCount = 2 };
+        using var context = CreateContext(suppressor); // registered after the outbox interceptor
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+
+        Assert.Equal(2, await context.SaveChangesAsync());
+        Assert.Empty(await ReadNamesAsync());
+        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+
+        suppressor.Suppress = false;
+        await context.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+    }
+
+    // EF has written and accepted the rows when the earlier interceptor's SavedChanges throws; the failure event must find
+    // that evidence and end the attempt as saved, or the retry writes the same ids again (23505).
+    [Fact]
+    public async Task EarlierInterceptorThrowsInSavedChanges_TheRetryDoesNotWriteTheMessageAgain()
+    {
+        await ResetAsync();
+        var thrower = new ThrowOnceInSavedChanges();
+        using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(thrower, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
+            .Options);
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+
+        await context.SaveChangesAsync();
+        using var other = CreateContext();
+        await other.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+    }
+
+    // The nested save heals the outer attempt as not written and builds its own from the same messages; when it fails inside
+    // EF's try, the outer save still writes, so the rebuilt rows must stay tracked for it.
+    [Fact]
+    public async Task NestedSaveFailsInSavingChangesAndIsSwallowed_TheOuterSaveStillWritesItsOutboxRows()
+    {
+        await ResetAsync();
+        using var cancellation = new CancellationTokenSource();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContext(nested, new CancelFirstCommand(cancellation));
+        var nestedCanceled = false;
+        nested.Run = async _ =>
+        {
+            try { await context.SaveChangesAsync(cancellation.Token); }
+            catch (OperationCanceledException) { nestedCanceled = true; }
+        };
+        context.Products.Add(new Product { Id = 93, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await context.SaveChangesAsync();
+
+        Assert.True(nestedCanceled);
+        using var check = TestDbContextFactory.CreateDbContext();
+        Assert.True(await check.Products.AnyAsync(product => product.Id == 93));
+        Assert.Equal(new[] { "outer" }, await ReadNamesAsync());
+    }
+
+    private sealed class ThrowOnceInSavedChanges : SaveChangesInterceptor
+    {
+        private bool _throw = true;
+
+        public override ValueTask<int> SavedChangesAsync(
+            SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
+        {
+            if (!_throw)
+                return ValueTask.FromResult(result);
+            _throw = false;
+            throw new InvalidOperationException("probe");
+        }
+    }
+
+    /// <summary>Runs a callback from its first SavingChanges, after the outbox interceptor has built its attempt.</summary>
+    private sealed class SaveInSavingChanges : SaveChangesInterceptor
+    {
+        private bool _invoked;
+        public Func<CancellationToken, Task> Run { get; set; } = _ => Task.CompletedTask;
+
+        public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
+        {
+            if (!_invoked)
+            {
+                _invoked = true;
+                Run(default).GetAwaiter().GetResult();
+            }
+            return result;
+        }
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (!_invoked)
+            {
+                _invoked = true;
+                await Run(cancellationToken);
+            }
+            return result;
+        }
     }
 
     private sealed class SuppressConcurrencyAfter(Func<CancellationToken, Task> callback) : SaveChangesInterceptor

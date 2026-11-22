@@ -9,15 +9,18 @@ Branch `feat/masstransit-wolverine-interop`, base commit `8e043cd`.
 ## 0. Latest state (end of session, 2026-11-22 evening): read this first
 
 - **Committed:** everything in one commit, `3ace9ba` ("fix: review fixes of 977238d, Kafka reuse option, E10 latency
-  sweep, new benchmarks"), 35 files, owner decision Q3 = B. No AI attribution. **Not pushed, no pull request.**
+  sweep, new benchmarks"), 35 files, owner decision Q3 = B. No AI attribution. **Pushed:** `git ls-remote origin feat/masstransit-wolverine-interop`
+  on 2026-11-22 (review round 3) found origin at `c0173a3`, this handover's commit. No pull request.
   `auto-vasarlas/` (untracked, unrelated) left out on purpose.
 - **No background job is running.** `bctab5kv3` finished at 16:32:59 with exit 0; container `outbox-e10-pg` removed.
 - **E10 latency sweep: done.** 5 runs per arm and delay, delays 0, 0.5, 1, 2 and 5 ms one way (SELECT 1 p50 0.29, 1.35,
   2.44, 4.45, 10.46 ms), `ConcurrentBatches` 1 and 4, 2 h 9 min, Windows workstation. Result: **no delay met the rule
   for either cb**. Clause 1a (drain not slower) passed everywhere; 1b (read p50 lower, ranges apart) "insufficient"
-  everywhere. Per-run lanes/pooled read p50 ratios 0.96 to 1.17 at 0 ms, 0.97 to 1.02 from 0.5 ms on. Drain msg/s the
-  same (cb1: 13.1k at 0 ms down to 3.5k at 5 ms; cb4: 40k down to 13.7k). Two msg/s ratios of 1.60/1.61 are single slow
-  Pooled reps, not a Lanes gain. Nothing lost in P4 (backend kill) or P5 (restart) at any delay. One claim costs about
+  everywhere. Per-run lanes/pooled read p50 ratios 0.96 to 1.17 at 0 ms, 0.97 to 1.02 from 0.5 ms on. The data supports
+  "none of the five sampled round trips met the E10 rule" and Pooled as the default; it does not show equal throughput:
+  at localhost with cb4 Pooled's median was 40,310 msg/s against 38,157 for Lanes, ahead in all five paired runs (cb1:
+  13.1k at 0 ms down to 3.5k at 5 ms; cb4: 40k down to 13.7k). Two msg/s ratios of 1.60/1.61 are single slow
+  Pooled reps, not a Lanes gain. Nothing lost in P4 (backend kill) or P5 (restart) at any delay; neither interrupted a publish in flight. One claim costs about
   one round trip + 0.4 to 0.5 ms in both modes. Not measured: cb above 4, round trips above 10.5 ms, jitter or loss,
   a real remote server, a pooler.
 - **Docs written with the E10 result:** `docs/performance/experiments-2026-11-08.md` (E10, "Latency sweep" with the full
@@ -33,6 +36,10 @@ Branch `feat/masstransit-wolverine-interop`, base commit `8e043cd`.
   Q5 (E3), Q8 (K6), Q9 (K5 rest), Q10 (K8), Q11 (assumptions A4 to A8), Q12 (stale README sentence about
   `SavedChanges`), Q13 (gated items, informational). Decided: Q3 = B (done), Q4 = later, Q6 = keep ULID, Q7 = keep the
   DotNext lock, benchmark built.
+- **Current actions (2026-11-22, review round 3; the only action list):** the review of `c0173a3` found three EF
+  interceptor event-loss paths, one Kafka regression and harness errors. Plan and state:
+  `docs/superpowers/plans/2026-11-22-review-round3-ef-nested-saves.md`. Owner decisions R-1 (fix forward, taken),
+  R-2 (keep the `Enclosed` rule), R-3 (release ambient claims of a disposed context, later). Sections 7 to 9 are history.
 - **Next:** ask those questions; then act on the answers. Push or a pull request only on the owner's word. Long
   measurements (M1 to M8, N26 default job) only when the owner starts them.
 
@@ -235,7 +242,8 @@ The owner's answers, in order:
     outbox rows included, and fails with 23505. That is EF's behaviour for any nested save in that mode.
   - A nested save that throws before EF's `try` and is swallowed by an earlier interceptor can be completed by the outer
     `SavedChanges` as saved; the entities stay `Added`, so the next save writes them once, but the enqueued metric counts
-    them early. Accepted by review as a nit.
+    them early. Accepted by review as a nit. Correction (review of `c0173a3`): this was event loss, not a nit: a context
+    discarded after that save lost the nested messages. Fixed by plan `2026-11-22-review-round3-ef-nested-saves.md`.
   - The library no longer detects two saves at once on one context; EF's concurrency detector still reports them unless
     `EnableThreadSafetyChecks(false)`.
 - README: register the outbox interceptor after any interceptor that suppresses or throws in `SavingChanges`, and what a
@@ -566,7 +574,7 @@ Recommendation: M8 and M3 first, then M2 and M5; M1 only if a push is allowed.
 
 ---
 
-## 7. Next steps
+## 7. Next steps (history, 2026-11-22; section 0 has the current actions)
 
 1. Split suite, N24 and the E10 sweep: done (section 3.6, Q14). E10 result written into `options.md`, README, release
    notes and `experiments-2026-11-08.md`.
@@ -583,7 +591,7 @@ Recommendation: M8 and M3 first, then M2 and M5; M1 only if a push is allowed.
 
 ---
 
-## 8. Not run, not checked
+## 8. Not run, not checked (history, 2026-11-22)
 
 - The E10 sweep finished at 16:32 (exit 0, `outbox-e10-pg` removed); one host only. N26 status: see section 3.7.
 - No M1 to M8 measurement ran. Only smoke runs of E5, E10 and the stall arm, each under about a minute (two E10 smokes
@@ -596,7 +604,7 @@ Recommendation: M8 and M3 first, then M2 and M5; M1 only if a push is allowed.
 
 ---
 
-## 9. Files changed (uncommitted)
+## 9. Files changed (history, 2026-11-22; committed in `3ace9ba`)
 
 Library:
 - `Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs` (A1, A2, A-3 heal, nested save)

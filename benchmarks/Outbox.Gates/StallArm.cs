@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -26,11 +27,14 @@ public sealed class StallEvent : IOutboxEvent
 /// publisher that completes at once except for the messages it stalls. E2 pauses the whole broker; this stalls one publish
 /// and leaves the other lanes alone, so it shows whether they keep working.
 ///   --stall every   every N-th publish (--every, default 1000) waits --stall-ms (default 2000), with an open-loop producer at
-///                   --load (default 0.5) of the capacity it measures first (or --rate msg/s). Reports message_age_at_publish
-///                   of the batches without a stall, and fresh reads per second.
-///   --stall first   after --idle-ms of idle, commits a backlog of --backlog batches (default 10) in one transaction and stalls
-///                   the first message the worker publishes. Reports the time from that commit (the wake) to the first
-///                   confirmed message of any other batch, --reps times (default 5). The measurement for Task E3.
+///                   --rate msg/s. Reports message_age_at_publish of the batches without a stall, and fresh reads per second.
+///                   Without --rate it only measures the capacity and prints --load (default 0.5) of it: a rate calibrated
+///                   per build is not a comparison, so both builds take the same --rate.
+///   --stall first   waits until the worker is idle (waiting on the notifier, no row pending), then --idle-ms more, commits a
+///                   backlog of --backlog batches (default 10) in one transaction and stalls the batch claimed first (the one
+///                   holding the backlog's lowest id, as the claim orders by id). Reports the time from the commit's notifier
+///                   signal (the wake) to the first confirmed message of any other batch, --reps times (default 5). The
+///                   measurement for Task E3.
 /// The age is the library's own instrument. The library records it per batch when the batch's save returns, so a stalled
 /// message's batch mates wait for it too: "stalled batches" are told apart through the batch span, which a listener here
 /// samples (both builds of a comparison pay that span). Reads are counted on the fresh lane of the store; a ClaimWithSave
@@ -75,6 +79,7 @@ internal static class StallArm
         await using var dispatchSource = NpgsqlDataSource.Create(ConnectionString);
 
         var publisher = new StallingPublisher(TimeSpan.FromMilliseconds(Num("--stall-ms", 2000)));
+        var notifier = new SignalClock(new OutboxNotifier());
         var services = new ServiceCollection();
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         services.AddSystemTextJsonSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
@@ -86,6 +91,7 @@ internal static class StallArm
         services.AddSingleton<IOutboxStore>(sp => new CountingStore((IOutboxStore)registered.ImplementationFactory!(sp)));
         services.AddSingleton(sp => (IOutboxRetention)((CountingStore)sp.GetRequiredService<IOutboxStore>()).Inner);
         services.AddOutboxProcessorBackgroundService();
+        services.Replace(ServiceDescriptor.Singleton<IOutboxNotifier>(notifier)); // the default in-process notifier, timed
         services.Configure<OutboxOptions>(o => { o.BatchSize = BatchSize; o.ConcurrentBatches = ConcurrentBatches; });
 
         var samples = new ConcurrentQueue<Sample>();
@@ -117,7 +123,7 @@ internal static class StallArm
         {
             return mode == "every"
                 ? await EveryAsync(producer, publisher, store, samples, text)
-                : await FirstAsync(producer, publisher, samples, text);
+                : await FirstAsync(producer, publisher, notifier, store, samples, text);
         }
         finally
         {
@@ -141,6 +147,7 @@ internal static class StallArm
         var rate = Num("--rate", 0);
         if (rate <= 0)
         {
+            // Calibration only: a rate measured per build differs between the builds, so it is printed and not measured at.
             // Capacity: closed-loop single-message producers, nothing stalled, confirmations per second.
             var seconds = Num("--capacity-seconds", 10);
             var end = Stopwatch.GetTimestamp() + (long)(seconds * Freq);
@@ -155,9 +162,11 @@ internal static class StallArm
                 Console.WriteLine($"invalid: the capacity phase did not drain ({samples.Count} of {committed} confirmed in 30 s)");
                 return 2;
             }
-            rate = confirmed / seconds * Num("--load", 0.5);
-            Console.WriteLine($"capacity {confirmed / seconds:F0} msg/s confirmed; open loop at {rate:F0} msg/s");
-            await Task.Delay(500);
+            var capacity = confirmed / seconds;
+            var suggested = capacity * Num("--load", 0.5);
+            Console.WriteLine($"capacity {capacity:F0} msg/s confirmed; no measurement without --rate. Pass one rate to both builds, for example --rate {suggested:F0} (--load of this build's capacity)");
+            await Write(new { Mode = "every", CapacityRate = capacity, SuggestedRate = suggested });
+            return 0;
         }
         samples.Clear();
         publisher.Every = every;
@@ -228,7 +237,8 @@ internal static class StallArm
 
     // ---------------------------------------------------------------- --stall first
 
-    private static async Task<int> FirstAsync(IOutboxUnitOfWorkProvider producer, StallingPublisher publisher, ConcurrentQueue<Sample> samples, string text)
+    private static async Task<int> FirstAsync(IOutboxUnitOfWorkProvider producer, StallingPublisher publisher, SignalClock notifier,
+        IOutboxStore store, ConcurrentQueue<Sample> samples, string text)
     {
         var reps = (int)Num("--reps", 5);
         var backlog = (int)Num("--backlog", 10) * BatchSize;
@@ -237,24 +247,32 @@ internal static class StallArm
         var ok = true;
         for (var rep = 1; rep <= reps; rep++)
         {
-            await Task.Delay(idle); // the worker is back waiting on the notifier
+            await Task.Delay(idle);
+            if (!await WaitIdle(notifier, store, TimeSpan.FromSeconds(Num("--drain-timeout", 60))))
+            {
+                ok = false;
+                Console.WriteLine($"rep {rep}: invalid, the worker did not go idle (a drain running or a row pending); no more reps");
+                break;
+            }
             samples.Clear();
-            publisher.Arm();
+            var ids = Enumerable.Range(0, backlog).Select(_ => Guid.CreateVersion7()).ToArray();
+            publisher.StallMessage(ids.Min()); // the claim orders by id, so the lowest id is in the batch claimed first
+            notifier.Arm();
             await using (var unit = await producer.CreateUnitOfWorkAsync())
             {
-                for (var i = 0; i < backlog; i++) unit.AddOutboxMessage(new StallEvent { OutboxMessageId = Guid.CreateVersion7(), Text = text });
+                foreach (var id in ids) unit.AddOutboxMessage(new StallEvent { OutboxMessageId = id, Text = text });
                 await unit.CommitAsync();
             }
-            var wake = Stopwatch.GetTimestamp(); // the commit signals the worker
+            var wake = notifier.SignaledAt; // the commit's signal, taken before the worker can see it
             var drained = await WaitFor(() => samples.Count >= backlog, TimeSpan.FromSeconds(Num("--drain-timeout", 60)));
             var all = samples.ToArray();
             double Since(long at) => (at - wake) * 1000 / Freq;
             var other = all.Where(s => !s.StalledBatch).Select(s => s.At).DefaultIfEmpty(long.MaxValue).Min();
             var stalled = all.Where(s => s.StalledBatch).Select(s => s.At).DefaultIfEmpty(long.MaxValue).Min();
-            if (!drained || other == long.MaxValue || stalled == long.MaxValue)
+            if (!drained || other == long.MaxValue || stalled == long.MaxValue || wake == 0)
             {
                 ok = false;
-                Console.WriteLine($"rep {rep}: invalid (drained {drained}, {all.Length} of {backlog} confirmed, stalled batch seen {stalled != long.MaxValue})");
+                Console.WriteLine($"rep {rep}: invalid (drained {drained}, {all.Length} of {backlog} confirmed, stalled batch seen {stalled != long.MaxValue}, signal seen {wake != 0})");
                 continue;
             }
             runs.Add((Since(other), Since(stalled), Since(all.Max(s => s.At))));
@@ -285,6 +303,18 @@ internal static class StallArm
     {
         var clock = Stopwatch.StartNew();
         while (!done()) { if (clock.Elapsed > timeout) return false; await Task.Delay(5); }
+        return true;
+    }
+
+    /// <summary>Idle: the worker waits on the notifier and no row is pending (a pending signal then drains nothing).</summary>
+    private static async Task<bool> WaitIdle(SignalClock notifier, IOutboxStore store, TimeSpan timeout)
+    {
+        var clock = Stopwatch.StartNew();
+        while (!(notifier.Waiting && (await store.GetBacklogAsync()).OldestPending is null))
+        {
+            if (clock.Elapsed > timeout) return false;
+            await Task.Delay(5);
+        }
         return true;
     }
 
@@ -323,20 +353,22 @@ internal static class StallArm
         await command.ExecuteNonQueryAsync();
     }
 
-    /// <summary>Completes at once, except the publishes it stalls: every <see cref="Every"/>-th (0: none) and the next after <see cref="Arm"/>.</summary>
+    /// <summary>Completes at once, except the publishes it stalls: every <see cref="Every"/>-th (0: none) and the message given to <see cref="StallMessage"/>, once.</summary>
     private sealed class StallingPublisher(TimeSpan stall) : IOutboxPublisher
     {
         private long _count;
-        private int _armed;
+        private object? _target; // a boxed Guid, so it is read and cleared atomically
         public volatile int Every;
         public long Stalled;
 
-        public void Arm() => Volatile.Write(ref _armed, 1);
+        public void StallMessage(Guid id) => Volatile.Write(ref _target, id);
 
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var every = Every;
-            return Interlocked.Exchange(ref _armed, 0) == 1 || (every > 0 && Interlocked.Increment(ref _count) % every == 0)
+            var target = Volatile.Read(ref _target);
+            return (target is Guid id && id == message.Id && Interlocked.CompareExchange(ref _target, null, target) == target)
+                || (every > 0 && Interlocked.Increment(ref _count) % every == 0)
                 ? StallAsync(ct)
                 : new(OutboxPublishResult.Published);
         }
@@ -348,6 +380,35 @@ internal static class StallArm
             Interlocked.Increment(ref Stalled);
             await Task.Delay(stall, ct); // the batch's publish limit cancels it, as it would a real send
             return OutboxPublishResult.Published;
+        }
+    }
+
+    /// <summary>
+    /// The registered notifier, passed through, with the time of the first producer signal after <see cref="Arm"/> and whether
+    /// the worker waits on it. The worker's own wake-ups (startup, poll, error) are not timed.
+    /// </summary>
+    private sealed class SignalClock(IOutboxNotifier inner) : IOutboxNotifier
+    {
+        private int _armed, _waiting;
+        private long _signaledAt;
+        public long SignaledAt => Volatile.Read(ref _signaledAt);
+        public bool Waiting => Volatile.Read(ref _waiting) == 1;
+
+        public void Arm() { Volatile.Write(ref _signaledAt, 0); Volatile.Write(ref _armed, 1); }
+
+        public void SignalNewMessages()
+        {
+            if (Volatile.Read(ref _armed) == 1 && Interlocked.Exchange(ref _armed, 0) == 1) Volatile.Write(ref _signaledAt, Stopwatch.GetTimestamp());
+            inner.SignalNewMessages();
+        }
+
+        public void Wake() => inner.Wake();
+
+        public async ValueTask WaitAsync(CancellationToken ct)
+        {
+            Volatile.Write(ref _waiting, 1);
+            try { await inner.WaitAsync(ct); }
+            finally { Volatile.Write(ref _waiting, 0); }
         }
     }
 

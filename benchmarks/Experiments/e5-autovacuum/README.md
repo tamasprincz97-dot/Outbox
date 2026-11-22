@@ -57,7 +57,11 @@ Two diagnostic options for the claim-bound idea (`docs/performance/ideas-review-
 - `--pin-seconds N` (default 0): a separate session runs `BEGIN; SELECT txid_current();` at one third of the run, holds the
   xmin horizon for N seconds, then rolls back. raw.csv marks the windows inside the pin (`pinned`); runs/*.json has its start and end.
 - `--claim after-last`: each window also explains the claim with `AND id > <highest id whose row is processed>`. This is the
-  completed-prefix floor, a diagnostic only: the proposal bounds by the highest claimed id, which differs.
+  completed-prefix floor, a diagnostic only: the proposal bounds by the highest claimed id, which differs. The summary's
+  claim-buffers table prints, next to the blocks hit, the rows each claim returned (the plan's top-node `Actual Rows`, at most
+  100). The two EXPLAINs run one after the other while producers and the dispatcher run, and SKIP LOCKED passes over the
+  dispatcher's locked rows, so the counts differ by timing (the smoke run showed more bounded rows than unbounded); only bounded
+  rows below unbounded ones over many windows suggest the bound skipped pending rows. raw.csv has `claim_rows` and `bounded_rows`.
 
 Drift is the median window p99 in the last third of the run divided by the median window p99 in the first third. Windows before 10 s are excluded.
 
@@ -78,7 +82,10 @@ The run is shortened from the spec's 1 to 2 hours to 100 s per process:
   Vacuum time itself (throttled by the default 2 ms cost delay in this arm) adds to each cycle and is not counted above.
 - Cleanup runs every 20 s instead of every 5 min.
 
-`summary.md` flags every run with fewer than 3 autovacuum runs, and producer lag or backlog.
+`summary.md` flags every run with fewer than 3 autovacuum runs, and every run that did not keep the rate. A run kept the rate
+when its achieved rate is within 5% of `--rate` and its backlog at the end (produced minus dispatched) is at most 2 s of
+`--rate` (1,000 messages at 500 msg/s). An arm with a run that did not keep it still shows its numbers in the per-arm table,
+each cell prefixed with `not comparable: rate not kept`, so it does not enter the read-p99 comparison.
 
 Options: `--arms shipped,threshold,pgdefault --processes 4 --duration 100 --rate 500 --per-tx 10 --producers 4 --payload 512 --seed-rows 600000 --threshold 10000
 --naptime 15 --sample 5 --batch 100 --cleanup 20 --image postgres:17-alpine --pin-seconds 0 --claim unbounded`.

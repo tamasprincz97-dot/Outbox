@@ -394,6 +394,7 @@ When the owner's `[benchmark-micro]` run (M1) confirms the smoke result: delete 
 - [ ] **Step 2:** `PlanSample` records shared blocks hit and read separately (`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`: `Shared Hit Blocks`, `Shared Read Blocks`), sampled every `--sample` seconds, not only at start and end.
 - [ ] **Step 3:** The summary prints the number of autovacuum runs seen on the table and refuses to print a verdict when it is below 3 ("not enough vacuum cycles: raise --duration or lower --naptime").
 - [ ] **Step 4:** Build (`dotnet build benchmarks/Experiments/e5-autovacuum -c Release`) and smoke-run under a minute with `--duration 30 --naptime 5 --rate 200 --seed-rows 20000`. Expected: a results folder, the refusal message or at least 3 vacuum runs, non-zero hit blocks.
+- Correction (review of `c0173a3`): "under a minute" does not hold for the default four processes and three arms (at least six minutes of measurement). The harness README has the short commands.
 
 ### Task D2: A pinned-horizon arm for E5
 
@@ -401,6 +402,7 @@ When the owner's `[benchmark-micro]` run (M1) confirms the smoke result: delete 
 
 - [ ] **Step 1:** Add `--pin-seconds N` (default 0): a separate connection runs `BEGIN; SELECT txid_current();` at one third of the run and holds it for N seconds, then rolls back. Record the pin's start and end in the window series.
 - [ ] **Step 2:** Add `--claim after-last` as a diagnostic-only second EXPLAIN per sample: the same claim with `AND id > <the highest id whose row is processed>` (one `SELECT max(id) ... WHERE processed_on_utc IS NOT NULL` per sample). This prices the bound of workstream F on the real workload without a library change. Label it "diagnostic, completed-prefix floor": the review notes that the proposal's floor (highest claimed id) differs.
+- Correction (review of `c0173a3`): the rows stay diagnostic and print the rows each claim returned; an arm enters the read-p99 comparison only when its runs kept the rate (plan `2026-11-22-review-round3-ef-nested-saves.md`, Task H2).
 - [ ] **Step 3:** Smoke-run with `--pin-seconds 10`. Expected: hit blocks of the unbounded claim rise during the pin and fall after it; the bounded sample stays flat.
 
 ### Task D3: A single-lane stall arm
@@ -491,6 +493,8 @@ Rules that must hold, each with a test:
 **Conflict to resolve first:** `ideas-review-2026-11-22.md` refuted "ramping lanes up" because the rule "lanes start after a full batch" was measured. This variant changes the rule to "after a full claim". The owner reruns the Tuning stage that measured the rule, with the arm on and off, before it is adopted.
 
 **If it shows no gain:** drop it; E2 already removes the barrier for rows that arrive later, and a whole-broker stall holds every lane either way.
+
+**Added by the review of `c0173a3`:** the first batch is identified directly (by its first message id), not as "the next publish"; at most `ConcurrentBatches` minus one siblings run while it is active; the siblings are joined before a failure returns; and a test covers a partial batch that releases rows.
 
 ---
 
@@ -583,7 +587,7 @@ Already covered above: the `Faulted` mechanism of the EF interceptor (Task A1 re
 
 | Id | Cut | Where | Needs | Size |
 |---|---|---|---|---|
-| K1 | Delete the `Lanes` dispatch-connection mode; `Pooled` stays. E10 measured no end-to-end read difference. `OutboxDispatchConnections`, the `connections` parameters, `IOutboxDispatchSession` and `NewSave(keepConnection:)` go with it. | `Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlLaneOutboxStore.cs`, the two service-collection extensions, `NpgsqlOutboxStore.cs:515-523`, `NpgsqlOutboxCommands.cs:86,98,267`; harnesses e3, e4, e8, e10, e12, Comparisons, Tuning | owner: a public enum and a documented option; breaking, release note | about 175 lines |
+| K1 | Delete the `Lanes` dispatch-connection mode; `Pooled` stays. E10 measured no end-to-end read difference. Review of `c0173a3`: removal also drops public registration signatures (a binary break for callers that omitted the optional argument), and keeping Lanes has a cost of its own (held lanes bypass `Connection Lifetime`; a failed lane clears the pool). `OutboxDispatchConnections`, the `connections` parameters, `IOutboxDispatchSession` and `NewSave(keepConnection:)` go with it. | `Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlLaneOutboxStore.cs`, the two service-collection extensions, `NpgsqlOutboxStore.cs:515-523`, `NpgsqlOutboxCommands.cs:86,98,267`; harnesses e3, e4, e8, e10, e12, Comparisons, Tuning | owner: a public enum and a documented option; breaking, release note | about 175 lines |
 | K2 | Replace `ByteAether.Ulid` with `Guid.CreateVersion7()`; the Abstractions package then has no dependency. | `Princz.Outbox.Abstractions/Utils/OutboxMessageIds.cs` | owner, and a measurement first: ULID generation was tuned (10.2 ns per id) and `GuidBenchmark.cs:31` already has a `MicrosoftGuidVersion7` arm with no recorded verdict | 8 lines, 1 package |
 | K3 | `AsyncExclusiveLock` to `SemaphoreSlim(1,1)` in the RabbitMQ 0.9.1 publisher. Together with the AMQP 1.0 port (workstream I) it removes `DotNext.Threading` from both transports. | `RabbitMqConfirmedChannel.cs:35,68`, `RabbitMqOutboxPublisher.cs:406,436` | a micro arm: `SemaphoreSlim.WaitAsync` allocates under contention, the DotNext lock does not; taken once per send run | 0 lines, 1 package with I |
 | K4 | Delete `MessageTypeHelper.ClearCache` and the generation stamp that exists for it; only a test calls it, and `Add` forbids rebinding an id. | `Princz.Outbox/Utils/MessageTypeHelper.cs:15-17,20-23,35-42,75-84`, `MessageTypeHelperTests.cs:45,52` | nothing; check that no other test relies on clearing between cases | 12 lines plus a 30-line test class |

@@ -213,6 +213,41 @@ class MicroTests(unittest.TestCase):
         self.assertEqual(context, "Runtime: .NET 10.0.15. GC: Concurrent Workstation. CPU: AMD Ryzen 9 9900X. "
                                   "DOTNET_ and COMPlus_ variables of the run: `DOTNET_TieredPGO=0`.")
 
+    def test_an_informational_item_never_recommends_apply(self):
+        # N26: the owner keeps the DotNext lock (K3), so a faster SemaphoreSlim is reported, not applied.
+        self.assertEqual(micro.ITEMS["N26"][1], "informational")
+        for speed in (micro.FASTER, micro.LEVEL, micro.SLOWER):
+            self.assertEqual(micro.recommend("informational", speed, 64, 0, 10), "informational: the owner's decision stands")
+        rows, failures = self.rows([benchmark("N26_RabbitMqSendLock", m, v, r, "Tasks=1")
+                                    for r in range(1, 11) for m, v in (("Control", 1000), ("Semaphore", 500))])
+        self.assertEqual(rows[0].state, micro.FASTER)
+        self.assertNotRegex(micro.render(rows, [], failures, "shared"), r"\| N26 \|.*\| apply \|")
+
+    def test_n25_judges_only_the_cases_the_runner_has_processors_for(self):
+        benchmarks = [benchmark("N25_Amqp10SendGate", m, v, r, f"Threads={t}")
+                      for r in range(1, 11) for t in (1, 4) for m, v in (("Control", 1000), ("CountThenCheck", 500))]
+        with tempfile.TemporaryDirectory() as directory:
+            cells, failures = micro.load(write(directory, benchmarks))
+        rows = micro.judge(cells, 0.05, processors=2)
+        self.assertEqual({row.case: row.state for row in rows}, {"Threads=1": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED})
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N25 \| Threads=1 \|.*\| apply \|")
+        self.assertRegex(text, r"\| N25 \| Threads=4 \|.*\| not judged \|")
+        self.assertEqual(micro.item_state([r for r in rows if r.case == "Threads=4"]), micro.OVERSUBSCRIBED)
+        self.assertEqual({row.state for row in micro.judge(cells, 0.05, processors=4)}, {micro.FASTER})
+        # Without a recorded processor count only the single-threaded case is judged.
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05)}, {"Threads=1": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED})
+
+    def test_the_processor_count_comes_from_the_host_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            write(directory, [benchmark("N25_Amqp10SendGate", "Control", 1000, 1, "Threads=1")])
+            self.assertIsNone(micro.processor_count(directory))
+            full = Path(directory) / "results" / "x-report-full.json"
+            report = json.loads(full.read_text(encoding="utf-8"))
+            report["HostEnvironmentInfo"] = {"LogicalCoreCount": 2}
+            full.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(micro.processor_count(directory), 2)
+
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")
         classes = {match for source in sources for match in re.findall(r"public class ([IMN]\d+)_\w+ : MicroBenchmark", source.read_text(encoding="utf-8-sig"))}

@@ -201,8 +201,10 @@ internal sealed class KafkaMessageScratch
         var payload = GC.AllocateUninitializedArray<byte>(length);
         if (length <= MaxKeptPayload)
         {
-            // Off keeps the last array only and lets go of an alternate an earlier publisher on this thread kept.
-            _alternatePayload = reuseAlternate && _payload.Length <= MaxAlternatePayload ? _payload : [];
+            // Off keeps the last array only and lets go of an alternate an earlier publisher on this thread kept. On, an outgoing
+            // array that is too large to keep leaves the alternate as it is.
+            if (!reuseAlternate) _alternatePayload = [];
+            else if (_payload.Length <= MaxAlternatePayload) _alternatePayload = _payload;
             _payload = payload;
         }
         return payload;

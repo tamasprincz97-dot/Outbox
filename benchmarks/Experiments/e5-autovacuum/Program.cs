@@ -42,6 +42,12 @@ internal sealed record Settings(int Processes, int DurationSeconds, int Rate, in
     /// <summary>An arm with a run that saw fewer autovacuum runs than this gets no verdict; the other arms still do.</summary>
     public const int MinVacuumRuns = 3;
 
+    /// <summary>A run kept the fixed rate when its achieved rate is within this fraction of --rate.</summary>
+    public const double RateTolerance = 0.05;
+
+    /// <summary>A run ended with a comparable backlog when produced - dispatched at the end is at most this many seconds of --rate.</summary>
+    public const int MaxBacklogSeconds = 2;
+
     public static readonly string[] AllArms = ["shipped", "threshold", "pgdefault"];
 
     public static Settings Parse(string[] args)
@@ -66,15 +72,15 @@ internal sealed record Window(double T, int Reads, double P50, double P99, doubl
     double? ApproxDeadPct, double? ApproxFreePct, double? PendingLeafDensity, long? PendingLeafPages, long Produced, long Dispatched, long Deleted,
     PlanSample Claim, PlanSample? Bounded, bool Pinned);
 
-/// <summary>One EXPLAIN (ANALYZE, BUFFERS) of the claim: execution time and the statement's shared blocks hit and read.</summary>
-internal sealed record PlanSample(double Ms, long HitBlocks, long ReadBlocks);
+/// <summary>One EXPLAIN (ANALYZE, BUFFERS) of the claim: execution time, the statement's shared blocks hit and read, and the rows it returned.</summary>
+internal sealed record PlanSample(double Ms, long HitBlocks, long ReadBlocks, long Rows);
 
 internal sealed record RunSummary(string Arm, int Index, int Order, string ServerVersion, Dictionary<string, string> PgSettings,
     double AchievedRate, long ProduceLag, long Backlog, double ReadP50, double ReadP90, double ReadP99, double ReadP999, double ReadMax,
     int ReadCount, double DriftRatio, double FirstThirdP99, double LastThirdP99, long PeakPendingIndexBytes, long FinalPendingIndexBytes,
     long FinalTableBytes, long FinalDeadTup, long Autovacuums, double? ExactDeadPct, double? ExactFreePct, PlanSample StartPlan,
     PlanSample EndPlan, bool Pgstattuple, double[] WindowP99, double? PinStart, double? PinEnd, long[] WindowClaimHits, long[]? WindowBoundedHits,
-    string Reloptions, long TriggerDeadTuples, long TriggerInserts);
+    string Reloptions, long TriggerDeadTuples, long TriggerInserts, long[] WindowClaimRows, long[]? WindowBoundedRows);
 
 internal static class Program
 {
@@ -422,8 +428,8 @@ internal static class Program
                 windows.Add(await Sample(admin, t, reads, pgstattuple, p, d, x, claim, bounded, pinned));
                 var w = windows[^1];
                 Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
-                    $"[e5 {arm}#{index}] t={w.T:F0}s p99={w.P99:F2}ms pendingIdx={w.PendingIndexBytes / 1024}KiB dead={w.DeadTup} av={w.Autovacuums - avBase} claim={w.Claim.Ms:F3}ms hit={w.Claim.HitBlocks} read={w.Claim.ReadBlocks}") +
-                    (bounded is null ? "" : string.Create(CultureInfo.InvariantCulture, $" bounded={bounded.Ms:F3}ms hit={bounded.HitBlocks} read={bounded.ReadBlocks}")) +
+                    $"[e5 {arm}#{index}] t={w.T:F0}s p99={w.P99:F2}ms pendingIdx={w.PendingIndexBytes / 1024}KiB dead={w.DeadTup} av={w.Autovacuums - avBase} claim={w.Claim.Ms:F3}ms hit={w.Claim.HitBlocks} read={w.Claim.ReadBlocks} rows={w.Claim.Rows}") +
+                    (bounded is null ? "" : string.Create(CultureInfo.InvariantCulture, $" bounded={bounded.Ms:F3}ms hit={bounded.HitBlocks} read={bounded.ReadBlocks} rows={bounded.Rows}")) +
                     (pinned ? " PINNED" : ""));
                 if (Stopwatch.GetElapsedTime(started).TotalSeconds >= s.DurationSeconds) break;
             }
@@ -455,14 +461,15 @@ internal static class Program
             last / first, first, last, windows.Max(w => w.PendingIndexBytes), lastWindow.PendingIndexBytes, lastWindow.TableBytes,
             lastWindow.DeadTup, lastWindow.Autovacuums - avBase, exactDead, exactFree, startPlan, endPlan, pgstattuple,
             windows.Select(w => w.P99).ToArray(), double.IsNaN(pinStart) ? null : pinStart, double.IsNaN(pinEnd) ? null : pinEnd,
-            windows.Select(w => w.Claim.HitBlocks).ToArray(), s.Claim == "after-last" ? windows.Select(w => w.Bounded!.HitBlocks).ToArray() : null, reloptions, trigger, insertTrigger);
+            windows.Select(w => w.Claim.HitBlocks).ToArray(), s.Claim == "after-last" ? windows.Select(w => w.Bounded!.HitBlocks).ToArray() : null, reloptions, trigger, insertTrigger,
+            windows.Select(w => w.Claim.Rows).ToArray(), s.Claim == "after-last" ? windows.Select(w => w.Bounded!.Rows).ToArray() : null);
 
         var name = Path.Combine(output, "runs", run);
         await File.WriteAllTextAsync(name + ".json", JsonSerializer.Serialize(summary, Json));
-        var csv = new StringBuilder("order,arm,process,t_s,reads,read_p50_ms,read_p99_ms,read_max_ms,pending_rows,table_bytes,pending_index_bytes,indexes_bytes,n_live_tup,n_dead_tup,autovacuum_count,autoanalyze_count,vacuum_phase,approx_dead_pct,approx_free_pct,pending_leaf_density,pending_leaf_pages,produced,dispatched,deleted,claim_ms,claim_hit_blocks,claim_read_blocks,bounded_ms,bounded_hit_blocks,bounded_read_blocks,pinned\n");
+        var csv = new StringBuilder("order,arm,process,t_s,reads,read_p50_ms,read_p99_ms,read_max_ms,pending_rows,table_bytes,pending_index_bytes,indexes_bytes,n_live_tup,n_dead_tup,autovacuum_count,autoanalyze_count,vacuum_phase,approx_dead_pct,approx_free_pct,pending_leaf_density,pending_leaf_pages,produced,dispatched,deleted,claim_ms,claim_hit_blocks,claim_read_blocks,claim_rows,bounded_ms,bounded_hit_blocks,bounded_read_blocks,bounded_rows,pinned\n");
         foreach (var w in windows)
             csv.AppendLine(string.Create(CultureInfo.InvariantCulture,
-                $"{order},{arm},{index},{w.T:F1},{w.Reads},{w.P50:F3},{w.P99:F3},{w.Max:F3},{w.Pending},{w.TableBytes},{w.PendingIndexBytes},{w.IndexesBytes},{w.LiveTup},{w.DeadTup},{w.Autovacuums - avBase},{w.Autoanalyzes},{w.VacuumPhase},{w.ApproxDeadPct},{w.ApproxFreePct},{w.PendingLeafDensity},{w.PendingLeafPages},{w.Produced},{w.Dispatched},{w.Deleted},{w.Claim.Ms:F3},{w.Claim.HitBlocks},{w.Claim.ReadBlocks},{w.Bounded?.Ms:F3},{w.Bounded?.HitBlocks},{w.Bounded?.ReadBlocks},{(w.Pinned ? 1 : 0)}"));
+                $"{order},{arm},{index},{w.T:F1},{w.Reads},{w.P50:F3},{w.P99:F3},{w.Max:F3},{w.Pending},{w.TableBytes},{w.PendingIndexBytes},{w.IndexesBytes},{w.LiveTup},{w.DeadTup},{w.Autovacuums - avBase},{w.Autoanalyzes},{w.VacuumPhase},{w.ApproxDeadPct},{w.ApproxFreePct},{w.PendingLeafDensity},{w.PendingLeafPages},{w.Produced},{w.Dispatched},{w.Deleted},{w.Claim.Ms:F3},{w.Claim.HitBlocks},{w.Claim.ReadBlocks},{w.Claim.Rows},{w.Bounded?.Ms:F3},{w.Bounded?.HitBlocks},{w.Bounded?.ReadBlocks},{w.Bounded?.Rows},{(w.Pinned ? 1 : 0)}"));
         await File.WriteAllTextAsync(name + ".csv", csv.ToString());
     }
 
@@ -505,8 +512,10 @@ internal static class Program
         await tx.RollbackAsync();
         var root = doc.RootElement[0];
         var plan = root.GetProperty("Plan");
+        // "Actual Rows" of the top node (LockRows, one loop) is what the claim returned; PostgreSQL 18 prints it as a decimal.
         return new PlanSample(root.GetProperty("Execution Time").GetDouble(),
-            plan.GetProperty("Shared Hit Blocks").GetInt64(), plan.GetProperty("Shared Read Blocks").GetInt64());
+            plan.GetProperty("Shared Hit Blocks").GetInt64(), plan.GetProperty("Shared Read Blocks").GetInt64(),
+            (long)plan.GetProperty("Actual Rows").GetDouble());
     }
 
     /// <summary>
@@ -557,15 +566,17 @@ internal static class Program
             md.AppendLine(CultureInfo.InvariantCulture,
                 $"| {r.Order} | {r.Arm} | {r.Index} | {F(r.AchievedRate, "F0")} | {r.Backlog} | {r.Autovacuums} | {F(r.ReadP50)} | {F(r.ReadP90)} | {F(r.ReadP99)} | {F(r.ReadP999)} | {F(r.ReadMax)} | {F(r.FirstThirdP99)} | {F(r.LastThirdP99)} | {F(r.DriftRatio)} | {Kib(r.PeakPendingIndexBytes)} | {Kib(r.FinalPendingIndexBytes)} | {Kib(r.FinalTableBytes)} | {r.FinalDeadTup} | {F(r.ExactDeadPct ?? double.NaN)} | {F(r.ExactFreePct ?? double.NaN)} | {Plan(r.StartPlan)} | {Plan(r.EndPlan)} | {(r.PinStart is { } a ? $"{F(a, "F0")}-{F(r.PinEnd ?? double.NaN, "F0")}" : "")} | {Spark(r.WindowP99)} |");
         md.AppendLine().AppendLine("## Claim buffers per window").AppendLine();
-        md.AppendLine("Shared blocks hit by `EXPLAIN (ANALYZE, BUFFERS)` of the fresh claim, sampled every window (raw.csv has hit and read per window). " +
+        md.AppendLine("Shared blocks hit by `EXPLAIN (ANALYZE, BUFFERS)` of the fresh claim, sampled every window, and the rows the claim returned " +
+            "(LIMIT 100; raw.csv has hit, read and rows per window). " +
             "`bounded` is diagnostic only, the completed-prefix floor (`AND id >` the highest id with `processed_on_utc IS NOT NULL`): " +
-            "the proposal's floor, the highest claimed id, differs.").AppendLine();
-        md.AppendLine("| # | arm | claim hit min / median / max | per window | bounded hit min / median / max | per window |").AppendLine("|---|---|---|---|---|---|");
+            "the proposal's floor, the highest claimed id, differs. The two EXPLAINs run one after the other while producers and the dispatcher run " +
+            "(SKIP LOCKED passes over the dispatcher's locked rows), so their row counts differ by timing; only bounded rows below claim rows over many windows suggest the bound skipped pending rows.").AppendLine();
+        md.AppendLine("| # | arm | claim hit min / median / max | per window | claim rows min / median / max | bounded (diagnostic) hit min / median / max | per window | bounded (diagnostic) rows min / median / max |").AppendLine("|---|---|---|---|---|---|---|---|");
         foreach (var r in runs)
         {
             string Range(long[]? v) => v is not { Length: > 0 } ? "n/a" : $"{v.Min()} / {F(Median(v.Select(x => (double)x).ToArray()), "F0")} / {v.Max()}";
             string Bars(long[]? v) => v is null ? "" : Spark(v.Select(x => (double)x).ToArray());
-            md.AppendLine($"| {r.Order} | {r.Arm} | {Range(r.WindowClaimHits)} | {Bars(r.WindowClaimHits)} | {Range(r.WindowBoundedHits)} | {Bars(r.WindowBoundedHits)} |");
+            md.AppendLine($"| {r.Order} | {r.Arm} | {Range(r.WindowClaimHits)} | {Bars(r.WindowClaimHits)} | {Range(r.WindowClaimRows)} | {Range(r.WindowBoundedHits)} | {Bars(r.WindowBoundedHits)} | {Range(r.WindowBoundedRows)} |");
         }
         md.AppendLine().AppendLine("## Vacuum cycles").AppendLine();
         md.AppendLine("Autovacuum runs seen on outbox.outbox_messages per run: " + string.Join(", ", runs.Select(r => $"{r.Order} ({r.Arm}): {r.Autovacuums}"))).AppendLine();
@@ -590,7 +601,10 @@ internal static class Program
             return md.ToString();
         }
         md.AppendLine().AppendLine("## Per arm (min / median / max over processes)").AppendLine();
-        md.AppendLine("An arm with too few vacuum cycles shows `not enough vacuum cycles` instead of numbers.").AppendLine();
+        md.AppendLine("An arm with too few vacuum cycles shows `not enough vacuum cycles` instead of numbers. " +
+            string.Create(CultureInfo.InvariantCulture, $"An arm enters the comparison only when every run kept the fixed rate (achieved within {Settings.RateTolerance * 100:F0}% of {s.Rate} msg/s) ") +
+            string.Create(CultureInfo.InvariantCulture, $"and ended with a backlog of at most {Settings.MaxBacklogSeconds} s of production ({Settings.MaxBacklogSeconds * s.Rate} msgs); ") +
+            "otherwise its numbers carry `not comparable: rate not kept`.").AppendLine();
         md.AppendLine("| metric | " + string.Join(" | ", s.Arms) + " |").AppendLine("|---|" + string.Concat(s.Arms.Select(_ => "---|")));
         (string Name, Func<RunSummary, double> Get, string Format)[] metrics =
         [
@@ -609,7 +623,8 @@ internal static class Program
             {
                 if (!judged.Contains(arm)) return "not enough vacuum cycles";
                 var v = runs.Where(r => r.Arm == arm).Select(get).Order().ToArray();
-                return $"{F(v[0], format)} / {F(Median(v), format)} / {F(v[^1], format)}";
+                var numbers = $"{F(v[0], format)} / {F(Median(v), format)} / {F(v[^1], format)}";
+                return runs.Where(r => r.Arm == arm).All(r => KeptRate(s, r)) ? numbers : "not comparable: rate not kept: " + numbers;
             }
             md.AppendLine($"| {name} | " + string.Join(" | ", s.Arms.Select(Cell)) + " |");
         }
@@ -622,12 +637,21 @@ internal static class Program
         md.AppendLine().AppendLine("## Validity checks").AppendLine();
         foreach (var r in runs.Where(r => r.Autovacuums < Settings.MinVacuumRuns))
             md.AppendLine($"- {r.Arm} run {r.Order} saw {r.Autovacuums} autovacuum runs (need {Settings.MinVacuumRuns}): {Raise(r.Arm)}.");
-        foreach (var r in runs.Where(r => r.ProduceLag > s.Rate * 2 || r.Backlog > s.Rate * 2))
-            md.AppendLine($"- run {r.Order}: producers lagged {r.ProduceLag} msgs or backlog {r.Backlog}; the rate was not fixed.");
+        foreach (var r in runs.Where(r => !KeptRate(s, r)))
+            md.AppendLine(string.Create(CultureInfo.InvariantCulture,
+                $"- {r.Arm} run {r.Order}: not comparable: rate not kept: achieved {r.AchievedRate:F0} msg/s (target {s.Rate}, need within {Settings.RateTolerance * 100:F0}%), backlog {r.Backlog} (need at most {Settings.MaxBacklogSeconds * s.Rate}), producers lagged {r.ProduceLag} msgs."));
         md.AppendLine().AppendLine("Pending index = IX_outbox_messages_fresh + IX_outbox_messages_due bytes; leaf density/pages are of the fresh index. " +
             "statements.csv and relations.csv are written per run (pg_stat_statements reset at run start; relations at run end).");
         md.AppendLine().AppendLine("Window p99 sparkline is per run on its own scale (min to max). Raw per-window rows: raw.csv.");
     }
+
+    /// <summary>
+    /// True when the run kept the fixed rate (achieved within <see cref="Settings.RateTolerance"/> of --rate) and ended with a
+    /// comparable backlog (produced - dispatched at most <see cref="Settings.MaxBacklogSeconds"/> s of --rate, the bound the
+    /// validity check used before). Only an arm whose runs all pass enters the comparison.
+    /// </summary>
+    private static bool KeptRate(Settings s, RunSummary r) =>
+        Math.Abs(r.AchievedRate - s.Rate) <= Settings.RateTolerance * s.Rate && r.Backlog <= (long)Settings.MaxBacklogSeconds * s.Rate;
 
     /// <summary>True when the arm has runs and every one of them saw at least <see cref="Settings.MinVacuumRuns"/> autovacuums.</summary>
     private static bool HasEnoughVacuums(List<RunSummary> runs, string arm) =>
