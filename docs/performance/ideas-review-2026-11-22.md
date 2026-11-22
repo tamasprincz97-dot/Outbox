@@ -1,5 +1,7 @@
 # Performance ideas that survived adversarial verification
 
+A second pass on the same day added four ideas with probes: `ideas-review-2026-11-22-second-pass.md`.
+
 None of these gains are measured. Every figure below is an estimate from reading the code or from older leads, and stays "not measured" until the owner runs the stated measurement. The ranking puts database round trips, lock-hold time and broker I/O on the dispatch and write paths first, and CPU or allocation per message after them.
 
 ## 1. Confluent publisher: default linger.ms to 0 when the caller sets no linger
@@ -198,4 +200,5 @@ None of these gains are measured. Every figure below is an estimate from reading
 - **Detaching outbox entities after a successful interceptor save:** it loses messages under EF's `SaveChanges(acceptAllChangesOnSuccess: false)` + retry pattern. The gain is small producer-side CPU.
 - **Pooling AMQP 1.0 per-send message objects:** the owner already rejected a similar item (the pooled Task.WaitAsync waiter, about 3% of the lead). This path is bound by round trips, the pooling is as fragile as the reverted SaveAttempt pool, and the object could be reused while AMQPNetLite's outcome callback still holds it.
 - **NATS JetStream atomic batch publish:** `PublishParallelism >= BatchSize` already gives about one round trip per batch. A duplicate id rejects the whole atomic batch (err 10201), which turns at-least-once resends into fallbacks that send one message at a time.
+- **Saving by `ctid` instead of by id** (a Tid Scan in place of the primary key lookups): a probe showed at most about 0.03 ms per 100-row batch, below what a run can show, and a partitioned table would also need `tableoid`. See `ideas-review-2026-11-22-second-pass.md`.
 - **Configurable zstd level (1 or negative levels):** it saves sub-microsecond CPU in an opt-in serializer by giving up the row and WAL size that are the reason to choose ZstdDictionary. A Zstd1-Dict sizes arm would at most support a documentation note.
