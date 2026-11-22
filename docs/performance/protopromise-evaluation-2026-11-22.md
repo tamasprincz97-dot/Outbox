@@ -74,12 +74,37 @@ of which return `Task`/`ValueTask` and take `CancellationToken`; the hosted serv
 ## Benchmarks
 
 `Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs`, in the micro A/B shape (`Control` against
-candidates, items `P01` and `P02` in `benchmarks/Outbox.Micro/micro.py`). The package is referenced by the benchmark
-project only.
+candidates, items `P01` to `P06` in `benchmarks/Outbox.Micro/micro.py`). The package is referenced by the benchmark
+project only. [protopromise-benchmarks-guide.md](protopromise-benchmarks-guide.md) is the step-by-step guide to running
+them on another machine, with every arm explained.
+
+Every hot-path async method of the library is covered by one of the six shapes:
+
+| Hot-path method | Per | Item |
+|---|---|---|
+| `OutboxDispatcher.PublishAtAsync` (lone publish, parallelism 1, alone retry) | message | P01, P04 |
+| `RabbitMqOutboxPublisher.SendAsync` over `RabbitMqConfirmedChannel.SendAsync` (lock contended, channel closed) | message | P03 |
+| Kafka, NATS and AMQP 1.0 `PublishAsync` (one or two pooled layers over a waiter; N14, N15) | message | P01, P03 |
+| `RabbitMqConfirmedChannel`'s send lock (DotNext `AsyncExclusiveLock`) | message | P06 |
+| `NpgsqlInboxRepository.BeginProcessingAsync`, the session's `CommitAsync` | delivery | P05 |
+| `OutboxPhaseDeadline` (read, publish and save deadlines) | phase | P02 |
+| `OutboxDispatcher.DispatchAsync`, `OutboxPipeline` lanes, the store's `ReadBatchAsync` and `SaveAsync` | batch | P01 at `InFlight` 1 and 64 |
+| `NpgsqlOutboxUnitOfWork.CommitAsync` | producer commit | P01 at `InFlight` 1 |
+
+The per-batch and per-commit methods run one at a time per lane (or four with `ConcurrentBatches` 4, which `InFlight` 64
+stands for as four windows of 16), so the pooling builder rarely misses there and P01 at `InFlight` 1 already shows what
+a promise would change. Not covered, with the reason: the notifier (`OutboxNotifier`, a bounded `Channel` signalled per
+commit; its cost is `TryWrite`, which N13 measures, and its reader wakes once per cycle), the retry and cleanup services
+(per minute, not per message), and Npgsql's and RabbitMQ.Client's own state machines, which a promise in the library
+cannot replace.
+
+**P03_PublisherLayers**, **P04_CrossThreadCompletion**, **P05_InboxDelivery** and **P06_SendLock** were added after the
+runs below; the guide describes them. Only their dry job has run (every case executes and its outcome check passes).
 
 **P01_PublishStateMachine**: the dispatcher's per-message method (await the publisher's waiter, classify, store the
 outcome) on each return type. A batch starts `InFlight` (1 or 16) from one thread, the waiters complete them, and each
-result is read once. `Pending` false completes the waiter first, so nothing suspends.
+result is read once. `Pending` false completes the waiter first, so nothing suspends. `InFlight` 64 and the
+`ControlAgain` A/A arm were added after the runs below.
 
 | Arm | What it is |
 |---|---|
@@ -162,10 +187,15 @@ What this lead shows:
 On a quiet host, out of process (each case in its own process, so the flowing-context switch does not leak):
 
 ```
-dotnet run -c Release --project Princz.Outbox.Benchmark -- --filter *P01_* *P02_*
+MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 bash ci/micro-measure.sh
 ```
 
-Or through the micro workflow (commit-message marker `[benchmark-micro]`), which judges the per-round ratios.
+[protopromise-benchmarks-guide.md](protopromise-benchmarks-guide.md) has the host preparation, the report and how to
+read each item. `MICRO_FILTER` is new in `ci/micro-measure.sh`; without it the script runs every micro class as before.
+
+**The micro workflow now runs these items too.** The commit-message marker `[benchmark-micro]` runs every class in
+`Benchmarks/Micro`, and the six items add 81 cases to the 109 a round had. Five rounds fit the workflow's 180-minute
+timeout by the earlier estimate (101 cases took 58 minutes for five rounds); ten rounds no longer do. Not measured.
 
 What would make internal use worth it: `AsyncPromise` or `PromiseFlowingContext` ahead of `Control` in time at
 `InFlight` 16 and pending, with its 0 B confirmed, and no worse than `Control` at `InFlight` 1. Even then the gain is
@@ -173,14 +203,15 @@ about 86 B per message out of about 350 B, against the global switch of point 2.
 
 ## Not measured, not checked
 
-- No arm runs on more than one thread: the waiters complete on the benchmark thread. The spin-locked pool under 24
-  threads, and boxes returned on the completing thread, are not measured.
+- P04 is the only item on two threads (the waiters complete on a completer thread). The spin-locked pool under more
+  threads is not measured.
 - The real publishers and the end-to-end dispatch were not changed or run with ProtoPromise.
 - `ProtoPromise.Analyzer`, `AsyncEnumerable<T>`, the channels, locks and promise groups were read about only: the library
   has no use for them that the BCL does not already cover.
-- Not checked: whether the BCL pool's per-core cache size can be raised by the runtime's undocumented
-  `DOTNET_SYSTEM_THREADING_POOLINGASYNCVALUETASKSCACHESIZE` variable, which would remove the same miss without a
-  dependency. A `Control` arm with that variable set is the next probe to add if the owner wants it.
+- Checked, and no: the BCL pool's cache cannot be enlarged. `PoolingAsyncValueTaskMethodBuilderT.cs` in dotnet/runtime
+  (main, read 2026-11-22) keeps one box in a thread-static field and one per core in an array of
+  `Environment.ProcessorCount` slots; no environment variable or AppContext switch sizes it. The variable an earlier
+  draft of this page named does not exist, so there is no configuration-only fix to compare against.
 - Vendoring the ProtoPromise source as internal types (MIT) would remove points 2 and 3: the copy's `Promise.Config`
   and pools would be the library's own, not shared with the host. The cost is 239 source files to keep in step
   with upstream, and every rule of the library's analyzers on them. Not tried.

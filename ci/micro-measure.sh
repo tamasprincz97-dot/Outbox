@@ -6,6 +6,8 @@
 # OUTBOX_MICRO_ROUNDS, else 5. MICRO_AFFINITY is a processor mask for the measured processes (12 is cores 2 and 3); see
 # benchmarks/Outbox.Micro/dedicated-host.md. MICRO_WARMUP, MICRO_ITERATIONS and MICRO_ITERATION_TIME (milliseconds) set
 # the schedule within a process, so a shorter one can be compared with the default (methodology review, fix 11).
+# MICRO_FILTER narrows the cases (default every micro class), e.g. 'Princz.Outbox.Benchmark.Micro.P0*' for the ProtoPromise
+# items of docs/performance/protopromise-benchmarks-guide.md.
 set -uo pipefail
 
 workspace=$PWD
@@ -36,7 +38,7 @@ env | grep -E '^(DOTNET|COMPlus)_' > results/micro/environment.txt || true
 # rows), so BenchmarkDotNet's cost of calling it, under 1 ns per operation, is not measured apart: evaluating it would
 # add variance.
 locked dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- \
-  --filter 'Princz.Outbox.Benchmark.Micro.*' --launchCount 1 --warmupCount "$warmup" --iterationCount "$iterations" \
+  --filter "${MICRO_FILTER:-Princz.Outbox.Benchmark.Micro.*}" --launchCount 1 --warmupCount "$warmup" --iterationCount "$iterations" \
   --iterationTime "$iteration_time" --noOverheadEvaluation --buildTimeout 600 $affinity \
   --artifacts "$workspace/results/micro" > "$workspace/results/micro.log" 2>&1 \
   || echo "warning: a micro benchmark failed; see the report and results/micro.log."
