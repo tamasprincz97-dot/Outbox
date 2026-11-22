@@ -4,12 +4,41 @@ This file records one long session that worked through `docs/superpowers/plans/2
 (the plan written from the external review of `977238d`). It lists every change, every result, the decisions the owner made,
 what did not work, the assumptions, the open questions (written so they can be asked as they stand) and the next steps.
 
-Branch `feat/masstransit-wolverine-interop`, base commit `8e043cd`. **Nothing is committed.** Everything below is in the
-working tree.
+Branch `feat/masstransit-wolverine-interop`, base commit `8e043cd`.
+
+## 0. Latest state (end of session, 2026-11-22 evening): read this first
+
+- **Committed:** everything in one commit, `3ace9ba` ("fix: review fixes of 977238d, Kafka reuse option, E10 latency
+  sweep, new benchmarks"), 35 files, owner decision Q3 = B. No AI attribution. **Not pushed, no pull request.**
+  `auto-vasarlas/` (untracked, unrelated) left out on purpose.
+- **No background job is running.** `bctab5kv3` finished at 16:32:59 with exit 0; container `outbox-e10-pg` removed.
+- **E10 latency sweep: done.** 5 runs per arm and delay, delays 0, 0.5, 1, 2 and 5 ms one way (SELECT 1 p50 0.29, 1.35,
+  2.44, 4.45, 10.46 ms), `ConcurrentBatches` 1 and 4, 2 h 9 min, Windows workstation. Result: **no delay met the rule
+  for either cb**. Clause 1a (drain not slower) passed everywhere; 1b (read p50 lower, ranges apart) "insufficient"
+  everywhere. Per-run lanes/pooled read p50 ratios 0.96 to 1.17 at 0 ms, 0.97 to 1.02 from 0.5 ms on. Drain msg/s the
+  same (cb1: 13.1k at 0 ms down to 3.5k at 5 ms; cb4: 40k down to 13.7k). Two msg/s ratios of 1.60/1.61 are single slow
+  Pooled reps, not a Lanes gain. Nothing lost in P4 (backend kill) or P5 (restart) at any delay. One claim costs about
+  one round trip + 0.4 to 0.5 ms in both modes. Not measured: cb above 4, round trips above 10.5 ms, jitter or loss,
+  a real remote server, a pooler.
+- **Docs written with the E10 result:** `docs/performance/experiments-2026-11-08.md` (E10, "Latency sweep" with the full
+  table and verdict), `docs/performance/options.md` (new section "Dispatch connections: Pooled or Lanes"), README Lanes
+  paragraph ("keep Pooled unless your own measurement shows otherwise"), release notes (E10 harness line).
+- **N26 (K3 lock benchmark): dry job passed**, 12 cases, 2 s; dry timings are noise. Default job not run.
+- **N24:** default-job lead recorded (section 3.6; options.md; release notes).
+- **Full suite:** last run 1,371 passed on both layouts. Not re-run after the final edits, which touched only docs.
+- **New open question Q14** (section 6): K1 after the sweep, delete `Lanes`? Options (a) delete (breaking),
+  (b) keep opt-in with the "no gain" note (current state), (c) measure cb 8/16 and a 20 to 50 ms round trip first.
+- **Still open to ask, in the owner's style** (business operation first, simple terms, concrete numbers, reasons and
+  evidence per option): Q14, Q1 (end-of-drain fix: E2 or several workers with a shared cap), Q2 (stall settings),
+  Q5 (E3), Q8 (K6), Q9 (K5 rest), Q10 (K8), Q11 (assumptions A4 to A8), Q12 (stale README sentence about
+  `SavedChanges`), Q13 (gated items, informational). Decided: Q3 = B (done), Q4 = later, Q6 = keep ULID, Q7 = keep the
+  DotNext lock, benchmark built.
+- **Next:** ask those questions; then act on the answers. Push or a pull request only on the owner's word. Long
+  measurements (M1 to M8, N26 default job) only when the owner starts them.
 
 ---
 
-## 1. State at the time of writing
+## 1. State at the time of writing (history; superseded by section 0)
 
 Two background jobs were still running when this file was written. After a context compaction, check them first.
 
