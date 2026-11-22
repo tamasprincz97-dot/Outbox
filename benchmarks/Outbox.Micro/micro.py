@@ -83,6 +83,8 @@ ITEMS = {
     "N20": ("EF unit of work: compare-exchange instead of a semaphore", "new"),
     "N21": ("One clock reading per unit of work", "new"),
     "N22": ("Per-type serializers: what a selector costs the Array writer", "new"),
+    "N23": ("Wolverine: wait for a pending send with Task.WaitAsync or ValueTaskSupplement WhenAny", "new"),
+    "N24": ("Kafka: keep a second payload array for alternating lengths", "new"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),

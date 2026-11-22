@@ -24,8 +24,11 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
 
         public void ApplyCorrelation(IMessageContext originator, Envelope outgoing)
         {
-            // The bus stamps its ambient parent before invoking this rule. Only the outbox bus uses the stored value.
-            if (ReferenceEquals(originator, bus)) outgoing.ParentId = WolverineOutboxPublisher.StoredParent;
+            // The bus stamps its ambient parent before invoking this rule. Only the outbox bus uses the stored value, and only
+            // for the envelope it was stored for: a rule run on another thread loses the parent instead of taking another's.
+            if (!ReferenceEquals(originator, bus)) return;
+            var stored = WolverineOutboxPublisher.StoredParent;
+            outgoing.ParentId = stored.Id == outgoing.Id ? stored.Parent : null;
         }
     }
 

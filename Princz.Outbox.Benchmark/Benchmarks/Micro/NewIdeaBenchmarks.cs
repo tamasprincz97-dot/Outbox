@@ -1,4 +1,3 @@
-using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
@@ -130,7 +129,7 @@ public class N06_ContentTypeBytes : MicroBenchmark
     public void Setup()
     {
         foreach (var format in _formats)
-            if (!BySwitch(format).AsSpan().SequenceEqual(OutboxWireText.Utf8(OutboxWireText.ContentType(null, null, format)))) ThrowHelper.ThrowInvalidOperationException("The arms disagree.");
+            if (!BySwitch(format).AsSpan().SequenceEqual(OutboxWireText.Utf8(OutboxWireText.ContentType(null, null, format)))) throw new InvalidOperationException("The arms disagree.");
     }
 
     [Benchmark(Baseline = true)]
@@ -210,7 +209,7 @@ public class N07_TimeOrderedCheck : MicroBenchmark
         var ms = OutboxMessageIds.GetUnixMilliseconds(id);
         var floor = OutboxMessageIds.MinTimestamp.ToUnixTimeMilliseconds();
         if (maxAge is { } age) floor = Math.Max(floor, (now - age).ToUnixTimeMilliseconds());
-        if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds()) ThrowHelper.ThrowArgumentException("not time-ordered");
+        if (ms < floor || ms > (now + maxClockSkew).ToUnixTimeMilliseconds()) throw new ArgumentException("not time-ordered");
     }
 
     private static void EnsureOnTicks(Guid id, DateTimeOffset now, TimeSpan maxClockSkew, TimeSpan? maxAge)
@@ -218,7 +217,7 @@ public class N07_TimeOrderedCheck : MicroBenchmark
         var ms = OutboxMessageIds.GetUnixMilliseconds(id);
         var nowTicks = now.UtcTicks;
         var floor = maxAge is { } age ? Math.Max(MinUnixMs, (nowTicks - age.Ticks) / TimeSpan.TicksPerMillisecond - UnixEpochMs) : MinUnixMs;
-        if (ms < floor || ms > (nowTicks + maxClockSkew.Ticks) / TimeSpan.TicksPerMillisecond - UnixEpochMs) ThrowHelper.ThrowArgumentException("not time-ordered");
+        if (ms < floor || ms > (nowTicks + maxClockSkew.Ticks) / TimeSpan.TicksPerMillisecond - UnixEpochMs) throw new ArgumentException("not time-ordered");
     }
 }
 
@@ -316,9 +315,9 @@ public class N09_JsonWriterSlot : MicroBenchmark
     private sealed class ParkingBuffer : System.Buffers.IBufferWriter<byte>
     {
         public static readonly ParkingBuffer Instance = new();
-        public void Advance(int count) => ThrowHelper.ThrowInvalidOperationException("The parked JSON writer cannot be written to.");
-        public Memory<byte> GetMemory(int sizeHint = 0) => ThrowHelper.ThrowInvalidOperationException<Memory<byte>>("The parked JSON writer cannot be written to.");
-        public Span<byte> GetSpan(int sizeHint = 0) => throw ThrowHelper.ThrowInvalidOperationException<Exception>("The parked JSON writer cannot be written to.");
+        public void Advance(int count) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
+        public Memory<byte> GetMemory(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
+        public Span<byte> GetSpan(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
     }
 
     [ThreadStatic] private static Utf8JsonWriter? t_writer;

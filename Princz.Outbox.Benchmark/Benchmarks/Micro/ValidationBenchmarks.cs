@@ -1,4 +1,3 @@
-using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Buffers.Text;
 using System.Globalization;
@@ -36,9 +35,9 @@ internal static class Ownership
         for (var i = 0; i < outcomes.Length; i++)
         {
             ref readonly var outcome = ref outcomes[i];
-            if (i > 0 && outcome == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
+            if (i > 0 && outcome == outcomes[i - 1]) throw new InvalidOperationException("An outbox message has more than one outcome.");
             while (position < owned.Length && owned[position].CompareTo(outcome) < 0) position++;
-            if (position == owned.Length || owned[position] != outcome) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
+            if (position == owned.Length || owned[position] != outcome) throw new InvalidOperationException("An outbox outcome does not belong to this batch.");
         }
         if (rented is not null) ArrayPool<Guid>.Shared.Return(rented);
     }
@@ -63,9 +62,9 @@ internal static class Ownership
         for (var i = 0; i < outcomes.Length; i++)
         {
             ref readonly var outcome = ref outcomes[i];
-            if (i > 0 && outcome == outcomes[i - 1]) ThrowHelper.ThrowInvalidOperationException("An outbox message has more than one outcome.");
+            if (i > 0 && outcome == outcomes[i - 1]) throw new InvalidOperationException("An outbox message has more than one outcome.");
             while (position < owned.Length && owned[position].CompareTo(outcome) < 0) position++;
-            if (position == owned.Length || owned[position] != outcome) ThrowHelper.ThrowInvalidOperationException("An outbox outcome does not belong to this batch.");
+            if (position == owned.Length || owned[position] != outcome) throw new InvalidOperationException("An outbox outcome does not belong to this batch.");
         }
         if (rented is not null) ArrayPool<Guid>.Shared.Return(rented);
     }
@@ -232,7 +231,7 @@ public class M17_TypeNameUtf8 : MicroBenchmark
     private static byte[] Format(int typeId)
     {
         Span<byte> buffer = stackalloc byte[11];
-        if (!Utf8Formatter.TryFormat(typeId, buffer, out var written)) ThrowHelper.ThrowInvalidOperationException();
+        if (!Utf8Formatter.TryFormat(typeId, buffer, out var written)) throw new InvalidOperationException();
         return buffer[..written].ToArray();
     }
 }

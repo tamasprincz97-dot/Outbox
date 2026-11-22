@@ -1,4 +1,3 @@
-using CommunityToolkit.Diagnostics;
 using System.Runtime.InteropServices;
 using BenchmarkDotNet.Attributes;
 using Npgsql;
@@ -30,7 +29,7 @@ public class N19_ResetBoundInserts : MicroBenchmark
         // ! Bind stores the connection and the transaction and never calls them; TryReset drops them again.
         _afterLargeUnit.Bind(null!, null!, rows, _content, end: true);
         _afterLargeUnit.TryReset();
-        if (_afterLargeUnit.Cached != 1024) ThrowHelper.ThrowInvalidOperationException("The large unit was not cached.");
+        if (_afterLargeUnit.Cached != 1024) throw new InvalidOperationException("The large unit was not cached.");
     }
 
     [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]

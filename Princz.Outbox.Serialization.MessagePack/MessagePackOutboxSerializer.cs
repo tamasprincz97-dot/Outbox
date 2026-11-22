@@ -1,4 +1,3 @@
-using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Text.Json;
 using MessagePack;
@@ -82,7 +81,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
     public OutboxContentFormat Format { get; }
 
     [System.Diagnostics.CodeAnalysis.DoesNotReturn, System.Diagnostics.StackTraceHidden]
-    private static void ThrowInvalidData(string message) => ThrowHelper.ThrowInvalidDataException(message);
+    private static void ThrowInvalidData(string message) => throw new InvalidDataException(message);
 
     /// <summary>Known formats map through <see cref="OutboxContentTypes"/>; a custom format through the legacy serializer.</summary>
     public string GetContentType(OutboxContentFormat format) =>
@@ -192,7 +191,7 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
         {
             foreach (var segment in value.Bytes) writer.WriteRaw(segment.Span);
         }
-        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => ThrowHelper.ThrowNotSupportedException<RawBody>();
+        public RawBody Deserialize(ref MessagePackReader reader, MessagePackSerializerOptions options) => throw new NotSupportedException();
     }
 
     /// <inheritdoc />

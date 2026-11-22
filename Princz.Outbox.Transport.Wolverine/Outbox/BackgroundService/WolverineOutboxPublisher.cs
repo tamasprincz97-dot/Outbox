@@ -1,9 +1,6 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Text;
-using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.ObjectPool;
-using ValueTaskSupplement;
 using Wolverine;
 
 namespace Princz.Outbox.Transport.Wolverine;
@@ -13,12 +10,13 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
 {
     private static readonly OutboxPublishResult NotReady = OutboxPublishResult.Outage("The Wolverine outbox startup check has not passed.");
     private static readonly ObjectPool<SendMetadata> MetadataPool = ObjectPool.Create<SendMetadata>();
-    [ThreadStatic] private static string? t_storedParent;
+    // The traceparent of the message being sent on this thread, keyed by its envelope id (see WolverineOutboxGuard).
+    [ThreadStatic] private static (Guid Id, string? Parent) t_storedParent;
     private readonly WolverineOutboxGuard _guard;
 
     internal WolverineOutboxPublisher(WolverineOutboxGuard guard) => _guard = guard;
 
-    internal static string? StoredParent => t_storedParent;
+    internal static (Guid Id, string? Parent) StoredParent => t_storedParent;
 
     /// <summary>
     /// Waits for the endpoint to confirm the send. Cancellation ends the wait, while Wolverine may still finish the send.
@@ -34,56 +32,34 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         if (message.Format != OutboxContentFormat.Json || message.Encoding != OutboxContentEncoding.None)
             return OutboxPublishResult.Rejected($"Wolverine needs plain JSON. Type id {message.TypeId} is stored as {message.Format} with encoding {message.Encoding}.");
 
+        Task? pending = null;
         try
         {
-            await WithCancellation(SendRaw(route, type, message), ct);
+            var send = SendRaw(route, type, message);
+            // Wolverine's send is Task-backed, so AsTask allocates nothing and WaitAsync adds one promise (N23: 104 B,
+            // against 312 B for a ValueTaskSupplement WhenAny). A completed send or an uncancelable token needs neither.
+            if (!ct.CanBeCanceled || send.IsCompleted)
+            {
+                await send;
+            }
+            else
+            {
+                pending = send.AsTask();
+                await pending.WaitAsync(ct);
+            }
             return OutboxPublishResult.Published;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
+            // The send may still fault after the wait ended; observe it so the fault is not reported as unobserved.
+            _ = pending?.ContinueWith(static task => { _ = task.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             throw;
         }
         catch (Exception ex)
         {
             var error = OutboxErrorText.Describe(ex);
             return _guard.IsDisconnected(route.Uri) ? OutboxPublishResult.Unavailable(error) : OutboxPublishResult.Failed(error);
-        }
-    }
-
-    private static ValueTask WithCancellation(ValueTask send, CancellationToken ct) =>
-        ct.CanBeCanceled && !send.IsCompleted ? WaitForSendAsync(send, ct) : send;
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private static async ValueTask WaitForSendAsync(ValueTask send, CancellationToken ct)
-    {
-        var cancellation = new CancellationSignal();
-        // ! This call always passes a CancellationSignal as callback state.
-        var registration = ct.UnsafeRegister(static state => ((CancellationSignal)state!).Complete(), cancellation);
-        try
-        {
-            var (winner, failure, _) = await ValueTaskEx.WhenAny(ObserveSendAsync(send), cancellation.WaitAsync());
-            if (winner == 1) ct.ThrowIfCancellationRequested();
-            if (failure is not null) ExceptionDispatchInfo.Throw(failure);
-        }
-        finally
-        {
-            // The signal belongs to this send, so a callback already in flight can finish after unregistration.
-            registration.Unregister();
-        }
-    }
-
-    // WhenAny observes both operations. Report faults as values so a late send fault cannot overwrite cancellation.
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<Exception?> ObserveSendAsync(ValueTask send)
-    {
-        try
-        {
-            await send;
-            return null;
-        }
-        catch (Exception ex)
-        {
-            return ex;
         }
     }
 
@@ -95,7 +71,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         {
             metadata.Id = message.Id;
             metadata.CorrelationId = message.CorrelationId?.ToString("D");
-            t_storedParent = message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span);
+            t_storedParent = (message.Id, message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span));
             // Wolverine owns the payload even if the caller cancels its wait.
             return route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, metadata.Configure);
         }
@@ -128,22 +104,5 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
             CorrelationId = null;
             return true;
         }
-    }
-
-    private sealed class CancellationSignal : IValueTaskSource<bool>
-    {
-        private ManualResetValueTaskSourceCore<bool> _core = new();
-
-        internal ValueTask<bool> WaitAsync() => new(this, _core.Version);
-
-        internal void Complete() => _core.SetResult(true);
-
-        bool IValueTaskSource<bool>.GetResult(short token) => _core.GetResult(token);
-
-        ValueTaskSourceStatus IValueTaskSource<bool>.GetStatus(short token) => _core.GetStatus(token);
-
-        // Settle WhenAny on the cancellation callback. WhenAny schedules the publishing continuation itself.
-        void IValueTaskSource<bool>.OnCompleted(Action<object?> continuation, object? state, short token,
-            ValueTaskSourceOnCompletedFlags flags) => _core.OnCompleted(continuation, state, token, ValueTaskSourceOnCompletedFlags.None);
     }
 }

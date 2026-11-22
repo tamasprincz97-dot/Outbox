@@ -1,9 +1,7 @@
 ﻿using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
-using Microsoft.Extensions.ObjectPool;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -28,7 +26,6 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     // Each entry has shared ownership: consuming it survives AsyncLocal value restoration.
     private static readonly AsyncLocal<PendingMessage?> Pending = new();
     private static readonly ConditionalWeakTable<DbContext, ContextPendingMessages> Contexts = new();
-    private static readonly ObjectPool<SaveAttempt> Attempts = new DefaultObjectPool<SaveAttempt>(new SaveAttemptPolicy());
 
     private readonly IOutboxSerializer _serializer = serializer;
     private readonly TimeProvider _timeProvider = timeProvider;
@@ -165,6 +162,40 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         return Task.CompletedTask;
     }
 
+    public override InterceptionResult ThrowingConcurrencyException(ConcurrencyExceptionEventData eventData, InterceptionResult result)
+    {
+        if (!result.IsSuppressed)
+            FaultSave(eventData.Context);
+        return result;
+    }
+
+    public override ValueTask<InterceptionResult> ThrowingConcurrencyExceptionAsync(ConcurrencyExceptionEventData eventData,
+        InterceptionResult result, CancellationToken cancellationToken = default)
+    {
+        if (!result.IsSuppressed)
+            FaultSave(eventData.Context);
+        return ValueTask.FromResult(result);
+    }
+
+    /// <summary>
+    /// EF throws a concurrency exception without calling SaveChangesFailed, so the attempt ends here. Its ambient claims are
+    /// released at once, for another context's save. Its entities stay tracked until this context's next save, because an
+    /// interceptor registered after this one may still suppress the exception and let the save finish.
+    /// </summary>
+    private static void FaultSave(DbContext? dbContext)
+    {
+        if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
+            return;
+        lock (state)
+        {
+            if (state.Attempt is not { Faulted: false } attempt)
+                return;
+            attempt.Faulted = true;
+            foreach (var node in attempt.Ambient)
+                node.Release(attempt);
+        }
+    }
+
     public override void SaveChangesCanceled(DbContextEventData eventData) =>
         FinishSave(eventData.Context, succeeded: false);
 
@@ -190,43 +221,33 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
+            if (state.Attempt is { Faulted: true } faulted)
+            {
+                // The concurrency failure's entities; its bound entries are still pending and its ambient claims released.
+                state.Attempt = null;
+                foreach (var message in faulted.AddedMessages)
+                    dbContext.Entry(message).State = EntityState.Detached;
+            }
             if (state.Attempt is not null)
                 ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
             if (state.Pending.Count == 0 && ambientHead is null)
                 return;
-            var ambientCount = 0;
+            // Sized for every candidate, so neither list grows while the save runs.
+            var capacity = state.Pending.Count;
             for (var node = ambientHead; node is not null; node = node.Previous)
-                ambientCount++;
+                capacity++;
+            attempt = new SaveAttempt(capacity);
+            // The bound entries are copied, not referenced: an add during the save may grow the list. They are claimed by
+            // their count, which stays a prefix because only this attempt's end or a new lease removes entries.
+            attempt.Messages.AddRange(state.Pending);
+            attempt.BoundCount = state.Pending.Count;
 
-            attempt = Attempts.Get();
-            try
-            {
-                attempt.BoundCount = state.Pending.Count;
-                var capacity = attempt.BoundCount + ambientCount;
-                // Reserve space before making any claims. The copied bound prefix can survive another add during the save.
-                attempt.Messages.EnsureCapacity(capacity);
-                attempt.AddedMessages.EnsureCapacity(capacity);
-                attempt.Ambient.EnsureCapacity(ambientCount);
-                attempt.Messages.AddRange(state.Pending);
-
-                // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
-                for (var node = ambientHead; node is not null; node = node.Previous)
-                    attempt.Claim(node);
-                attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
-            }
-            catch
-            {
-                foreach (var node in attempt.Ambient)
-                    node.Release(attempt);
-                Attempts.Return(attempt);
-                throw;
-            }
-
+            // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
+            for (var node = ambientHead; node is not null; node = node.Previous)
+                attempt.Claim(node);
+            attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
             if (attempt.Messages.Count == 0)
-            {
-                Attempts.Return(attempt);
                 return;
-            }
             state.Attempt = attempt;
         }
 
@@ -277,28 +298,31 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return 0;
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
-            try
+            foreach (var node in attempt.Ambient)
             {
-                foreach (var node in attempt.Ambient)
-                {
-                    if (succeeded)
-                        node.Complete(attempt);
-                    else
-                        node.Release(attempt);
-                }
                 if (succeeded)
                 {
-                    // Saved, not necessarily committed: an enclosing transaction may still roll back.
-                    OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
-                    state.Pending.RemoveRange(0, attempt.BoundCount);
+                    // A later interceptor suppressed the concurrency exception, so the save went on with released claims.
+                    // ponytail: a context that claimed the node in between writes it again (same id), at least once holds;
+                    // keep the claim until the exception is thrown if that ever shows up.
+                    if (attempt.Faulted)
+                        node.TryClaim(attempt);
+                    node.Complete(attempt);
                 }
                 else
-                {
-                    foreach (var message in attempt.AddedMessages)
-                        dbContext.Entry(message).State = EntityState.Detached;
-                }
+                    node.Release(attempt);
             }
-            finally { Attempts.Return(attempt); }
+            if (succeeded)
+            {
+                // Saved, not necessarily committed: an enclosing transaction may still roll back.
+                OutboxInstrumentation.MessagesEnqueued.Add(attempt.Messages.Count);
+                state.Pending.RemoveRange(0, attempt.BoundCount);
+            }
+            else
+            {
+                foreach (var message in attempt.AddedMessages)
+                    dbContext.Entry(message).State = EntityState.Detached;
+            }
         }
         Pending.Value = TrimConsumedHead();
         return saved;
@@ -344,12 +368,14 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// One save's messages: the context's first <see cref="BoundCount"/> entries, then the ambient nodes it claimed, in add
     /// order, as copies, so the save reads no list another thread may grow.
     /// </summary>
-    private sealed class SaveAttempt
+    private sealed class SaveAttempt(int capacity)
     {
-        public List<PendingEntry> Messages { get; } = [];
+        public List<PendingEntry> Messages { get; } = new(capacity);
         public int BoundCount { get; set; }
+        /// <summary>A concurrency exception was about to be thrown; see <see cref="FaultSave"/>.</summary>
+        public bool Faulted { get; set; }
         public List<PendingMessage> Ambient { get; } = [];
-        public List<OutboxMessageEntity> AddedMessages { get; } = [];
+        public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
 
         public void Claim(PendingMessage node)
         {
@@ -361,26 +387,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
-    private sealed class SaveAttemptPolicy : PooledObjectPolicy<SaveAttempt>
-    {
-        private const int MaxRetainedEntries = 1024;
-
-        public override SaveAttempt Create() => new();
-
-        public override bool Return(SaveAttempt attempt)
-        {
-            attempt.Messages.Clear();
-            attempt.AddedMessages.Clear();
-            attempt.Ambient.Clear();
-            attempt.BoundCount = 0;
-            return attempt.Messages.Capacity <= MaxRetainedEntries
-                && attempt.AddedMessages.Capacity <= MaxRetainedEntries
-                && attempt.Ambient.Capacity <= MaxRetainedEntries;
-        }
-    }
-
     /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
-    [StructLayout(LayoutKind.Auto)]
     private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);
 
     /// <summary>

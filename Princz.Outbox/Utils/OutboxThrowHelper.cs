@@ -8,10 +8,5 @@ namespace Princz.Outbox;
 [StackTraceHidden]
 internal static class OutboxThrowHelper
 {
-    [DoesNotReturn]
-    internal static void ThrowAggregate(IEnumerable<Exception> errors)
-    {
-        AggregateException failure = new(errors);
-        throw failure;
-    }
+    [DoesNotReturn] internal static void ThrowAggregate(IEnumerable<Exception> errors) => throw new AggregateException(errors);
 }

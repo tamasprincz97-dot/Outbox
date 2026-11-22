@@ -1,5 +1,3 @@
-using System.Buffers;
-
 namespace Princz.Outbox;
 
 internal static class OutboxErrorText
@@ -7,12 +5,6 @@ internal static class OutboxErrorText
     /// <summary>The longest <c>error</c> stored on a row, in characters. Every retry rewrites the state row, so the text stays
     /// short enough not to be TOASTed; the full exception goes to the log only.</summary>
     internal const int MaxLength = 2048;
-    private static readonly SearchValues<char> Surrogates = SearchValues.Create(
-        string.Create('\uDFFF' - '\uD800' + 1, '\uD800', static (range, first) =>
-        {
-            for (var i = 0; i < range.Length; i++)
-                range[i] = (char)(first + i);
-        }));
 
     /// <summary>What a failed publish stores: <c>"{exception type}: {message}"</c>, capped at <see cref="MaxLength"/>.</summary>
     internal static string Describe(Exception error)
@@ -37,7 +29,7 @@ internal static class OutboxErrorText
         var text = error.Replace("\0", string.Empty, StringComparison.Ordinal);
         var length = Math.Min(text.Length, MaxLength);
         var span = text.AsSpan(0, length);
-        var first = span.IndexOfAny(Surrogates);
+        var first = span.IndexOfAnyInRange('\uD800', '\uDFFF');
         if (first >= 0)
         {
             for (var i = first; i < span.Length; i++)

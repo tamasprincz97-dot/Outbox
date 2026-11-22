@@ -1,5 +1,4 @@
-﻿using CommunityToolkit.Diagnostics;
-using System.Buffers.Binary;
+﻿using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -59,7 +58,7 @@ public class M02_UuidTimestamp : MicroBenchmark
     {
         _ids = Ids(Rows);
         foreach (var id in _ids)
-            if (Old(id) != OutboxMessageIds.GetUnixMilliseconds(id) || Old(id) != Direct(id)) ThrowHelper.ThrowInvalidOperationException("The readers disagree.");
+            if (Old(id) != OutboxMessageIds.GetUnixMilliseconds(id) || Old(id) != Direct(id)) throw new InvalidOperationException("The readers disagree.");
     }
 
     [Benchmark(Baseline = true)]
@@ -175,7 +174,7 @@ public class M18_SkipInit : MicroBenchmark
     {
         GuidBytes buffer = default;
         Span<byte> bytes = buffer;
-        if (!id.TryWriteBytes(bytes)) ThrowHelper.ThrowInvalidOperationException();
+        if (!id.TryWriteBytes(bytes)) throw new InvalidOperationException();
         return ((long)BinaryPrimitives.ReadUInt32LittleEndian(bytes) << 16) | BinaryPrimitives.ReadUInt16LittleEndian(bytes[sizeof(uint)..]);
     }
 
@@ -184,7 +183,7 @@ public class M18_SkipInit : MicroBenchmark
     {
         Unsafe.SkipInit(out GuidBytes buffer);
         Span<byte> bytes = buffer;
-        if (!id.TryWriteBytes(bytes)) ThrowHelper.ThrowInvalidOperationException();
+        if (!id.TryWriteBytes(bytes)) throw new InvalidOperationException();
         return ((long)BinaryPrimitives.ReadUInt32LittleEndian(bytes) << 16) | BinaryPrimitives.ReadUInt16LittleEndian(bytes[sizeof(uint)..]);
     }
 }

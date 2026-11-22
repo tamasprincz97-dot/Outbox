@@ -112,6 +112,79 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "retry" }, await ReadNamesAsync());
     }
 
+    // EF reports a concurrency failure through ThrowingConcurrencyException, not SaveChangesFailed.
+    [Fact]
+    public async Task AmbientMessage_ConcurrencyFailureThenRetryOnSameContext_IsWrittenOnce()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        var missing = new Product { Id = 404, Name = "missing" };
+        context.Products.Remove(missing);
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("retry"));
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => context.SaveChangesAsync());
+        context.Entry(missing).State = EntityState.Detached;
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+
+        Assert.Equal(new[] { "retry" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public void AmbientMessage_SyncConcurrencyFailure_ReleasesItForAnotherContext()
+    {
+        ResetAsync().GetAwaiter().GetResult();
+        using (var failed = CreateContext())
+        {
+            failed.Products.Remove(new Product { Id = 404, Name = "missing" });
+            OutboxSaveChangesInterceptor.AddPendingMessage(Message("released"));
+            Assert.Throws<DbUpdateConcurrencyException>(() => failed.SaveChanges());
+        }
+
+        using var other = CreateContext();
+        other.SaveChanges();
+
+        Assert.Equal(new[] { "released" }, ReadNamesAsync().GetAwaiter().GetResult());
+    }
+
+    [Fact]
+    public async Task ContextBoundMessage_ConcurrencyFailureThenRetry_IsWrittenOnce()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        var missing = new Product { Id = 404, Name = "missing" };
+        context.Products.Remove(missing);
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+        await Assert.ThrowsAsync<DbUpdateConcurrencyException>(() => context.SaveChangesAsync());
+        context.Entry(missing).State = EntityState.Detached;
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+
+        Assert.Equal(new[] { "bound" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public async Task AmbientMessage_ConcurrencyFailureSuppressedByLaterInterceptor_IsWrittenOnce()
+    {
+        await ResetAsync();
+        using var context = CreateContext(new SuppressConcurrency());
+        context.Products.Remove(new Product { Id = 404, Name = "missing" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("kept"));
+
+        await context.SaveChangesAsync();
+        await context.SaveChangesAsync();
+
+        Assert.Equal(new[] { "kept" }, await ReadNamesAsync());
+    }
+
+    private sealed class SuppressConcurrency : SaveChangesInterceptor
+    {
+        public override ValueTask<InterceptionResult> ThrowingConcurrencyExceptionAsync(ConcurrencyExceptionEventData eventData,
+            InterceptionResult result, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(InterceptionResult.Suppress());
+    }
+
     [Fact]
     public async Task AmbientMessage_CanceledSaveThenRetry_IsWrittenOnce()
     {
