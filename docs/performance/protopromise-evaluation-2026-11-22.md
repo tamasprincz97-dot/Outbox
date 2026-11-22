@@ -251,6 +251,9 @@ What this lead shows:
 - **The A/A arm is missing from P02 and P06.** For P06 it is the item that needs one most; adding `ControlAgain` there
   would let the quiet run judge it on its own noise.
 
+Why this host cannot decide time, with the probes that showed it (pinning, launches, `DOTNET_TieredPGO=0`) and what
+would reduce the noise: [handover-2026-11-22-protopromise-runs.md](../handover-2026-11-22-protopromise-runs.md).
+
 ## To measure
 
 On a quiet host, out of process (each case in its own process, so the flowing-context switch does not leak):
