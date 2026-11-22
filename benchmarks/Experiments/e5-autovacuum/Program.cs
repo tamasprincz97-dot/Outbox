@@ -59,7 +59,7 @@ internal sealed record Settings(int Processes, int DurationSeconds, int Rate, in
         var arms = A("--arms", string.Join(',', AllArms)).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (arms.Length == 0 || arms.Except(AllArms).Any() || arms.Distinct().Count() != arms.Length)
             ThrowHelper.ThrowArgumentException("--arms must be a comma list of distinct arms from: " + string.Join(',', AllArms));
-        return new(I("--processes", 4), I("--duration", 100), I("--rate", 500), I("--per-tx", 10), I("--producers", 4),
+        return new(I("--processes", 6), I("--duration", 100), I("--rate", 500), I("--per-tx", 10), I("--producers", 4),
             I("--payload", 512), I("--seed-rows", 600_000), I("--threshold", 10_000), I("--naptime", 15), I("--sample", 5),
             I("--batch", 100), I("--cleanup", 20), A("--image", "postgres:17-alpine"), I("--pin-seconds", 0), claim, arms);
     }

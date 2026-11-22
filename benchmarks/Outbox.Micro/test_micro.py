@@ -231,10 +231,17 @@ class MicroTests(unittest.TestCase):
         rows = micro.judge(cells, 0.05, processors=2)
         self.assertEqual({row.case: row.state for row in rows}, {"Threads=1": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED})
         text = micro.render(rows, [], failures, "shared")
-        self.assertRegex(text, r"\| N25 \| Threads=1 \|.*\| apply \|")
+        # One thread shows no contention, so the item is not measured and the single-thread row recommends nothing.
+        self.assertRegex(text, r"\| N25 \| Threads=1 \|.*\| uncontended cost only; no contended case judged \|")
+        self.assertNotRegex(text, r"\| N25 \|.*\| apply \|")
         self.assertRegex(text, r"\| N25 \| Threads=4 \|.*\| not judged \|")
+        self.assertEqual(micro.item_state(rows), micro.MISSING)
         self.assertEqual(micro.item_state([r for r in rows if r.case == "Threads=4"]), micro.OVERSUBSCRIBED)
-        self.assertEqual({row.state for row in micro.judge(cells, 0.05, processors=4)}, {micro.FASTER})
+        # Four threads need five cores: one is left for the harness, the OS and the GC.
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05, processors=4)}, {"Threads=1": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED})
+        judged = micro.judge(cells, 0.05, processors=5)
+        self.assertEqual({row.state for row in judged}, {micro.FASTER})
+        self.assertEqual(micro.item_state(judged), micro.FASTER)
         # Without a recorded processor count only the single-threaded case is judged.
         self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05)}, {"Threads=1": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED})
 
@@ -247,6 +254,9 @@ class MicroTests(unittest.TestCase):
             report["HostEnvironmentInfo"] = {"LogicalCoreCount": 2}
             full.write_text(json.dumps(report), encoding="utf-8")
             self.assertEqual(micro.processor_count(directory), 2)
+            report["HostEnvironmentInfo"] = {"LogicalCoreCount": 8, "PhysicalCoreCount": 4}
+            full.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(micro.processor_count(directory), 4)
 
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")

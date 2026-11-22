@@ -359,7 +359,7 @@ if (!written && attempt.Enclosed)
 - With `acceptAllChangesOnSuccess: false`, a suppressor that returns a count at least as large as the outbox rows is read as a save.
 - Found by the final review, not fixed (owner decision): with `acceptAllChangesOnSuccess: false`, an interceptor that throws from `SavedChanges` after the write ends the attempt as failed and releases its ambient ids; another context in the flow then fails with 23505.
 - Found by the final review, not fixed, also at `c0173a3` (owner decision R-4): a nested save inside the outer save's `SavingChanges` whose messages fail `EnsureTimeOrdered` or serialization, swallowed, leaves the outer save without its outbox rows (the heal detached them before the build threw). Fix sketch: run the id check and serialization on the candidates before the heal.
-- Found by the final review, deferred: a failed or canceled save whose rows were written (Task A2's path) sends no notifier signal; the rows wait for the poll.
+- Found by the final review: a failed or canceled save whose rows were written (Task A2's path) sent no notifier signal. Fixed in the follow-up commit.
 
 ---
 

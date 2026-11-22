@@ -32,7 +32,7 @@ public class N25_Amqp10SendGate : MicroBenchmark
     private volatile bool _stop;
     private int _sink;
 
-    [Params(1, 4, 8)]
+    [Params(1, 2, 4, 8)]
     public int Threads { get; set; }
 
     [GlobalSetup(Target = nameof(Control))]

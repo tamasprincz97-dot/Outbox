@@ -213,7 +213,14 @@ context's next save ends it and retries its messages. The interceptor marks mess
 (the outbox entities are `Unchanged` after the save), so nested saves from another interceptor's `SavingChanges` or
 `SavedChanges` write each message once. Limits:
 - A context discarded after a throw before EF's `try`, without another save, keeps its ambient messages claimed, and no
-  other context writes them; context-bound messages end with their context, as on any discard.
+  other context writes them; context-bound messages end with their context, as on any discard. The same holds after one
+  more save on that context that fails inside EF's `try` (the failed retry keeps its claims for the next save), and after
+  a nested save that an earlier interceptor suppressed while a later one threw in its `SavingChanges`.
+- A nested save inside the outer save's `SavingChanges` whose own messages fail the id check or serialization, with the
+  exception swallowed, leaves the outer save without its outbox rows.
+- Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
+  event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
+  Use the context-bound overload there.
 - With `SaveChanges(acceptAllChangesOnSuccess: false)`, a nested save re-inserts every entity EF left `Added`, outbox rows
   included, and fails with 23505: do not save again from `SavedChanges` in that mode.
 - With `acceptAllChangesOnSuccess: false`, a suppressor that returns a count at least as large as the outbox rows is read

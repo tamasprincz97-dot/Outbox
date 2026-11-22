@@ -148,11 +148,13 @@ migrates the schema and truncates `outbox.outbox_messages`.
 dotnet build benchmarks/Outbox.Gates -c Release
 dll=benchmarks/Outbox.Gates/bin/Release/net10.0/Outbox.Gates.dll
 dotnet $dll stall --stall every --out artifacts/stall/capacity.json             # capacity only, about 10 s
-dotnet $dll stall --stall every --rate 5000 --out artifacts/stall/every.json   # about 40 s
+dotnet $dll stall --stall every --rate 5000 --every 10000 --out artifacts/stall/every.json   # about 40 s
 dotnet $dll stall --stall first --out artifacts/stall/first.json               # about 20 s
 ```
 
-- `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000`, with an open-loop producer at `--rate`
+- `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep more
+  than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and a run whose confirmed
+  rate falls below 95% of the offered one is invalid), with an open-loop producer at `--rate`
   msg/s for `--warmup 5` plus `--duration 30` seconds. Without `--rate` it only measures capacity (closed loop of 64
   single-message producers, nothing stalled, `--capacity-seconds 10`) and prints it with `--load 0.5` of it as a
   suggested rate (`capacityRate` and `suggestedRate` in the JSON), and measures nothing else: a rate calibrated per
@@ -162,11 +164,12 @@ dotnet $dll stall --stall first --out artifacts/stall/first.json               #
   (empty reads included). A run that does not drain prints no percentiles and is invalid (`valid` false, exit code 2), as
   is a capacity phase that does not drain. It prints the offered and the confirmed rate (confirmations during the window)
   and OVERLOADED (`overloaded` in the JSON) when the confirmed rate is below 95% of the offered one.
-- `--stall first`: waits `--idle-ms 1000`, then until the worker is idle (waiting on its notifier, no row pending; a rep
-  that is not idle within `--drain-timeout 60` seconds is invalid and ends the run), commits `--backlog 10` batches in one
+- `--stall first`: waits until the worker is idle (waiting on its notifier, no row pending; a rep that is not idle within
+  `--drain-timeout 60` seconds is invalid and ends the run), then `--idle-ms 1000` more, commits `--backlog 10` batches in one
   transaction and stalls the batch claimed first: the one that holds the backlog's lowest id, because the claim orders by
   id. Reports the time from the commit's notifier signal (the wake, timed by a wrapper around the in-process notifier)
-  to the first confirmed message of any other batch, `--reps 5`.
+  to the first confirmed message of any other batch, `--reps 5` after one warm-up rep that is printed and not counted. A rep
+  in which the worker's poll woke it between the commit and the signal is invalid (the poll may have claimed first).
 - The library records the age per batch when its save returns, so a stalled message's batch mates wait for it as well.
   The arm tells the batches apart through the batch span, which it samples: both builds of a comparison pay that span.
 - The control: build the same arm against the other checkout,

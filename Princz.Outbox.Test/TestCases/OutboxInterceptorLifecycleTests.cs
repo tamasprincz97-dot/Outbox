@@ -646,6 +646,35 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
     }
 
+    // A throw before EF's try leaves the attempt open, and the flow's chain keeps the claimed ambient node, which points at the
+    // attempt. The attempt must not reach the context: a discarded context would stay alive with its tracked graph.
+#if DEBUG
+    [Fact(Skip = "Collection is checked on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void StuckAttempt_OnADiscardedContext_DoesNotKeepTheContextAlive()
+    {
+        ResetAsync().GetAwaiter().GetResult();
+        var context = SaveWithAThrowAndDiscard();
+        for (var i = 0; i < 3 && context.IsAlive; i++)
+        {
+            GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.False(context.IsAlive, "The stuck save attempt keeps the discarded DbContext alive.");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private WeakReference SaveWithAThrowAndDiscard()
+    {
+        using var context = CreateContext(new ThrowOnceInSavingChanges());
+        context.Products.Add(new Product { Id = 94, Name = "tracked" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("stuck"));
+        Assert.Throws<InvalidOperationException>(() => context.SaveChanges());
+        return new WeakReference(context);
+    }
+
     // EF has written and accepted the rows when the earlier interceptor's SavedChanges throws; the failure event must find
     // that evidence and end the attempt as saved, or the retry writes the same ids again (23505).
     [Fact]
@@ -653,14 +682,17 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     {
         await ResetAsync();
         var thrower = new ThrowOnceInSavedChanges();
+        var notifier = new CountingNotifier();
         using var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
             .UseNpgsql(TestDbContextFactory.ConnectionString)
-            .AddInterceptors(thrower, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System))
+            .AddInterceptors(thrower, new OutboxSaveChangesInterceptor(TestDataFactory.JsonOutboxSerializer, TimeProvider.System, notifier: notifier))
             .Options);
         OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
         OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
         await Assert.ThrowsAsync<InvalidOperationException>(() => context.SaveChangesAsync());
         Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+        // EF committed the rows before the throw, so the worker is woken as for any save.
+        Assert.Equal(1, notifier.Signals);
 
         await context.SaveChangesAsync();
         using var other = CreateContext();

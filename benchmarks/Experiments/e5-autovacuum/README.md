@@ -8,7 +8,7 @@ dotnet run -c Release --project benchmarks/Experiments/e5-autovacuum
 
 Writes `results/<utc-stamp>/summary.md`, `raw.csv` (one row per 5 s window per run), `environment.json` and `runs/*.{json,csv}`.
 
-The parent process runs 4 fresh child processes per arm (about 25 minutes in total with the defaults). Process i runs the arms
+The parent process runs 6 fresh child processes per arm (about 38 minutes in total with the defaults; the benchmark rules want at least five runs per arm, and the order needs an even count). Process i runs the arms
 in `--arms` order when i is even and reversed when odd (shipped, threshold, pgdefault; then pgdefault, threshold, shipped; ...),
 the ABBA order generalised to three arms. The order is balanced only for an even `--processes`; an odd count prints a warning,
 and the summary repeats it. `--arms shipped,pgdefault` runs a subset in the given order. Each child starts its own
@@ -87,7 +87,7 @@ when its achieved rate is within 5% of `--rate` and its backlog at the end (prod
 `--rate` (1,000 messages at 500 msg/s). An arm with a run that did not keep it still shows its numbers in the per-arm table,
 each cell prefixed with `not comparable: rate not kept`, so it does not enter the read-p99 comparison.
 
-Options: `--arms shipped,threshold,pgdefault --processes 4 --duration 100 --rate 500 --per-tx 10 --producers 4 --payload 512 --seed-rows 600000 --threshold 10000
+Options: `--arms shipped,threshold,pgdefault --processes 6 --duration 100 --rate 500 --per-tx 10 --producers 4 --payload 512 --seed-rows 600000 --threshold 10000
 --naptime 15 --sample 5 --batch 100 --cleanup 20 --image postgres:17-alpine --pin-seconds 0 --claim unbounded`.
 
 Smoke, three arms in both orders (about 40 s): `--processes 2 --duration 3 --sample 1 --naptime 1 --rate 200 --seed-rows 2000 --threshold 500 --cleanup 2`.

@@ -30,7 +30,7 @@ public sealed class StallEvent : IOutboxEvent
 ///                   --rate msg/s. Reports message_age_at_publish of the batches without a stall, and fresh reads per second.
 ///                   Without --rate it only measures the capacity and prints --load (default 0.5) of it: a rate calibrated
 ///                   per build is not a comparison, so both builds take the same --rate.
-///   --stall first   waits until the worker is idle (waiting on the notifier, no row pending), then --idle-ms more, commits a
+///   --stall first   (after one warm-up rep) waits until the worker is idle (waiting on the notifier, no row pending), then --idle-ms more, commits a
 ///                   backlog of --backlog batches (default 10) in one transaction and stalls the batch claimed first (the one
 ///                   holding the backlog's lowest id, as the claim orders by id). Reports the time from the commit's notifier
 ///                   signal (the wake) to the first confirmed message of any other batch, --reps times (default 5). The
@@ -168,6 +168,14 @@ internal static class StallArm
             await Write(new { Mode = "every", CapacityRate = capacity, SuggestedRate = suggested });
             return 0;
         }
+        // Each stall holds a lane for --stall-ms; above half of the lanes the run measures backlog growth, not dispatch.
+        var stallSeconds = Num("--stall-ms", 2000) / 1000;
+        var busyLanes = every > 0 ? rate * stallSeconds / every : 0;
+        if (busyLanes > 0.5 * ConcurrentBatches)
+        {
+            Console.WriteLine($"invalid settings: --rate {rate} with a {stallSeconds} s stall every {every} publishes keeps {busyLanes:F1} of {ConcurrentBatches} lanes stalled; keep it at or below {0.5 * ConcurrentBatches} (raise --every or lower --rate)");
+            return 2;
+        }
         samples.Clear();
         publisher.Every = every;
 
@@ -220,7 +228,7 @@ internal static class StallArm
         var summary = new
         {
             Mode = "every", Every = every, StallMs = Num("--stall-ms", 2000), TargetRate = rate, OfferedRate = offeredRate,
-            ConfirmedRate = confirmedRate, Overloaded = overloaded, Valid = drained,
+            ConfirmedRate = confirmedRate, Overloaded = overloaded, Valid = drained && !overloaded, StalledLanes = busyLanes,
             ConfirmedInWindow = window.Length, StalledPublishes = publisher.Stalled, Failures = failures, Drained = drained,
             FreshReadsPerSecond = (readsAtEnd - readsAtStart) / duration, SchedulerMaxLagMs = maxLag * 1000 / Freq,
             NotStalledBatches = healthy, StalledBatches = stalled,
@@ -232,7 +240,7 @@ internal static class StallArm
         Console.WriteLine($"offered {offeredRate:F0} msg/s, confirmed {confirmedRate:F0} msg/s{(overloaded ? " OVERLOADED" : "")}");
         Console.WriteLine($"fresh reads/s {summary.FreshReadsPerSecond:F1}, stalled publishes {publisher.Stalled}, failures {failures}, drained {drained}, scheduler max lag {summary.SchedulerMaxLagMs:F1} ms");
         await Write(summary);
-        return failures == 0 && drained ? 0 : 2;
+        return failures == 0 && drained && !overloaded ? 0 : 2;
     }
 
     // ---------------------------------------------------------------- --stall first
@@ -245,15 +253,16 @@ internal static class StallArm
         var idle = TimeSpan.FromMilliseconds(Num("--idle-ms", 1000));
         var runs = new List<(double OtherMs, double StalledMs, double AllMs)>();
         var ok = true;
-        for (var rep = 1; rep <= reps; rep++)
+        // Rep 0 is a warm-up (JIT, connections, prepared statements) and is reported apart, not counted.
+        for (var rep = 0; rep <= reps; rep++)
         {
-            await Task.Delay(idle);
             if (!await WaitIdle(notifier, store, TimeSpan.FromSeconds(Num("--drain-timeout", 60))))
             {
                 ok = false;
                 Console.WriteLine($"rep {rep}: invalid, the worker did not go idle (a drain running or a row pending); no more reps");
                 break;
             }
+            await Task.Delay(idle);
             samples.Clear();
             var ids = Enumerable.Range(0, backlog).Select(_ => Guid.CreateVersion7()).ToArray();
             publisher.StallMessage(ids.Min()); // the claim orders by id, so the lowest id is in the batch claimed first
@@ -269,10 +278,15 @@ internal static class StallArm
             double Since(long at) => (at - wake) * 1000 / Freq;
             var other = all.Where(s => !s.StalledBatch).Select(s => s.At).DefaultIfEmpty(long.MaxValue).Min();
             var stalled = all.Where(s => s.StalledBatch).Select(s => s.At).DefaultIfEmpty(long.MaxValue).Min();
-            if (!drained || other == long.MaxValue || stalled == long.MaxValue || wake == 0)
+            if (!drained || other == long.MaxValue || stalled == long.MaxValue || wake == 0 || notifier.PolledWhileArmed)
             {
-                ok = false;
-                Console.WriteLine($"rep {rep}: invalid (drained {drained}, {all.Length} of {backlog} confirmed, stalled batch seen {stalled != long.MaxValue}, signal seen {wake != 0})");
+                if (rep > 0) ok = false; // a failed warm-up is reported, not counted
+                Console.WriteLine($"rep {rep}: invalid (drained {drained}, {all.Length} of {backlog} confirmed, stalled batch seen {stalled != long.MaxValue}, signal seen {wake != 0}, poll wake before the signal {notifier.PolledWhileArmed})");
+                continue;
+            }
+            if (rep == 0)
+            {
+                Console.WriteLine($"warm-up rep: wake to first other batch confirmed {Since(other):F1} ms (not counted)");
                 continue;
             }
             runs.Add((Since(other), Since(stalled), Since(all.Max(s => s.At))));
@@ -389,12 +403,14 @@ internal static class StallArm
     /// </summary>
     private sealed class SignalClock(IOutboxNotifier inner) : IOutboxNotifier
     {
-        private int _armed, _waiting;
+        private int _armed, _waiting, _polledWhileArmed;
         private long _signaledAt;
         public long SignaledAt => Volatile.Read(ref _signaledAt);
         public bool Waiting => Volatile.Read(ref _waiting) == 1;
+        /// <summary>The worker's poll woke it between <see cref="Arm"/> and the producer signal: it may have claimed first.</summary>
+        public bool PolledWhileArmed => Volatile.Read(ref _polledWhileArmed) == 1;
 
-        public void Arm() { Volatile.Write(ref _signaledAt, 0); Volatile.Write(ref _armed, 1); }
+        public void Arm() { Volatile.Write(ref _signaledAt, 0); Volatile.Write(ref _polledWhileArmed, 0); Volatile.Write(ref _armed, 1); }
 
         public void SignalNewMessages()
         {
@@ -402,12 +418,24 @@ internal static class StallArm
             inner.SignalNewMessages();
         }
 
-        public void Wake() => inner.Wake();
+        public void Wake()
+        {
+            if (Volatile.Read(ref _armed) == 1) Volatile.Write(ref _polledWhileArmed, 1);
+            inner.Wake();
+        }
 
-        public async ValueTask WaitAsync(CancellationToken ct)
+        // Waiting is set only when the wait suspends: a wake already queued completes at once and the worker drains.
+        public ValueTask WaitAsync(CancellationToken ct)
+        {
+            var wait = inner.WaitAsync(ct);
+            return wait.IsCompleted ? wait : Suspended(wait);
+        }
+
+        [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask Suspended(ValueTask wait)
         {
             Volatile.Write(ref _waiting, 1);
-            try { await inner.WaitAsync(ct); }
+            try { await wait; }
             finally { Volatile.Write(ref _waiting, 0); }
         }
     }

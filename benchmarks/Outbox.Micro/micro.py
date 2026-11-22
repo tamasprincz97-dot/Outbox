@@ -194,17 +194,34 @@ def launch_modes(cell, threshold):
     return max(values) / min(values) > MODE_RATIO or any(abs(v / middle - 1) > threshold for v in values)
 
 
+def threads(item, case):
+    """The contending thread count of a CONTENDED item's case; None for other items."""
+    name = CONTENDED.get(item)
+    match = name and re.search(rf"\b{name}=(\d+)", case)
+    return int(match.group(1)) if match else None
+
+
 def oversubscribed(arm, processors):
-    """True when a case of a CONTENDED item runs more threads than the runner's logical processors (unknown: above one)."""
-    name = CONTENDED.get(arm.item)
-    match = name and re.search(rf"\b{name}=(\d+)", arm.case)
-    return bool(match) and int(match.group(1)) > (processors or 1)
+    """True when a case of a CONTENDED item runs more threads than the runner's cores minus one, which is left for the
+    harness, the OS and the GC (unknown: above one)."""
+    count = threads(arm.item, arm.case)
+    return count is not None and count > max(1, (processors or 1) - 1)
+
+
+def uncontended_only(rows):
+    """True when a CONTENDED item has no judged case with more than one thread: its verdict says nothing about contention."""
+    return bool(rows) and rows[0].item in CONTENDED and not any(
+        row.state != OVERSUBSCRIBED and (threads(row.item, row.case) or 0) > 1 for row in rows)
 
 
 def processor_count(directory):
-    """The runner's logical processors, from the first full JSON's HostEnvironmentInfo; None when not recorded."""
-    return next((json.loads(p.read_text(encoding="utf-8")).get("HostEnvironmentInfo", {}).get("LogicalCoreCount")
-                 for p in sorted(Path(directory).glob("**/*-report-full.json"))), None)
+    """The runner's cores from the full JSONs' HostEnvironmentInfo: physical where recorded (SMT siblings share a core's
+    caches, a different contention regime), else logical; the smallest over the files; None when not recorded."""
+    counts = [info.get("PhysicalCoreCount") or info.get("LogicalCoreCount")
+              for p in sorted(Path(directory).glob("**/*-report-full.json"))
+              for info in [json.loads(p.read_text(encoding="utf-8")).get("HostEnvironmentInfo", {})]]
+    counts = [c for c in counts if c]
+    return min(counts) if counts else None
 
 
 def judge(cells, threshold, calibration=False, processors=None):
@@ -252,10 +269,12 @@ def judge_session(directory, threshold):
 
 def item_state(rows):
     """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost. Oversubscribed
-    cases do not count, unless they are all there is."""
-    states = {row.state for row in rows} - {OVERSUBSCRIBED} or {row.state for row in rows}
-    if states == {OVERSUBSCRIBED}:
+    cases do not count, unless they are all there is. A contended item judged on one thread only is not measured."""
+    states = {row.state for row in rows} - {OVERSUBSCRIBED}
+    if not states:
         return OVERSUBSCRIBED
+    if uncontended_only(rows):
+        return MISSING
     for state in (MISSING, FASTER):
         if state in states:
             return state
@@ -331,9 +350,10 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
         lines += ["**Failed measurements:**", ""] + [f"- {f}" for f in failures] + [""]
     lines += ["## Every arm", "", "| Item | Case | Arm | Control | Candidate | Allocated | Result | Recommendation |",
               "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    uncontended = {row.item for row in rows if uncontended_only([r for r in rows if r.item == row.item])}
     for row in rows:
         decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
-        advice = "not judged" if row.state == OVERSUBSCRIBED else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
+        advice = "not judged" if row.state == OVERSUBSCRIBED else "uncontended cost only; no contended case judged" if row.item in uncontended else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
     lines.append("")
