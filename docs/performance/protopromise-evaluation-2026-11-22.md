@@ -123,6 +123,40 @@ P02, per phase:
 P02 is decided by the lead already in direction (9 times slower, allocating, against an allocation-free control), but
 like every row here it waits for the owner's run.
 
+### Out-of-process run, one round (a lead)
+
+2026-11-22 on the developer workstation: AMD Ryzen 9 9900X (24 logical cores), Windows 11 10.0.26200, .NET 10.0.15,
+BenchmarkDotNet 0.15.8 default job, one launch per case, `OUTBOX_MICRO_ROUNDS` 1. Each case ran in its own process,
+so the flowing-context switch did not leak. Time per message, allocation per message:
+
+| Case | Control | DefaultValueTask | PlainTask | AsyncPromise | PromiseFlowingContext | PromiseAsValueTask |
+|---|---:|---:|---:|---:|---:|---:|
+| InFlight 1, completed | 19.1 ns | 17.8 ns | 15.5 ns | 18.5 ns | 28.4 ns | 17.8 ns |
+| InFlight 1, pending | 48.1 ns | 52.5 ns, 152 B | 52.0 ns, 152 B | 49.0 ns | 49.4 ns | 64.7 ns |
+| InFlight 16, completed | 14.3 ns | 14.2 ns | 15.8 ns | 20.5 ns | 14.4 ns | 13.7 ns |
+| InFlight 16, pending | 54.7 ns, 133 B | 55.6 ns, 152 B | 54.1 ns, 152 B | 58.8 ns | 50.6 ns | 61.8 ns |
+
+Every cell without a byte figure allocated nothing.
+
+| P02 arm | Time | Allocated |
+|---|---:|---:|
+| `Control` | 37.5 ns | 0 B |
+| `CancelationSourceToBcl` | 325.0 ns | 86 B (Gen0, Gen1 and Gen2 collections) |
+| `ProtoTokenOnly` | 152.1 ns | 0 B |
+
+What this lead shows:
+
+- **Allocation is the only clear difference.** At 16 in flight and pending, `async Promise` allocates 0 B where the
+  pooled builder allocates 133 B per message. That matches e15's pool miss. Both `async Promise` arms are allocation-free
+  in every case.
+- **Time shows no consistent winner.** `AsyncPromise` and `PromiseFlowingContext` run the same code apart from the
+  switch, yet they trade places from case to case (20.5 against 14.4 ns at 16 completed, 58.8 against 50.6 ns at 16
+  pending). That spread is process launch modes, not the switch. Deciding time needs the rounds of the micro workflow.
+- **The public-API path is slower when a call suspends**: `PromiseAsValueTask` took 64.7 ns against 48.1 ns at 1 in
+  flight and pending, which matches the second pooled source of point 4.
+- **P02 is decided in direction:** ProtoPromise deadlines are 4 to 9 times slower than the reused source, and the
+  conversion a client needs allocates and promotes to Gen2.
+
 ## To measure
 
 On a quiet host, out of process (each case in its own process, so the flowing-context switch does not leak):
