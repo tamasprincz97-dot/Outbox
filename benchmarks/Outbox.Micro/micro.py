@@ -93,6 +93,10 @@ ITEMS = {
     "I06": ("Interop: NATS Wolverine-native header setup against plain JSON", "new"),
     "P01": ("ProtoPromise: the per-message publish method as async Promise, Task and ValueTask", "new"),
     "P02": ("ProtoPromise: a phase deadline from CancelationSource instead of the reused source", "new"),
+    "P03": ("ProtoPromise: the RabbitMQ publisher's two async layers per message as promises", "new"),
+    "P04": ("ProtoPromise: the per-message publish method with confirms on another thread", "new"),
+    "P05": ("ProtoPromise: the inbox repository's begin and commit as promises behind ValueTask", "new"),
+    "P06": ("ProtoPromise: AsyncLock instead of DotNext's AsyncExclusiveLock for the send lock", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
