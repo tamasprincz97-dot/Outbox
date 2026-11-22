@@ -206,6 +206,10 @@ does not signal from `SavedChanges`: an outer transaction may still be uncommitt
 Prefer `AddPendingMessage(dbContext, message)` for explicit context ownership. The
 compatible ambient overload consumes its successful snapshot once. A caller retrying
 a rolled-back outer transaction must reconstruct its unit of work and events.
+Register `OutboxSaveChangesInterceptor` after any SaveChanges interceptor that suppresses or throws in `SavingChanges`.
+EF calls nothing back for a throw there, or in `DetectChanges`, so the outbox save attempt stays open until the context's
+next save ends it and retries its messages. A context discarded after such a throw, without another save, keeps its ambient
+messages claimed, and no other context writes them; context-bound messages end with their context, as on any discard.
 
 ## Inbox transactions
 
@@ -271,9 +275,11 @@ it only on a data source the dispatcher owns.
 Pass `connections: OutboxDispatchConnections.Lanes` (to `AddNpgsqlOutboxServices` or
 `AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` + 1 of them
 (the retry lane keeps one too), each with its statements prepared once (`NpgsqlLaneOutboxStore`). E10 measured no
-end-to-end read difference on localhost against the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled connection
-per batch on the settings above). Pick `Lanes` when dispatch runs often and can keep its
-connections; keep `Pooled` when idle connections are scarce, for example behind a pooler.
+end-to-end read or throughput difference against the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled
+connection per batch on the settings above) at any database round trip from 0.3 ms to 10.5 ms, with
+`ConcurrentBatches` 1 and 4 (one sweep on one workstation; larger round trips and more batches are not measured).
+Keep `Pooled` unless your own measurement shows otherwise; it also suits places where idle connections are scarce, for
+example behind a pooler.
 With `Lanes`, `UseOutboxDispatchSettings(..., OutboxDispatchConnections.Lanes)` sets
 `Minimum Pool Size=0`, since the lanes already are the warm connections, and its keepalive
 notices a dead idle lane early.
@@ -563,7 +569,7 @@ services.AddSingleton<IOutboxPublisher>(_ => new KafkaOutboxPublisher(
     new KafkaOutboxPublisherOptions { Topic = "outbox-events" }));
 ```
 
-Kafka owns its producer and defaults to `acks=all` and idempotence. Use a provisioned topic that accepts null keys, or set `KeyByCorrelationId` to key each row by its correlation id. Messages carry the send timestamp and can arrive in a different order across partitions. `message.timeout.ms` defaults to 20 seconds; keep it below `OutboxOptions.PublishBatchTimeout`. A missing or unauthorized topic charges only its own rows when other topics publish. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
+Kafka owns its producer and defaults to `acks=all` and idempotence. `ReuseAlternatePayloadArray` (on by default) keeps one more payload array of at most 16 KiB per publishing thread, so payloads whose lengths alternate or come back in runs allocate nothing; turn it off when payloads have one fixed length, vary in length every time, or are all larger than 16 KiB. Use a provisioned topic that accepts null keys, or set `KeyByCorrelationId` to key each row by its correlation id. Messages carry the send timestamp and can arrive in a different order across partitions. `message.timeout.ms` defaults to 20 seconds; keep it below `OutboxOptions.PublishBatchTimeout`. A missing or unauthorized topic charges only its own rows when other topics publish. Set `OnError` to surface producer diagnostics. The callback runs on the Kafka polling thread and must return without calling the publisher. An interruption caused by a shared Kafka record batch is retried by the dispatcher through a one-record batch before any row is charged.
 
 ```csharp
 using Microsoft.Extensions.DependencyInjection;

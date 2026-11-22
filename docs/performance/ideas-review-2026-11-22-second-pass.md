@@ -91,8 +91,10 @@ measures it.
 ## 3. Measure one row pair under Server GC
 
 - **What is true today:** `Outbox.Gates`, E3, E4, E10, E12 and E15 set workstation GC in their project files, and the
-  other harnesses use the console default, which is also workstation GC. A Worker Service or ASP.NET Core host uses
-  Server GC by default. No measurement compares the two (micro-methodology-review-2026-11-16.md:199).
+  other harnesses use the console default, which is also workstation GC. An ASP.NET Core host uses Server GC by
+  default; a Worker Service template does not turn it on (Microsoft Learn, "Worker services in .NET", template
+  defaults; corrected 2026-11-22 after the external review), so a Worker host runs workstation GC unless the project
+  or environment sets it. No measurement compares the two (micro-methodology-review-2026-11-16.md:199).
 - **Why it matters:** much of the recent work lowers allocated bytes, and the comparison has an allocation gate. Under
   Server GC the gen0 budget is much larger, so the same bytes may cost less time, for this library and for the libraries
   it is compared with. Whether an allocation lead turns into msg/s in a production host is not known.
@@ -115,7 +117,8 @@ measures it.
   | Mark and `content = ''` | 305 | 1,188 | 179.0 to 179.8 MB (+0.8) |
   | Delete | 109 | 582 | not read; a delete adds no tuple |
 
-- **Reading:** WAL records fall by 62% and the heap grows by 93% less, so processed history costs about a tenth of the
+- **Reading:** WAL records fall by 62% and the heap file grows by 93% less in this sequence of arms (incremental file
+  growth, not retained size: the arms ran one after another on different page states), so processed history costs about a tenth of the
   space. But the small new row versions went to pages that had not been written since the checkpoint, and their
   full-page images took the saving back: total WAL was about level in this probe (1,420 against 1,493 B/row). The
   fillfactor measurement ended the same way (experiments-2026-11-12-pr10.md). How it nets out depends on the

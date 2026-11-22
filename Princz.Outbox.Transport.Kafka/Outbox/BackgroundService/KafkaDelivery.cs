@@ -126,7 +126,7 @@ internal sealed class KafkaMessageScratch
 {
     [ThreadStatic] private static KafkaMessageScratch? t_current;
     // Confluent sends the whole array. Keep the last allocated scratch array up to 1 MiB, plus one small array
-    // for mixed batches that repeatedly switch between two lengths.
+    // for mixed batches that repeatedly switch between two lengths (KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray).
     private const int MaxKeptPayload = 1 << 20;
     private const int MaxAlternatePayload = 16 * 1024;
 
@@ -149,12 +149,16 @@ internal sealed class KafkaMessageScratch
     internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
 
     /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
+    /// <param name="reuseAlternatePayload">
+    /// <see cref="KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray"/> of the calling publisher. Passed per call because
+    /// publishers with different settings share this thread's scratch.
+    /// </param>
     internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType,
-        byte[]? contentEncoding, KafkaWireFormat? wire = null)
+        byte[]? contentEncoding, KafkaWireFormat? wire = null, bool reuseAlternatePayload = true)
     {
         var content = stored.Content.Span;
         // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
-        var payload = _payload.Length == content.Length ? _payload : GetOrAllocatePayload(content.Length);
+        var payload = _payload.Length == content.Length ? _payload : GetOrAllocatePayload(content.Length, reuseAlternatePayload);
         content.CopyTo(payload);
         stored.Id.TryFormat(_id.Value, out _, "D");
         _type.Value = type;
@@ -189,14 +193,16 @@ internal sealed class KafkaMessageScratch
         return _message;
     }
 
-    private byte[] GetOrAllocatePayload(int length)
+    // Only a length change gets here, so the flag costs nothing on the hit path.
+    private byte[] GetOrAllocatePayload(int length, bool reuseAlternate)
     {
-        if (_alternatePayload.Length == length) return _alternatePayload;
+        if (reuseAlternate && _alternatePayload.Length == length) return _alternatePayload;
 
         var payload = GC.AllocateUninitializedArray<byte>(length);
         if (length <= MaxKeptPayload)
         {
-            if (_payload.Length <= MaxAlternatePayload) _alternatePayload = _payload;
+            // Off keeps the last array only and lets go of an alternate an earlier publisher on this thread kept.
+            _alternatePayload = reuseAlternate && _payload.Length <= MaxAlternatePayload ? _payload : [];
             _payload = payload;
         }
         return payload;

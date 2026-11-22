@@ -2,6 +2,8 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 using BenchmarkDotNet.Attributes;
+using Confluent.Kafka;
+using Princz.Outbox.Transport.Kafka;
 using ValueTaskSupplement;
 
 namespace Princz.Outbox.Benchmark.Micro;
@@ -102,22 +104,30 @@ public class N23_WolverineSendWait : MicroBenchmark
 }
 
 /// <summary>
-/// N24: the Confluent publisher's per-thread payload array (KafkaMessageScratch). Confluent sends a whole array, so the copy
-/// needs one of the message's exact length. Control keeps the last array (up to 1 MiB), as before commit 8c20985;
-/// <c>Alternate</c> also keeps the array it replaced when that one is 16 KiB or less, as that commit does. One operation copies
-/// <see cref="MicroBenchmark.Rows"/> payloads whose lengths follow <see cref="Stream"/>: one length, two alternating, three
-/// rotating, or JSON-like jitter of 900 to 1,100 bytes from a fixed seed.
+/// N24: the Confluent publisher's per-thread payload array. Confluent sends a whole array, so the copy needs one of the
+/// message's exact length. <c>Alternate</c> calls the shipped <see cref="KafkaMessageScratch"/>, which keeps the last array
+/// (up to 1 MiB) and the one it replaced when that one is 16 KiB or less (commit 8c20985); <c>AlternateOff</c> calls it with
+/// <see cref="KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray"/> off and should match Control. Control is the code before that
+/// commit: it keeps the last array only, and does the same header work as the scratch for a message without encoding,
+/// correlation id or traceparent. One operation fills <see cref="MicroBenchmark.Rows"/> messages whose lengths follow
+/// <see cref="Stream"/>: one length, two alternating, three rotating, JSON-like jitter of 900 to 1,100 bytes, runs of 8 of
+/// one length (<c>Burst</c>), or 90% of one length and 10% spread over 16 others (<c>Skewed</c>), all from a fixed seed.
 /// </summary>
 public class N24_KafkaPayloadReuse : MicroBenchmark
 {
     private const int MaxKeptPayload = 1 << 20;
-    private const int MaxAlternatePayload = 16 * 1024;
     private readonly byte[] _slab = new byte[4096];
-    private int[] _lengths = [];
+    private OutboxStoredMessage[] _messages = [];
+    private byte[] _type = [];
+    private byte[] _contentType = [];
     private byte[] _payload = [];
-    private byte[] _alternate = [];
+    private readonly Message<byte[]?, byte[]> _message = new();
+    private readonly ControlHeader _id = new(KafkaOutboxHeaders.MessageId) { Value = new byte[36] };
+    private readonly ControlHeader _typeHeader = new(KafkaOutboxHeaders.Type);
+    private readonly ControlHeader _contentTypeHeader = new(KafkaOutboxHeaders.ContentType);
+    private readonly Headers?[] _headerSets = new Headers?[8];
 
-    [Params("Fixed", "Alternating", "Rotating", "Jitter")]
+    [Params("Fixed", "Alternating", "Rotating", "Jitter", "Burst", "Skewed")]
     public string Stream { get; set; } = "Fixed";
 
     [GlobalSetup]
@@ -125,37 +135,88 @@ public class N24_KafkaPayloadReuse : MicroBenchmark
     {
         var random = new Random(4211);
         random.NextBytes(_slab);
-        _lengths = Stream switch
+        int[] lengths = Stream switch
         {
             "Fixed" => [.. Enumerable.Repeat(1024, Rows)],
             "Alternating" => [.. Enumerable.Range(0, Rows).Select(i => i % 2 == 0 ? 512 : 2048)],
             "Rotating" => [.. Enumerable.Range(0, Rows).Select(i => (i % 3) switch { 0 => 512, 1 => 1024, _ => 2048 })],
-            _ => [.. Enumerable.Range(0, Rows).Select(_ => random.Next(900, 1101))],
+            "Jitter" => [.. Enumerable.Range(0, Rows).Select(_ => random.Next(900, 1101))],
+            "Burst" => Burst(random),
+            "Skewed" => [.. Enumerable.Range(0, Rows).Select(_ => random.Next(10) == 0 ? 600 + 100 * random.Next(16) : 1024)],
+            _ => throw new ArgumentOutOfRangeException(nameof(Stream), Stream, null),
         };
+        var ids = Ids(Rows);
+        _messages = [.. lengths.Select((length, i) =>
+            new OutboxStoredMessage(ids[i], 9102, _slab.AsMemory(0, length), 0, OutboxContentFormat.Json, OutboxContentEncoding.None))];
+        _type = OutboxWireText.TypeNameUtf8(9102);
+        _contentType = OutboxWireText.Utf8(OutboxContentTypes.Json);
+    }
+
+    /// <summary>Runs of 8 messages; each run takes one of four lengths, never the previous run's.</summary>
+    private static int[] Burst(Random random)
+    {
+        int[] choices = [512, 1024, 1536, 2048];
+        var lengths = new int[Rows];
+        var previous = -1;
+        for (var run = 0; run < Rows; run += 8)
+        {
+            var pick = random.Next(previous < 0 ? choices.Length : choices.Length - 1);
+            if (previous >= 0 && pick >= previous) pick++;
+            previous = pick;
+            lengths.AsSpan(run, Math.Min(8, Rows - run)).Fill(choices[pick]);
+        }
+        return lengths;
     }
 
     [Benchmark(Baseline = true)]
     public int Control()
     {
         var sum = 0;
-        foreach (var length in _lengths)
-        {
-            var payload = _payload.Length == length ? _payload : KeepLast(length);
-            _slab.AsSpan(0, length).CopyTo(payload);
-            sum += payload[length - 1];
-        }
+        foreach (ref readonly var stored in _messages.AsSpan())
+            sum += ControlFill(in stored).Value[^1];
         return sum;
+    }
+
+    /// <summary>Control's per-message work, not inlined so that it pays a call as <see cref="KafkaMessageScratch"/>'s Fill does.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Message<byte[]?, byte[]> ControlFill(in OutboxStoredMessage stored)
+    {
+        var content = stored.Content.Span;
+        var payload = _payload.Length == content.Length ? _payload : KeepLast(content.Length);
+        content.CopyTo(payload);
+        stored.Id.TryFormat(_id.Value, out _, "D");
+        _typeHeader.Value = _type;
+        _contentTypeHeader.Value = _contentType;
+        _message.Key = null;
+        _message.Value = payload;
+        _message.Headers = _headerSets[0] ??= new Headers { _id, _typeHeader, _contentTypeHeader };
+        return _message;
     }
 
     [Benchmark]
     public int Alternate()
     {
         var sum = 0;
-        foreach (var length in _lengths)
+        var scratch = KafkaMessageScratch.Current;
+        foreach (ref readonly var stored in _messages.AsSpan())
         {
-            var payload = _payload.Length == length ? _payload : KeepTwo(length);
-            _slab.AsSpan(0, length).CopyTo(payload);
-            sum += payload[length - 1];
+            var message = scratch.Fill(stored, keyByCorrelationId: false, _type, _contentType, contentEncoding: null);
+            sum += message.Value[^1];
+        }
+        return sum;
+    }
+
+    /// <summary>The shipped scratch with <see cref="KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray"/> off: should match Control.</summary>
+    [Benchmark]
+    public int AlternateOff()
+    {
+        var sum = 0;
+        var scratch = KafkaMessageScratch.Current;
+        foreach (ref readonly var stored in _messages.AsSpan())
+        {
+            var message = scratch.Fill(stored, keyByCorrelationId: false, _type, _contentType, contentEncoding: null,
+                reuseAlternatePayload: false);
+            sum += message.Value[^1];
         }
         return sum;
     }
@@ -167,15 +228,11 @@ public class N24_KafkaPayloadReuse : MicroBenchmark
         return payload;
     }
 
-    private byte[] KeepTwo(int length)
+    /// <summary>The scratch's header with a settable value, which is private to the Kafka transport.</summary>
+    private sealed class ControlHeader(string key) : IHeader
     {
-        if (_alternate.Length == length) return _alternate;
-        var payload = GC.AllocateUninitializedArray<byte>(length);
-        if (length <= MaxKeptPayload)
-        {
-            if (_payload.Length <= MaxAlternatePayload) _alternate = _payload;
-            _payload = payload;
-        }
-        return payload;
+        internal byte[] Value = [];
+        public string Key => key;
+        public byte[] GetValueBytes() => Value;
     }
 }

@@ -100,14 +100,14 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
+        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true, eventData.EntitiesSavedCount));
         return result;
     }
 
     public override ValueTask<int> SavedChangesAsync(
         SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
     {
-        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
+        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true, eventData.EntitiesSavedCount));
         return ValueTask.FromResult(result);
     }
 
@@ -162,39 +162,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         return Task.CompletedTask;
     }
 
-    public override InterceptionResult ThrowingConcurrencyException(ConcurrencyExceptionEventData eventData, InterceptionResult result)
-    {
-        if (!result.IsSuppressed)
-            FaultSave(eventData.Context);
-        return result;
-    }
-
-    public override ValueTask<InterceptionResult> ThrowingConcurrencyExceptionAsync(ConcurrencyExceptionEventData eventData,
-        InterceptionResult result, CancellationToken cancellationToken = default)
-    {
-        if (!result.IsSuppressed)
-            FaultSave(eventData.Context);
-        return ValueTask.FromResult(result);
-    }
-
-    /// <summary>
-    /// EF throws a concurrency exception without calling SaveChangesFailed, so the attempt ends here. Its ambient claims are
-    /// released at once, for another context's save. Its entities stay tracked until this context's next save, because an
-    /// interceptor registered after this one may still suppress the exception and let the save finish.
-    /// </summary>
-    private static void FaultSave(DbContext? dbContext)
-    {
-        if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
-            return;
-        lock (state)
-        {
-            if (state.Attempt is not { Faulted: false } attempt)
-                return;
-            attempt.Faulted = true;
-            foreach (var node in attempt.Ambient)
-                node.Release(attempt);
-        }
-    }
+    // EF raises this event for every save that fails inside its try. A concurrency exception reaches only the event: the
+    // interceptor's SaveChangesFailed is not called for it, and ThrowingConcurrencyException runs before a later interceptor
+    // may suppress it. A throw before that try (a later interceptor's SavingChanges, DetectChanges) reaches nothing and
+    // leaves the attempt open until the context's next save ends it (AddPendingMessages, owner decision A-3).
+    private static void OnSaveChangesFailed(object? sender, SaveChangesFailedEventArgs e) =>
+        FinishSave((DbContext)sender!, succeeded: false);
 
     public override void SaveChangesCanceled(DbContextEventData eventData) =>
         FinishSave(eventData.Context, succeeded: false);
@@ -217,19 +190,27 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return;
             state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
         }
+        // An attempt still open here was either written or not. Written: an interceptor registered before this one saves
+        // again from its SavedChanges (audit interceptors do), after EF accepted the rows and before this SavedChanges ran;
+        // end it as saved. Not written: EF called nothing back for a throw before its try (a later interceptor's
+        // SavingChanges, DetectChanges, an app SaveChangesFailed handler that throws first); end it as failed, which
+        // releases its ambient claims, detaches its entities and keeps the bound entries, before the empty-save return.
+        // ponytail: written is read as every entity Unchanged, so with acceptAllChangesOnSuccess false (entities stay Added
+        // after a real save) a nested save still ends the outer attempt as failed; track EF's SavedChanges per attempt if needed.
+        var healedSaved = 0;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            if (state.Attempt is { } open)
+                healedSaved = FinishSave(dbContext, succeeded: IsWritten(dbContext, open));
+        }
+        // The outer save's own SavedChanges now finds no attempt, so its signal is sent here.
+        SignalOrDefer(dbContext, healedSaved);
+
         SaveAttempt attempt;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
-            if (state.Attempt is { Faulted: true } faulted)
-            {
-                // The concurrency failure's entities; its bound entries are still pending and its ambient claims released.
-                state.Attempt = null;
-                foreach (var message in faulted.AddedMessages)
-                    dbContext.Entry(message).State = EntityState.Detached;
-            }
-            if (state.Attempt is not null)
-                ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
             if (state.Pending.Count == 0 && ambientHead is null)
                 return;
             // Sized for every candidate, so neither list grows while the save runs.
@@ -249,6 +230,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return;
             state.Attempt = attempt;
+            dbContext.SaveChangesFailed += OnSaveChangesFailed;
         }
 
         try
@@ -284,8 +266,17 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
+    /// <summary>True when EF wrote and accepted every outbox entity of the attempt.</summary>
+    private static bool IsWritten(DbContext dbContext, SaveAttempt attempt)
+    {
+        foreach (var message in attempt.AddedMessages)
+            if (dbContext.Entry(message).State != EntityState.Unchanged)
+                return false;
+        return attempt.AddedMessages.Count > 0;
+    }
+
     /// <summary>Ends the save attempt; returns how many messages it saved (0 when it failed or had none).</summary>
-    private static int FinishSave(DbContext? dbContext, bool succeeded)
+    private static int FinishSave(DbContext? dbContext, bool succeeded, int written = int.MaxValue)
     {
         if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state))
             return 0;
@@ -296,19 +287,18 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             var attempt = state.Attempt;
             if (attempt is null)
                 return 0;
+            // A save that an interceptor answered wrote nothing, and EF still reports it as saved.
+            // ponytail: a suppressor that returns a count at least this large still looks like a save; compare the entities'
+            // states (Added after a suppressed save) if one ever does. With acceptAllChangesOnSuccess false they stay Added
+            // after a real save too, so that check needs the flag from DbContext.SavedChanges.
+            if (succeeded && written < attempt.AddedMessages.Count) succeeded = false;
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
+            dbContext.SaveChangesFailed -= OnSaveChangesFailed;
             foreach (var node in attempt.Ambient)
             {
                 if (succeeded)
-                {
-                    // A later interceptor suppressed the concurrency exception, so the save went on with released claims.
-                    // ponytail: a context that claimed the node in between writes it again (same id), at least once holds;
-                    // keep the claim until the exception is thrown if that ever shows up.
-                    if (attempt.Faulted)
-                        node.TryClaim(attempt);
                     node.Complete(attempt);
-                }
                 else
                     node.Release(attempt);
             }
@@ -372,8 +362,6 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     {
         public List<PendingEntry> Messages { get; } = new(capacity);
         public int BoundCount { get; set; }
-        /// <summary>A concurrency exception was about to be thrown; see <see cref="FaultSave"/>.</summary>
-        public bool Faulted { get; set; }
         public List<PendingMessage> Ambient { get; } = [];
         public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
 

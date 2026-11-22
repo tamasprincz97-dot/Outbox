@@ -12,6 +12,10 @@
 //   options: --reps 5 --arms pooled:1,lanes:1,pooled:4,lanes:4 --messages 20000 --payload 512 --trickle-rate 100 --trickle-seconds 20
 //            --idle-seconds 45 --burst 1000 --no-restart --pg-container outbox-comparisons-pg --output <dir>
 //   --smoke: reps 1, messages 2000, trickle 5 s, idle 5 s, burst 200 (a quick end-to-end check)
+//   --db-delay-ms <one-way ms>: tc netem on --pg-container's replies (2x the value), so a round trip grows by 2x; reapplied after P5.
+//   --delays 0,0.5,1,2,5: a sweep, delays in the outer loop, results/delay-<d>ms/ each plus results/summary.md.
+//   Both need an explicit --pg-container of its own (never outbox-comparisons-pg); the delay is verified with SELECT 1 before the run.
+//   --self-test: checks the "Lanes helps from" rule of the sweep summary.
 //
 // PostgreSQL: the disposable server of the other benchmarks (OUTBOX_COMPARISON_CONNECTION, default 127.0.0.1:55432), database
 // outbox_e10_lanes (created if missing); every child TRUNCATEs the outbox tables. Phase P5 runs `docker restart` on the
@@ -56,7 +60,7 @@ public sealed class KillBurst : Event;
 public sealed class RestartBurst : Event;
 
 internal sealed record Settings(int Reps, (string Mode, int Cb)[] Arms, int Messages, int Payload, int TrickleRate, int TrickleSeconds,
-    int IdleSeconds, int Burst, bool Restart, string PgContainer, string Output, bool Smoke)
+    int IdleSeconds, int Burst, bool Restart, string PgContainer, string Output, bool Smoke, double DelayMs, double[] Delays)
 {
     public int Warmup => Math.Min(2000, Messages / 10);
 }
@@ -82,6 +86,7 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--self-test")) return SelfTest();
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var i && i >= 0 && i + 1 < args.Length ? args[i + 1] : fallback;
         var smoke = args.Contains("--smoke");
         var s = new Settings(
@@ -92,8 +97,16 @@ internal static class Program
             TrickleRate: int.Parse(Arg("--trickle-rate", "100")), TrickleSeconds: int.Parse(Arg("--trickle-seconds", smoke ? "5" : "20")),
             IdleSeconds: int.Parse(Arg("--idle-seconds", smoke ? "5" : "45")), Burst: int.Parse(Arg("--burst", smoke ? "200" : "1000")),
             Restart: !args.Contains("--no-restart"), PgContainer: Arg("--pg-container", "outbox-comparisons-pg"),
-            Output: Path.GetFullPath(Arg("--output", Path.Combine(SourceDir(), "results"))), Smoke: smoke);
+            Output: Path.GetFullPath(Arg("--output", Path.Combine(SourceDir(), "results"))), Smoke: smoke,
+            DelayMs: double.Parse(Arg("--db-delay-ms", "0"), CultureInfo.InvariantCulture),
+            Delays: Arg("--delays", "").Split(',', StringSplitOptions.RemoveEmptyEntries).Select(d => double.Parse(d, CultureInfo.InvariantCulture)).ToArray());
+        if (s.DelayMs < 0 || s.Delays.Any(d => d < 0)) ThrowHelper.ThrowArgumentException("--db-delay-ms and --delays take one-way milliseconds >= 0.");
         if (s.Arms.Any(a => a.Mode is not ("pooled" or "lanes"))) ThrowHelper.ThrowArgumentException("--arms takes pooled:N or lanes:N entries.");
+        // netem delays every client of the container: never the shared benchmark server. Children get --db-delay-ms from the orchestrator.
+        if (!args.Contains("--child") && (args.Contains("--db-delay-ms") || args.Contains("--delays")) &&
+            (!args.Contains("--pg-container") || s.PgContainer == "outbox-comparisons-pg"))
+            ThrowHelper.ThrowArgumentException("--db-delay-ms and --delays need an explicit --pg-container of a PostgreSQL container of their own " +
+                "(not the shared outbox-comparisons-pg), e.g. --pg-container outbox-e10-pg; see the README.");
         if (args.Contains("--child"))
         {
             var result = await Child(s, Arg("--run", "run"), int.Parse(Arg("--rep", "0")), int.Parse(Arg("--order", "0")),
@@ -101,8 +114,98 @@ internal static class Program
             await File.WriteAllTextAsync(Path.Combine(s.Output, "raw", result.Run + ".json"), JsonSerializer.Serialize(result, Json));
             return result.Error is null ? 0 : 1;
         }
-        var results = await Orchestrate(s, args);
-        return results.Count > 0 && results.All(r => r.Error is null) ? 0 : 1;
+        if (s.Delays.Length == 0)
+        {
+            var results = await WithDelay(s, () => Orchestrate(s, args));
+            return results.Count > 0 && results.All(r => r.Error is null) ? 0 : 1;
+        }
+        // Sweep: delays in the outer loop, one results folder each, then one summary across them.
+        var sweep = new List<(double Delay, List<ChildResult> Results)>();
+        foreach (var delay in s.Delays)
+        {
+            var ds = s with { DelayMs = delay, Output = Path.Combine(s.Output, $"delay-{F(delay)}ms") };
+            Console.WriteLine($"== one-way delay {F(delay)} ms -> {ds.Output}");
+            sweep.Add((delay, await WithDelay(ds, () => Orchestrate(ds, args))));
+            await WriteSweepSummary(s, sweep);
+        }
+        return sweep.All(x => x.Results.Count > 0 && x.Results.All(r => r.Error is null)) ? 0 : 1;
+    }
+
+    // ---------------------------------------------------------------- network delay (tc netem through a sidecar)
+
+    private const string NetemImage = "outbox-e10-netem";
+
+    /// <summary>
+    /// Sets the server's network delay: netem on the PostgreSQL container's eth0, from a throwaway sidecar sharing its network
+    /// namespace (the server image has no tc and the container no NET_ADMIN). netem delays only what leaves eth0, so a one-way
+    /// delay d is applied as 2d on the replies, and one request-reply round trip grows by 2d, like delay_proxy.py. 0 removes it.
+    /// </summary>
+    private static async Task ApplyDelay(Settings s, double oneWayMs)
+    {
+        // ponytail: one docker run per call (about 1 s); a long-lived sidecar would lose the namespace on every P5 restart.
+        string[] Tc(params string[] tc) => ["run", "--rm", "--network", $"container:{s.PgContainer}", "--cap-add", "NET_ADMIN", NetemImage, "tc", .. tc];
+        if (oneWayMs == 0 && !UsesDelay(s)) return; // never touched the qdisc, and the sidecar image may not exist
+        if (oneWayMs == 0)
+        {
+            // tc answers "handle of zero" when no qdisc is set (the normal case at delay 0). Any other failure may have left the
+            // delay in place: reported, not thrown, since this also runs in finally; the round-trip check in WithDelay catches it.
+            try { await Exec("docker", Tc("qdisc", "del", "dev", "eth0", "root")); }
+            catch (InvalidOperationException ex) when (!ex.Message.Contains("handle of zero", StringComparison.Ordinal))
+            {
+                Console.WriteLine($"  WARNING netem: removing the delay on {s.PgContainer} failed, it may still be set: {ex.Message.Split('\n')[0]}");
+            }
+            catch (InvalidOperationException) { } // no qdisc was set
+            return;
+        }
+        await Exec("docker", Tc("qdisc", "replace", "dev", "eth0", "root", "netem", "delay", F(2 * oneWayMs) + "ms"));
+    }
+
+    private static bool UsesDelay(Settings s) => s.DelayMs > 0 || s.Delays.Any(d => d > 0);
+
+    private static async Task<T> WithDelay<T>(Settings s, Func<Task<T>> run)
+    {
+        // A plain run touches no qdisc, so it gets no delay check: host noise must not abort it.
+        if (!UsesDelay(s)) return await run();
+        if (UsesDelay(s))
+        {
+            try { await Exec("docker", "image", "inspect", NetemImage); }
+            // Empty build context: the Dockerfile on stdin, nothing of the repository sent to the daemon.
+            catch (InvalidOperationException) { await ExecIn(await File.ReadAllTextAsync(Path.Combine(SourceDir(), "netem.Dockerfile")), "docker", "build", "-q", "-t", NetemImage, "-"); }
+        }
+        try
+        {
+            // Verify the delay took: SELECT 1 p50 before and after, on the server database (outbox_e10_lanes may not exist yet).
+            var before = await RoundTripP50(BaseConnection);
+            await ApplyDelay(s, s.DelayMs); // before environment.json measures the round trip
+            var after = await RoundTripP50(BaseConnection);
+            var (increase, expected) = (after - before, 2 * s.DelayMs);
+            Console.WriteLine($"  delay check: SELECT 1 p50 {N(before)} ms before, {N(after)} ms after (+{N(increase)} ms, expected +{N(expected)} ms)");
+            // Within a factor of 1.5 of the expected +2d; without a delay, no more than 0.5 ms of VM network noise.
+            if (s.DelayMs > 0 ? increase < expected / 1.5 || increase > 1.5 * expected : increase > 0.5)
+                ThrowHelper.ThrowInvalidOperationException($"Delay check failed on {s.PgContainer}: one-way {F(s.DelayMs)} ms should add {F(expected)} ms per round trip, " +
+                    $"measured {F(increase)} ms ({F(before)} -> {F(after)} ms SELECT 1 p50). " +
+                    (s.DelayMs > 0 ? "netem did not take (or a stale qdisc was already set); " : "a qdisc is still set; ") +
+                    $"check with: docker run --rm --network container:{s.PgContainer} --cap-add NET_ADMIN {NetemImage} tc qdisc show dev eth0");
+            return await run();
+        }
+        finally { await ApplyDelay(s, 0); }
+    }
+
+    /// <summary>p50 of 200 empty round trips (SELECT 1) on one unpooled connection: the delay the run actually saw.</summary>
+    private static async Task<double> RoundTripP50(string? connectionString = null)
+    {
+        await using var connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString ?? Connection) { Pooling = false, ApplicationName = "e10-rtt" }.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("SELECT 1", connection);
+        await command.PrepareAsync();
+        var samples = new double[200];
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var start = Stopwatch.GetTimestamp();
+            await command.ExecuteScalarAsync();
+            samples[i] = Ms(Stopwatch.GetTimestamp() - start);
+        }
+        return Pct(samples, .50);
     }
 
     // ---------------------------------------------------------------- orchestrator
@@ -148,6 +251,7 @@ internal static class Program
             {
                 var run = $"rep{rep}-{mode}{cb}";
                 await HoldLock();
+                await ApplyDelay(s, s.DelayMs); // again before every child: a killed child's `docker start` resets the qdisc
                 var result = await RunChild(s, args, run, rep, ++position, mode, cb, amqp);
                 results.Add(result);
                 var elapsed = Stopwatch.GetElapsedTime(started);
@@ -201,6 +305,8 @@ internal static class Program
             ["gitHead"] = await Try("git", "-C", SourceDir(), "rev-parse", "HEAD"),
             ["gitDirtyFiles"] = (await Try("git", "-C", SourceDir(), "status", "--porcelain")).Split('\n', StringSplitOptions.RemoveEmptyEntries).Length,
             ["database"] = Database,
+            ["dbDelay"] = s.DelayMs == 0 ? "none" : $"tc netem delay {F(2 * s.DelayMs)}ms on {s.PgContainer} eth0 (replies), i.e. {F(s.DelayMs)} ms one way, +{F(2 * s.DelayMs)} ms per round trip",
+            ["select1RoundTripP50Ms"] = await RoundTripP50(),
             ["settings"] = s with { Arms = [] },
             ["arms"] = string.Join(",", s.Arms.Select(a => $"{a.Mode}:{a.Cb}")),
             ["armOrder"] = "shuffled per repetition with one Random(42)",
@@ -222,7 +328,7 @@ internal static class Program
         var psi = new ProcessStartInfo(exe) { UseShellExecute = false };
         if (Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) psi.ArgumentList.Add(typeof(Program).Assembly.Location);
         // Child-specific values first: Arg() takes the first occurrence.
-        foreach (var a in new[] { "--child", "--run", run, "--rep", $"{rep}", "--order", $"{order}", "--mode", mode, "--cb", $"{cb}", "--amqp", amqp, "--output", s.Output })
+        foreach (var a in new[] { "--child", "--run", run, "--rep", $"{rep}", "--order", $"{order}", "--mode", mode, "--cb", $"{cb}", "--amqp", amqp, "--output", s.Output, "--db-delay-ms", F(s.DelayMs) })
             psi.ArgumentList.Add(a);
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var child = Process.Start(psi)!;
@@ -454,6 +560,7 @@ internal static class Program
             // ---- P1 warm drain: seed, start the host, discard the first Warmup receipts, measure the rest.
             Rec.Phase = 1;
             var p1 = P(1);
+            var rtt1 = await RoundTripP50();
             await Seed(admin, TypeIds[1], s.Messages, s.Payload, p1.Sent);
             foreach (var worker in workers) await worker.StartAsync(CancellationToken.None);
             var warmed = await WaitUntil(() => Task.FromResult(Volatile.Read(ref p1.Distinct) >= s.Warmup), PhaseTimeout);
@@ -467,6 +574,7 @@ internal static class Program
             var from1 = warmed ? p1.At(s.Warmup - 1) : Stopwatch.GetTimestamp();
             var to1 = p1.At(Math.Min(cpuTo, s.Messages) - 1);
             m1["warmup_discarded"] = s.Warmup;
+            m1["select1_p50_ms"] = rtt1;
             m1["msg_per_s"] = warmed && to1 > from1 ? (Math.Min(cpuTo, s.Messages) - s.Warmup) / Stopwatch.GetElapsedTime(from1, to1).TotalSeconds : double.NaN;
             m1["drain_s"] = warmed ? Stopwatch.GetElapsedTime(from1, to1).TotalSeconds : double.NaN;
             m1["cpu_ms_per_msg"] = cpuTo > cpuFrom ? cpuMs / (cpuTo - cpuFrom) : double.NaN;
@@ -558,6 +666,8 @@ internal static class Program
                     return true;
                 }, TimeSpan.FromSeconds(120));
                 m5["server_up_s"] = up ? Stopwatch.GetElapsedTime(restartStart).TotalSeconds : double.NaN;
+                await ApplyDelay(s, s.DelayMs); // the restart gave the container a fresh network namespace without the qdisc
+                m5["select1_p50_ms"] = await RoundTripP50();
                 admin.Clear(); // the observer's own connections died with the server; the dispatch source is left to recover on its own
                 await NoOtherDispatcher(); // the orchestrator's run lock died with the server too
                 await BurstPhase<RestartBurst>(5, m5);
@@ -756,6 +866,83 @@ internal static class Program
 
     private static readonly string[] FaultPhases = ["P4-backend-kill", "P5-restart"];
 
+    private static int[] Cbs(Settings s, List<ChildResult> results)
+    {
+        var arms = s.Arms.Distinct().ToArray();
+        return arms.Select(a => a.Cb).Distinct().Order().Where(cb => arms.Contains(("pooled", cb)) && arms.Contains(("lanes", cb))).ToArray();
+    }
+
+    // One entry per run of the arm (null = the run produced no result for the phase), so a missing run is never silently dropped.
+    private static PhaseResult?[] RunsOf(List<ChildResult> results, string mode, int cb, string phase) =>
+        results.Where(r => r.Mode == mode && r.Cb == cb).Select(r => r.Phases.FirstOrDefault(p => p.Phase == phase)).ToArray();
+    private static double G(PhaseResult p, string key) => p.M.GetValueOrDefault(key, double.NaN);
+    private static double[] Of(IEnumerable<PhaseResult> runs, string key) => runs.Select(p => G(p, key)).Order().ToArray();
+
+    // Clauses 1a and 1b of the decision rule: [verdict, detail].
+    private static string[] DrainMsgPerS(List<ChildResult> results, int cb) => Drain(results, cb, "msg_per_s", (p, l) => l[^1] < p[0] ? "FAIL" : "PASS");
+    private static string[] DrainReadP50(List<ChildResult> results, int cb) =>
+        Drain(results, cb, "read_p50_ms", (p, l) => l[^1] < p[0] ? "PASS" : l[0] > p[^1] ? "FAIL" : "insufficient (ranges overlap)");
+
+    // P1: every run of both arms must be present and complete, else the clause is insufficient.
+    private static string[] Drain(List<ChildResult> results, int cb, string key, Func<double[], double[], string> rule)
+    {
+        var (pr, lr) = (RunsOf(results, "pooled", cb, "P1-warm-drain"), RunsOf(results, "lanes", cb, "P1-warm-drain"));
+        var all = pr.Concat(lr).ToArray();
+        var (missing, timedOut) = (all.Count(p => p is null), all.Count(p => p is not null && G(p, "timed_out") != 0));
+        double[] Ok(PhaseResult?[] runs) => Of(runs.OfType<PhaseResult>().Where(p => G(p, "timed_out") == 0 && !double.IsNaN(G(p, key))), key);
+        var (p, l) = (Ok(pr), Ok(lr));
+        var verdict = p.Length < pr.Length || l.Length < lr.Length || p.Length == 0 || l.Length == 0
+            ? $"insufficient ({missing} missing, {timedOut} timed out, of {all.Length})" : rule(p, l);
+        return [verdict, $"pooled {Cell(p)} vs lanes {Cell(l)}"];
+    }
+
+    /// <summary>summary.md across the sweep: per delay and arm the P1 drain, the measured round trip, the per-rep ratios and the 1a+1b verdict.</summary>
+    private static async Task WriteSweepSummary(Settings s, List<(double Delay, List<ChildResult> Results)> sweep)
+    {
+        var md = new StringBuilder();
+        md.AppendLine("# E10 latency sweep: Pooled vs Lanes by database round trip").AppendLine();
+        md.AppendLine($"Generated {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC{(s.Smoke ? " (--smoke: not a measurement)" : "")}. Delays (one way, ms): {string.Join(", ", s.Delays.Select(F))}; " +
+            $"{s.Reps} repetition(s) per arm and delay; each delay's full results are in `delay-<d>ms/results.md`.").AppendLine();
+        md.AppendLine("Delay = `tc netem` on the PostgreSQL container's replies, set to 2x the one-way value, so each request-reply round trip grows by 2x the one-way delay. " +
+            "SELECT 1 p50 is measured at the start of every child (200 prepared round trips on one connection). Cells: median [min-max] over runs. " +
+            "Ratios are lanes / pooled for the same repetition and ConcurrentBatches, one per repetition: msg/s above 1 and read p50 below 1 favour Lanes.").AppendLine();
+        md.AppendLine("Rule (E10 clauses 1a and 1b): Lanes helps at a delay when its P1 read p50 is lower with non-overlapping min-max ranges and its drain msg/s is not lower " +
+            "(lanes max not below pooled min). The fault clauses (2a-2c) are in each delay's results.md and are not part of this line.").AppendLine();
+        md.AppendLine("| one-way delay ms | cb | SELECT 1 p50 ms | pooled msg/s | lanes msg/s | pooled read p50 ms | lanes read p50 ms | msg/s ratio per rep | read p50 ratio per rep | 1a | 1b |");
+        md.AppendLine("|---|---|---|---|---|---|---|---|---|---|---|");
+        var verdicts = new SortedDictionary<int, List<(double Delay, Row State)>>();
+        foreach (var (delay, results) in sweep)
+            foreach (var cb in Cbs(s, results))
+            {
+                PhaseResult[] Ok(string mode) => RunsOf(results, mode, cb, "P1-warm-drain").OfType<PhaseResult>().ToArray();
+                var (pooled, lanes) = (Ok("pooled"), Ok("lanes"));
+                PhaseResult? P1Of(string mode, int rep) => results.FirstOrDefault(r => r.Mode == mode && r.Cb == cb && r.Rep == rep)?.Phases.FirstOrDefault(p => p.Phase == "P1-warm-drain");
+                // '-' when a run is missing, timed out or has no finite value: a ratio of a partial drain is not comparable.
+                bool Usable(PhaseResult? p, string key) => p is not null && G(p, "timed_out") == 0 && double.IsFinite(G(p, key));
+                string Ratios(string key) => string.Join(", ", Enumerable.Range(1, s.Reps).Select(rep =>
+                    P1Of("lanes", rep) is var l && P1Of("pooled", rep) is var p && Usable(l, key) && Usable(p, key) && double.IsFinite(G(l!, key) / G(p!, key))
+                        ? (G(l!, key) / G(p!, key)).ToString("0.00", CultureInfo.InvariantCulture) : "-"));
+                var (a, b) = (DrainMsgPerS(results, cb)[0], DrainReadP50(results, cb)[0]);
+                if (!verdicts.TryGetValue(cb, out var list)) verdicts[cb] = list = [];
+                // Overlapping read ranges mean the rule is not met at this delay (a measured answer), not missing data.
+                list.Add((delay, a == "PASS" && b == "PASS" ? Row.Pass
+                    : a == "FAIL" || b == "FAIL" || b.StartsWith("insufficient (ranges overlap)", StringComparison.Ordinal) ? Row.Fail : Row.Insufficient));
+                md.AppendLine($"| {F(delay)} | {cb} | {Cell(Of(pooled.Concat(lanes), "select1_p50_ms").Where(double.IsFinite).ToArray())} | {Cell(Of(pooled, "msg_per_s"))} | {Cell(Of(lanes, "msg_per_s"))} | " +
+                    $"{Cell(Of(pooled, "read_p50_ms"))} | {Cell(Of(lanes, "read_p50_ms"))} | {Ratios("msg_per_s")} | {Ratios("read_p50_ms")} | {a} | {b} |");
+            }
+        md.AppendLine();
+        foreach (var (cb, list) in verdicts)
+            md.AppendLine($"- ConcurrentBatches {cb}: " + HelpsFrom(list) switch
+            {
+                (_, { } at) => $"**undecided: insufficient data at {F(at)} ms** one way (every larger delay passed; this one could move the answer).",
+                ({ } from, _) => $"**Lanes helps from {F(from)} ms one way on** (the rule holds at that delay and at every larger one in the sweep).",
+                _ => "**no delay in the sweep met the rule**.",
+            });
+        md.AppendLine().AppendLine("Limits: one host; netem itself adds no jitter, but the Docker Desktop VM's virtual network and timer granularity add their own; " +
+            $"{s.Reps} run(s) per arm and delay show spread, not a distribution. RabbitMQ stays on localhost. Delays beyond the sweep are not measured.");
+        await File.WriteAllTextAsync(Path.Combine(s.Output, "summary.md"), md.ToString());
+    }
+
     private static async Task WriteResults(Settings s, Dictionary<string, object?> environment, List<ChildResult> results)
     {
         var keys = results.SelectMany(r => r.Phases).SelectMany(p => p.M.Keys).Distinct().ToArray();
@@ -777,7 +964,7 @@ internal static class Program
         md.AppendLine("# E10: pooled vs lane dispatch connections, end to end").AppendLine();
         md.AppendLine($"Generated {DateTimeOffset.UtcNow:yyyy-MM-dd HH:mm} UTC by `dotnet run -c Release --project benchmarks/Experiments/e10-pooled-vs-lanes`{(s.Smoke ? " (--smoke: not a measurement)" : "")}.").AppendLine();
         md.AppendLine("## Environment").AppendLine();
-        foreach (var key in new[] { "cpu", "logicalCores", "os", "runtime", "npgsql", "docker", "postgresContainer", "gitHead", "gitDirtyFiles", "database", "arms", "armOrder" })
+        foreach (var key in new[] { "cpu", "logicalCores", "os", "runtime", "npgsql", "docker", "postgresContainer", "gitHead", "gitDirtyFiles", "database", "dbDelay", "select1RoundTripP50Ms", "arms", "armOrder" })
             md.AppendLine($"- {key}: `{environment.GetValueOrDefault(key)}`");
         md.AppendLine($"- postgres: `{JsonSerializer.Serialize(environment.GetValueOrDefault("postgres"))}`");
         md.AppendLine($"- outbox options: `{JsonSerializer.Serialize(environment.GetValueOrDefault("outboxOptions"))}`").AppendLine();
@@ -827,31 +1014,11 @@ internal static class Program
         md.AppendLine("| cb | 1a drain msg/s | 1b read p50 | 2a P4 lost | 2b P4 retries | 2c P4 recovery | 2a P5 lost | 2b P5 retries | 2c P5 recovery | verdict |");
         md.AppendLine("|---|---|---|---|---|---|---|---|---|---|");
         var allPass = true;
-        var cbs = armList.Select(a => a.Cb).Distinct().Where(cb => armList.Contains(("pooled", cb)) && armList.Contains(("lanes", cb))).ToArray();
-        // One entry per run of the arm (null = the run produced no result for the phase), so a missing run is never silently dropped.
-        PhaseResult?[] Runs(string mode, int cb, string phase) =>
-            results.Where(r => r.Mode == mode && r.Cb == cb).Select(r => r.Phases.FirstOrDefault(p => p.Phase == phase)).ToArray();
-        static double G(PhaseResult p, string key) => p.M.GetValueOrDefault(key, double.NaN);
-        static double[] Of(IEnumerable<PhaseResult> runs, string key) => runs.Select(p => G(p, key)).Order().ToArray();
+        var cbs = Cbs(s, results);
+        PhaseResult?[] Runs(string mode, int cb, string phase) => RunsOf(results, mode, cb, phase);
         foreach (var cb in cbs)
         {
-            // P1: every run of both arms must be present and complete, else the clause is insufficient.
-            string[] Drain(string key, Func<double[], double[], string> rule)
-            {
-                var (pr, lr) = (Runs("pooled", cb, "P1-warm-drain"), Runs("lanes", cb, "P1-warm-drain"));
-                var all = pr.Concat(lr).ToArray();
-                var (missing, timedOut) = (all.Count(p => p is null), all.Count(p => p is not null && G(p, "timed_out") != 0));
-                double[] Ok(PhaseResult?[] runs) => Of(runs.OfType<PhaseResult>().Where(p => G(p, "timed_out") == 0 && !double.IsNaN(G(p, key))), key);
-                var (p, l) = (Ok(pr), Ok(lr));
-                var verdict = p.Length < pr.Length || l.Length < lr.Length || p.Length == 0 || l.Length == 0
-                    ? $"insufficient ({missing} missing, {timedOut} timed out, of {all.Length})" : rule(p, l);
-                return [verdict, $"pooled {Cell(p)} vs lanes {Cell(l)}"];
-            }
-            var cells = new List<string[]>
-            {
-                Drain("msg_per_s", (p, l) => l[^1] < p[0] ? "FAIL" : "PASS"),
-                Drain("read_p50_ms", (p, l) => l[^1] < p[0] ? "PASS" : l[0] > p[^1] ? "FAIL" : "insufficient (ranges overlap)"),
-            };
+            var cells = new List<string[]> { DrainMsgPerS(results, cb), DrainReadP50(results, cb) };
             foreach (var fault in FaultPhases)
             {
                 if (fault == "P5-restart" && !s.Restart) { cells.AddRange([["insufficient (not run: --no-restart)", ""], ["insufficient (not run)", ""], ["insufficient (not run)", ""]]); continue; }
@@ -893,13 +1060,59 @@ internal static class Program
             md.AppendLine();
         }
         md.AppendLine("## Limits").AppendLine();
-        md.AppendLine("- One host runs the client, PostgreSQL and RabbitMQ over localhost: no real network latency, so the gain from reusing connections and prepared statements is understated.");
+        md.AppendLine(s.DelayMs == 0
+            ? "- One host runs the client, PostgreSQL and RabbitMQ over localhost: no real network latency, so the gain from reusing connections and prepared statements is understated."
+            : $"- The database delay is `tc netem` ({F(2 * s.DelayMs)} ms on the server's replies): constant, no jitter, loss or bandwidth limit; RabbitMQ stays on localhost. " +
+              "It delays every client of the server, producers and the observer included.");
         md.AppendLine("- Faults are an RST-style backend termination (`pg_terminate_backend`) and a server restart; a silent firewall drop (no RST, only Keepalive notices) is not simulated.");
         md.AppendLine($"- {s.Reps} runs per arm show spread, not a distribution; the non-overlap test is strict for that reason.");
         md.AppendLine("- Windows timer granularity (~15.6 ms) affects sleeps and the trickle schedule (e2e counts from the intended time), not Stopwatch measurements.");
         md.AppendLine("- The idle dispatcher still polls (fresh lane every PollInterval, retry lane every RetryPollInterval), so held lanes are not idle for the whole P3 window.");
         md.AppendLine("- The timing decorator adds one small object per non-empty batch and its timestamps to both arms.");
         await File.WriteAllTextAsync(Path.Combine(s.Output, "results.md"), md.ToString());
+    }
+
+    internal enum Row { Pass, Fail, Insufficient }
+
+    /// <summary>
+    /// From the largest delay down: From = the smallest delay from which the rule holds at it and at every larger delay, null if
+    /// none. An insufficient row met before the first failure blocks the answer (the true start could be at it): UndecidedAt.
+    /// </summary>
+    internal static (double? From, double? UndecidedAt) HelpsFrom(IEnumerable<(double Delay, Row State)> sweep)
+    {
+        double? from = null;
+        foreach (var (delay, state) in sweep.OrderByDescending(x => x.Delay))
+        {
+            if (state == Row.Fail) break;
+            if (state == Row.Insufficient) return (null, delay);
+            from = delay;
+        }
+        return (from, null);
+    }
+
+    private static int SelfTest()
+    {
+        var failures = 0;
+        void Check(string name, (double? From, double? UndecidedAt) actual, double? from, double? undecidedAt = null)
+        {
+            if (actual == (from, undecidedAt)) return;
+            failures++;
+            Console.WriteLine($"FAIL {name}: expected {(from, undecidedAt)}, got {actual}");
+        }
+        const Row P = Row.Pass, X = Row.Fail, I = Row.Insufficient;
+        Check("passes from 1 on", HelpsFrom([(0, X), (1, P), (2, P)]), 1);
+        Check("unsorted input", HelpsFrom([(2, P), (0, X), (0.5, P)]), 0.5);
+        Check("a later failure resets", HelpsFrom([(0, X), (1, P), (2, X)]), null);
+        Check("passes everywhere", HelpsFrom([(0, P), (1, P)]), 0);
+        Check("never passes", HelpsFrom([(0, X), (1, X)]), null);
+        Check("empty sweep", HelpsFrom([]), null);
+        Check("insufficient at the top blocks", HelpsFrom([(0, X), (1, P), (2, I)]), null, 2);
+        Check("insufficient below passes blocks", HelpsFrom([(0, X), (1, I), (2, P)]), null, 1);
+        Check("insufficient at the bottom blocks", HelpsFrom([(0, I), (1, P), (2, P)]), null, 0);
+        Check("insufficient below a failure is moot", HelpsFrom([(0, I), (1, X), (2, P)]), 2);
+        Check("insufficient below a top failure is moot", HelpsFrom([(0, I), (1, X)]), null);
+        Console.WriteLine(failures == 0 ? "self-test: all checks passed" : $"self-test: {failures} check(s) failed");
+        return failures == 0 ? 0 : 1;
     }
 
     // ---------------------------------------------------------------- helpers
@@ -969,11 +1182,19 @@ internal static class Program
         return (await command.ExecuteScalarAsync())?.ToString();
     }
 
-    private static async Task<string> Exec(string file, params string[] args)
+    private static Task<string> Exec(string file, params string[] args) => ExecIn(null, file, args);
+
+    /// <summary>Runs a command, with <paramref name="stdin"/> written to its standard input when given; throws on a non-zero exit.</summary>
+    private static async Task<string> ExecIn(string? stdin, string file, params string[] args)
     {
-        var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
+        var psi = new ProcessStartInfo(file) { RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = stdin is not null, UseShellExecute = false };
         foreach (var a in args) psi.ArgumentList.Add(a);
         using var process = Process.Start(psi)!;
+        if (stdin is not null)
+        {
+            await process.StandardInput.WriteAsync(stdin);
+            process.StandardInput.Close();
+        }
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();

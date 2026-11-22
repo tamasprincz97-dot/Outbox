@@ -70,6 +70,43 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.Equal(20, (await drain.AsTask().WaitAsync(TimeSpan.FromSeconds(10))).Result.Acknowledged);
     }
 
+    /// <summary>
+    /// Pins today's end-of-drain barrier: the worker awaits the whole drain before it reads the notifier again, so a row
+    /// committed after the other lanes went idle waits for the hung batch, at most <see cref="OutboxOptions.PublishBatchTimeout"/>.
+    /// </summary>
+    [Fact]
+    public async Task ARowCommittedWhileOneLaneHangs_IsNotClaimedUntilTheHangEnds()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        // The first read takes rows 1-2 (full, so two lanes start). Whichever lane claims while 3 rows remain gets a full batch
+        // whose first row hangs; the other gets the last row, a partial batch, and exits.
+        var store = new Store(5) { MarkFirstRowWhenRemaining = 3 };
+        var publisher = new Publisher { HoldMarked = release.Task };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // Rows 1-2 and the partial lane's row are saved: the second lane has exited, the hung lane holds the drain.
+            await store.WaitForCompletedAsync(3);
+            Assert.Equal(3, store.Reads);
+
+            store.Add(1);
+            provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+            await Task.Delay(500);
+
+            // Task E2 flips this: a lane that waits on the notifier during the hang claims and publishes the late row.
+            Assert.Equal(3, store.Reads);
+            Assert.Equal(1, store.Remaining);
+        }
+        finally { release.TrySetResult(); }
+
+        // The hung batch saves; its lane reads again and claims the late row, then the drain ends.
+        await store.WaitForCompletedAsync(6);
+        await worker.StopAsync(default);
+        Assert.Equal(0, store.Remaining);
+    }
+
     [Fact]
     public async Task DispatchWave_WaitsForSiblingAfterBatchFailure()
     {
@@ -335,6 +372,8 @@ public sealed class OutboxDrainAndMetricsTests
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
         public int? UnknownTypeId { get; init; }
+        /// <summary>Holds each row the store marked until this task completes.</summary>
+        public Task? HoldMarked { get; init; }
         public int Published => Volatile.Read(ref _published);
 
         public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
@@ -343,6 +382,7 @@ public sealed class OutboxDrainAndMetricsTests
             if (Fail) throw new InvalidOperationException("rejected");
             if (UnknownTypeId is not null) return OutboxPublishResult.UnknownType;
             if (Hold is not null) await Hold(position);
+            if (HoldMarked is not null && message.Content.Span[0] == 1) await HoldMarked.WaitAsync(ct);
             await Task.Yield();
             Interlocked.Increment(ref _published);
             return OutboxPublishResult.Published;
@@ -358,6 +398,8 @@ public sealed class OutboxDrainAndMetricsTests
         private int _saves;
         public int RetryCount { get; init; }
         public int FailSaveAt { get; init; }
+        /// <summary>The read that finds this many rows left marks its first row (content byte 1), so it is one known batch.</summary>
+        public int MarkFirstRowWhenRemaining { get; init; } = -1;
         public int Reads => Volatile.Read(ref _reads);
         public int Remaining => Volatile.Read(ref _remaining);
         /// <summary>Rows only the due lane hands out.</summary>
@@ -383,15 +425,20 @@ public sealed class OutboxDrainAndMetricsTests
         {
             Interlocked.Increment(ref _reads);
             ref var rowsLeft = ref lane == OutboxReadLane.Due ? ref _due : ref _remaining;
-            int take;
+            int take, remaining;
             while (true)
             {
-                var remaining = Volatile.Read(ref rowsLeft);
+                remaining = Volatile.Read(ref rowsLeft);
                 take = Math.Min(remaining, batchSize);
                 if (Interlocked.CompareExchange(ref rowsLeft, remaining - take, remaining) == remaining) break;
             }
             var rows = new OutboxStoredMessage[take];
-            for (var i = 0; i < take; i++) rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[8], RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+            for (var i = 0; i < take; i++)
+            {
+                var content = new byte[8];
+                if (i == 0 && remaining == MarkFirstRowWhenRemaining) content[0] = 1;
+                rows[i] = new OutboxStoredMessage(Guid.NewGuid(), 1, content, RetryCount, OutboxContentFormat.Raw, OutboxContentEncoding.None);
+            }
             var batch = new FakeOutboxReadBatch(rows, (saved, _) =>
             {
                 if (Interlocked.Increment(ref _saves) == FailSaveAt) throw new InvalidOperationException("database rejected the outcome");

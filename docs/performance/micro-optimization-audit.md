@@ -378,7 +378,7 @@ None is in the library. Sizes are estimates from reading.
 | N05 | Add the lengths up and reserve the slab once | `OutboxMessageBatch.CopyFrom` | about ten rent-copy-return cycles per call | none. Related lead: `TryReset` forgets the size of a slab above 1 MiB, so the next batch doubles up from 128 bytes |
 | N06 | Content type and encoding bytes by a switch on the stored format | `OutboxWireText`, both Kafka publishers, AMQP 1.0 | 10–40 ns per message | the switch must match `OutboxContentTypes.ContentType`; one test over the enum pins it |
 | N07 | Time-order check on ticks | `OutboxMessageIds.EnsureTimeOrdered` | single-digit ns per enqueue | an absurd skew or age no longer throws |
-| N08 | Type id in a generic static field with a generation | `MessageTypeHelper.GetIdFromType<T>` | 8–12 ns to 2–4 ns per enqueue | low; `ClearCache` raises the generation |
+| N08 | Type id in a generic static field with a generation | `MessageTypeHelper.GetIdFromType<T>` | 8–12 ns to 2–4 ns per enqueue | low; `ClearCache` raised the generation (both removed in 1.2.0-preview.2; the cache is append-only) |
 | N09 | JSON writer in a thread slot | `SystemTextJsonOutboxSerializer` | 10–20 ns per message, more with parallel producers | keep the policy that drops a disposed writer |
 | N11 | Read `batch.Count` once | `OutboxDispatcher.PublishInWindowAsync` | 2–3 ns per message | none |
 | N12 | Five clock readings per batch | `OutboxDispatcher.DispatchAsync` | 50–70 ns per batch | phase attribution moves by microseconds |

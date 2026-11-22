@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using System.Text;
-using Microsoft.Extensions.ObjectPool;
 using Wolverine;
 
 namespace Princz.Outbox.Transport.Wolverine;
@@ -9,7 +8,6 @@ namespace Princz.Outbox.Transport.Wolverine;
 public sealed class WolverineOutboxPublisher : IOutboxPublisher
 {
     private static readonly OutboxPublishResult NotReady = OutboxPublishResult.Outage("The Wolverine outbox startup check has not passed.");
-    private static readonly ObjectPool<SendMetadata> MetadataPool = ObjectPool.Create<SendMetadata>();
     // The traceparent of the message being sent on this thread, keyed by its envelope id (see WolverineOutboxGuard).
     [ThreadStatic] private static (Guid Id, string? Parent) t_storedParent;
     private readonly WolverineOutboxGuard _guard;
@@ -63,46 +61,27 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
         }
     }
 
-    private static ValueTask SendRaw(WolverineOutboxGuard.Route route, Type type, in OutboxStoredMessage message)
+    internal static ValueTask SendRaw(WolverineOutboxGuard.Route route, Type type, in OutboxStoredMessage message)
     {
-        var metadata = MetadataPool.Get();
+        var id = message.Id;
+        var correlationId = message.CorrelationId?.ToString("D");
         var previousParent = t_storedParent;
         try
         {
-            metadata.Id = message.Id;
-            metadata.CorrelationId = message.CorrelationId?.ToString("D");
-            t_storedParent = (message.Id, message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span));
-            // Wolverine owns the payload even if the caller cancels its wait.
-            return route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, metadata.Configure);
+            t_storedParent = (id, message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span));
+            // Wolverine owns the payload even if the caller cancels its wait. The callback owns its values, so the
+            // envelope gets this message's id whenever Wolverine calls it; the id is the consumer's dedup key.
+            return route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, envelope =>
+            {
+                envelope.Id = id;
+                envelope.CorrelationId = correlationId;
+            });
         }
         finally
         {
-            // Wolverine 6.59.1 invokes Configure and the bus metadata rules before its first await.
+            // The stored parent is matched by envelope id in WolverineOutboxGuard, so a late callback sends no parent.
             // Restore the prior value in case an outgoing rule published again on this thread.
             t_storedParent = previousParent;
-            MetadataPool.Return(metadata);
-        }
-    }
-
-    private sealed class SendMetadata : IResettable
-    {
-        internal Guid Id;
-        internal string? CorrelationId;
-
-        private Action<Envelope>? _configure;
-
-        internal Action<Envelope> Configure => _configure ??= Apply;
-
-        private void Apply(Envelope envelope)
-        {
-            envelope.Id = Id;
-            envelope.CorrelationId = CorrelationId;
-        }
-
-        public bool TryReset()
-        {
-            CorrelationId = null;
-            return true;
         }
     }
 }
