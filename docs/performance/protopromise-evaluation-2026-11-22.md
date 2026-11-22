@@ -182,6 +182,75 @@ What this lead shows:
 - **P02 is decided in direction:** ProtoPromise deadlines are 4 to 9 times slower than the reused source, and the
   conversion a client needs allocates and promotes to Gen2.
 
+### Cloud VM, three rounds of P01 to P06 (a lead)
+
+2026-11-22 on a shared cloud VM: Intel Xeon 2.10 GHz, 4 logical cores, 15 GB, Linux 6.18, .NET 10.0.15, BenchmarkDotNet
+0.15.8, workstation concurrent GC. `MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=3 bash
+ci/micro-measure.sh`, no processor mask: 243 cases in 29.6 minutes, none failed, no arm tripped its outcome check.
+Host class `shared`. **This host cannot decide time.** The A/A arm's per-round ratios ran from 0.63 to 1.45, its worst
+median gain was 30.8%, and `micro.py` suggests a 61.6% threshold for it; within one process the coefficient of variation
+reached 10 to 47%. Three rounds are below the five `micro.py` needs, so every row reads "not measured". Allocation is
+deterministic and does read. Per-round ratio is candidate time over `Control` time; below 1 is faster.
+
+Allocation per operation (the same in all three rounds):
+
+| Item, case | Control | Candidates |
+| --- | ---: | --- |
+| P01 `InFlight` 16, pending | 133 B | `DefaultValueTask`, `PlainTask` 152 B; every promise arm 0 B |
+| P01 `InFlight` 64, pending | 147 B | `DefaultValueTask`, `PlainTask` 152 B; every promise arm 0 B |
+| P01 `InFlight` 1, pending | 0 B | `DefaultValueTask`, `PlainTask` 152 B; promise arms 0 B |
+| P03, both lock cases | 280 B | `PromiseLayers`, `PromiseFlowingContext` 0 B; `PromiseInnerLayer` 210 B |
+| P04 `InFlight` 16 | 133 B | `PlainTask` 152 B; promise arms 0 B |
+| P04 `InFlight` 1 | 0 B | `PlainTask` 152 B; promise arms 0 B |
+| P05 `Deliveries` 16 | 410 B | both promise arms 144 B |
+| P05 `Deliveries` 1 | 144 B | both promise arms 144 B |
+| P06 `Waiters` 15 | 1 B | `ProtoPromiseAsyncLock` 1 B; `Semaphore` 1,321 B |
+
+Time, per-round ratios, for the arms that stand for an adoption and the items that read beyond the noise:
+
+| Item, case | Arm | Ratios | A/A ratios of the case |
+| --- | --- | --- | --- |
+| P01 `InFlight` 16, pending | `PromiseFlowingContext` | 0.85, 0.96, 0.77 | 0.79, 1.13, 1.18 |
+| P01 `InFlight` 64, pending | `PromiseFlowingContext` | 0.83, 0.90, 0.70 | 0.88, 1.15, 1.45 |
+| P01 `InFlight` 1, pending | `PromiseFlowingContext` | 1.21, 0.92, 1.36 | 1.08, 0.79, 1.30 |
+| P02 | `CancelationSourceToBcl` | 7.31, 6.33, 5.93 | no A/A arm |
+| P02 | `ProtoTokenOnly` | 3.86, 3.37, 3.29 | no A/A arm |
+| P03 lock pending | `PromiseLayers` | 0.78, 0.72, 0.69 | 0.96, 1.32, 0.69 |
+| P03 lock pending | `PromiseFlowingContext` | 1.10, 1.56, 0.82 | 0.96, 1.32, 0.69 |
+| P04 `InFlight` 1 | `PromiseFlowingContext` | 1.23, 1.31, 1.25 | 1.09, 1.06, 1.03 |
+| P04 `InFlight` 1 | `PromiseAsValueTask` | 1.14, 1.18, 1.21 | 1.09, 1.06, 1.03 |
+| P04 `InFlight` 16 | `PromiseFlowingContext` | 0.91, 0.88, 0.97 | 1.23, 1.05, 0.63 |
+| P05 `Deliveries` 16 | `PromiseFlowingContext` | 1.40, 1.27, 1.10 | 0.97, 0.87, 0.91 |
+| P06 `Waiters` 0 | `ProtoPromiseAsyncLock` | 0.65, 0.60, 0.59 | no A/A arm |
+| P06 `Waiters` 0 | `Semaphore` | 0.69, 0.78, 0.66 | no A/A arm |
+| P06 `Waiters` 15 | `ProtoPromiseAsyncLock` | 0.60, 0.51, 0.33 | no A/A arm |
+| P06 `Waiters` 15 | `Semaphore` | 0.71, 0.63, 0.41 | no A/A arm |
+
+What this lead shows:
+
+- **The allocation saving holds on Linux with 4 cores**, and P03 and P05 add to it. The promise arms remove the pool miss
+  of P01 (133 to 147 B per message at 16 and 64 in flight), the 280 B of P03's two layers (210 B remain when only the
+  inner layer is a promise) and 266 of P05's 410 B at 16 deliveries. With one call in flight nothing is saved: the
+  pooled builder's cache already covers it.
+- **P04 did not show the cross-thread penalty it was written to find.** `Control` allocates 133 B at 16 in flight and
+  0 B at 1, the same as P01, so completing on another thread did not make the BCL cache miss more on this host. This
+  is ProtoPromise's "strongest case" in the guide, and here it adds nothing beyond P01. The 24-core workstation, with
+  its 24 per-core slots, may differ; not measured.
+- **Time: no adoption arm reads beyond the A/A spread.** `PromiseFlowingContext` was ahead in every round at P01's 16
+  and 64 in flight and pending (0.70 to 0.96), but the A/A ratios of those cases reach 0.79 and 0.88 on the same side.
+  It leaned slower where one call suspends across threads (P04 `InFlight` 1: 1.23 to 1.31, against an A/A of 1.03 to
+  1.09) and in the inbox at 16 deliveries (1.10 to 1.40, against 0.87 to 0.97). Those two leans are the rows to watch
+  in the quiet run.
+- **P02 confirms its direction**: the ProtoPromise deadline is 3.3 to 3.9 times slower, and with the token conversion
+  5.9 to 7.3 times, allocating 86 B. Nothing changes for P02.
+- **P06 is the strongest time lead**, though still not beyond this host's worst A/A ratio (0.63):
+  `ProtoPromiseAsyncLock` takes 0.59 to 0.65 of DotNext's lock uncontended and 0.33 to 0.60 with 15 waiters, every
+  round, with no extra allocation. `SemaphoreSlim` is also ahead of DotNext's lock but allocates 1,321 B per queue of 15. P06 has no
+  A/A arm, so its noise is inferred from the other items, and its gain is below the 61.6% the host's A/A suggests.
+  Whether `await`ing ProtoPromise's lock from a BCL `async` method needs the flowing-context switch is not checked.
+- **The A/A arm is missing from P02 and P06.** For P06 it is the item that needs one most; adding `ControlAgain` there
+  would let the quiet run judge it on its own noise.
+
 ## To measure
 
 On a quiet host, out of process (each case in its own process, so the flowing-context switch does not leak):
