@@ -94,6 +94,8 @@ ITEMS = {
     "I04": ("Interop: Confluent Kafka MassTransit rider header setup against plain JSON", "new"),
     "I05": ("Interop: Dekaf Kafka MassTransit rider header setup against plain JSON", "new"),
     "I06": ("Interop: NATS Wolverine-native header setup against plain JSON", "new"),
+    "P01": ("ProtoPromise: the per-message publish method as async Promise, Task and ValueTask", "new"),
+    "P02": ("ProtoPromise: a phase deadline from CancelationSource instead of the reused source", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
@@ -161,7 +163,7 @@ def load(directory):
     cells, failures = {}, []
     for report in sorted(Path(directory).glob("**/*-report-full.json")):
         for benchmark in json.loads(report.read_text(encoding="utf-8"))["Benchmarks"]:
-            item = re.match(r"[IMN]\d+", benchmark["Type"])
+            item = re.match(r"[IMNP]\d+", benchmark["Type"])
             if not item:
                 continue
             case, round_number = _parameters(benchmark.get("Parameters"))
