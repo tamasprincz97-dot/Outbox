@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -23,7 +24,6 @@ public unsafe class ContentBufferBenchmarks
         _inline = new InlineOwner();
         _managedOwner = new byte[Size];
         _nativeOwner = (byte*)NativeMemory.Alloc((nuint)Size);
-        if (_nativeOwner is null) throw new OutOfMemoryException();
     }
     [GlobalCleanup] public void Cleanup() => NativeMemory.Free(_nativeOwner);
 
@@ -61,7 +61,7 @@ public unsafe class ContentBufferBenchmarks
     [Benchmark, SkipLocalsInit]
     public int BoundedStackalloc()
     {
-        if (Size > 51200) throw new InvalidOperationException("This is a bounded synchronous experiment.");
+        if (Size > 51200) ThrowHelper.ThrowInvalidOperationException("This is a bounded synchronous experiment.");
         Span<byte> buffer = stackalloc byte[Size];
         return Write(buffer);
     }
@@ -76,7 +76,6 @@ public unsafe class ContentBufferBenchmarks
     public int NativeAllocateFree()
     {
         var buffer = (byte*)NativeMemory.Alloc((nuint)Size);
-        if (buffer is null) throw new OutOfMemoryException();
         try { return Write(new Span<byte>(buffer, Size)); }
         finally { NativeMemory.Free(buffer); }
     }

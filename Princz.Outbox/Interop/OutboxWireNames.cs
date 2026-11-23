@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Reflection;
 
 namespace Princz.Outbox;
@@ -80,7 +81,7 @@ internal static class OutboxWireNames
         else if (type.IsGenericType) reason = "is generic";
         else if (NamingAttribute(type, nameAttributes) is { } attribute) reason = $"carries {attribute}";
         if (reason is not null)
-            throw new ArgumentException($"{type} {reason}, so its name is not computed here. Set {overrideName} on its wire format.");
+            ThrowHelper.ThrowArgumentException($"{type} {reason}, so its name is not computed here. Set {overrideName} on its wire format.");
     }
 
     // On the type or a base class: MassTransit's and Wolverine's attributes are inherited.

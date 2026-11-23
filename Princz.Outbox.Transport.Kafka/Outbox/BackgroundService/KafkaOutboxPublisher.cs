@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -30,6 +31,19 @@ public sealed class KafkaOutboxPublisherOptions
     /// partition does not by itself order the rows.
     /// </summary>
     public bool KeyByCorrelationId { get; set; }
+    /// <summary>
+    /// Keeps a second payload array per publishing thread. Confluent sends a whole array, so each message is copied into an
+    /// array of exactly its length; the thread keeps the last one (up to 1 MiB) and, when this is on, also the one it replaced
+    /// if that one is 16 KiB or less. On by default.
+    /// <para>
+    /// It helps when payload lengths alternate between two values or come in runs that return to an earlier length: such a
+    /// message reuses the kept array instead of allocating one. It does nothing for one fixed length, for lengths that jitter
+    /// (each one new), or when both alternating lengths are over 16 KiB (the smaller one must be 16 KiB or less to be kept).
+    /// The cost is one more array of at most 16 KiB per publishing thread, held as long as the thread lives. The array is per
+    /// thread and shared by every Confluent publisher on it; a publisher with this off never uses it.
+    /// </para>
+    /// </summary>
+    public bool ReuseAlternatePayloadArray { get; set; } = true;
     /// <summary>
     /// Receives every error the producer raises: a broker that cannot be reached, failed authentication or TLS, all brokers
     /// down, and fatal errors (<see cref="Error.IsFatal"/>) before the producer is replaced. It runs on the producer's poll
@@ -131,6 +145,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly string? _contentType;
     private readonly IOutboxSerializer? _serializer;
     private readonly bool _keyByCorrelationId;
+    private readonly bool _reuseAlternatePayload;
     private readonly Action<Error>? _onError;
     private readonly TimeSpan _drainTimeout;
     private readonly bool _isolated;
@@ -175,9 +190,9 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         var settings = new Dictionary<string, string>(config, StringComparer.Ordinal);
         if (settings.ContainsKey("transactional.id"))
-            throw new ArgumentException("The outbox publisher does not support transactional.id.", nameof(config));
+            ThrowHelper.ThrowArgumentException(nameof(config), "The outbox publisher does not support transactional.id.");
         if (DisablesAcknowledgements(settings, "acks") || DisablesAcknowledgements(settings, "request.required.acks"))
-            throw new ArgumentException("The outbox publisher requires broker acknowledgements (acks=all or acks=1).", nameof(config));
+            ThrowHelper.ThrowArgumentException(nameof(config), "The outbox publisher requires broker acknowledgements (acks=all or acks=1).");
         if (!settings.ContainsKey("acks") && !settings.ContainsKey("request.required.acks")) settings["acks"] = "all";
         settings.TryAdd("enable.idempotence", "true");
         if (options.WireFormats is not null) settings.TryAdd("allow.auto.create.topics", "false");
@@ -198,6 +213,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         _keyByCorrelationId = options.KeyByCorrelationId;
+        _reuseAlternatePayload = options.ReuseAlternatePayloadArray;
         _onError = options.OnError;
         _drainTimeout = drainTimeout ?? DefaultDrainTimeout;
         _isolated = isolated;
@@ -223,7 +239,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
                 {
                     Topic = _topic.Topic, TopicForType = id => TopicFor(id).Topic, ContentType = _contentType,
                     Serializer = _serializer, KeyByCorrelationId = _keyByCorrelationId, OnError = _onError,
-                    WireFormats = _wireFormats,
+                    WireFormats = _wireFormats, ReuseAlternatePayloadArray = _reuseAlternatePayload,
                 }, _wrap, _drainTimeout, isolated: true);
             }
             catch (Exception ex) { return ValueTask.FromResult(OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))); }
@@ -376,7 +392,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
             producer.Produce(wire?.Topic ?? TopicFor(message.TypeId), KafkaMessageScratch.Current.Fill(message, _keyByCorrelationId,
                 wire?.TypeName ?? OutboxWireText.TypeNameUtf8(message.TypeId),
                 OutboxWireText.ContentTypeUtf8(_contentType, _serializer, message.Format),
-                OutboxWireText.ContentEncodingUtf8(message.Encoding), wire), waiter.OnReport);
+                OutboxWireText.ContentEncodingUtf8(message.Encoding), wire, _reuseAlternatePayload), waiter.OnReport);
             return Produced;
         }
         catch (KafkaException ex) when (ex.Error.Code == ErrorCode.Local_QueueFull)
@@ -563,7 +579,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
 
     private async Task DisposeCoreAsync()
     {
-        var isolatedDisposal = _isolatedPublisher?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+        var isolatedDisposal = _isolatedPublisher?.DisposeAsync() ?? ValueTask.CompletedTask;
         try
         {
             try { await _drained.Task.WaitAsync(_drainTimeout); }

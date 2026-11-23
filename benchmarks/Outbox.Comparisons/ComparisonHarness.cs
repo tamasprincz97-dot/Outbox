@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -74,7 +75,7 @@ internal static class Program
         if (args.Contains("--process", StringComparer.Ordinal)) { await ProcessComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--inbox", StringComparer.Ordinal)) { await InboxComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--serialization", StringComparer.Ordinal)) { await SerializationComparison.Run(samples, iterations, output); return; }
-        if (args.Contains("--crash", StringComparer.Ordinal)) { await CrashComparison.Run(Arg("--postgres-container", "") is { Length: > 0 } container ? container : throw new ArgumentException("--crash requires --postgres-container"), int.Parse(Arg("--rounds", "5")), output); return; }
+        if (args.Contains("--crash", StringComparer.Ordinal)) { await CrashComparison.Run(Arg("--postgres-container", "") is { Length: > 0 } container ? container : ThrowHelper.ThrowArgumentException<string>("--crash requires --postgres-container"), int.Parse(Arg("--rounds", "5")), output); return; }
         Directory.CreateDirectory(output);
         await using var db = NpgsqlDataSource.Create(ConnectionString);
         Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
@@ -128,9 +129,9 @@ internal static class Program
     }
     private const string ProducerLimitations = "Each row is initialized, measured over every cell and disposed before the next starts, in a fixed order after a correctness check and 50 warm-up writes per cell, so no other row's host runs during its samples. PrinczArray is the library's default writer (OutboxWriterMode.Array); the row named Princz is the Batch writer, and PrinczCopy the binary COPY writer. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one command of one insert statement per row through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state. *OneTrip: the same writer with OutboxOptions.CommitWithInsert, so COMMIT goes in the insert's round trip.";
     private static Task Save(string directory, string name, object value) => File.WriteAllTextAsync(Path.Combine(directory, name), JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
-    internal static void Assert(bool value, string message) { if (!value) throw new InvalidOperationException(message); }
+    internal static void Assert(bool value, string message) { if (!value) ThrowHelper.ThrowInvalidOperationException(message); }
     /// <summary>For checks inside a clock: written as <c>if (!ok) Fail($"...")</c>, the message is built only when the check fails.</summary>
-    [DoesNotReturn] internal static void Fail(string message) => throw new InvalidOperationException(message);
+    [DoesNotReturn] internal static void Fail(string message) => ThrowHelper.ThrowInvalidOperationException(message);
     internal static Adapter[] FilterAdapters(Adapter[] adapters)
     {
         var filter = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_LIBRARIES"); if (string.IsNullOrWhiteSpace(filter)) return adapters;
@@ -167,10 +168,10 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
     public abstract Task Initialize();
     public abstract Task Write(ComparisonMessage[] messages, bool commit);
     // The three calls inside a clock return ValueTask, and every override uses the pooling builder, so no row pays a Task per operation.
-    public virtual ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct) => throw new NotSupportedException(Name);
+    public virtual ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct) => ThrowHelper.ThrowNotSupportedException<ValueTask>(Name);
     /// <summary>The library's own read of pending rows. The result is only for <see cref="CompleteBatch"/>.</summary>
-    public virtual ValueTask<object> ReadBatch(int batchSize, CancellationToken ct) => throw new NotSupportedException(Name);
-    public virtual ValueTask CompleteBatch(object batch, CancellationToken ct) => throw new NotSupportedException(Name);
+    public virtual ValueTask<object> ReadBatch(int batchSize, CancellationToken ct) => ThrowHelper.ThrowNotSupportedException<ValueTask<object>>(Name);
+    public virtual ValueTask CompleteBatch(object batch, CancellationToken ct) => ThrowHelper.ThrowNotSupportedException<ValueTask>(Name);
     public virtual async Task VerifyDispatched(int expectedCount)
     {
         await using var cmd = Db.CreateCommand(PendingCountSql);

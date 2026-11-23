@@ -1,3 +1,5 @@
+using CommunityToolkit.Diagnostics;
+
 namespace Princz.Outbox;
 
 /// <summary>
@@ -53,7 +55,7 @@ public sealed class MassTransitWireFormat
     {
         // Without Publish the name would be dropped and the message would go somewhere else, reported as published.
         if (_entityName is not null && !_publish)
-            throw new ArgumentException($"{type}: EntityName names the exchange of Publish(), and Publish() is not set. Add Publish(), or remove EntityName.");
+            ThrowHelper.ThrowArgumentException($"{type}: EntityName names the exchange of Publish(), and Publish() is not set. Add Publish(), or remove EntityName.");
         var destination = _destination.Build(_publish ? _entityName ?? OutboxWireNames.MassTransitEntityName(type) : null);
         // A Kafka-only format sends no URN, so a type whose URN is not computed needs none.
         var onlyKafka = destination.Topic is not null && destination.Exchange is null;
@@ -140,7 +142,7 @@ public sealed class WolverineWireFormat
     internal OutboxWireRegistration Build(Type type)
     {
         if (_rawJson && _interop)
-            throw new ArgumentException($"{type}: RawJson and MassTransitInterop are two different bodies; choose one.");
+            ThrowHelper.ThrowArgumentException($"{type}: RawJson and MassTransitInterop are two different bodies; choose one.");
         var name = _typeName ?? (_rawJson && !_publish ? null : OutboxWireNames.WolverineTypeName(type));
         var destination = _destination.Build(_publish ? (_publishPrefix is null ? name : $"{_publishPrefix}-{name}") : null);
         if (_rawJson)
@@ -180,7 +182,7 @@ internal sealed class OutboxWireDestinationBuilder
     {
         OnlyOne(_exchange, "RabbitMQ destination");
         _exchange = OutboxWireNameRules.Name(exchange, nameof(exchange));
-        _routingKey = routingKey ?? throw new ArgumentNullException(nameof(routingKey));
+        _routingKey = routingKey ?? ThrowHelper.ThrowArgumentNullException<string>(nameof(routingKey));
     }
 
     public void Topic(string topic)
@@ -201,7 +203,7 @@ internal sealed class OutboxWireDestinationBuilder
 
     private static void OnlyOne(string? current, string what)
     {
-        if (current is not null) throw new ArgumentException($"A wire format has one {what}; this one already has one.");
+        if (current is not null) ThrowHelper.ThrowArgumentException($"A wire format has one {what}; this one already has one.");
     }
 }
 
@@ -212,7 +214,7 @@ internal static class OutboxWireNameRules
     {
         ArgumentNullException.ThrowIfNull(value, parameter);
         if (value.Length == 0 || char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]))
-            throw new ArgumentException($"'{value}' is not a usable name: it is empty or has leading or trailing whitespace.", parameter);
+            ThrowHelper.ThrowArgumentException(parameter, $"'{value}' is not a usable name: it is empty or has leading or trailing whitespace.");
         return value;
     }
 
@@ -220,13 +222,13 @@ internal static class OutboxWireNameRules
     public static string[] Urns(string[] urns)
     {
         ArgumentNullException.ThrowIfNull(urns);
-        if (urns.Length == 0) throw new ArgumentException("The URN list is empty.", nameof(urns));
+        if (urns.Length == 0) ThrowHelper.ThrowArgumentException(nameof(urns), "The URN list is empty.");
         foreach (var urn in urns)
             if (Name(urn, nameof(urns)).Contains(';'))
-                throw new ArgumentException($"The URN '{urn}' contains ';', which separates URNs in MT-MessageType.", nameof(urns));
+                ThrowHelper.ThrowArgumentException(nameof(urns), $"The URN '{urn}' contains ';', which separates URNs in MT-MessageType.");
         return [.. urns];
     }
 
     public static TimeSpan Delay(TimeSpan delay) =>
-        delay > TimeSpan.Zero ? delay : throw new ArgumentOutOfRangeException(nameof(delay), delay, "The delay must be positive.");
+        delay > TimeSpan.Zero ? delay : ThrowHelper.ThrowArgumentOutOfRangeException<TimeSpan>(nameof(delay), delay, "The delay must be positive.");
 }

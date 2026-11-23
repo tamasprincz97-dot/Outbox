@@ -15,8 +15,9 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     public async Task Consume(ConsumeContext<T> context)
     {
         var ct = context.CancellationToken;
+        var message = context.Message;
         // A producer outside this library may leave the id unset; deduplicating on it would drop every later message.
-        var messageId = OutboxEventId.Of(context.Message);
+        var messageId = OutboxEventId.Of(message);
         var consumerId = _consumerId ??= ConsumerId;
 
         using (OutboxLogger.BeginMessageScope(_logger, messageId))
@@ -25,7 +26,7 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
             // serializes conflicting inserts; an unfinished delivery is never acked.
             await _inboxRepository.ExecuteProcessingAsync(
                 static (state, token) => state.Consumer.ProcessAsync(state.Message, state.MessageId, state.ConsumerId, token),
-                (Consumer: this, context.Message, MessageId: messageId, ConsumerId: consumerId), ct);
+                (Consumer: this, Message: message, MessageId: messageId, ConsumerId: consumerId), ct);
         }
     }
 
@@ -40,7 +41,8 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
             return;
         }
 
-        var handlerStarted = Stopwatch.GetTimestamp();
+        var histogram = OutboxInstrumentation.InboxHandlerDuration;
+        var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
         try
         {
             // Session disposal rolls back the marker and enlisted writes after a failed handler.
@@ -49,7 +51,8 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
         }
         finally
         {
-            OutboxInstrumentation.InboxHandlerDuration.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
+            if (handlerStarted != 0)
+                histogram.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
         }
     }
 

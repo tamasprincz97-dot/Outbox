@@ -11,6 +11,7 @@
 // Every Part A/B trial is a fresh child process; per repetition all trials of both parts run in one shuffled order.
 // Part C and the Part A probe measure sizes, not time, so they run once in the orchestrator.
 // The harness TRUNCATEs outbox.outbox_messages in its own database and creates/drops tables in schema e9 there.
+using CommunityToolkit.Diagnostics;
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
@@ -181,7 +182,7 @@ internal static class Program
     private static string Unlocked(string sql)
     {
         var trimmed = sql.TrimEnd();
-        if (!trimmed.EndsWith(LockClause.Trim(), StringComparison.Ordinal)) throw new InvalidOperationException("FreshReadSql no longer ends with the lock clause.");
+        if (!trimmed.EndsWith(LockClause.Trim(), StringComparison.Ordinal)) ThrowHelper.ThrowInvalidOperationException("FreshReadSql no longer ends with the lock clause.");
         return trimmed[..^LockClause.Trim().Length].TrimEnd();
     }
     private static readonly string SimpleSql = $"""
@@ -235,7 +236,7 @@ internal static class Program
 
     private static string Replaced(string sql, string from, string to) =>
         sql.Contains(from, StringComparison.Ordinal) ? sql.Replace(from, to, StringComparison.Ordinal)
-            : throw new InvalidOperationException($"Library SQL no longer mentions {from}.");
+            : ThrowHelper.ThrowInvalidOperationException<string>($"Library SQL no longer mentions {from}.");
 
     // $2 (the time) is bound but unused: the library table has no time column, the time-ordered id carries it. Kept so the
     // single and split inserts share their parameters.
@@ -259,7 +260,7 @@ internal static class Program
             Int("--producers", "4"), Int("--workers", "2"), !args.Contains("--no-fsync-test"));
         if (o.RepsA < 1 || o.RepsB < 1 || o.SecondsA < 2 || o.SecondsB < 2 || o.Backlog < Batch || o.Churn >= o.Backlog || o.Rows < Batch ||
             o.Kinds.Any(k => k is not ("json" or "random")))
-            throw new ArgumentOutOfRangeException(nameof(args), "Need reps >= 1, seconds >= 2, backlog >= 100, churn < backlog, rows >= 100, kinds in {json,random}.");
+            ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args), "Need reps >= 1, seconds >= 2, backlog >= 100, churn < backlog, rows >= 100, kinds in {json,random}.");
         var results = Path.GetFullPath(Arg("--results", Path.Combine(ProjectDir(), "results")));
         Directory.CreateDirectory(Path.Combine(results, "plans"));
         var trial = Arg("--trial", "");
@@ -379,7 +380,7 @@ internal static class Program
             else Console.WriteLine("    " + line);
         await process.WaitForExitAsync();
         if (process.ExitCode != 0 || result is null)
-            throw new InvalidOperationException($"Trial {spec} failed with exit code {process.ExitCode}.");
+            ThrowHelper.ThrowInvalidOperationException($"Trial {spec} failed with exit code {process.ExitCode}.");
         return result;
     }
 

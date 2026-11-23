@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.ObjectPool;
 using ZstdSharp;
+using ThrowHelper = CommunityToolkit.Diagnostics.ThrowHelper;
 
 namespace Princz.Outbox.Compression.Zstd;
 
@@ -58,7 +59,7 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
         {
             var id = ZstdOutboxDictionaries.IdOf(dictionary);
             if (decompressors.Exists(entry => entry.Id == id))
-                throw new ArgumentException($"Two registered zstd dictionaries have the id {id}.", nameof(previousDictionaries));
+                ThrowHelper.ThrowArgumentException(nameof(previousDictionaries), $"Two registered zstd dictionaries have the id {id}.");
             decompressors.Add((id, provider.Create(new Policy<Decompressor>(() =>
             {
                 var decompressor = new Decompressor();
@@ -144,23 +145,23 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
         while (index < _decompressors.Length && _decompressors[index].Id != id) index++;
         if (index == _decompressors.Length)
         {
-            throw new InvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
+            ThrowHelper.ThrowInvalidDataException($"The zstd frame was compressed with dictionary id {id}, which is not registered. " +
                 "Register every dictionary that still has rows or messages in flight as a previous dictionary.");
         }
 
         var pool = _decompressors[index].Pool;
         ulong size;
         try { size = Decompressor.GetDecompressedSize(data); }
-        catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
+        catch (ZstdException e) { return ThrowHelper.ThrowInvalidDataException<object?>("The zstd frame is corrupt.", e); }
         if (size > (ulong)_maxDecompressedBytes)
-            throw new InvalidDataException($"The zstd frame declares {size} decompressed bytes; the limit is {_maxDecompressedBytes}.");
+            ThrowHelper.ThrowInvalidDataException($"The zstd frame declares {size} decompressed bytes; the limit is {_maxDecompressedBytes}.");
         var buffer = ArrayPool<byte>.Shared.Rent((int)size);
         var decompressor = pool.Get();
         try
         {
             int written;
             try { written = decompressor.Unwrap(data, buffer); }
-            catch (ZstdException e) { throw new InvalidDataException("The zstd frame is corrupt.", e); }
+            catch (ZstdException e) { return ThrowHelper.ThrowInvalidDataException<object?>("The zstd frame is corrupt.", e); }
             // The formats copy what they read, so the pooled buffer can be returned once the object exists.
             return _inner.DeserializeMemory(buffer.AsMemory(0, written), type, format, OutboxContentEncoding.None);
         }
@@ -192,7 +193,7 @@ public sealed class ZstdDictionaryOutboxSerializer : IOutboxSerializer
     private static void RequirePlain(OutboxContentEncoding encoding)
     {
         if (encoding != OutboxContentEncoding.None)
-            throw new InvalidOperationException($"The inner serializer applied {encoding}; zstd needs its plain content (turn its compression off).");
+            ThrowHelper.ThrowInvalidOperationException($"The inner serializer applied {encoding}; zstd needs its plain content (turn its compression off).");
     }
 
     // One scratch buffer per thread; serializing never re-enters this method on the same thread.
@@ -242,7 +243,7 @@ public static class ZstdOutboxDictionaries
         {
             var content = serializer.Serialize(sample);
             return content.Encoding == OutboxContentEncoding.None ? content.Content
-                : throw new InvalidOperationException("Train on plain content: turn the serializer's compression off.");
+                : ThrowHelper.ThrowInvalidOperationException<byte[]>("Train on plain content: turn the serializer's compression off.");
         }), maxBytes);
     }
 
@@ -253,7 +254,7 @@ public static class ZstdOutboxDictionaries
     {
         uint id;
         fixed (byte* p = dictionary) id = ZstdSharp.Unsafe.Methods.ZSTD_getDictID_fromDict(p, (nuint)dictionary.Length);
-        return id != 0 ? id : throw new ArgumentException("Not a trained zstd dictionary: it carries no dictionary id.", nameof(dictionary));
+        return id != 0 ? id : ThrowHelper.ThrowArgumentException<uint>(nameof(dictionary), "Not a trained zstd dictionary: it carries no dictionary id.");
     }
 
     /// <summary>The dictionary id in a zstd frame header; 0 when the frame names none or is not a zstd frame.</summary>

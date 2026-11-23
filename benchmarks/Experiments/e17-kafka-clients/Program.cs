@@ -31,6 +31,7 @@
 //
 // It informs whether the Dekaf package is worth shipping beside the Confluent one. Run it against the Kafka of
 // ci/services.sh (comparison), on a quiet host, with at least --rounds 10 for a decision.
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
@@ -401,7 +402,7 @@ internal static class Program
 
     private static void Check(OutboxPublishResult result)
     {
-        if (result.Status != OutboxPublishStatus.Published) throw new InvalidOperationException($"A publish ended as {result.Status}: {result.Error}");
+        if (result.Status != OutboxPublishStatus.Published) ThrowHelper.ThrowInvalidOperationException($"A publish ended as {result.Status}: {result.Error}");
     }
 
     // Stored rows as the dispatcher hands them over: a slice of one slab per message, an id, no correlation, and a trace only with --traced.

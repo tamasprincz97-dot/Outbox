@@ -81,6 +81,17 @@ public sealed class OutboxIntegrationBundleTests
     }
 
     [Fact]
+    public void StoredError_RepairsInvalidUtf16AndReusesWellFormedText()
+    {
+        var valid = "broker responded \U0001F600";
+        Assert.Same(valid, OutboxErrorText.ForStorage(valid));
+        Assert.Equal("\U0001F600\uFFFDx\uFFFD", OutboxErrorText.ForStorage("\uD83D\0\uDE00\uDC00x\uD800"));
+
+        var prefix = new string('x', OutboxErrorText.MaxLength - 1);
+        Assert.Equal(prefix + "\uFFFD", OutboxErrorText.ForStorage(prefix + "\U0001F600"));
+    }
+
+    [Fact]
     public async Task AgeAtPublish_IsNowMinusTheIdTime_PerCompletedMessage()
     {
         var ages = new List<double>();

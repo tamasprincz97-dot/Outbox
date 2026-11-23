@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Frozen;
 using Microsoft.Extensions.Hosting;
 using Wolverine;
@@ -14,8 +15,6 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
     internal sealed record Route(Uri Uri, IDestinationEndpoint Endpoint);
     internal sealed record Routes(FrozenDictionary<Type, Route> ByType, Route? Default);
 
-    internal const string StoredParentHeader = "princz-outbox-stored-parent";
-
     private readonly MessageBus _bus = new(runtime) { CorrelationId = null };
     private Routes? _routes;
 
@@ -25,9 +24,11 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
 
         public void ApplyCorrelation(IMessageContext originator, Envelope outgoing)
         {
+            // The bus stamps its ambient parent before invoking this rule. Only the outbox bus uses the stored value, and only
+            // for the envelope it was stored for: a rule run on another thread loses the parent instead of taking another's.
             if (!ReferenceEquals(originator, bus)) return;
-            outgoing.ParentId = outgoing.HasHeaders && outgoing.Headers.Remove(StoredParentHeader, out var storedParent)
-                ? storedParent : null;
+            var stored = WolverineOutboxPublisher.StoredParent;
+            outgoing.ParentId = stored.Id == outgoing.Id ? stored.Parent : null;
         }
     }
 
@@ -46,32 +47,32 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
                 ? runtime.Endpoints.EndpointFor(uri)
                 : runtime.Endpoints.EndpointByName(address);
             if (endpoint is null)
-                throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' is not configured. Configure it as a RabbitMQ publishing endpoint.");
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' is not configured. Configure it as a RabbitMQ publishing endpoint.");
             var rabbit = endpoint is RabbitMqEndpoint
                 ? rabbitTransports.SingleOrDefault(transport => ((ITransport)transport).Endpoints().Any(candidate => ReferenceEquals(candidate, endpoint)))
                 : null;
-            if (rabbit is null) throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' must use a configured RabbitMQ transport.");
+            if (rabbit is null) ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' must use a configured RabbitMQ transport.");
             if (endpoint.Mode != EndpointMode.Inline)
             {
                 var mode = runtime.DurabilitySettings.Mode;
-                throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' must use SendInline(). " +
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' must use SendInline(). " +
                     $"Its effective endpoint mode is {endpoint.Mode} under {mode}. Select a host mode that preserves inline sending.");
             }
             if (!runtime.DurabilitySettings.UseSyncRetryBlock)
-                throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' requires Durability.UseSyncRetryBlock = true.");
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' requires Durability.UseSyncRetryBlock = true.");
             if (runtime.DurabilitySettings.Mode != DurabilityMode.ServerlessWithOutbox)
             {
                 var channel = new WolverineRabbitMqChannelOptions();
                 rabbit.ChannelCreationOptions?.Invoke(channel);
                 if (!channel.PublisherConfirmationsEnabled || !channel.PublisherConfirmationTrackingEnabled)
-                    throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' requires publisher confirmations and tracking in ConfigureChannelCreation().");
+                    ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' requires publisher confirmations and tracking in ConfigureChannelCreation().");
             }
 
             // EndpointFor(Uri) can build an endpoint on demand, so only call it for an already configured URI.
             route = new Route(endpoint.Uri, _bus.EndpointFor(endpoint.Uri));
             // Wolverine's stub mode creates a NullSender even for a configured RabbitMQ endpoint.
             if (ConnectionState(endpoint.Uri) == TransportConnectionState.Unknown)
-                throw new InvalidOperationException($"Wolverine outbox endpoint '{address}' has no RabbitMQ sending health. Enable the real transport instead of stubbing it.");
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox endpoint '{address}' has no RabbitMQ sending health. Enable the real transport instead of stubbing it.");
             routes.Add(address, route);
             return route;
         }
@@ -82,7 +83,7 @@ internal sealed class WolverineOutboxGuard(IWolverineRuntime runtime, WolverineO
         {
             var missing = MessageTypeHelper.RegisteredTypes.FirstOrDefault(type => !byType.ContainsKey(type));
             if (missing is not null)
-                throw new InvalidOperationException($"Wolverine outbox message type '{missing}' has no endpoint. Configure EndpointForType or DefaultEndpoint.");
+                ThrowHelper.ThrowInvalidOperationException($"Wolverine outbox message type '{missing}' has no endpoint. Configure EndpointForType or DefaultEndpoint.");
         }
         Volatile.Write(ref _routes, new Routes(byType, defaultRoute));
         return Task.CompletedTask;

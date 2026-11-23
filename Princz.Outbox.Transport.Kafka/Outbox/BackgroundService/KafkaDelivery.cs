@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
@@ -124,10 +125,10 @@ internal sealed class KafkaDeliveryWaiter : IValueTaskSource<OutboxPublishResult
 internal sealed class KafkaMessageScratch
 {
     [ThreadStatic] private static KafkaMessageScratch? t_current;
-    // ponytail: Confluent sends a whole array, so the copy needs one of the message's exact length. A thread reuses its last
-    // array (up to this size) only when the next message has the same length; any other message allocates its own, on the
-    // large object heap from 85,000 bytes. Keep one array per length if measurements show this allocation matters.
+    // Confluent sends the whole array. Keep the last allocated scratch array up to 1 MiB, plus one small array
+    // for mixed batches that repeatedly switch between two lengths (KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray).
     private const int MaxKeptPayload = 1 << 20;
+    private const int MaxAlternatePayload = 16 * 1024;
 
     private readonly Message<byte[]?, byte[]> _message = new();
     private readonly ValueHeader _id = new(KafkaOutboxHeaders.MessageId) { Value = new byte[36] };
@@ -143,16 +144,21 @@ internal sealed class KafkaMessageScratch
     // The optional headers a message carries: the index of its list in _headerSets.
     private const int HasContentEncoding = 1, HasCorrelationId = 2, HasTraceParent = 4;
     private byte[] _payload = [];
+    private byte[] _alternatePayload = [];
 
     internal static KafkaMessageScratch Current => t_current ??= new KafkaMessageScratch();
 
     /// <summary>The scratch message carrying <paramref name="stored"/>; valid until this thread fills it again.</summary>
+    /// <param name="reuseAlternatePayload">
+    /// <see cref="KafkaOutboxPublisherOptions.ReuseAlternatePayloadArray"/> of the calling publisher. Passed per call because
+    /// publishers with different settings share this thread's scratch.
+    /// </param>
     internal Message<byte[]?, byte[]> Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType,
-        byte[]? contentEncoding, KafkaWireFormat? wire = null)
+        byte[]? contentEncoding, KafkaWireFormat? wire = null, bool reuseAlternatePayload = true)
     {
         var content = stored.Content.Span;
         // Confluent takes only a whole array and sends its full length, so the copy needs an array of exactly this length.
-        var payload = _payload.Length == content.Length ? _payload : NewPayload(content.Length);
+        var payload = _payload.Length == content.Length ? _payload : GetOrAllocatePayload(content.Length, reuseAlternatePayload);
         content.CopyTo(payload);
         stored.Id.TryFormat(_id.Value, out _, "D");
         _type.Value = type;
@@ -187,10 +193,20 @@ internal sealed class KafkaMessageScratch
         return _message;
     }
 
-    private byte[] NewPayload(int length)
+    // Only a length change gets here, so the flag costs nothing on the hit path.
+    private byte[] GetOrAllocatePayload(int length, bool reuseAlternate)
     {
+        if (reuseAlternate && _alternatePayload.Length == length) return _alternatePayload;
+
         var payload = GC.AllocateUninitializedArray<byte>(length);
-        if (length <= MaxKeptPayload) _payload = payload;
+        if (length <= MaxKeptPayload)
+        {
+            // Off keeps the last array only and lets go of an alternate an earlier publisher on this thread kept. On, an outgoing
+            // array that is too large to keep leaves the alternate as it is.
+            if (!reuseAlternate) _alternatePayload = [];
+            else if (_payload.Length <= MaxAlternatePayload) _alternatePayload = _payload;
+            _payload = payload;
+        }
         return payload;
     }
 
@@ -219,7 +235,7 @@ internal sealed class KafkaMessageScratch
                         if ((set & HasTraceParent) != 0) headers.Add(new AliasedHeader(header.Name, _traceParent));
                         break;
                     default:
-                        throw new ArgumentOutOfRangeException(nameof(wire));
+                        return ThrowHelper.ThrowArgumentOutOfRangeException<Headers>(nameof(wire));
                 }
             }
         }

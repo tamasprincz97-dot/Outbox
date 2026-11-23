@@ -21,6 +21,8 @@
 		<PackageReference Include="CommunityToolkit.HighPerformance" />
 		<PackageReference Include="DotNext.Unsafe" />
 		<PackageReference Include="Ulid" />
+		<!-- Only for the WhenAny arm of N23, which keeps the rejected design measurable. -->
+		<PackageReference Include="ValueTaskSupplement" />
 	</ItemGroup>
 
 	<ItemGroup>

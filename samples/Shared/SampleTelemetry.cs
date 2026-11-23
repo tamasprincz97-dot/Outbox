@@ -47,7 +47,8 @@ public sealed class SampleTelemetry : IDisposable
 
     private void Record(Instrument instrument, double value)
     {
-        if (instrument is Counter<long>) _totals.AddOrUpdate(instrument.Name, value, (_, total) => total + value);
+        if (instrument is Counter<long>)
+            _totals.AddOrUpdate(instrument.Name, static (_, amount) => amount, static (_, total, amount) => total + amount, value);
         else _totals[instrument.Name] = value;
         if (_rawPath is not null && instrument is Histogram<double>) _raw.Enqueue((instrument.Name, DateTime.UtcNow.Ticks, value));
     }
@@ -69,7 +70,7 @@ public sealed class SampleTelemetry : IDisposable
 }
 
 /// <summary>Logs the library's metrics every <c>Telemetry:LogInterval</c> (default 10 s) while anything changed.</summary>
-public sealed class SampleTelemetryLogger(SampleTelemetry telemetry, ILogger<SampleTelemetryLogger> logger, TimeSpan interval)
+public sealed partial class SampleTelemetryLogger(SampleTelemetry telemetry, ILogger<SampleTelemetryLogger> logger, TimeSpan interval)
     : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -78,11 +79,15 @@ public sealed class SampleTelemetryLogger(SampleTelemetry telemetry, ILogger<Sam
         using var timer = new PeriodicTimer(interval);
         while (await timer.WaitForNextTickAsync(stoppingToken))
         {
-            var line = string.Join(", ", telemetry.Snapshot().Select(m => $"{m.Key}={m.Value:0.###}"));
-            if (line.Length > 0 && line != last) logger.LogInformation("outbox metrics: {Metrics}", line);
+            if (!logger.IsEnabled(LogLevel.Information)) continue;
+            var line = string.Join(", ", telemetry.Snapshot().Select(static m => $"{m.Key}={m.Value:0.###}"));
+            if (line.Length > 0 && line != last) LogMetrics(logger, line);
             last = line;
         }
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "outbox metrics: {Metrics}", SkipEnabledCheck = true)]
+    private static partial void LogMetrics(ILogger logger, string metrics);
 }
 
 public static class SampleTelemetryExtensions

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Text.Json;
 using System.Threading.Channels;
 using Confluent.Kafka;
@@ -39,7 +40,7 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> receive
     private IConsumer<Ignore, byte[]>? _consumer;
     private Thread? _reader;
 
-    public IOutboxPublisher Publisher => _publisher ?? throw new InvalidOperationException($"{name}: not started");
+    public IOutboxPublisher Publisher => _publisher ?? ThrowHelper.ThrowInvalidOperationException<IOutboxPublisher>($"{name}: not started");
 
     public async Task StartAsync()
     {
@@ -104,7 +105,7 @@ internal sealed class NatsEndpoint(string name, ChannelWriter<Delivery> received
     private NatsOutboxPublisher? _publisher;
     private Task? _reader;
 
-    public IOutboxPublisher Publisher => _publisher ?? throw new InvalidOperationException($"{name}: not started");
+    public IOutboxPublisher Publisher => _publisher ?? ThrowHelper.ThrowInvalidOperationException<IOutboxPublisher>($"{name}: not started");
 
     public async Task StartAsync()
     {

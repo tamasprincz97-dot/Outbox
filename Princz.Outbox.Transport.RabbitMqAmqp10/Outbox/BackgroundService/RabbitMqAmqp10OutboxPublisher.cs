@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -178,7 +179,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         ArgumentNullException.ThrowIfNull(options.Exchange);
         ArgumentNullException.ThrowIfNull(options.RoutingKey);
         if (options.Exchange.Length == 0 && options.RoutingKey.Length == 0)
-            throw new ArgumentException("Set an exchange, a routing key, or both: with no exchange the routing key is the queue name.", nameof(options));
+            ThrowHelper.ThrowArgumentException(nameof(options), "Set an exchange, a routing key, or both: with no exchange the routing key is the queue name.");
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         // A negative limit would dead-letter every message, and a negative delay is not a delay.
         if (options.MaxMessageBytes is { } maxMessageBytes) ArgumentOutOfRangeException.ThrowIfNegative(maxMessageBytes);

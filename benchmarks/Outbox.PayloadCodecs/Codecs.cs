@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Compression;
@@ -28,7 +29,7 @@ public static class Data
         "Medium" => SyntheticOrders.Create(index, lines: 2),
         "Large" => SyntheticOrders.Create(index, lines: 10),
         "Mix" => SyntheticOrders.Mixed(index),
-        _ => throw new ArgumentOutOfRangeException(nameof(set), set, null),
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<IOutboxEvent>(nameof(set), set, null),
     };
 
     public static IOutboxEvent[] Events(string set, int start, int count) =>
@@ -40,10 +41,10 @@ public static class Data
     public static void AssertSame(IOutboxEvent expected, IOutboxEvent actual, string what)
     {
         if (expected.GetType() != actual.GetType())
-            throw new InvalidOperationException($"{what}: type {actual.GetType().Name}, expected {expected.GetType().Name}");
+            ThrowHelper.ThrowInvalidOperationException($"{what}: type {actual.GetType().Name}, expected {expected.GetType().Name}");
         var a = JsonSerializer.Serialize(expected, expected.GetType(), CompareJson);
         var b = JsonSerializer.Serialize(actual, actual.GetType(), CompareJson);
-        if (a != b) throw new InvalidOperationException($"{what}: round trip mismatch\n expected {a}\n actual   {b}");
+        if (a != b) ThrowHelper.ThrowInvalidOperationException($"{what}: round trip mismatch\n expected {a}\n actual   {b}");
     }
 }
 
@@ -183,21 +184,23 @@ public static class Serializers
         "S9-MemPack-Utf16" => new MemPackSerializer(name, MemoryPackSerializerOptions.Utf16),
         "S10-MemPack-Brotli1" => new MemPackBrotliSerializer(name, 1),
         "S10-MemPack-Brotli4" => new MemPackBrotliSerializer(name, 4),
-        _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<PayloadSerializer>(nameof(name), name, null),
     };
 
     /// <summary>Checks that a variant really produces what it claims (not just that it round-trips).</summary>
     public static void AssertShape(string name, byte[] sample, byte[] stdSample)
     {
-        switch (name)
+        var failure = name switch
         {
-            case "S5-MP-Contractless" when !(sample[0] is >= 0x80 and <= 0x8f || sample[0] is 0xde or 0xdf):
-                throw new InvalidOperationException($"{name}: expected a msgpack map, got header 0x{sample[0]:x2}");
-            case "S3-MP-Native" or "S4-MP-Unsafe" when sample.AsSpan().SequenceEqual(stdSample):
-                throw new InvalidOperationException($"{name}: output identical to S2, the custom resolver was not used");
-            case "S6-MP-Lz4Block" or "S7-MP-Lz4BlockArray" when sample.AsSpan().SequenceEqual(stdSample):
-                throw new InvalidOperationException($"{name}: output identical to S2, compression not applied");
-        }
+            "S5-MP-Contractless" when !(sample[0] is >= 0x80 and <= 0x8f || sample[0] is 0xde or 0xdf) =>
+                $"{name}: expected a msgpack map, got header 0x{sample[0]:x2}",
+            "S3-MP-Native" or "S4-MP-Unsafe" when sample.AsSpan().SequenceEqual(stdSample) =>
+                $"{name}: output identical to S2, the custom resolver was not used",
+            "S6-MP-Lz4Block" or "S7-MP-Lz4BlockArray" when sample.AsSpan().SequenceEqual(stdSample) =>
+                $"{name}: output identical to S2, compression not applied",
+            _ => null,
+        };
+        if (failure is not null) ThrowHelper.ThrowInvalidOperationException(failure);
     }
 }
 
@@ -217,7 +220,7 @@ public abstract class Compressor(string name)
             result[i] = buffer.AsSpan(0, Compress(raw[i], buffer)).ToArray();
             var n = Decompress(result[i], buffer);
             if (!buffer.AsSpan(0, n).SequenceEqual(raw[i]))
-                throw new InvalidOperationException($"{Name} on {what} message {i}: round trip mismatch ({n} vs {raw[i].Length} bytes)");
+                ThrowHelper.ThrowInvalidOperationException($"{Name} on {what} message {i}: round trip mismatch ({n} vs {raw[i].Length} bytes)");
         }
         return result;
     }
@@ -294,7 +297,7 @@ public sealed class NativeZstdCompressor() : Compressor("Zstd3-Native")
         if (status != OperationStatus.Done || consumed != source.Length)
         {
             _decoder.Reset();
-            throw new InvalidOperationException($"zstd native decode: {status}, consumed {consumed}/{source.Length}");
+            ThrowHelper.ThrowInvalidOperationException($"zstd native decode: {status}, consumed {consumed}/{source.Length}");
         }
         return written;
     }
@@ -303,10 +306,10 @@ public sealed class NativeZstdCompressor() : Compressor("Zstd3-Native")
 public sealed class BrotliCodec(string name, int quality) : Compressor(name)
 {
     public override int Compress(ReadOnlySpan<byte> source, byte[] destination) =>
-        BrotliEncoder.TryCompress(source, destination, out var written, quality, 22) ? written : throw new InvalidOperationException("brotli");
+        BrotliEncoder.TryCompress(source, destination, out var written, quality, 22) ? written : ThrowHelper.ThrowInvalidOperationException<int>("brotli");
 
     public override int Decompress(byte[] source, byte[] destination) =>
-        BrotliDecoder.TryDecompress(source, destination, out var written) ? written : throw new InvalidOperationException("brotli");
+        BrotliDecoder.TryDecompress(source, destination, out var written) ? written : ThrowHelper.ThrowInvalidOperationException<int>("brotli");
 }
 
 /// <summary>A reusable stream over a byte[] whose Dispose does nothing, so codec streams can close it freely.</summary>
@@ -347,8 +350,8 @@ public sealed class ArrayStream : Stream
     public override long Length => _length;
     public override long Position { get => _position; set => _position = checked((int)value); }
     public override void Flush() { }
-    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-    public override void SetLength(long value) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => ThrowHelper.ThrowNotSupportedException<long>();
+    public override void SetLength(long value) => ThrowHelper.ThrowNotSupportedException();
     protected override void Dispose(bool disposing) { }
 }
 
@@ -464,7 +467,7 @@ public static class Compressors
         "ZLib6" => new ZLibCompressor(name, 6),
         "LZMA" => new LzmaCompressor(),
         "BZip2" => new BZip2Compressor(),
-        _ => throw new ArgumentOutOfRangeException(nameof(name), name, null),
+        _ => ThrowHelper.ThrowArgumentOutOfRangeException<Compressor>(nameof(name), name, null),
     };
 
     /// <summary>

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
@@ -137,7 +138,7 @@ internal static class CrashComparison
                 if (!(bool)(await cmd.ExecuteScalarAsync())!) return;
             }
             catch (Exception ex) when (ex is NpgsqlException or TimeoutException) { }
-            if (clock.Elapsed > RestartBound) throw new TimeoutException($"PostgreSQL not ready after {RestartBound}");
+            if (clock.Elapsed > RestartBound) ThrowHelper.ThrowTimeoutException($"PostgreSQL not ready after {RestartBound}");
             await Task.Delay(100);
         }
     }
@@ -150,7 +151,7 @@ internal static class CrashComparison
         using var timeout = new CancellationTokenSource(DockerBound);
         var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token); var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
         try { await process.WaitForExitAsync(timeout.Token); }
-        catch (OperationCanceledException) { process.Kill(); throw new TimeoutException($"docker {string.Join(' ', args)} took longer than {DockerBound}"); }
+        catch (OperationCanceledException) { process.Kill(); ThrowHelper.ThrowTimeoutException($"docker {string.Join(' ', args)} took longer than {DockerBound}"); }
         Program.Assert(process.ExitCode == 0, $"docker {string.Join(' ', args)}: {await stderr}");
         return await stdout;
     }

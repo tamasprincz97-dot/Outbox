@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers.Text;
 using System.Collections.Concurrent;
 using System.Globalization;
@@ -35,7 +36,7 @@ internal static class OutboxWireText
     {
         // "-2147483648" is the longest.
         Span<byte> buffer = stackalloc byte[11];
-        return Utf8Formatter.TryFormat(id, buffer, out var written) ? buffer[..written].ToArray() : throw new InvalidOperationException();
+        return Utf8Formatter.TryFormat(id, buffer, out var written) ? buffer[..written].ToArray() : ThrowHelper.ThrowInvalidOperationException<byte[]>();
     });
 
     /// <summary>A content type or encoding as UTF-8, made once per distinct text. The array is shared: nobody writes to it.</summary>

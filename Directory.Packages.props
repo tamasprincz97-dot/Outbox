@@ -81,6 +81,7 @@
     <PackageVersion Include="Testcontainers.Kafka" Version="4.16.0" />
     <PackageVersion Include="Testcontainers.Nats" Version="4.16.0" />
     <PackageVersion Include="Ulid" Version="1.4.1" />
+    <PackageVersion Include="ValueTaskSupplement" Version="1.1.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
     <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.1" />

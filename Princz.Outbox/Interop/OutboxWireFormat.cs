@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Text;
 using System.Text.Json;
+using CommunityToolkit.Diagnostics;
 
 namespace Princz.Outbox;
 
@@ -79,20 +80,21 @@ internal sealed class MassTransitEnvelope
 
     // "\",\"messageType\":[...],\"message\":", escaped once per type.
     private readonly byte[] _middle;
+    private readonly int _fixedLength;
 
     public MassTransitEnvelope(string[] urns)
     {
         Urns = urns;
         _middle = [.. "\",\"messageType\":"u8, .. JsonSerializer.SerializeToUtf8Bytes(urns), .. ",\"message\":"u8];
+        _fixedLength = MessageIdStart.Length + GuidLength + _middle.Length + SentTimeStart.Length + SentTimeLength + End.Length;
     }
 
     public string[] Urns { get; }
 
     /// <summary>Exact byte length of the envelope for <paramref name="message"/>.</summary>
     public int GetLength(in OutboxStoredMessage message) =>
-        MessageIdStart.Length + GuidLength
-        + (message.CorrelationId is null ? 0 : CorrelationIdStart.Length + GuidLength)
-        + _middle.Length + message.Content.Length + SentTimeStart.Length + SentTimeLength + End.Length;
+        _fixedLength + message.Content.Length
+        + (message.CorrelationId is null ? 0 : CorrelationIdStart.Length + GuidLength);
 
     /// <summary>Writes exactly <see cref="GetLength"/> bytes. The row must hold a JSON object (see
     /// <see cref="OutboxWireFormats.RejectReason"/>); this writer does not check it.</summary>
@@ -112,7 +114,7 @@ internal sealed class MassTransitEnvelope
         // Such a row gets the last date, so it is never charged for its id.
         var sentTime = DateTime.UnixEpoch.AddMilliseconds(Math.Min(OutboxMessageIds.GetUnixMilliseconds(message.Id), MaxUnixMilliseconds));
         if (!Utf8Formatter.TryFormat(sentTime, destination[at..], out var written, new StandardFormat('O')) || written != SentTimeLength)
-            throw new InvalidOperationException("The envelope's sentTime did not format to its fixed length.");
+            ThrowHelper.ThrowInvalidOperationException("The envelope's sentTime did not format to its fixed length.");
         Copy(End, destination, at + written);
     }
 
@@ -123,7 +125,8 @@ internal sealed class MassTransitEnvelope
     }
 
     private static int FormatGuid(Guid id, Span<byte> destination) =>
-        Utf8Formatter.TryFormat(id, destination, out var written) ? written : throw new ArgumentException("The destination is too short.", nameof(destination));
+        Utf8Formatter.TryFormat(id, destination, out var written)
+            ? written : ThrowHelper.ThrowArgumentException<int>(nameof(destination), "The destination is too short.");
 
     public override string ToString() => $"MassTransit envelope [{string.Join(";", Urns)}]";
 }

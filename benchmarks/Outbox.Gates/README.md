@@ -137,6 +137,48 @@ python3 benchmarks/Outbox.Gates/gates.py experiments artifacts/gates/results/exp
   --e3-base artifacts/gates/results/e3-base --e3 artifacts/gates/results/e3 --e3-batch artifacts/gates/results/e3-batch
 ```
 
+## The single-lane stall arm
+
+Plan 2026-11-22, Task D3, the measurement for Tasks E2 and E3 (M8). Not in `STEPS` or `CHECKS`, so CI does not run it.
+The real worker, pipeline and Npgsql store (`ConcurrentBatches` 4, batch 100, about 512 B payloads) with a stub publisher
+that completes at once except for the publishes it stalls. Same PostgreSQL as above (`OUTBOX_COMPARISON_CONNECTION`); it
+migrates the schema and truncates `outbox.outbox_messages`.
+
+```bash
+dotnet build benchmarks/Outbox.Gates -c Release
+dll=benchmarks/Outbox.Gates/bin/Release/net10.0/Outbox.Gates.dll
+dotnet $dll stall --stall every --out artifacts/stall/capacity.json             # capacity only, about 10 s
+dotnet $dll stall --stall every --rate 5000 --every 10000 --out artifacts/stall/every.json   # about 40 s
+dotnet $dll stall --stall first --out artifacts/stall/first.json               # about 20 s
+```
+
+- `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep more
+  than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and an overloaded run is
+  invalid), with an open-loop producer at `--rate`
+  msg/s for `--warmup 5` plus `--duration 30` seconds. Without `--rate` it only measures capacity (closed loop of 64
+  single-message producers, nothing stalled, `--capacity-seconds 10`) and prints it with `--load 0.5` of it as a
+  suggested rate (`capacityRate` and `suggestedRate` in the JSON), and measures nothing else: a rate calibrated per
+  build differs between the builds, so a comparison passes one `--rate` to both. Each message's id carries its scheduled time,
+  so the age counts from the schedule. Reports `outbox.message_age_at_publish` p50, p99, p99.9 and max for batches
+  without a stall and for batches with one, over the messages scheduled in the measured window, and fresh reads per second
+  (empty reads included). A run that does not drain prints no percentiles and is invalid (`valid` false, exit code 2), as
+  is a capacity phase that does not drain. It prints the offered and the confirmed rate (confirmations during the window,
+  shown only) and OVERLOADED (`overloaded` in the JSON, exit code 2) when a message scheduled in the window is confirmed
+  after the window's end plus one stall plus `--slack-ms 1000` (`lateInWindow` counts them). A build that keeps up
+  confirms each message within about one stall of its schedule, whatever the stall's phase at the window edges; a backlog
+  that grows pushes the window's last messages past that point.
+- `--stall first`: waits until the worker is idle (waiting on its notifier, no row pending; a rep that is not idle within
+  `--drain-timeout 60` seconds is invalid and ends the run), then `--idle-ms 1000` more, commits `--backlog 10` batches in one
+  transaction and stalls the batch claimed first: the one that holds the backlog's lowest id, because the claim orders by
+  id. Reports the time from the commit's notifier signal (the wake, timed by a wrapper around the in-process notifier)
+  to the first confirmed message of any other batch, `--reps 5` after one warm-up rep that is printed and not counted. A rep
+  in which the worker's poll woke it between the commit and the signal is invalid (the poll may have claimed first).
+- The library records the age per batch when its save returns, so a stalled message's batch mates wait for it as well.
+  The arm tells the batches apart through the batch span, which it samples: both builds of a comparison pay that span.
+- The control: build the same arm against the other checkout,
+  `dotnet build benchmarks/Outbox.Gates -c Release -p:OutboxLibraryRoot=$PWD/../outbox-base/ --artifacts-path artifacts/stall/base` (its dll is `artifacts/stall/base/bin/Outbox.Gates/release/Outbox.Gates.dll`),
+  and run the two builds in turns, at least five runs each, on a quiet host.
+
 ## Files
 
 - `gates.py`: `run` (the rounds), `report` (the verdicts), `experiments` (the stall comparison from E3's `runs.csv`), `pending` (whether there is anything to measure). The steps and checks are the two tables at its top.

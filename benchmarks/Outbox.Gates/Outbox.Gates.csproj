@@ -8,6 +8,8 @@
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
     <ProjectReference Include="$(OutboxLibraryRoot)Princz.Outbox/Princz.Outbox.csproj" />
+    <!-- The stall arm's store and schema (StallArm.cs). The base checkout of a session needs them too. -->
+    <ProjectReference Include="$(OutboxLibraryRoot)Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
     <PackageReference Include="BenchmarkDotNet" />
   </ItemGroup>
 </Project>

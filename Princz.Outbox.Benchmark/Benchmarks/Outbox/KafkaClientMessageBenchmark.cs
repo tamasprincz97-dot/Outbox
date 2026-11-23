@@ -10,8 +10,8 @@ namespace Princz.Outbox.Benchmark.Outbox;
 /// arrays (<see cref="ConfluentFill"/>); the Dekaf publisher writes the headers and hands the payload over as it is,
 /// because the client takes a <see cref="ReadOnlyMemory{T}"/> (<see cref="DekafFill"/>). Each client then copies the
 /// record into its own buffer, which is not measured here: the publishers lane and E17 measure the whole send.
-/// The Confluent side keeps its last payload array only for a message of the same length, so every row here is its
-/// best case; a stream of different lengths allocates an array per message.
+/// The Confluent side keeps its last payload array and one earlier array of 16 KiB or less, so every row here is its
+/// best case; N24_KafkaPayloadReuse measures streams of different lengths.
 /// </summary>
 [MemoryDiagnoser]
 public class KafkaClientMessageBenchmark

@@ -1,6 +1,7 @@
 ﻿using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace Princz.Outbox.Persistence.EFCore;
@@ -16,8 +17,9 @@ namespace Princz.Outbox.Persistence.EFCore;
 /// <param name="maxIdAge">See <see cref="OutboxOptions.MaxIdAge"/>; null keeps only the 2020-01-01 floor.</param>
 /// <param name="notifier">
 /// Signalled once a save that added messages is committed: right after a save that EF commits itself, or when a
-/// transaction started through the context commits. A transaction that is committed outside EF (an enlisted
-/// <c>DbTransaction</c>, a <c>TransactionScope</c>) gives no signal, so its messages wait for the worker's poll.
+/// transaction started through the context commits. An enlisted <c>DbTransaction</c> committed outside EF gives no signal;
+/// under a <c>TransactionScope</c> EF sees no transaction, so the signal comes at save, before the scope commits. Either
+/// way those messages wait for the worker's poll.
 /// </param>
 public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, TimeProvider timeProvider, TimeSpan? maxIdClockSkew = null,
     TimeSpan? maxIdAge = null, IOutboxNotifier? notifier = null) : SaveChangesInterceptor, IDbTransactionInterceptor
@@ -32,6 +34,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     private readonly TimeSpan _maxIdClockSkew = maxIdClockSkew ?? OutboxOptions.DefaultMaxIdClockSkew;
     private readonly TimeSpan? _maxIdAge = maxIdAge;
     private readonly IOutboxNotifier? _notifier = notifier;
+    private EventHandler<SavedChangesEventArgs>? _onSavedChanges;
+    private EventHandler<SaveChangesFailedEventArgs>? _onSaveChangesFailed;
 
     /// <summary>
     /// Buffers a message for the next outbox-enabled context saved in this async flow.
@@ -84,8 +88,8 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
     public override InterceptionResult<int> SavingChanges(DbContextEventData eventData, InterceptionResult<int> result)
     {
-        if (!result.HasResult)
-            AddPendingMessages(eventData.Context);
+        if (result.HasResult) NoteSuppressedSave(eventData.Context);
+        else AddPendingMessages(eventData.Context);
         return result;
     }
 
@@ -93,21 +97,21 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (!result.HasResult)
-            AddPendingMessages(eventData.Context);
+        if (result.HasResult) NoteSuppressedSave(eventData.Context);
+        else AddPendingMessages(eventData.Context);
         return ValueTask.FromResult(result);
     }
 
     public override int SavedChanges(SaveChangesCompletedEventData eventData, int result)
     {
-        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
+        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context));
         return result;
     }
 
     public override ValueTask<int> SavedChangesAsync(
         SaveChangesCompletedEventData eventData, int result, CancellationToken cancellationToken = default)
     {
-        SignalOrDefer(eventData.Context, FinishSave(eventData.Context, succeeded: true));
+        SignalOrDefer(eventData.Context, FinishIfWritten(eventData.Context));
         return ValueTask.FromResult(result);
     }
 
@@ -153,21 +157,34 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         catch (Exception) { /* the poll still finds the rows */ }
     }
 
-    public override void SaveChangesFailed(DbContextErrorEventData eventData) =>
-        FinishSave(eventData.Context, succeeded: false);
-
-    public override Task SaveChangesFailedAsync(DbContextErrorEventData eventData, CancellationToken cancellationToken = default)
+    // A save ends with one terminal callback: EF's SavedChanges or SaveChangesFailed event, or the interceptor's
+    // SaveChangesCanceled. One exception: EF raises SavedChanges inside its try, so a SavedChanges handler that throws gives
+    // SavedChanges and then SaveChangesFailed for one save (EF-2 of the 2026-11-23 review); the attempt sees both only when
+    // the first did not end it (a suppressed-save swallow, or the Enclosed keep). The events, not the interceptor's
+    // SaveChangesFailed, carry failure: EF raises the event for every failure inside its try (a concurrency exception
+    // reaches only the event), and handling both would end one save twice.
+    // A throw before that try (a later interceptor's SavingChanges, DetectChanges) reaches nothing and leaves the attempt
+    // open until the context's next save ends it (AddPendingMessages, owner decision A-3).
+    private void OnSavedChanges(object? sender, SavedChangesEventArgs e)
     {
-        FinishSave(eventData.Context, succeeded: false);
-        return Task.CompletedTask;
+        var context = (DbContext)sender!;
+        SignalOrDefer(context, EndSave(context, e));
+    }
+
+    // A failure after EF wrote and committed the rows (an earlier interceptor that throws from SavedChanges) ends the
+    // attempt as saved, so it signals like a save.
+    private void OnSaveChangesFailed(object? sender, SaveChangesFailedEventArgs e)
+    {
+        var context = (DbContext)sender!;
+        SignalOrDefer(context, EndSave(context, saved: null));
     }
 
     public override void SaveChangesCanceled(DbContextEventData eventData) =>
-        FinishSave(eventData.Context, succeeded: false);
+        SignalOrDefer(eventData.Context, EndSave(eventData.Context, saved: null));
 
     public override Task SaveChangesCanceledAsync(DbContextEventData eventData, CancellationToken cancellationToken = default)
     {
-        FinishSave(eventData.Context, succeeded: false);
+        SignalOrDefer(eventData.Context, EndSave(eventData.Context, saved: null));
         return Task.CompletedTask;
     }
 
@@ -183,12 +200,32 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return;
             state = Contexts.GetValue(dbContext, static context => new ContextPendingMessages(context.ContextId));
         }
+        // An attempt still open here was either written or not. Written (its rows are Unchanged): an interceptor registered
+        // before this one saves again from its SavedChanges (audit interceptors do), after EF accepted the rows and before
+        // this SavedChanges ran; end it as saved. Not written: EF called nothing back for a throw before its try (a later
+        // interceptor's SavingChanges, DetectChanges, an app SaveChangesFailed handler that throws first); end it as failed,
+        // which releases its ambient claims, detaches its entities and keeps the bound entries, before the empty-save return.
+        // A save that an earlier interceptor answered never gets here: SavingChanges counts it instead (NoteSuppressedSave).
+        // ponytail: with acceptAllChangesOnSuccess false (entities stay Added after a real save) a nested save still ends the
+        // outer attempt as failed; EF then inserts every Added row again and fails with 23505 (a known limit).
+        var healedSaved = 0;
+        var healedUnwritten = false;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            if (state.Attempt is { } open)
+            {
+                healedUnwritten = !IsWritten(state);
+                healedSaved = FinishSave(dbContext, succeeded: !healedUnwritten);
+            }
+        }
+        // The outer save's own SavedChanges now finds no attempt, so its signal is sent here.
+        SignalOrDefer(dbContext, healedSaved);
+
         SaveAttempt attempt;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
-            if (state.Attempt is not null)
-                ThrowHelper.ThrowInvalidOperationException("An outbox SaveChanges operation is already in progress on this context.");
             if (state.Pending.Count == 0 && ambientHead is null)
                 return;
             // Sized for every candidate, so neither list grows while the save runs.
@@ -208,6 +245,11 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return;
             state.Attempt = attempt;
+            attempt.Enclosed = healedUnwritten;
+            attempt.OnFailed = _onSaveChangesFailed ??= OnSaveChangesFailed;
+            dbContext.SaveChangesFailed += attempt.OnFailed;
+            attempt.OnSaved = _onSavedChanges ??= OnSavedChanges;
+            dbContext.SavedChanges += attempt.OnSaved;
         }
 
         try
@@ -233,13 +275,72 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 };
                 // Register before tracking so a tracking error also releases every created entity.
                 attempt.AddedMessages.Add(entity);
-                outboxContext.OutboxMessages.Add(entity);
+                var entry = outboxContext.OutboxMessages.Add(entity);
+                state.AttemptEntry ??= entry;
             }
         }
         catch
         {
             FinishSave(dbContext, succeeded: false);
             throw;
+        }
+    }
+
+    /// <summary>True when EF wrote and accepted the attempt's rows. One save writes all of them or none, so the first decides.</summary>
+    private static bool IsWritten(ContextPendingMessages state) => state.AttemptEntry is { State: EntityState.Unchanged };
+
+    // A save that an earlier interceptor answered writes nothing, and EF still ends it with one callback. While an attempt
+    // is open that callback is not the attempt's own, so it is counted here and swallowed in EndSave.
+    // ponytail: a later interceptor that throws in SavingChanges of that suppressed save leaves the count one too high; the
+    // attempt's own callback is then swallowed, which still ends it as saved on evidence and otherwise leaves it to the
+    // context's next save. Track save frames if that shows up.
+    private static void NoteSuppressedSave(DbContext? dbContext)
+    {
+        if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state)) return;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            if (state.Attempt is { } attempt) attempt.SuppressedSaves++;
+        }
+    }
+
+    /// <summary>Ends the attempt as saved when EF has written its rows; otherwise leaves it for the save's terminal callback.</summary>
+    private static int FinishIfWritten(DbContext? dbContext)
+    {
+        if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state)) return 0;
+        lock (state) return state.Attempt is { } attempt && IsWritten(state) ? FinishSave(dbContext, succeeded: true) : 0;
+    }
+
+    /// <summary>
+    /// A save's terminal callback: EF's SavedChanges or SaveChangesFailed event, or a cancellation. <paramref name="saved"/> is
+    /// null for a failure. Saved needs evidence: the rows are Unchanged, or the save kept them Added on purpose
+    /// (acceptAllChangesOnSuccess false) and reports at least as many saved entities as the attempt added.
+    /// </summary>
+    private static int EndSave(DbContext? dbContext, SavedChangesEventArgs? saved)
+    {
+        if (dbContext is null || !Contexts.TryGetValue(dbContext, out var state)) return 0;
+        lock (state)
+        {
+            if (state.Attempt is not { } attempt) return 0;
+            var written = IsWritten(state);
+            if (attempt.SuppressedSaves > 0)
+            {
+                attempt.SuppressedSaves--;
+                return written ? FinishSave(dbContext, succeeded: true) : 0;
+            }
+            // ponytail: with acceptAllChangesOnSuccess false a suppressor that returns a count this large still looks like a
+            // save; nothing in EF's callbacks tells the two apart.
+            written |= saved is { AcceptAllChangesOnSuccess: false } && saved.EntitiesSavedCount >= attempt.AddedMessages.Count;
+            // The save that built this attempt took it over from one that may still write (a nested save inside that save's
+            // SavingChanges). Its rows stay tracked for that save.
+            // ponytail: after a throw before EF's try (no enclosing save in fact) a failing retry now keeps its claims until the
+            // context's next save instead of releasing them at once; track save frames if that delay matters.
+            if (!written && attempt.Enclosed)
+            {
+                attempt.Enclosed = false;
+                return 0;
+            }
+            return FinishSave(dbContext, written);
         }
     }
 
@@ -257,6 +358,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
                 return 0;
             saved = succeeded ? attempt.Messages.Count : 0;
             state.Attempt = null;
+            state.AttemptEntry = null;
+            if (attempt.OnFailed is { } onFailed) dbContext.SaveChangesFailed -= onFailed;
+            if (attempt.OnSaved is { } onSaved) dbContext.SavedChanges -= onSaved;
             foreach (var node in attempt.Ambient)
             {
                 if (succeeded)
@@ -293,6 +397,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         private DbContextId _contextId = contextId;
         public List<PendingEntry> Pending { get; } = [];
         public SaveAttempt? Attempt { get; set; }
+        /// <summary>
+        /// The entry of the open attempt's first outbox entity: its state is the evidence that EF wrote the attempt's rows.
+        /// Kept here, not on the attempt: a claimed ambient node points at its attempt and may outlive the context in the
+        /// flow's chain, and an entry reaches the context and its whole tracked graph.
+        /// </summary>
+        public EntityEntry<OutboxMessageEntity>? AttemptEntry { get; set; }
         /// <summary>The transaction that holds saved, not yet committed messages; its commit signals the notifier.</summary>
         public Guid? SavedIn { get; set; }
 
@@ -311,6 +421,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
             Pending.Clear();
             Attempt = null;
+            AttemptEntry = null;
             SavedIn = null;
             _contextId = currentContextId;
         }
@@ -326,6 +437,14 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         public int BoundCount { get; set; }
         public List<PendingMessage> Ambient { get; } = [];
         public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
+        /// <summary>Saves answered by an earlier interceptor while this attempt is open; each owes one callback to swallow.</summary>
+        public int SuppressedSaves { get; set; }
+        /// <summary>Built right after ending a not-written attempt as failed: the save that owned it may still write.</summary>
+        public bool Enclosed { get; set; }
+        /// <summary>The DbContext.SavedChanges handler, kept to unsubscribe it.</summary>
+        public EventHandler<SavedChangesEventArgs>? OnSaved { get; set; }
+        /// <summary>The DbContext.SaveChangesFailed handler, kept to unsubscribe it.</summary>
+        public EventHandler<SaveChangesFailedEventArgs>? OnFailed { get; set; }
 
         public void Claim(PendingMessage node)
         {
