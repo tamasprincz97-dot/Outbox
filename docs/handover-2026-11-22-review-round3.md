@@ -11,7 +11,9 @@ For a reviewer or the next agent. Read this first; then the plan
 - Commits on top of `c0173a3`, not pushed, no pull request:
   - `6aaa033` "fix: review round 3 of c0173a3, EF nested saves, Kafka alternate array, harness fixes": the plan's tasks A1
     to A3, B1, H1 to H3, D1.
-  - The follow-up commit with this document: fixes from the five-lens review of `6aaa033` (section 3).
+  - `b94d611` "fix: review of 6aaa033, EF context leak and failure signal, harness validity, handover": fixes from the
+    five-lens review of `6aaa033` (section 3) and this document.
+  - A docs commit that adds the `b94d611` suite result (sections 2 and 7).
 - Origin is at `c0173a3` (`git ls-remote`, 2026-11-22).
 - Owner decision R-1 (fix forward) was taken by the owner's "implement all tasks". R-2, R-3, R-4 and the rest wait
   (section 6).
@@ -75,7 +77,7 @@ Release notes, README interceptor paragraph (limits), `options.md` Kafka paragra
 |---|---|
 | `OutboxInterceptorLifecycleTests`, SingleTable and Split | 39/39 each (after the follow-up) |
 | Full suite at `6aaa033`, SingleTable and Split | 1,379/1,379 each (14 min 50 s, 15 min 18 s) |
-| Full suite after the follow-up | see section 7 |
+| Full suite at `b94d611`, SingleTable and Split | SingleTable 1,380/1,380 (15 min 16 s); Split 1,379/1,380 (15 min 28 s), one allocation test failed, see section 7 |
 | `--filter Kafka` | 121/121 |
 | `micro.py` tests (`python -I benchmarks/Outbox.Micro/test_micro.py`) | 22/22; the two changed tests fail on the old `micro.py` |
 | Builds: solution, Gates, e5, e10, Comparisons, Tuning | 0 errors |
@@ -228,8 +230,18 @@ handovers.
 
 ## 7. Not run, not checked
 
-- Full suite after the follow-up commit: run in the background before committing; the result is in the commit's
-  session report, not here, because this file is part of that commit.
+- Full suite at `b94d611` (`dotnet test -c Release --no-build`, both layouts): SingleTable passed 1,380/1,380. Split
+  passed 1,379/1,380; `OutboxLayoutCrossTests.SteadyStateReadAndSave_AllocatesTheSameInBothLayouts`
+  (`OutboxLayoutTests.cs:505`) failed with "Per batch, Split minus SingleTable: median 66 B of about 1746 B; pairs -134,
+  31, 45, 63, 66, 72, 83, 88." The test's limit is 3% of the batch (about 52 B).
+  - Judged flaky, not a regression: `git diff c0173a3` over `Princz.Outbox.Persistence.Npgsql`, `Princz.Outbox` and
+    `OutboxLayoutTests.cs` is empty; the test passed on both layouts in the `6aaa033` suite; run alone on Split three
+    times after the suite, it passed each time.
+  - Likely cause, not proven: the test reads the process-wide allocation counter (its own comment says so), so work left
+    running by earlier tests in a 15-minute run can move the median past 3%.
+  - Not changed (outside this round's scope). Options for the owner: run the test in its own process, use a per-thread
+    counter (misses Npgsql's continuations on pool threads), or widen the limit.
+  - The full suite was not rerun after this finding.
 - No benchmark or experiment beyond sub-minute smokes; no BenchmarkDotNet job for N25's new `Threads=2` case.
 - E5 "not comparable" output never produced; E5 not run after the default changed to 6.
 - `LogicalCoreCount` and `PhysicalCoreCount` presence in the CI runner's JSON not checked.
