@@ -15,8 +15,10 @@ For a reviewer or the next agent. Read this first; then the plan
     five-lens review of `6aaa033` (section 3) and this document.
   - `96fb934` (the owner's): the independent review `docs/reviews/2026-11-23-review-of-round3.md`.
   - `0184753` "docs: full suite result at b94d611, flaky Split allocation test" (sections 2 and 7).
-  - A commit with the fixes from that review (section 8).
-- Origin is at `96fb934` (pushed by the owner, 2026-11-23); the commits after it are not pushed.
+  - `5d140b0` "fix: review of b94d611, stall arm overload rule, micro.py verdicts, interceptor tests, docs": the fixes
+    from that review (section 8).
+  - A docs commit with the diagnosis of the inbox allocation test (section 8, last part).
+- Origin is at `5d140b0`; the diagnosis commit after it is not pushed.
 - Owner decision R-1 (fix forward) was taken by the owner's "implement all tasks". R-2, R-3, R-4 and the rest wait
   (section 6).
 
@@ -299,3 +301,63 @@ Docker Desktop did not start on 2026-11-23 between 20:13 and 20:22 (every AF_UNI
 error 1920); the stale sockets of 2026-11-21 were moved to `%LOCALAPPDATA%\Docker\run.stale-20261123` and
 `%LOCALAPPDATA%\docker-secrets-engine.stale-20261123`, which can be deleted. After the owner restarted it, a container
 published on host port 55440 got no binding; a random host port worked.
+
+### The inbox allocation test, diagnosed (2026-11-23)
+
+`InboxProcessingTests.NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound` still fails. Rerun of the class alone
+(`--filter "FullyQualifiedName~InboxProcessingTests"`, SingleTable, no reboot before it), three times: 1,880 B each time,
+25 of 26 passed. Nothing in the library or the bound was changed.
+
+Cause: the test measures Npgsql code that the JIT has not yet optimized. Npgsql 10.0.3 calls `Enum.HasFlag` on
+`ConnectionState` and `CommandBehavior` in the delivery's path. Optimized (tier-1) code turns `HasFlag` into a bit test;
+unoptimized code boxes the enum and its argument, 2 × 24 B per call. 25 deliveries are too few for those methods to be
+promoted, so every one of the test's deliveries pays for the boxes.
+
+Evidence (probe, not committed: a console in the session scratchpad that takes the `Outbox.Tuning` assembly name for the
+internals grant, against a disposable `outbox-alloc-probe` container, `postgres:17.11-alpine`, random host port; the
+same steps as `NpgsqlInboxRepository`, with a counter per step):
+
+1. The bytes are the delivery's own. For deliveries that end on the thread they started on,
+   `GC.GetAllocatedBytesForCurrentThread` equals `GC.GetTotalAllocatedBytes` (median 1,504 B both); the open and dispose
+   steps, which complete synchronously, read the same on both counters.
+2. Per step, base case: open 184 B, begin 48 B, insert 576 B, commit 280 B, dispose 0 B. There are two additions:
+   - **+576 B in one set: open +240 B, insert +240 B, dispose +96 B.** That is 5, 5 and 2 `HasFlag` calls at 48 B
+     each. The sampled-allocation trace (EventPipe, `Microsoft-Windows-DotNETRuntime:0x1280001:5`, 20,000 deliveries,
+     parsed with TraceEvent) names the objects: boxed `System.Data.ConnectionState` (24 B) allocated in
+     `NpgsqlConnection.set_FullState` (two `HasFlag` calls, from `OpenAsync` and `CloseAsync`) and in
+     `NpgsqlConnection.CheckClosed`, and in `NpgsqlCommand.CheckAndGetConnection`; and boxed `System.Data.CommandBehavior`
+     (24 B) in `NpgsqlCommand.ExecuteReader` (`CloseConnection`, `SchemaOnly`), `NpgsqlDataReader.Init` (`SchemaOnly`,
+     `SequentialAccess`) and `NpgsqlDataReader.Cleanup`. The call sites match Npgsql's source at the `v10.0.3` tag.
+   - **+184 B in the insert, in 30 to 45% of deliveries:** `PoolingAsyncValueTaskMethodBuilder` box
+     `StateMachineBox<IBackendMessage, NpgsqlConnector.ReadMessageLong>` (184 B), allocated under
+     `NpgsqlDataReader.NextResult` when the builder's per-thread and per-core cache misses. It depends on the thread
+     the network read resumes on. The insert's read and the commit's read complete asynchronously in every delivery.
+3. The +576 B set is a warm-up effect, not a random one. In 2,000 deliveries after 10 warm-up ones, the first 423 (and
+   453 in a second run, about 1.5 s) all have it, and none after that. In a run of 25 deliveries, the test's size, all
+   25 have it. With `DOTNET_TieredCompilation=0` it is gone (1,999 of 2,000 open at 184 B). `DOTNET_TieredPGO=0`,
+   `DOTNET_ReadyToRun=0` and `DOTNET_JitObjectStackAllocation=0` do not remove it; they only change how long it lasts.
+4. The test itself, the same class filter, `--no-build`: it passes 26 of 26 with `DOTNET_TieredCompilation=0`, and also
+   with `DOTNET_TC_CallCountingDelayMs=0` (promotion is not held back while other methods are still being compiled). It
+   fails with the defaults (three times, above).
+5. So the test's four results are base + 576 (1,880 B) and base + 576 + 184 (2,064 B), against a bound of 1,800 B.
+   Optimized deliveries cost 1,320 or 1,504 B in the probe, close to the 1,580 B in the bound's comment.
+
+Why it passed at `b94d611` and fails now is not shown. The likely reason: tier-1 promotion waits until no new methods
+have been compiled for 100 ms (`TC_CallCountingDelayMs`). Whether Npgsql's methods are already optimized when the test
+starts then depends on the earlier tests in the same process and on the host's timing. The Docker Desktop restart
+changes that timing. The host as it was before is gone, so this cannot be compared.
+
+Options for the owner (nothing changed):
+
+- **Warm up enough that the code is optimized, then measure.** Run deliveries until the per-delivery bytes stop falling,
+  or for a fixed time well past promotion (about 2 s here), and keep the bound. This measures what production pays, but
+  the test becomes slower and still depends on timing.
+- **Run the test's process without tiering** (`DOTNET_TieredCompilation=0`, or `TC_CallCountingDelayMs=0`), for example
+  as a test run of its own in CI. Deterministic, and it keeps the bound. It changes the JIT for every test in that
+  process, so it belongs in a separate run, not in the main suite's environment.
+- **Raise the bound to about 2,200 B, with the reason** (unoptimized Npgsql `HasFlag` boxing, 576 B). It keeps the test
+  short. It measures warm-up cost, not steady state, and lets a 576 B steady-state regression pass unseen.
+- **Assert on the lowest of the 15** (or the 20th percentile) with a bound near 1,400 B. This does not help here: all 25
+  deliveries have the boxes, so the lowest is 1,880 B.
+- Upstream: Npgsql could replace `HasFlag` with bit tests (`(state & ConnectionState.Open) != 0`). This costs nothing in
+  tier-1 code and removes the boxes in unoptimized code. It is outside this repository.
