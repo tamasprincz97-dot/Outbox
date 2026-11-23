@@ -18,7 +18,7 @@ For a reviewer or the next agent. Read this first; then the plan
   - `5d140b0` "fix: review of b94d611, stall arm overload rule, micro.py verdicts, interceptor tests, docs": the fixes
     from that review (section 8).
   - A docs commit with the diagnosis of the inbox allocation test (section 8, last part).
-- Origin is at `5d140b0`; the diagnosis commit after it is not pushed.
+- Everything above is pushed (origin at `84d09bc` or later, 2026-11-23); no pull request.
 - Owner decision R-1 (fix forward) was taken by the owner's "implement all tasks". R-2, R-3, R-4 and the rest wait
   (section 6).
 
