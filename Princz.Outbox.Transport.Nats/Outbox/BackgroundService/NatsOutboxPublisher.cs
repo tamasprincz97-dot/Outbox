@@ -40,7 +40,7 @@ namespace Princz.Outbox.Transport.Nats;
 /// <see cref="NatsOutboxHeaders.TraceParent"/> header.
 /// </para>
 /// </remarks>
-public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
@@ -58,6 +58,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private readonly string _subject;
     private readonly Func<int, string?>? _subjectForType;
     private readonly OutboxWireCache<NatsWireFormat>? _wires;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wires?.Formats;
     // Cached per type id; a hit allocates nothing.
     private readonly ConcurrentDictionary<int, string> _subjects = new();
     private readonly string? _contentType;

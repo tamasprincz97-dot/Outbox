@@ -536,7 +536,10 @@ public sealed record OutboxPartitioning
             // ! The statement returns one row with a boolean.
             return (bool)(await command.ExecuteScalarAsync(ct))!;
         }
-        catch (PostgresException e) when (e.SqlState is "42P01" or "XX000")
+        // XX000 is PostgreSQL's generic internal error; only its "could not open relation with OID" form means a concurrent
+        // drop, so any other internal error surfaces instead of being taken for one.
+        catch (PostgresException e) when (e.SqlState is "42P01"
+            || (e.SqlState is "XX000" && e.MessageText.StartsWith("could not open relation", StringComparison.Ordinal)))
         {
             return false; // another instance detached and dropped it meanwhile
         }

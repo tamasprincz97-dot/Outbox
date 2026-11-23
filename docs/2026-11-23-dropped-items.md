@@ -19,6 +19,10 @@ paths, defaults) are in `docs/2026-11-23_DRIFT_REPORT.md`.
 
 Size: S is under a day, M a few days, L needs its own plan or an owner run of hours.
 
+Done since: section 1 items 1, 2, 4 and 7 (the opt-in `ChargeUnavailableAfter`, the narrowed XX000 catch, the awaited
+poll loop with a limit on the gauge query, the three interop minors); see the top of `performance/release-notes.md`.
+Item 4's gauge query still runs inside the poll loop, now with a 5-second limit.
+
 ## 1. Reliability and correctness fixes in the library
 
 1. **The fresh lane has no time limit on outages caused by hanging messages** (S doc, M fix). Suppose every message of

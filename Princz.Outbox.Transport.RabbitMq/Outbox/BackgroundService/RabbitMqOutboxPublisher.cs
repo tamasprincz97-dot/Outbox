@@ -63,7 +63,7 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// format instead (the MassTransit envelope, raw JSON with MassTransit's headers, or Wolverine's type name), to the
 /// destination the format names; a missing destination of a format is the message's failure, not an outage.
 /// </remarks>
-public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     private const int MaxChannelCount = 64;
 
@@ -87,6 +87,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly bool _zeroCopy;
     // Null keeps every path as without wire formats; checked once per send.
     private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wire?.Formats;
     // Format exchanges the broker reported missing, by name, until a TickCount64 deadline.
     private readonly ConcurrentDictionary<string, long> _missingUntil = new(StringComparer.Ordinal);
     // Set once a mark was ever written, so a confirmed send looks for a mark to clear only then.

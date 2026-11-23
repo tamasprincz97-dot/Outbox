@@ -64,7 +64,7 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// </para>
 /// <para>This publisher allocates per message: the client builds and encodes a message object for each send.</para>
 /// </remarks>
-public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisposable
+public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     /// <summary>One sender link of the client, with what this publisher knows about it.</summary>
     private sealed class Sender(IPublisher publisher)
@@ -115,6 +115,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private readonly Func<IPublisher, IMessage, Task<PublishResult>> _send;
     private readonly string _exchange;
     private readonly OutboxWireCache<Amqp10WireFormat>? _wires;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wires?.Formats;
     // Format addresses have their own links even when one matches the publisher's own address.
     private readonly ConcurrentDictionary<(string Exchange, string Key), Link> _formatLinks = new();
     private readonly Func<int, string?>? _routingKeyForType;

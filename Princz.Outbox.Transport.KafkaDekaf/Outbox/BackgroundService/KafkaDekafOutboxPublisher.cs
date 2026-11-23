@@ -56,7 +56,7 @@ namespace Princz.Outbox.Transport.KafkaDekaf;
 /// ponytail: a <c>transactional.id</c> in the caller's configuration cannot be seen here and is not supported.
 /// </para>
 /// </remarks>
-public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     /// <summary>One topic, with the last failure to find it.</summary>
     internal sealed class Topic(string name)
@@ -108,6 +108,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     private readonly Topic _topic;
     private readonly Func<int, string?>? _topicForType;
     private readonly OutboxWireFormats? _wireFormats;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wireFormats;
     private readonly OutboxWireCache<KafkaDekafWireFormat>? _wires;
     // Resolved once per type id; types that share a topic share its state.
     private readonly ConcurrentDictionary<int, Topic> _topicsByType = new();

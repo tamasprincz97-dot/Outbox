@@ -98,7 +98,7 @@ public static class KafkaOutboxHeaders
 /// <see cref="OutboxPublishStatus.Outage"/> until nothing of the old producer is in flight; the next publish then replaces it.
 /// </para>
 /// </remarks>
-public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     /// <summary>One producer and the fatal error it raised, so a late error of a replaced producer cannot mark its successor.</summary>
     private sealed class Generation
@@ -139,6 +139,7 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
     private readonly TopicPartition _topic;
     private readonly Func<int, string?>? _topicForType;
     private readonly OutboxWireFormats? _wireFormats;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wireFormats;
     private readonly OutboxWireCache<KafkaWireFormat>? _wires;
     // Resolved once per type id; a hit allocates nothing, and the partition object is reused because Produce would make one.
     private readonly ConcurrentDictionary<int, TopicPartition> _topics = new();

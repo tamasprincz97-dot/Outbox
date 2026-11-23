@@ -441,6 +441,56 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Throws<InvalidOperationException>(() => new ServiceCollection().AddOutboxWireFormats(new OutboxWireFormats()).AddOutboxWireFormats(new OutboxWireFormats()));
         }
 
+        [Fact]
+        public async Task StartUpCheck_RefusesAZstdWrappedJsonSerializer()
+        {
+            var json = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions());
+            var zstd = new Princz.Outbox.Compression.Zstd.ZstdDictionaryOutboxSerializer(json, Princz.Outbox.Test.TestCases.PayloadFormats.StandardDictionary.Value);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                CheckAsync(new ServiceCollection().AddOutboxSerializers(json, s => s.For<OrderPlaced>(zstd))));
+            Assert.Contains("ZstdDictionaryOutboxSerializer", error.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task StartUpCheck_RefusesABuiltInPublisherBuiltWithoutTheRegisteredFormats()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>();
+            await StartWithPublisherAsync(formats, new WirePublisher(formats));
+            var without = await Assert.ThrowsAsync<InvalidOperationException>(() => StartWithPublisherAsync(formats, new WirePublisher(null)));
+            Assert.Contains("without them", without.Message, StringComparison.Ordinal);
+            var other = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                StartWithPublisherAsync(formats, new WirePublisher(new OutboxWireFormats().MassTransit<OrderPlaced>())));
+            Assert.Contains("another registry", other.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void SettingsThatWouldBeIgnored_Throw()
+        {
+            var typeName = Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RawJson().TypeName("orders")));
+            Assert.Contains("Publish()", typeName.Message, StringComparison.Ordinal);
+            new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RawJson().TypeName("orders").Publish());
+
+            var retry = TimeSpan.FromSeconds(5);
+            var noDestination = Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.RetryMissingDestinationAfter(retry)));
+            Assert.Contains("RetryMissingDestinationAfter", noDestination.Message, StringComparison.Ordinal);
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RetryMissingDestinationAfter(retry)));
+            new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Publish().RetryMissingDestinationAfter(retry));
+        }
+
+        private static async Task StartWithPublisherAsync(OutboxWireFormats formats, IOutboxPublisher publisher)
+        {
+            await using var provider = new ServiceCollection().AddSingleton(publisher).AddOutboxWireFormats(formats).BuildServiceProvider();
+            foreach (var service in provider.GetServices<IHostedService>())
+                await service.StartAsync(CancellationToken.None);
+        }
+
+        private sealed class WirePublisher(OutboxWireFormats? formats) : IOutboxPublisher, IOutboxWireFormatsPublisher
+        {
+            public OutboxWireFormats? WireFormats => formats;
+            public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+                ValueTask.FromResult(OutboxPublishResult.Published);
+        }
+
         private static async Task CheckAsync(IServiceCollection services)
         {
             await using var provider = services.AddOutboxWireFormats(new OutboxWireFormats().MassTransit<OrderPlaced>()).BuildServiceProvider();

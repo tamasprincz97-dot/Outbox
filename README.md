@@ -189,7 +189,12 @@ outage does not spend retries: when no message in a batch succeeds and the failu
 `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
 retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
 success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
-therefore reserved for messages that fail while the broker is working.
+therefore reserved for messages that fail while the broker is working. One case looks the
+same: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
+batch of them) stall the fresh lane on those rows until they are removed. Set
+`OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
+nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
+stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -443,7 +448,7 @@ var formats = new OutboxWireFormats()
     .Wolverine<OrderShipped>(w => w.MassTransitInterop().SendToQueue("shipping")) // envelope + type name, UseMassTransitInterop()
     .Wolverine<AuditEntry>(w => w.RawJson().SendToQueue("audit"));        // no type name, for DefaultIncomingMessage<T>()
 services.AddOutboxWireFormats(formats);   // start-up check of each type's serializer, one log line per type
-var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats });
+var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats }); // same instance, or the start-up check fails
 ```
 
 - **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
