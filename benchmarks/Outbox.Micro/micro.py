@@ -98,7 +98,8 @@ ITEMS = {
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
-# runner's logical processors measures the scheduler, not the change, so it is reported and not judged.
+# runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
+# not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
 CONTENDED = {"N25": "Threads"}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
@@ -208,10 +209,14 @@ def oversubscribed(arm, processors):
     return count is not None and count > max(1, (processors or 1) - 1)
 
 
+def contended(rows):
+    """The judged cases (faster, level or slower) of a CONTENDED item with more than one thread."""
+    return [row for row in rows if row.state in (FASTER, LEVEL, SLOWER) and (threads(row.item, row.case) or 0) > 1]
+
+
 def uncontended_only(rows):
     """True when a CONTENDED item has no judged case with more than one thread: its verdict says nothing about contention."""
-    return bool(rows) and rows[0].item in CONTENDED and not any(
-        row.state != OVERSUBSCRIBED and (threads(row.item, row.case) or 0) > 1 for row in rows)
+    return bool(rows) and rows[0].item in CONTENDED and not contended(rows)
 
 
 def processor_count(directory):
@@ -227,7 +232,7 @@ def processor_count(directory):
 def judge(cells, threshold, calibration=False, processors=None):
     """One Row per candidate arm and case, in item order; with calibration, one per A/A arm (ControlAgain) instead.
 
-    processors: the runner's logical processors; an oversubscribed case (see oversubscribed) gets OVERSUBSCRIBED.
+    processors: the runner's cores (see processor_count); an oversubscribed case (see oversubscribed) gets OVERSUBSCRIBED.
     """
     rows = []
     for arm in sorted(cells):
@@ -245,7 +250,7 @@ def judge(cells, threshold, calibration=False, processors=None):
         modes = tuple(name for name, cell in ((CONTROL, control), (arm.method, candidate)) if reaches and launch_modes(cell, threshold))
         state, text = STATES[verdict.state], verdict.text
         if oversubscribed(arm, processors):
-            state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} processors; {text}", ()
+            state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} cores minus one; {text}", ()
         rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes))
     return rows
 
@@ -269,16 +274,25 @@ def judge_session(directory, threshold):
 
 def item_state(rows):
     """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost. Oversubscribed
-    cases do not count, unless they are all there is. A contended item judged on one thread only is not measured."""
+    cases do not count, unless they are all there is; an arm not measured makes the item not measured. A contended item
+    is judged by its cases above one thread only; with none judged (the runner has too few cores) it is oversubscribed."""
     states = {row.state for row in rows} - {OVERSUBSCRIBED}
     if not states:
         return OVERSUBSCRIBED
-    if uncontended_only(rows):
+    if MISSING in states:
         return MISSING
-    for state in (MISSING, FASTER):
-        if state in states:
-            return state
+    if rows[0].item in CONTENDED:
+        states = {row.state for row in contended(rows)}
+        if not states:
+            return OVERSUBSCRIBED
+    if FASTER in states:
+        return FASTER
     return SLOWER if states == {SLOWER} else LEVEL
+
+
+def unmeasured(rows):
+    """The items the summary shows as not measured; each fails the run."""
+    return [item for item in ITEMS if not (mine := [row for row in rows if row.item == item]) or item_state(mine) == MISSING]
 
 
 # ---------------------------------------------------------------------------------------------------------- report
@@ -332,7 +346,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
     lines += ["One operation is one batch (see each benchmark's summary), so read the change, not the absolute time. "
               f"**{FASTER}**: ahead in every round (nine of ten) by at least the threshold. **{SLOWER}**: behind in every round (nine of ten) by at least it. "
               f"**{LEVEL}**: neither, on this host. **{MISSING}**: an arm or its control has fewer than {gates.MIN_SAMPLES} rounds. "
-              f"**{OVERSUBSCRIBED}**: a case with more contending threads than the runner's processors, shown but not judged.", "",
+              f"**{OVERSUBSCRIBED}**: a case with more contending threads than the runner's cores minus one (physical cores where "
+              "recorded), shown but not judged; an item with contending threads is judged by its cases above one thread.", "",
               f"**{LAUNCH_MODES}**: the arm or its control is steady within each process (CV below {MODE_CV:.0%}), but its round medians lie "
               f"more than {MODE_RATIO - 1:.0%} apart, or a round lies further than the threshold from the arm's median. Its processes landed in "
               "different speed modes, which the pairing by round does not cancel, so no recommendation is made. "
@@ -353,7 +368,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
     uncontended = {row.item for row in rows if uncontended_only([r for r in rows if r.item == row.item])}
     for row in rows:
         decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
-        advice = "not judged" if row.state == OVERSUBSCRIBED else "uncontended cost only; no contended case judged" if row.item in uncontended else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
+        single = row.item in CONTENDED and (threads(row.item, row.case) or 0) <= 1 and row.state != MISSING
+        advice = "not judged" if row.state == OVERSUBSCRIBED else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
     lines.append("")
@@ -407,7 +423,7 @@ def report(args):
         failures += session_failures
     text = render(rows, session, failures, args.host_class, calibration, host_context(args.results))
     Path(args.output).write_text(text, encoding="utf-8")
-    missing = [row for row in rows + calibration + session if row.state == MISSING] + [item for item in ITEMS if not any(row.item == item for row in rows)]
+    missing = [row for row in calibration + session if row.state == MISSING] + unmeasured(rows)
     return 2 if failures or missing else 0
 
 

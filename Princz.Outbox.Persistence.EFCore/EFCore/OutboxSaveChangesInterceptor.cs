@@ -158,8 +158,11 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     }
 
     // A save ends with one terminal callback: EF's SavedChanges or SaveChangesFailed event, or the interceptor's
-    // SaveChangesCanceled. The events, not the interceptor's SaveChangesFailed, carry failure: EF raises the event for every
-    // failure inside its try (a concurrency exception reaches only the event), and handling both would end one save twice.
+    // SaveChangesCanceled. One exception: EF raises SavedChanges inside its try, so a SavedChanges handler that throws gives
+    // SavedChanges and then SaveChangesFailed for one save (EF-2 of the 2026-11-23 review); the attempt sees both only when
+    // the first did not end it (a suppressed-save swallow, or the Enclosed keep). The events, not the interceptor's
+    // SaveChangesFailed, carry failure: EF raises the event for every failure inside its try (a concurrency exception
+    // reaches only the event), and handling both would end one save twice.
     // A throw before that try (a later interceptor's SavingChanges, DetectChanges) reaches nothing and leaves the attempt
     // open until the context's next save ends it (AddPendingMessages, owner decision A-3).
     private void OnSavedChanges(object? sender, SavedChangesEventArgs e)

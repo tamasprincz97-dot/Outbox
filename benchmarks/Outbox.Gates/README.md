@@ -153,8 +153,8 @@ dotnet $dll stall --stall first --out artifacts/stall/first.json               #
 ```
 
 - `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep more
-  than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and a run whose confirmed
-  rate falls below 95% of the offered one is invalid), with an open-loop producer at `--rate`
+  than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and an overloaded run is
+  invalid), with an open-loop producer at `--rate`
   msg/s for `--warmup 5` plus `--duration 30` seconds. Without `--rate` it only measures capacity (closed loop of 64
   single-message producers, nothing stalled, `--capacity-seconds 10`) and prints it with `--load 0.5` of it as a
   suggested rate (`capacityRate` and `suggestedRate` in the JSON), and measures nothing else: a rate calibrated per
@@ -162,8 +162,11 @@ dotnet $dll stall --stall first --out artifacts/stall/first.json               #
   so the age counts from the schedule. Reports `outbox.message_age_at_publish` p50, p99, p99.9 and max for batches
   without a stall and for batches with one, over the messages scheduled in the measured window, and fresh reads per second
   (empty reads included). A run that does not drain prints no percentiles and is invalid (`valid` false, exit code 2), as
-  is a capacity phase that does not drain. It prints the offered and the confirmed rate (confirmations during the window)
-  and OVERLOADED (`overloaded` in the JSON) when the confirmed rate is below 95% of the offered one.
+  is a capacity phase that does not drain. It prints the offered and the confirmed rate (confirmations during the window,
+  shown only) and OVERLOADED (`overloaded` in the JSON, exit code 2) when a message scheduled in the window is confirmed
+  after the window's end plus one stall plus `--slack-ms 1000` (`lateInWindow` counts them). A build that keeps up
+  confirms each message within about one stall of its schedule, whatever the stall's phase at the window edges; a backlog
+  that grows pushes the window's last messages past that point.
 - `--stall first`: waits until the worker is idle (waiting on its notifier, no row pending; a rep that is not idle within
   `--drain-timeout 60` seconds is invalid and ends the run), then `--idle-ms 1000` more, commits `--backlog 10` batches in one
   transaction and stalls the batch claimed first: the one that holds the backlog's lowest id, because the claim orders by

@@ -672,6 +672,8 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         context.Products.Add(new Product { Id = 94, Name = "tracked" });
         OutboxSaveChangesInterceptor.AddPendingMessage(Message("stuck"));
         Assert.Throws<InvalidOperationException>(() => context.SaveChanges());
+        // The attempt is stuck: its entity is still tracked. Without this the test passes when no attempt was open at the throw.
+        Assert.Single(context.ChangeTracker.Entries<OutboxMessageEntity>());
         return new WeakReference(context);
     }
 
@@ -702,8 +704,11 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
 
     // The nested save heals the outer attempt as not written and builds its own from the same messages; when it fails inside
     // EF's try, the outer save still writes, so the rebuilt rows must stay tracked for it.
-    [Fact]
-    public async Task NestedSaveFailsInSavingChangesAndIsSwallowed_TheOuterSaveStillWritesItsOutboxRows()
+    // With an ambient message the nested save re-claims the node the heal released; the outer save must still write it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedSaveFailsInSavingChangesAndIsSwallowed_TheOuterSaveStillWritesItsOutboxRows(bool withAmbient)
     {
         await ResetAsync();
         using var cancellation = new CancellationTokenSource();
@@ -717,13 +722,64 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         };
         context.Products.Add(new Product { Id = 93, Name = "committed" });
         OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        if (withAmbient) OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
 
         await context.SaveChangesAsync();
 
         Assert.True(nestedCanceled);
         using var check = TestDbContextFactory.CreateDbContext();
         Assert.True(await check.Products.AnyAsync(product => product.Id == 93));
-        Assert.Equal(new[] { "outer" }, await ReadNamesAsync());
+        Assert.Equal(withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" }, await ReadNamesAsync());
+        // Each message is written once: another save, here and on another context, writes nothing again.
+        await context.SaveChangesAsync();
+        using var other = CreateContext();
+        await other.SaveChangesAsync();
+        Assert.Equal(withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" }, await ReadNamesAsync());
+    }
+
+    // SaveChanges(acceptAllChangesOnSuccess: false) is EF's pattern with a retrying execution strategy: the rows stay Added
+    // after a real write, so only the saved count says the attempt was written. Read as failed, the bound row is written again
+    // by the next save on this context and the released ambient row by another context (23505).
+    [Fact]
+    public async Task SaveWithoutAcceptingChanges_InATransaction_ThenAcceptAll_WritesEachMessageOnce()
+    {
+        await ResetAsync();
+        using var context = CreateContext();
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+        await using (var transaction = await context.Database.BeginTransactionAsync())
+        {
+            await context.SaveChangesAsync(acceptAllChangesOnSuccess: false);
+            await transaction.CommitAsync();
+        }
+        context.ChangeTracker.AcceptAllChanges();
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+
+        await context.SaveChangesAsync();
+        using var other = CreateContext();
+        await other.SaveChangesAsync();
+        Assert.Equal(new[] { "ambient", "bound" }, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public void SyncSaveWithoutAcceptingChanges_InATransaction_ThenAcceptAll_WritesEachMessageOnce()
+    {
+        ResetAsync().GetAwaiter().GetResult();
+        using var context = CreateContext();
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bound"));
+        using (var transaction = context.Database.BeginTransaction())
+        {
+            context.SaveChanges(acceptAllChangesOnSuccess: false);
+            transaction.Commit();
+        }
+        context.ChangeTracker.AcceptAllChanges();
+        Assert.Equal(new[] { "ambient", "bound" }, ReadNamesAsync().GetAwaiter().GetResult());
+
+        context.SaveChanges();
+        using var other = CreateContext();
+        other.SaveChanges();
+        Assert.Equal(new[] { "ambient", "bound" }, ReadNamesAsync().GetAwaiter().GetResult());
     }
 
     private sealed class ThrowOnceInSavedChanges : SaveChangesInterceptor

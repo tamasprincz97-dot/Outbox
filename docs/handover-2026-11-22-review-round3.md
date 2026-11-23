@@ -13,8 +13,10 @@ For a reviewer or the next agent. Read this first; then the plan
     to A3, B1, H1 to H3, D1.
   - `b94d611` "fix: review of 6aaa033, EF context leak and failure signal, harness validity, handover": fixes from the
     five-lens review of `6aaa033` (section 3) and this document.
-  - A docs commit that adds the `b94d611` suite result (sections 2 and 7).
-- Origin is at `c0173a3` (`git ls-remote`, 2026-11-22).
+  - `96fb934` (the owner's): the independent review `docs/reviews/2026-11-23-review-of-round3.md`.
+  - `0184753` "docs: full suite result at b94d611, flaky Split allocation test" (sections 2 and 7).
+  - A commit with the fixes from that review (section 8).
+- Origin is at `96fb934` (pushed by the owner, 2026-11-23); the commits after it are not pushed.
 - Owner decision R-1 (fix forward) was taken by the owner's "implement all tasks". R-2, R-3, R-4 and the rest wait
   (section 6).
 
@@ -34,7 +36,8 @@ For a reviewer or the next agent. Read this first; then the plan
   (`SuppressedSaves`); its terminal callback is swallowed (it may end the attempt as saved on evidence, never as failed).
 - **`Enclosed`.** An attempt built right after ending an unwritten attempt as failed keeps its rows tracked when its own
   save fails: the save that owned the old attempt may still write (a nested save inside that save's `SavingChanges`).
-- Verified against EF Core `DbContext.SaveChangesAsync` at tag v10.0.0 (the repository pins 10.0.8): `SavingChanges` and
+- Verified against EF Core `DbContext.SaveChangesAsync` at tag v10.0.0; the independent review checked the same order in
+  10.0.8, the version the repository pins, for sync and async saves (with one exception, EF-2 in section 8): `SavingChanges` and
   `DetectChanges` run before the `try`; inside it the write, the interceptors' `SavedChanges`, then the event; the
   concurrency catch raises only the event; the general catch calls the interceptors' `SaveChangesCanceled` for a
   cancellation, else their `SaveChangesFailed` then the event.
@@ -98,7 +101,7 @@ Lenses: a whole-branch reviewer (code-reviewer), ponytail (over-engineering), .N
 
 | Finding | Fix | Test |
 |---|---|---|
-| Memory, medium: a stuck attempt's `EntityEntry` rooted the discarded `DbContext` and its tracked graph through a claimed ambient node in a long-lived flow | the evidence entry moved to the per-context state (`ContextPendingMessages.AttemptEntry`), which dies with the context; cleared in `FinishSave` and `ResetForLease` | `StuckAttempt_OnADiscardedContext_DoesNotKeepTheContextAlive` (Release only) |
+| Memory, medium: a stuck attempt's `EntityEntry` rooted the discarded `DbContext` and its tracked graph through a claimed ambient node in a long-lived flow | the evidence entry moved to the per-context state (`ContextPendingMessages.AttemptEntry`), which dies with the context; cleared in `FinishSave` and `ResetForLease`. It frees the `DbContext` only: a stuck attempt still roots the interceptor instance through its `OnSaved` and `OnFailed` delegates, and the serialized payloads as before (independent review, low; matters only with one interceptor instance per context) | `StuckAttempt_OnADiscardedContext_DoesNotKeepTheContextAlive` (Release only) |
 | A failed or canceled save whose rows were written sent no notifier signal | failure handler is an instance handler kept on the attempt (`OnFailed`); failure and cancellation call `SignalOrDefer` | assertion added to `EarlierInterceptorThrowsInSavedChanges_...` (expected 1, was 0) |
 | e5 `Program.cs` saved with broken encoding (sparkline and "first⅓" headers garbled in summary.md) | the three lines restored | diff against base |
 | Benchmarking, high: documented `--stall every --rate 5000` kept 10 of 4 lanes stalled | refuses settings above half the lanes; overloaded run is invalid; README command uses `--every 10000` | smoke: refusal printed, exit 2 |
@@ -119,13 +122,14 @@ Lenses: a whole-branch reviewer (code-reviewer), ponytail (over-engineering), .N
 - **Async, low:** the shared cached `SavedChanges` handler lets an outer save's event end a nested attempt left open by a
   swallowed throw before `try`, judged written only under `acceptAllChangesOnSuccess: false` with a large enough count.
   Not documented in README; a per-attempt handler (one allocation per save) would close it.
-- **Declined: pooled contexts.** `ResetForLease` drops the attempt without unsubscribing; safe only if EF's pool reset
-  clears the context events (the pre-round-3 code relied on the same for `SaveChangesFailed`). Not confirmed from EF
-  source.
+- **Pooled contexts: safe.** `ResetForLease` drops the attempt without unsubscribing. The independent review confirmed
+  from EF Core 10.0.8 that `DbContext.SetLeaseInternal` reassigns `SavingChanges`, `SavedChanges` and `SaveChangesFailed`
+  from the configuration snapshot on every lease, so the handlers a dropped attempt left are gone.
 - **Ponytail:** about 30 lines of possible trims (stall arm `WaitIdle` duplicating `WaitFor`, `micro.py` small
-  simplifications, e5 repeated literals). Its top cut, deleting the interceptor's `SavedChanges` override, is rejected:
-  that early exit is what lets an interceptor registered after the outbox one save again from its `SavedChanges`
-  without reopening the outer attempt.
+  simplifications, e5 repeated literals). Its top cut, deleting the interceptor's `SavedChanges` override, is rejected.
+  Corrected reason (independent review): the heal path in `AddPendingMessages` already covers an interceptor registered
+  after the outbox one that saves again from its `SavedChanges`; the override changes an outcome only when a later
+  `SavedChanges` detaches the outbox entities before EF's event. Not tested with the override removed.
 
 ### Deferred minors
 
@@ -147,6 +151,10 @@ Lenses: a whole-branch reviewer (code-reviewer), ponytail (over-engineering), .N
 - Handover round 2, section 2.4 still describes the old `--stall every`.
 
 ### Found while smoke-testing, not investigated
+
+Not reproduced by the independent review: the same command ran three times on a fresh PostgreSQL 17 container and
+confirmed 1,000 msg/s (p99 about 290 ms); the notifier wiring is correct. Probable cause: host load from the suite that
+ran in the background. The original note:
 
 `--stall every --rate 1000 --every 2000 --stall-ms 300 --warmup 1 --duration 4` reports confirmed 0 msg/s, fresh reads
 0 per second and ages of about 5 s (the poll interval), with both the old (`6aaa033`) and the new stall arm. So in that
@@ -226,7 +234,7 @@ handovers.
 | R-3 | Release ambient claims of a disposed context or ended lease | later, its own change |
 | R-4 | Fix the nested serialization-failure path by checking candidates before the heal | yes, small change, its own task |
 | Push / PR | push `feat/masstransit-wolverine-interop` and open a PR (also needed for M1, the CI micro run) | owner |
-| Every-mode smoke | investigate section 3's every-mode result before M8 | yes |
+| Every-mode smoke | investigate section 3's every-mode result before M8 | done: not reproduced (section 3) |
 
 ## 7. Not run, not checked
 
@@ -245,5 +253,49 @@ handovers.
 - No benchmark or experiment beyond sub-minute smokes; no BenchmarkDotNet job for N25's new `Threads=2` case.
 - E5 "not comparable" output never produced; E5 not run after the default changed to 6.
 - `LogicalCoreCount` and `PhysicalCoreCount` presence in the CI runner's JSON not checked.
-- EF pool reset clearing context events not confirmed.
+- EF pool reset clearing context events: confirmed by the independent review (section 3).
 - The ponytail trims and deferred minors above were not applied.
+
+## 8. Fixes from the independent review of `b94d611`
+
+The review is `docs/reviews/2026-11-23-review-of-round3.md`; its section 3 is the list. Status per id:
+
+| Id | Change | Verified |
+|---|---|---|
+| H-1 | stall arm `--stall every`: overloaded when a message scheduled in the window is confirmed after the window's end + one stall + `--slack-ms` (default 1000); the count of confirmations in the window is printed only | Gates build 0 errors. Smokes (not measurements; 15 s window, fresh `outbox-stall-smoke3`, removed): `--rate 1000 --every 2000` twice, confirmed in the window 800 and 929 msg/s (the old 95% rule would have rejected both), 0 late, valid, exit 0; `--rate 5000 --every 10000` (the README's), 3,354 msg/s confirmed, healthy p50 3.2 s, 5,004 late, OVERLOADED, exit 2: this host does not keep up at that rate. Not measured |
+| M-1 | `micro.py`: only faster, level or slower cases above one thread count as judged | `test_a_contended_case_not_measured_is_not_a_judged_one`, failed first |
+| M-2 | a contended item's state comes from its judged cases above one thread; its one-thread row always reads "uncontended cost only" | `test_a_contended_item_is_judged_by_its_contended_cases`, failed first |
+| M-3 | exit code from the summary (`unmeasured`); a contended item with no contended case judged shows `oversubscribed: not judged`, not `not measured` | `test_the_exit_code_follows_the_summary`, failed first |
+| M-4 | wording: "cores minus one" in the code comment, the docstring, the row text and the legend | assertion in `test_n25_...`, failed first |
+| M-5 | release note: N25 needs three or more physical cores, so it is not judged on the `small` runner | docs |
+| T-1 | `SaveWithoutAcceptingChanges_InATransaction_ThenAcceptAll_WritesEachMessageOnce` and its sync twin | pass on the unchanged code; with the `acceptAllChangesOnSuccess: false` branch disabled both fail with 23505 |
+| T-2 | `NestedSaveFailsInSavingChangesAndIsSwallowed_...` is a theory with an ambient case | passes on the unchanged code; with the ambient re-claim after the heal disabled the ambient case fails (`["outer"]` for `["ambient", "outer"]`) and the bound-only case still passes |
+| T-3 | the leak test's helper asserts one tracked `OutboxMessageEntity` after the throw | passes; with the throwing interceptor registered before the outbox one it fails (`Assert.Single`: empty) |
+| D-1 to D-4 | release notes (old N25 rule and thread list), README `TransactionScope` line, the terminal-callback comment (EF-2), this handover (sections 0, 1, 3, 6, 7) | docs |
+
+`python -I benchmarks/Outbox.Micro/test_micro.py`: 25 of 25.
+
+Ruling (M-3): the review asks that the exit code and the summary agree. Exit 2 for every run where N25 has no contended
+case judged would fail every CI run on the 1-core `small` runner, so the summary shows such an item as
+`oversubscribed: not judged` (exit 0), and `not measured` stays for missing rounds (exit 2). Cost if wrong: a CI run on
+a small runner passes without N25 being judged; the summary says so.
+
+`OutboxInterceptorLifecycleTests` on SingleTable: 42 of 42. Each break was restored and the file compared with its copy.
+
+Full suite with these changes (`dotnet test -c Release --no-build`, 2026-11-23):
+
+- SingleTable: 1,382 of 1,383 (16 min 3 s). Failed: `InboxProcessingTests.NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound`, "A warm delivery allocated 2064 B" (limit 1,800 B).
+- Split: 1,383 of 1,383 (15 min 1 s). `OutboxLayoutCrossTests.SteadyStateReadAndSave_AllocatesTheSameInBothLayouts` passed.
+
+The inbox failure is new and not from this change. It is steady: the class rerun three times gave 1,880 B each time, and
+`96fb934`, built in a temporary worktree, gives 2,064 B twice. It passed in the `b94d611` suite. The inbox and Npgsql
+code did not change since, and the PostgreSQL image is the same (`postgres:17.11-alpine`, `266d3c257594`). What changed
+is the host: Docker Desktop was restarted after the socket failure below, and its port publishing misbehaved once. The
+test reads the process-wide `GC.GetTotalAllocatedBytes`, so more reads that complete asynchronously (smaller network
+reads through a different port forwarder) would raise it. Not proven; not investigated further. Rerun the suite after a
+reboot before judging the bound.
+
+Docker Desktop did not start on 2026-11-23 between 20:13 and 20:22 (every AF_UNIX socket it created was unreadable,
+error 1920); the stale sockets of 2026-11-21 were moved to `%LOCALAPPDATA%\Docker\run.stale-20261123` and
+`%LOCALAPPDATA%\docker-secrets-engine.stale-20261123`, which can be deleted. After the owner restarted it, a container
+published on host port 55440 got no binding; a random host port worked.

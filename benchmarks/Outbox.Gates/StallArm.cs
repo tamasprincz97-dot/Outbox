@@ -223,12 +223,18 @@ internal static class StallArm
         var healthy = drained ? Stats(window.Where(s => !s.StalledBatch).Select(s => s.AgeMs)) : null;
         var stalled = drained ? Stats(window.Where(s => s.StalledBatch).Select(s => s.AgeMs)) : null;
         var offeredRate = offered / duration;
-        var confirmedRate = all.Count(s => s.At >= measureStart && s.At < measureEnd) / duration; // confirmations during the window
-        var overloaded = confirmedRate < 0.95 * offeredRate;
+        var confirmedRate = all.Count(s => s.At >= measureStart && s.At < measureEnd) / duration; // confirmations during the window, shown only
+        // Overloaded: a message scheduled in the window is confirmed after the window's end + one stall + --slack-ms. A build
+        // that keeps up confirms each message within about one stall of its schedule, whatever the stall's phase at the window
+        // edges; a backlog that grows pushes the window's last messages past it. (A count of the confirmations inside the window
+        // moves by up to stall / duration, 6.7% at 2 s and 30 s, so it rejected builds that kept up.)
+        var deadline = measureEnd + (long)((stallSeconds + Num("--slack-ms", 1000) / 1000) * Freq);
+        var late = window.Count(s => s.At > deadline);
+        var overloaded = late > 0;
         var summary = new
         {
             Mode = "every", Every = every, StallMs = Num("--stall-ms", 2000), TargetRate = rate, OfferedRate = offeredRate,
-            ConfirmedRate = confirmedRate, Overloaded = overloaded, Valid = drained && !overloaded, StalledLanes = busyLanes,
+            ConfirmedRate = confirmedRate, LateInWindow = late, Overloaded = overloaded, Valid = drained && !overloaded, StalledLanes = busyLanes,
             ConfirmedInWindow = window.Length, StalledPublishes = publisher.Stalled, Failures = failures, Drained = drained,
             FreshReadsPerSecond = (readsAtEnd - readsAtStart) / duration, SchedulerMaxLagMs = maxLag * 1000 / Freq,
             NotStalledBatches = healthy, StalledBatches = stalled,
@@ -237,7 +243,7 @@ internal static class StallArm
             Console.WriteLine($"| batches | n | p50 ms | p99 ms | p99.9 ms | max ms |\n|---|---|---|---|---|---|\n{Row("without a stall", healthy)}\n{Row("with a stall", stalled)}");
         else
             Console.WriteLine($"invalid: the run did not drain ({samples.Count} of {produced} confirmed), no percentiles");
-        Console.WriteLine($"offered {offeredRate:F0} msg/s, confirmed {confirmedRate:F0} msg/s{(overloaded ? " OVERLOADED" : "")}");
+        Console.WriteLine($"offered {offeredRate:F0} msg/s, confirmed {confirmedRate:F0} msg/s, {late} of the window's messages confirmed after its end + stall + slack{(overloaded ? " OVERLOADED" : "")}");
         Console.WriteLine($"fresh reads/s {summary.FreshReadsPerSecond:F1}, stalled publishes {publisher.Stalled}, failures {failures}, drained {drained}, scheduler max lag {summary.SchedulerMaxLagMs:F1} ms");
         await Write(summary);
         return failures == 0 && drained && !overloaded ? 0 : 2;
