@@ -99,7 +99,7 @@ commit; its cost is `TryWrite`, which N13 measures, and its reader wakes once pe
 cannot replace.
 
 **P03_PublisherLayers**, **P04_CrossThreadCompletion**, **P05_InboxDelivery** and **P06_SendLock** were added after the
-runs below; the guide describes them. Only their dry job has run (every case executes and its outcome check passes).
+smoke and out-of-process runs below; the guide describes them. The two cloud VM runs measured them.
 
 **P01_PublishStateMachine**: the dispatcher's per-message method (await the publisher's waiter, classify, store the
 outcome) on each return type. A batch starts `InFlight` (1 or 16) from one thread, the waiters complete them, and each
@@ -253,6 +253,103 @@ What this lead shows:
 
 Why this host cannot decide time, with the probes that showed it (pinning, launches, `DOTNET_TieredPGO=0`) and what
 would reduce the noise: [handover-2026-11-22-protopromise-runs.md](../handover-2026-11-22-protopromise-runs.md).
+
+### Reserved cores, ten rounds and hardware counters (a lead)
+
+2026-11-22 on a second cloud VM: AMD EPYC (KVM, PMU exposed), 4 logical cores, Linux 6.8, .NET 10.0.14,
+BenchmarkDotNet 0.15.8, workstation concurrent GC, host class `shared`. Noise reduction:
+
+- every other process (systemd's system, user and init slices) and every IRQ was moved to cores 0 and 1, and the
+  benchmark ran on cores 2 and 3 alone (`systemd-run --scope -p AllowedCPUs=2-3`);
+- the NMI watchdog was off, and services that wake periodically were stopped;
+- `/proc/stat` was sampled every 10 s: cores 0 and 1 were 98% idle over the 2.3 hours, and steal was 0.00%.
+
+No cpufreq control and no boot-time core isolation on this VM.
+
+Two sources, each under these conditions:
+
+1. **BenchmarkDotNet, ten rounds**: `MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 bash
+   ci/micro-measure.sh`, 840 cases in 1 h 49 min, none failed, no outcome check tripped.
+   - The A/A arm's worst median gain was 10.1% (P04 `InFlight` 16; 8.6% without P04). `micro.py` therefore suggests a
+     20.2% threshold for this host, against 61.6% on the first VM.
+   - The verdicts below use the class's 5%. A gain below 20.2% is marked as such.
+2. **Hardware counters, arms interleaved** (`counters` mode, `Benchmarks/Micro/CounterRunner.cs`): three launches of
+   40 blocks per case. In each block every arm runs once, in shuffled order.
+   - The counts are user-mode instructions, cycles and branch misses of the benchmark thread. The figures are the median
+     of the per-block ratios against `Control` in the same process, and the range spans the three launches.
+   - Identical code (`ControlAgain`) reads 1.000 ± 0.005 in instructions in every item except P03 (see below). That is
+     the precision these figures have.
+   - The flowing-context arms ran in their own process with `Control`.
+
+Counter-runner caveats:
+
+- **P03 in the normal process** has instruction counts that include gen0 GC work done on the benchmark thread. They are
+  up to 2 times higher than in the flowing process and swing between launches. Only P03's flowing-process figures and
+  BenchmarkDotNet are used for it.
+- **P04 counts only the benchmark thread**, so the completer thread's share of the work is not in the figures.
+
+| Item, case | Arm | BDN: median gain, rounds ahead | Instructions | Counter time | B/op |
+| --- | --- | --- | ---: | ---: | --- |
+| P01 16 pending | `AsyncPromise` | +42.3%, 10/10 | 0.70 | 0.54 to 0.57 | 133 to 0 |
+| P01 16 pending | `PromiseFlowingContext` | +37.7%, 10/10 | 0.82 | 0.63 to 0.65 | 133 to 0 |
+| P01 16 pending | `PromiseAsValueTask` | +31.7%, 10/10 | 0.93 | 0.73 to 0.76 | 133 to 0 |
+| P01 64 pending | `AsyncPromise` | +47.2%, 10/10 | 0.67 | 0.51 to 0.55 | 147 to 0 |
+| P01 64 pending | `PromiseFlowingContext` | +36.4%, 10/10 | 0.82 | 0.62 to 0.64 | 147 to 0 |
+| P01 64 pending | `PromiseAsValueTask` | +31.0%, 10/10 | 0.88 | 0.70 to 0.73 | 147 to 0 |
+| P01 1 pending | `AsyncPromise` | +28.2%, 10/10 | 0.76 | 0.73 | 0 |
+| P01 1 pending | `PromiseFlowingContext` | +12.6%, 9/10 (below 20.2%) | 0.87 to 0.88 | 0.77 to 0.87 | 0 |
+| P01 1 pending | `PromiseAsValueTask` | +6.7%, 8/10: no difference | 1.00 | 0.90 to 1.00 | 0 |
+| P01 1 pending | `DefaultValueTask`, `PlainTask` | -20 to -23%, 0/10: slower | 1.02 to 1.2 | 1.18 to 1.29 | 0 to 152 |
+| P01 completed (1, 16, 64) | promise arms | -0.2 to +15.7%, below 20.2% | 0.83 to 0.93 | 0.73 to 0.95 | 0 |
+| P02 | `ProtoTokenOnly` | 3.1 times slower, 0/10 | 2.65 to 2.69 | 3.07 to 3.27 | 0 |
+| P02 | `CancelationSourceToBcl` | 8.9 times slower, 0/10 | 4.8 to 6.4 | 6.9 to 11.4 | 0 to 86 |
+| P03 both lock cases | `PromiseLayers` | +35.5 to +37.1%, 10/10 | GC-affected | GC-affected | 280 to 0 |
+| P03 both lock cases | `PromiseFlowingContext` | +21.7 to +24.1%, 10/10 | 0.89 to 0.90 | 0.76 to 0.83 | 280 to 0 |
+| P03 both lock cases | `PromiseInnerLayer` | +14.6 to +17.5%, 10/10 (below 20.2%) | GC-affected | GC-affected | 280 to 210 |
+| P04 1 | `PromiseFlowingContext` | -7.3%, 4/10: no difference | 0.96 to 1.04 | 1.01 to 1.20 | 0 |
+| P04 1 | `PromiseAsValueTask` | -5.8%, 3/10: no difference | 1.00 to 1.04 | 1.02 to 1.17 | 0 |
+| P04 1 | `AsyncPromise` | +2.8%, 5/10: no difference | 0.90 to 0.95 | 0.88 to 1.00 | 0 |
+| P04 16 | `AsyncPromise` | +28.8%, 8/10: no difference | 0.77 to 0.82 | 0.66 to 0.73 | 133 to 0 |
+| P04 16 | `PromiseFlowingContext` | +11.3%, 7/10: no difference | 0.86 to 0.94 | 0.73 to 0.93 | 133 to 0 |
+| P05 16 | `PromiseAsValueTask` | +21.4%, 10/10 | 0.90 to 0.97 | 0.80 to 0.86 | 410 to 144 |
+| P05 16 | `PromiseFlowingContext` | +15.9%, 10/10 (below 20.2%) | 1.013 | 0.87 to 0.92 | 410 to 144 |
+| P05 1 | `PromiseFlowingContext` | -5.8%, 3/10: no difference | 1.06 | 1.00 to 1.04 | 144 |
+| P06 0 waiters | `ProtoPromiseAsyncLock` | +52.7%, 10/10 | 0.36 | 0.46 to 0.48 | 1 |
+| P06 15 waiters | `ProtoPromiseAsyncLock` | +51.5%, 10/10 | 0.60 | 0.63 to 0.67 | 1 |
+| P06 15 waiters | `Semaphore` | +33.3%, 10/10 | 0.49 | 0.58 | 1 to 1,321 |
+
+P04 time is not readable on 4 cores even here: its A/A per-round ratios run from 0.78 to 1.23 at 1 in flight and
+reach 22.7 at 16, because both threads spin on the two reserved cores.
+
+#### The page's statements against this run
+
+| Statement | Where | Now |
+| --- | --- | --- |
+| Allocation: promise arms remove P01's pool miss (133 B, 147 B), P03's 280 B (210 B left with the inner layer only), 266 of P05's 410 B; nothing at 1 in flight | cloud VM lead | **Confirmed**, the same bytes on AMD |
+| ProtoPromise's pools do not miss | "What ProtoPromise is" | **Confirmed** for one thread and for P04's two: 0 B in every promise arm |
+| "Time shows no consistent winner" | out-of-process lead | **Not confirmed.** At 16 and 64 in flight and pending every promise arm is ahead in every round by 31 to 47%, beyond the host's 20.2%, and does 7 to 33% fewer instructions |
+| `PromiseAsValueTask` is slower when a call suspends (second pooled source, point 4) | out-of-process lead | **Not confirmed.** At 1 in flight it reads the same as `Control` (instructions 1.00, BDN +6.7%, no difference), and at 16 and 64 it is 31% faster. The second object costs less than the BCL pool's miss |
+| What would make internal use worth it: ahead at 16 pending with 0 B, no worse at 1 | "To measure" | **Met on this host.** `PromiseFlowingContext` +37.7% at 16 with 0 B; +12.6% at 1 (9 of 10 rounds, instructions 0.87) |
+| The gain is about 86 B per message out of about 350 B | "To measure" | **Not checked here.** The micro items show 133 to 147 B per message; the end-to-end share was not run |
+| Leaning slower: `PromiseFlowingContext` at P04 `InFlight` 1 (1.23 to 1.31) | cloud VM lead | **Not confirmed, not decided.** BDN: -7.3%, 4 of 10 rounds, inside this item's A/A spread. Instructions on the benchmark thread: 0.96 to 1.04, so no extra work there |
+| Leaning slower: `PromiseFlowingContext` in P05 at 16 deliveries (1.10 to 1.40) | cloud VM lead | **Refuted on this host.** +15.9% faster, 10 of 10 rounds, instructions 1.013. At 1 delivery it does 6% more instructions and is not faster |
+| P03 lock pending: `PromiseFlowingContext` 0.82 to 1.56 | cloud VM lead | **Faster:** +21.7%, 10 of 10 rounds, instructions 0.89 to 0.90 |
+| P02 is decided in direction: 3.3 to 3.9 times slower, 5.9 to 7.3 times with the conversion | both leads | **Confirmed**, wider: 3.1 and 8.9 times, 2.7 and 5 to 6 times the instructions |
+| P06 is the strongest time lead, `AsyncLock` 0.59 to 0.65 uncontended, 0.33 to 0.60 with 15 waiters | cloud VM lead | **Confirmed with its own A/A arm:** 0.47 and 0.49 of DotNext's time in every round (A/A 0.89 to 1.18), 0.36 and 0.60 of its instructions, no allocation |
+| P04 does not show the cross-thread penalty; `Control` allocates as in P01 | cloud VM lead | **Confirmed on 4 AMD cores**: 133 B at 16, 0 B at 1. The 24-core workstation is not measured |
+| Whether `Control` can run after the switch without being affected | handover, noise point 2 | **Instructions say yes**: `Control` in the flowing process does 0.98 to 1.025 of the instructions of the normal process in P01 and P05 |
+| Ten rounds no longer fit the 180-minute workflow | "To measure" | **Consistent:** 7.8 s per case here, so ten rounds of the whole micro suite (193 cases) take about 4.2 h, and five take about 2.1 h |
+
+What changes in the verdict, for the owner to decide:
+
+- The time case for internal `async Promise` on the per-message paths is now a lead with numbers behind it, not only
+  the allocation one. Those paths are the publishers' layers (P03) and windows of 16 or more (P01).
+- Points 1 and 2 still stand, and nothing here measures them: the flowing switch the library needs is process-wide and
+  one-way.
+- P06 alone needs no switch question for the lock itself. Whether awaiting the lock from a BCL `async` method needs the
+  switch is still not checked.
+
+Raw CSVs and reports (`counters-*.csv`, `p04-*.csv`, `results/micro`) were kept on the VM and are not committed.
 
 ## To measure
 

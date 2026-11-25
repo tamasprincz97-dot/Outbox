@@ -255,6 +255,19 @@ public class P02_PhaseDeadline : MicroBenchmark
         return canceled;
     }
 
+    /// <summary>The A/A arm: Control's code again, so the report can show what this host's spread is.</summary>
+    [Benchmark(OperationsPerInvoke = Repeats)]
+    public bool ControlAgain()
+    {
+        var canceled = false;
+        for (var i = 0; i < Repeats; i++)
+        {
+            canceled |= _deadline.Start(Limit, _host.Token).IsCancellationRequested;
+            _deadline.Stop();
+        }
+        return canceled;
+    }
+
     [Benchmark(OperationsPerInvoke = Repeats)]
     public bool CancelationSourceToBcl()
     {
@@ -465,6 +478,10 @@ public class P04_CrossThreadCompletion : MicroBenchmark
         _tasks = new ValueTask[InFlight];
         _bclTasks = new Task[InFlight];
         _promises = new Promise[InFlight];
+        // Reset, so a setup after a cleanup starts a working completer (the counter runner sets P04 up per turn).
+        _stop = false;
+        _requested = 0;
+        _served = 0;
         _completer = new Thread(CompleteRequests) { IsBackground = true, Name = "P04 completer" };
         _completer.Start();
     }
@@ -751,6 +768,24 @@ public class P06_SendLock : MicroBenchmark
 
     [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
     public async Task<int> Control()
+    {
+        var acquired = 0;
+        for (var r = 0; r < Repeats; r++)
+        {
+            for (var i = 0; i <= Waiters; i++) _dotNextWaits[i] = _dotNext.AcquireAsync(CancellationToken.None);
+            for (var i = 0; i <= Waiters; i++)
+            {
+                await _dotNextWaits[i];
+                acquired++;
+                _dotNext.Release();
+            }
+        }
+        return acquired;
+    }
+
+    /// <summary>The A/A arm: Control's code again, so the report can show what this host's spread is.</summary>
+    [Benchmark(OperationsPerInvoke = Repeats)]
+    public async Task<int> ControlAgain()
     {
         var acquired = 0;
         for (var r = 0; r < Repeats; r++)

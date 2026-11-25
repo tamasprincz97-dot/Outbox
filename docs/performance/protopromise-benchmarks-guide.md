@@ -18,11 +18,11 @@ case instead of winning it.
 | Item | Library code it stands for | Parameters | Arms besides `Control` |
 | --- | --- | --- | --- |
 | P01 `PublishStateMachine` | `OutboxDispatcher.PublishAtAsync`: await the publisher, classify, store | `InFlight` 1, 16, 64; `Pending` true, false | `ControlAgain`, `DefaultValueTask`, `PlainTask`, `AsyncPromise`, `PromiseFlowingContext`, `PromiseAsValueTask` |
-| P02 `PhaseDeadline` | `OutboxPhaseDeadline` (read, publish and save deadlines) | none | `CancelationSourceToBcl`, `ProtoTokenOnly` |
+| P02 `PhaseDeadline` | `OutboxPhaseDeadline` (read, publish and save deadlines) | none | `ControlAgain`, `CancelationSourceToBcl`, `ProtoTokenOnly` |
 | P03 `PublisherLayers` | RabbitMQ slow path: `RabbitMqOutboxPublisher.SendAsync` over `RabbitMqConfirmedChannel.SendAsync` | `LockPending` false, true | `ControlAgain`, `PromiseLayers`, `PromiseFlowingContext`, `PromiseInnerLayer` |
 | P04 `CrossThreadCompletion` | P01 with the confirms completed on another thread (RabbitMQ reader, Kafka delivery handler, NATS acks) | `InFlight` 1, 16 | `ControlAgain`, `PlainTask`, `AsyncPromise`, `PromiseFlowingContext`, `PromiseAsValueTask` |
 | P05 `InboxDelivery` | `InboxConsumer<T>.Consume` over `BeginProcessingAsync` and `CommitAsync` | `Deliveries` 1, 16 | `ControlAgain`, `PromiseAsValueTask`, `PromiseFlowingContext` |
-| P06 `SendLock` | `RabbitMqConfirmedChannel`'s DotNext `AsyncExclusiveLock` | `Waiters` 0, 15 | `ProtoPromiseAsyncLock`, `Semaphore` |
+| P06 `SendLock` | `RabbitMqConfirmedChannel`'s DotNext `AsyncExclusiveLock` | `Waiters` 0, 15 | `ControlAgain`, `ProtoPromiseAsyncLock`, `Semaphore` |
 
 What the arm names mean:
 
@@ -39,7 +39,7 @@ Why P04 exists: the BCL's pooling builder caches one box per thread and one per 
 that reads its result. P01 completes everything on one thread, which is kind to that cache; P04 shows what it does when
 completions arrive on another thread, as they do in production.
 
-Case count: P01 42, P02 3, P03 10, P04 12, P05 8, P06 6, so **81 cases per round**.
+Case count: P01 42, P02 4, P03 10, P04 12, P05 8, P06 8, so **84 cases per round**.
 
 ## What the machine needs
 
@@ -67,10 +67,10 @@ two projects with one name, and every case fails to build.
 The dry job runs each case once, without measuring. It takes a few minutes, because each case is its own process.
 
 ```bash
-dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- --filter '*.P0*' --job Dry --artifacts artifacts/pp-dry
+dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- --filter '*.P0*' --job Dry --buildTimeout 600 --artifacts artifacts/pp-dry
 ```
 
-Expect 81 cases and no `Exception` in the log. A case that throws "The arm skipped work" in its cleanup is a broken arm,
+Expect 84 cases and no `Exception` in the log. A case that throws "The arm skipped work" in its cleanup is a broken arm,
 not a slow one: stop and report it.
 
 Do not use `--inProcess` for anything here. The flowing-context switch is process-wide and cannot be turned off, so an
@@ -119,8 +119,36 @@ GC (`<ServerGarbageCollector>true</ServerGarbageCollector>`, the ASP.NET Core de
 message differently. When the allocation difference is the decision, repeat P01 and P04 under it:
 
 ```bash
-dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- --filter '*.P01_*' '*.P04_*' --launchCount 1 --warmupCount 6 --iterationCount 12 --iterationTime 250 --envVars DOTNET_gcServer:1 --artifacts results/micro-servergc
+dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- --filter '*.P01_*' '*.P04_*' --launchCount 1 --warmupCount 6 --iterationCount 12 --iterationTime 250 --envVars DOTNET_gcServer:1 --buildTimeout 600 --artifacts results/micro-servergc
 ```
+
+### Optional: hardware counters, arms interleaved (Linux)
+
+BenchmarkDotNet's hardware counters need Windows (ETW). On Linux, where `perf stat -e instructions:u -- true` prints a
+count (`benchmarks/Outbox.Gates/host.sh check` says "available"), the benchmark executable has a second mode that runs
+every arm of a case in **one process**, in alternating blocks with the order shuffled per block, and reads user-mode
+instructions retired, cycles and branch misses of the benchmark thread through `perf_event_open`:
+
+```bash
+cd Princz.Outbox.Benchmark/bin/Release/net10.0
+dotnet Princz.Outbox.Benchmark.dll counters --filter P0 --blocks 40 --block-ms 40 > counters.csv
+dotnet Princz.Outbox.Benchmark.dll counters --filter P0 --blocks 40 --block-ms 40 --flowing > counters-flowing.csv
+python ../../../../benchmarks/Outbox.Micro/counters.py report counters.csv counters-flowing.csv counters.md
+```
+
+- The interleaving cancels the process's speed mode and the host's drift; instructions barely move with host noise at
+  all. Both answer what the BenchmarkDotNet rounds cannot on a shared host. Run it in three or more launches and check
+  that the instruction ratios agree between them.
+- `--flowing` runs only `Control` and the `PromiseFlowingContext` arms, with the switch on for the whole process (it is
+  one-way), so `Control` there also shows what the switch costs the BCL code beside it.
+- The counters follow the benchmark thread only. In P04 the methods resume on the completer thread, so P04's
+  instruction counts leave out the completer's share. P04 is set up and cleaned up around each arm's turn, so only one
+  completer thread spins at a time. With every arm set up at once, the idle arms' completers took the cores and P04
+  read 74 µs per operation instead of about 0.7 µs.
+- In the normal process, P03's instruction counts include gen0 GC work done on the benchmark thread, and they swing
+  between launches (its A/A arm read 1.02 to 1.21). Read P03 from the `--flowing` process, where the A/A arm is not
+  available but `Control` is steady, and from BenchmarkDotNet.
+- It needs `perf_event_paranoid` at 2 or less, or root. Run it on reserved cores like the rest.
 
 ## Step 5: report
 
