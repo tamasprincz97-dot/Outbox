@@ -208,6 +208,21 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // A save that an earlier interceptor answered never gets here: SavingChanges counts it instead (NoteSuppressedSave).
         // ponytail: with acceptAllChangesOnSuccess false (entities stay Added after a real save) a nested save still ends the
         // outer attempt as failed; EF then inserts every Added row again and fails with 23505 (a known limit).
+        // A save that is about to end an open attempt as not written first checks every message it would take instead. A bad
+        // one then fails this save before the outer attempt is undone, and the outer save still writes its rows (R-4).
+        // ponytail: on this path only, each message is checked and serialized twice (here and when the attempt is built);
+        // keep the payloads if nested saves turn out to be common.
+        SaveAttempt? unwritten;
+        List<PendingEntry>? bound = null;
+        lock (state)
+        {
+            state.ResetForLease(dbContext.ContextId);
+            unwritten = state.Attempt is { } current && !IsWritten(state) ? current : null;
+            if (unwritten is not null) bound = [.. state.Pending];
+        }
+        // ! Set together with unwritten.
+        if (unwritten is not null) EnsureWritable(bound!, ambientHead, unwritten);
+
         var healedSaved = 0;
         var healedUnwritten = false;
         lock (state)
@@ -284,6 +299,28 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             FinishSave(dbContext, succeeded: false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Throws what building an attempt would throw for one of these messages: the bound entries, and the ambient messages
+    /// that are free or claimed by <paramref name="released"/>, which ending it releases. Claims nothing.
+    /// </summary>
+    private void EnsureWritable(List<PendingEntry> bound, PendingMessage? ambientHead, SaveAttempt released)
+    {
+        var now = _timeProvider.GetUtcNow();
+        foreach (var item in bound)
+            EnsureWritable(item.MessageType, item.Message, item.Id, now);
+        for (var node = ambientHead; node is not null; node = node.Previous)
+        {
+            if (node.IsAvailableTo(released) && node.Message is { } message)
+                EnsureWritable(node.MessageType, message, node.Id, now);
+        }
+    }
+
+    private void EnsureWritable(Type messageType, object message, Guid id, DateTimeOffset now)
+    {
+        OutboxMessageIds.EnsureTimeOrdered(id, now, _maxIdClockSkew, _maxIdAge);
+        _ = _serializer.For(messageType).Serialize(message, messageType);
     }
 
     /// <summary>True when EF wrote and accepted the attempt's rows. One save writes all of them or none, so the first decides.</summary>
@@ -478,6 +515,10 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         public bool IsConsumed => ReferenceEquals(Volatile.Read(ref _owner), Consumed);
 
         public bool TryClaim(SaveAttempt owner) => Interlocked.CompareExchange(ref _owner, owner, null) is null;
+
+        /// <summary>Free, or claimed by <paramref name="owner"/>: a save that ends that attempt can take it.</summary>
+        public bool IsAvailableTo(SaveAttempt owner) => Volatile.Read(ref _owner) is var current
+            && (current is null || ReferenceEquals(current, owner));
 
         public void Complete(SaveAttempt owner)
         {

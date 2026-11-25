@@ -44,7 +44,6 @@ internal static class PublisherComparison
             IConnection? connection = null;
             IChannel? reader = null;
             RabbitMqOutboxPublisher? rawPublisher = null;
-            Amqp10.IConnection? amqp10 = null;
             RabbitMqAmqp10OutboxPublisher? amqp10Publisher = null;
             IOutboxPublisher publisher;
             try
@@ -68,9 +67,9 @@ internal static class PublisherComparison
                     else
                     {
                         // The same broker, port and queue over AMQP 1.0; the user and password come from the URI.
-                        amqp10 = await Amqp10.Impl.AmqpConnection.CreateAsync(Amqp10.ConnectionSettingsBuilder.Create().Uri(amqpUri)
-                            .SaslMechanism(Amqp10.SaslMechanism.Plain).ContainerId("outbox-comparisons").Build());
-                        amqp10Publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(amqp10,
+                        // The publisher opens and closes its own connection.
+                        amqp10Publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(Amqp10.ConnectionSettingsBuilder.Create().Uri(amqpUri)
+                                .SaslMechanism(Amqp10.SaslMechanism.Plain).ContainerId("outbox-comparisons").Build(),
                             new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "outbox-publisher-direct" });
                         publisher = amqp10Publisher;
                     }
@@ -97,9 +96,7 @@ internal static class PublisherComparison
                 try
                 {
                     if (rawPublisher is not null) await rawPublisher.DisposeAsync();
-                    // The publisher before its connection, as a host disposes them.
                     if (amqp10Publisher is not null) await amqp10Publisher.DisposeAsync();
-                    if (amqp10 is not null) { await amqp10.CloseAsync(); amqp10.Dispose(); }
                 }
                 catch (Exception ex) { Console.Error.WriteLine($"{name}: closing the publisher failed: {ex.Message}"); }
                 if (reader is not null) { await reader.QueueDeleteAsync("outbox-publisher-direct"); await reader.DisposeAsync(); }
@@ -174,11 +171,11 @@ internal static class PublisherComparison
             {
                 // One dispatcher per batch size, as a worker keeps one.
                 var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism, BatchPublish = batch }), NullLogger<OutboxDispatcher>.Instance);
-                for (var warm = 0; warm < BrokerComparison.WarmUpOperations; warm++)
+                await Program.WarmUpAsync($"{name} {bytes} B x {batchSize}", async () =>
                 {
                     store.Messages = Stored(Program.CreateMessages(batchSize, bytes));
                     await Publish(dispatcher, batchSize, receiver.Reader, deadline, delivered);
-                }
+                });
                 for (var sample = 0; sample < samples; sample++)
                 {
                     var times = new double[iterations]; long allocated = 0;

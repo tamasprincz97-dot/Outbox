@@ -16,10 +16,14 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
     // Per type id: its format, or a null wire for a type without one. UnknownType is never stored: the id may be registered later.
     private readonly ConcurrentDictionary<int, Entry> _byTypeId = new();
 
+    /// <summary>The registry this cache reads, for <see cref="IOutboxWireFormatsPublisher"/>.</summary>
+    public OutboxWireFormats Formats { get; }
+
     /// <summary>For a RabbitMQ publisher, AMQP 0.9.1 or 1.0.</summary>
     public OutboxWireCache(OutboxWireFormats formats, Func<OutboxAmqpWireFormat, TWire> create)
     {
         formats.Validate(OutboxWireTransport.RabbitMq);
+        Formats = formats;
         _resolve = typeId =>
         {
             var resolution = formats.ResolveAmqp(typeId, out var format);
@@ -32,6 +36,7 @@ internal sealed class OutboxWireCache<TWire> where TWire : class
     {
         if (transport == OutboxWireTransport.RabbitMq) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(transport));
         formats.Validate(transport);
+        Formats = formats;
         _resolve = typeId =>
         {
             var resolution = formats.ResolveHeaders(typeId, transport, out var format);

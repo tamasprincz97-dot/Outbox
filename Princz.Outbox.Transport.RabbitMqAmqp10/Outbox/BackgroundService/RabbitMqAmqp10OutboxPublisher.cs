@@ -6,13 +6,14 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using DotNext.Threading;
 using RabbitMQ.AMQP.Client;
+using RabbitMQ.AMQP.Client.Impl;
 
 namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 
 /// <summary>
 /// Publishes stored wire bytes to RabbitMQ over AMQP 1.0 and completes each publish with the broker's outcome for that
-/// message. The caller owns the connection and the topology: the publisher opens and closes sender links only, and never
-/// closes the connection.
+/// message. The publisher owns its connection: it opens it from the settings it is given, replaces it when it can no
+/// longer open a link on it, and closes it at dispose. The caller owns the topology.
 /// </summary>
 /// <remarks>
 /// Each routing key has a sender link of its own, so a target that grants no credit does not hold back the others.
@@ -30,9 +31,9 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// Outcomes: accepted is <see cref="OutboxPublishStatus.Published"/>. Released (no binding) and a queue that reports itself
 /// unavailable are <see cref="OutboxPublishStatus.Unavailable"/>, which the dispatcher charges only when another message of
 /// the batch was published. A full queue (overflow reject-publish) is <see cref="OutboxPublishStatus.Failed"/> and names the
-/// queue. Anything while the connection or the link is not open is an <see cref="OutboxPublishStatus.Outage"/>; after a
-/// dropped connection the client recovers the connection and the links by itself, and publishing then works again on the
-/// same publisher. Other rejections are <see cref="OutboxPublishStatus.Failed"/> with the broker's error code and
+/// queue. Anything while the connection or the link is not open is an <see cref="OutboxPublishStatus.Outage"/>. When the
+/// connection goes down the publisher closes its links; the client recovers the connection, the next send on each link
+/// opens a new one, and publishing then works again on the same publisher. Other rejections are <see cref="OutboxPublishStatus.Failed"/> with the broker's error code and
 /// description.
 /// </para>
 /// <para>
@@ -55,31 +56,36 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 /// new one. The dispatcher republishes each through <see cref="PublishAloneAsync"/>, where the error is the message's own.
 /// </para>
 /// <para>
-/// Known limit, seen with RabbitMQ 4.4 and RabbitMQ.AMQP.Client 1.4.1: the broker answers a message over its
-/// max_message_size by ending the session, which this client shares between all links of a connection and never
-/// replaces. No link can be opened on that connection afterwards, so every publish is an
-/// <see cref="OutboxPublishStatus.Outage"/> until the host replaces the connection and the publisher, and the same row
-/// would end the next session too. <c>MaxMessageBytes</c> keeps such a message from being sent and dead-letters it; its
-/// default fits a broker with the default limit.
+/// RabbitMQ 4.4 answers a message over its max_message_size by ending the session, which RabbitMQ.AMQP.Client 1.4.1
+/// shares between all links of a connection and never replaces. The next open on that connection fails, and the
+/// publisher then closes the connection and opens a new one, at most once per <see cref="RetryOpenAfter"/>; the
+/// publishes until it works are an <see cref="OutboxPublishStatus.Outage"/>. Sent alone on the new connection, the
+/// message is <see cref="OutboxPublishStatus.Rejected"/> and ends that session too. <c>MaxMessageBytes</c> keeps such a
+/// message from being sent and dead-letters it, which saves both replacements; its default fits a broker with the default
+/// limit.
 /// </para>
 /// <para>This publisher allocates per message: the client builds and encodes a message object for each send.</para>
 /// </remarks>
-public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisposable
+public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     /// <summary>One sender link of the client, with what this publisher knows about it.</summary>
-    private sealed class Sender(IPublisher publisher)
+    private sealed class Sender(IPublisher publisher, IConnection connection)
     {
         internal IPublisher Publisher => publisher;
+        // The connection the link was opened on; its outcomes are classified against it.
+        internal IConnection Connection => connection;
         // Sends that passed their deadline and have no outcome yet: the client still holds each of them.
         internal int Abandoned;
-        // When a send first found the sender not open under an open connection (Environment.TickCount64); 0 otherwise.
-        internal long NotOpenSince;
+        // Closed because its connection went down: what its sends meet is an outage, also once the connection is back.
+        internal volatile bool ConnectionLost;
     }
 
     /// <summary>An open that failed, kept for <see cref="RetryOpenAfter"/>.</summary>
-    private sealed class FailedOpen(OutboxPublishResult result, Exception error, bool targetGone)
+    private sealed class FailedOpen(OutboxPublishResult result, Exception error, bool targetGone, IConnection connection)
     {
         internal OutboxPublishResult Result => result;
+        // The connection the open was tried on.
+        internal IConnection Connection => connection;
         internal Exception Error => error;
         internal bool TargetGone => targetGone;
         internal long At { get; } = Environment.TickCount64;
@@ -111,10 +117,18 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private static readonly OutboxPublishResult Stalled = OutboxPublishResult.Outage(
         $"The broker has not answered {MaxAbandonedSends} sends that passed their deadline; nothing more is sent on this link until it does.");
 
-    private readonly IConnection _connection;
+    private readonly Func<CancellationToken, Task<IConnection>> _connect;
+    // Set once the publisher is built, before anything reads it; replaced as a whole. A replacement that could not
+    // connect leaves the closed connection here, and the next open tries again.
+    private IConnection _connection = null!;
+    // One replacement at a time; disposal waits for it.
+    private readonly SemaphoreSlim _replacing = new(1, 1);
+    // When the last replacement began (Environment.TickCount64); 0 before the first.
+    private long _replacedAt;
     private readonly Func<IPublisher, IMessage, Task<PublishResult>> _send;
     private readonly string _exchange;
     private readonly OutboxWireCache<Amqp10WireFormat>? _wires;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wires?.Formats;
     // Format addresses have their own links even when one matches the publisher's own address.
     private readonly ConcurrentDictionary<(string Exchange, string Key), Link> _formatLinks = new();
     private readonly Func<int, string?>? _routingKeyForType;
@@ -127,7 +141,6 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private readonly ConcurrentDictionary<int, long> _deliveryDelays = new();
     // int.MaxValue for no limit: no content is longer.
     private readonly int _maxMessageBytes;
-    private readonly long _senderRecoveryGraceMilliseconds;
     private readonly Link _defaultLink;
     // By routing key.
     private readonly ConcurrentDictionary<string, Link> _links = new(StringComparer.Ordinal);
@@ -139,10 +152,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private volatile bool _disposed;
     private Task? _disposeTask;
 
-    private RabbitMqAmqp10OutboxPublisher(IConnection connection, RabbitMqAmqp10OutboxPublisherOptions options,
-        Func<IPublisher, IMessage, Task<PublishResult>> send)
+    private RabbitMqAmqp10OutboxPublisher(Func<CancellationToken, Task<IConnection>> connect,
+        RabbitMqAmqp10OutboxPublisherOptions options, Func<IPublisher, IMessage, Task<PublishResult>> send)
     {
-        _connection = connection;
+        _connect = connect;
         _send = send;
         _exchange = options.Exchange;
         _routingKeyForType = options.RoutingKeyForType;
@@ -152,29 +165,34 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         _queueFullRetryDelay = options.QueueFullRetryDelay;
         _deliveryDelayForType = options.DeliveryDelayForType;
         _maxMessageBytes = options.MaxMessageBytes ?? int.MaxValue;
-        _senderRecoveryGraceMilliseconds = (long)options.SenderRecoveryGrace.TotalMilliseconds;
         _wires = options.WireFormats is { } formats ? new(formats, static format => new Amqp10WireFormat(format)) : null;
         _defaultLink = _links.GetOrAdd(options.RoutingKey, static (key, exchange) => new Link(exchange, key), _exchange);
     }
 
     /// <summary>
-    /// Creates a publisher over a caller-owned connection and opens the link of <c>options.RoutingKey</c>, so a missing
-    /// exchange fails here and not at the first publish.
+    /// Opens a connection from <paramref name="settings"/> that the publisher owns, and opens the link of
+    /// <c>options.RoutingKey</c> on it, so a missing exchange fails here and not at the first publish.
     /// </summary>
     /// <exception cref="ArgumentException">The exchange and the routing key are both empty, or the content type is blank.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><c>MaxMessageBytes</c> or <c>QueueFullRetryDelay</c> is negative.</exception>
-    /// <exception cref="PublisherException">The link could not be opened.</exception>
-    public static ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(IConnection connection,
-        RabbitMqAmqp10OutboxPublisherOptions options, CancellationToken ct = default) =>
-        // The client ignores the token of a publish; the deadline is kept by this publisher.
-        CreateAsync(connection, options, static (link, message) => link.PublishAsync(message, CancellationToken.None), ct);
-
-    /// <summary>For tests: <paramref name="send"/> replaces the call into the client.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal static async ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(IConnection connection,
-        RabbitMqAmqp10OutboxPublisherOptions options, Func<IPublisher, IMessage, Task<PublishResult>> send, CancellationToken ct = default)
+    /// <exception cref="PublisherException">The link could not be opened; the connection is closed again.</exception>
+    public static ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(ConnectionSettings settings,
+        RabbitMqAmqp10OutboxPublisherOptions options, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(settings);
+        return CreateAsync(token => AmqpConnection.CreateAsync(settings, null, token), options, null, ct);
+    }
+
+    /// <summary>
+    /// For tests: <paramref name="connect"/> opens each connection the publisher owns, and <paramref name="send"/>
+    /// replaces the call into the client.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal static async ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(Func<CancellationToken, Task<IConnection>> connect,
+        RabbitMqAmqp10OutboxPublisherOptions options, Func<IPublisher, IMessage, Task<PublishResult>>? send = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connect);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(options.Exchange);
         ArgumentNullException.ThrowIfNull(options.RoutingKey);
@@ -184,11 +202,70 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         // A negative limit would dead-letter every message, and a negative delay is not a delay.
         if (options.MaxMessageBytes is { } maxMessageBytes) ArgumentOutOfRangeException.ThrowIfNegative(maxMessageBytes);
         if (options.QueueFullRetryDelay is { } queueFullRetryDelay) ArgumentOutOfRangeException.ThrowIfLessThan(queueFullRetryDelay, TimeSpan.Zero);
-        var publisher = new RabbitMqAmqp10OutboxPublisher(connection, options, send);
-        var link = publisher._defaultLink;
-        if ((await publisher.OpenAsync(link, ct)).Failed is { } failed) ExceptionDispatchInfo.Throw(failed.Error);
+        // The client ignores the token of a publish; the deadline is kept by this publisher.
+        send ??= static (link, message) => link.PublishAsync(message, CancellationToken.None);
+        // Built before connecting, so an option it refuses opens nothing.
+        var publisher = new RabbitMqAmqp10OutboxPublisher(connect, options, send);
+        publisher._connection = await connect(ct);
+        publisher._connection.ChangeState += publisher.OnConnectionStateChanged;
+        FailedOpen? failed;
+        try { failed = (await publisher.OpenAsync(publisher._defaultLink, ct)).Failed; }
+        catch
+        {
+            await CloseQuietlyAsync(publisher.Connection);
+            throw;
+        }
+        if (failed is null) return publisher;
+        await CloseQuietlyAsync(publisher.Connection);
+        ExceptionDispatchInfo.Throw(failed.Error);
         return publisher;
     }
+
+    /// <summary>For tests: the connection the publisher uses now.</summary>
+    internal IConnection Connection => Volatile.Read(ref _connection);
+
+    /// <summary>
+    /// Closes <paramref name="failed"/> and opens a new connection in its place, unless it is no longer the current one or
+    /// the last replacement began less than <see cref="RetryOpenAfter"/> ago. Closing it discards every sender the client
+    /// keeps in it, the ones that failed opens left behind included. A connect that fails leaves the closed connection
+    /// current, and the next open tries again.
+    /// </summary>
+    internal async ValueTask ReplaceConnectionAsync(IConnection failed, CancellationToken ct)
+    {
+        if (Connection != failed || ReplacedRecently()) return;
+        try { await _replacing.WaitAsync(ct); }
+        // The send that asked has passed its deadline; a later open asks again.
+        catch (OperationCanceledException) { return; }
+        try
+        {
+            if (_disposed || Connection != failed || ReplacedRecently()) return;
+            Volatile.Write(ref _replacedAt, Environment.TickCount64);
+            var links = _links.Values.Concat(_formatLinks.Values).ToArray();
+            // Its senders end with it; the sends in flight on them are classified against it.
+            foreach (var link in links)
+            {
+                if (Volatile.Read(ref link.Current) is { } sender && sender.Connection == failed)
+                    Interlocked.CompareExchange(ref link.Current, null, sender);
+            }
+            failed.ChangeState -= OnConnectionStateChanged;
+            await CloseQuietlyAsync(failed);
+            IConnection replacement;
+            try { replacement = await _connect(ct); }
+            catch (Exception)
+            {
+                // The broker cannot be reached now: every open fails as an outage until a later replacement connects.
+                return;
+            }
+            replacement.ChangeState += OnConnectionStateChanged;
+            Volatile.Write(ref _connection, replacement);
+            // Opens that failed on the old connection need not wait to be tried on the new one.
+            foreach (var link in links) Volatile.Write(ref link.Failed, null);
+        }
+        finally { _replacing.Release(); }
+    }
+
+    private bool ReplacedRecently() => Volatile.Read(ref _replacedAt) is var at and not 0
+        && Environment.TickCount64 - at < (long)RetryOpenAfter.TotalMilliseconds;
 
     /// <summary>For tests: how many sender links are open.</summary>
     internal int LinkCount => _links.Count(static link => Volatile.Read(ref link.Value.Current) is not null)
@@ -248,6 +325,15 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                 : LinkFor(message.TypeId);
             var destination = address is null ? null : wire;
             var sender = Volatile.Read(ref link.Current);
+            // A sender of a connection closed for good sends nothing more; the open below replaces the connection. A sender
+            // not open under an open connection is dead too: the publisher closes its senders when the connection drops,
+            // so it is one the client was left reattaching (opened as the connection dropped) or one the broker detached.
+            if (sender is not null && (sender.Connection.State == State.Closed
+                || (sender.Connection.State == State.Open && sender.Publisher.State != State.Open)))
+            {
+                Drop(link, sender);
+                sender = null;
+            }
             if (sender is null)
             {
                 (sender, var failed) = await OpenAsync(link, ct);
@@ -257,7 +343,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
                     var failure = failed!;
                     if (destination is null || !failure.TargetGone) return failure.Result;
                     var error = failure.Result.Error ?? "The formatted AMQP destination is missing.";
-                    return _connection.State == State.Open ? destination.Missing(error) : OutboxPublishResult.Outage(error);
+                    return failure.Connection.State == State.Open ? destination.Missing(error) : OutboxPublishResult.Outage(error);
                 }
             }
             if (Volatile.Read(ref sender.Abandoned) >= MaxAbandonedSends) return Stalled;
@@ -283,7 +369,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             }
             catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
             var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget,
-                _queueFullRetryDelay, out var linkDead, destination, _connection.State == State.Open);
+                _queueFullRetryDelay, out var linkDead, destination, sender.Connection.State == State.Open);
             // Every message that was in flight on the dead link gets here; the first one drops the link, and the next send opens another.
             if (linkDead) Drop(link, sender);
             return outcome;
@@ -313,30 +399,29 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private bool OnlyTarget => _routingKeyForType is null;
 
     /// <summary>
-    /// Whether the connection and the sender report open. A sender this publisher dropped as dead counts as open: it was
-    /// closed here after a link error, and the messages still in flight on it met that error, not an outage.
+    /// Whether the sender's own connection and the sender report open. A sender this publisher dropped as dead counts as
+    /// open: it was closed here after a link error, and the messages still in flight on it met that error, not an outage.
+    /// A sender closed because its connection went down never counts as open, though the connection may be back by now.
     /// </summary>
-    /// <remarks>
-    /// After a connection recovery the client reattaches each sender, tries twice and then leaves it reconnecting for
-    /// good, with the connection open. A sender seen like that for longer than the grace is dropped here, so the next send
-    /// opens a new link.
-    /// ponytail: the grace is 30 seconds. A client still reattaching after that (it takes about a second per sender, one
-    /// after another) reopens the dropped sender, whose link then stays attached, unused, until the connection closes.
-    /// </remarks>
-    private bool IsOpen(Link link, Sender sender)
+    private static bool IsOpen(Link link, Sender sender) => !sender.ConnectionLost && sender.Connection.State == State.Open
+        && (sender.Publisher.State == State.Open || Volatile.Read(ref link.Current) != sender);
+
+    /// <summary>
+    /// When the publisher's connection leaves <see cref="State.Open"/>, its senders are closed. The client then has none of
+    /// them to reattach when it recovers the connection, and the next send on each link opens a new one: this publisher
+    /// alone recovers its links. The sends in flight on them end as an outage.
+    /// </summary>
+    private void OnConnectionStateChanged(object changed, State previous, State current, Error? failureCause)
     {
-        var connectionOpen = _connection.State == State.Open;
-        // The grace counts only while the sender is not open under an open connection.
-        if (!connectionOpen || sender.Publisher.State == State.Open)
+        if (current == State.Open || !ReferenceEquals(changed, Connection)) return;
+        foreach (var link in _links.Values.Concat(_formatLinks.Values))
         {
-            if (Volatile.Read(ref sender.NotOpenSince) != 0) Volatile.Write(ref sender.NotOpenSince, 0);
-            return connectionOpen;
+            if (Volatile.Read(ref link.Current) is not { } sender || sender.Connection != changed) continue;
+            // Before the drop, so no send reads the sender as dropped for a link error.
+            sender.ConnectionLost = true;
+            // The close is not awaited: this runs on the client's thread, which the close would wait for.
+            Drop(link, sender);
         }
-        if (Volatile.Read(ref link.Current) != sender) return true;
-        var now = Environment.TickCount64;
-        var since = Interlocked.CompareExchange(ref sender.NotOpenSince, now, 0);
-        if (since != 0 && now - since >= _senderRecoveryGraceMilliseconds) Drop(link, sender);
-        return false;
     }
 
     /// <summary>Takes a dead sender out of its link, once, and closes it; the next send opens another.</summary>
@@ -348,6 +433,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// <summary>
     /// The link's sender, opened unless another caller did so meanwhile, or why it cannot be opened. A failure is kept for
     /// <see cref="RetryOpenAfter"/>, so the sends that wait behind a failed open share its result and do not each try again.
+    /// An open that failed on a connection the publisher then replaced is tried once more, on the new connection.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<(Sender? Sender, FailedOpen? Failed)> OpenAsync(Link link, CancellationToken ct)
@@ -358,26 +444,42 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         {
             if (Volatile.Read(ref link.Current) is { } opened) return (opened, null);
             if (RecentFailure(link) is { } failed) return (null, failed);
-            var builder = _connection.PublisherBuilder();
-            // With no exchange the routing key is a queue name, and the message goes straight to that queue.
-            builder = link.Exchange.Length == 0 ? builder.Queue(link.RoutingKey)
-                : link.RoutingKey.Length == 0 ? builder.Exchange(link.Exchange)
-                : builder.Exchange(link.Exchange).Key(link.RoutingKey);
-            try
+            for (var attempt = 0; ; attempt++)
             {
-                var sender = new Sender(await builder.BuildAsync(ct));
-                Volatile.Write(ref link.Failed, null);
-                Volatile.Write(ref link.Current, sender);
-                return (sender, null);
-            }
-            // No message was involved: the target is gone, the session has ended or the connection is down.
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                if (LeftBehind(ex) is { } leftBehind) await CloseQuietlyAsync(leftBehind);
-                var targetGone = _connection.State == State.Open && Amqp10Outcomes.SaysTargetGone(ex.Message);
-                var failure = new FailedOpen(OpenFailed(link, ex, targetGone), ex, targetGone);
-                Volatile.Write(ref link.Failed, failure);
-                return (null, failure);
+                var connection = Connection;
+                // A connection given up (by a replacement that could not connect, or by the client after a failed
+                // recovery) opens nothing; it is replaced first.
+                if (connection.State == State.Closed)
+                {
+                    await ReplaceConnectionAsync(connection, ct);
+                    connection = Connection;
+                }
+                try
+                {
+                    var builder = connection.PublisherBuilder();
+                    // With no exchange the routing key is a queue name, and the message goes straight to that queue.
+                    builder = link.Exchange.Length == 0 ? builder.Queue(link.RoutingKey)
+                        : link.RoutingKey.Length == 0 ? builder.Exchange(link.Exchange)
+                        : builder.Exchange(link.Exchange).Key(link.RoutingKey);
+                    var sender = new Sender(await builder.BuildAsync(ct), connection);
+                    Volatile.Write(ref link.Failed, null);
+                    Volatile.Write(ref link.Current, sender);
+                    return (sender, null);
+                }
+                // No message was involved: the target is gone, the session has ended or the connection is down.
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    if (LeftBehind(ex, connection) is { } leftBehind) await CloseQuietlyAsync(leftBehind);
+                    var targetGone = connection.State == State.Open && Amqp10Outcomes.SaysTargetGone(ex.Message);
+                    var failure = new FailedOpen(OpenFailed(link, ex, targetGone), ex, targetGone, connection);
+                    Volatile.Write(ref link.Failed, failure);
+                    // An open that fails under an open connection and names no fault of its own link means that the session
+                    // has ended (the client never replaces it) or does not answer: only a new connection opens links again.
+                    if (connection.State != State.Open || targetGone || !Amqp10Outcomes.MayMeanTheSessionEnded(ex.Message))
+                        return (null, failure);
+                    await ReplaceConnectionAsync(connection, ct);
+                    if (attempt > 0 || Connection == connection) return (null, failure);
+                }
             }
         }
         finally { link.Opening.Release(); }
@@ -409,10 +511,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// The publisher that a failed open left in the connection, to be closed. The client registers it before it attaches
     /// the link and keeps it when the attach fails, and at the next recovery it would try to reattach every one of them,
     /// one after another. The failure's text carries the publisher's id, which is how it is found.
-    /// ponytail: a publisher whose attach was never answered (a session the broker ended, a timeout) cannot be closed
-    /// through the client's public surface and stays until the host replaces the connection.
+    /// A publisher whose attach was never answered (a session the broker ended, a timeout) cannot be found this way; the
+    /// publisher then replaces the connection, which discards it.
     /// </summary>
-    private IPublisher? LeftBehind(Exception error)
+    private static IPublisher? LeftBehind(Exception error, IConnection connection)
     {
         const string Key = "id=";
         const int GuidLength = 36;
@@ -420,20 +522,23 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         var at = message.IndexOf(Key, StringComparison.Ordinal);
         if (at < 0 || message.Length < at + Key.Length + GuidLength || !Guid.TryParse(message.Slice(at + Key.Length, GuidLength), out _)) return null;
         var id = message.Slice(at, Key.Length + GuidLength);
-        foreach (var candidate in _connection.Publishers)
+        foreach (var candidate in connection.Publishers)
         {
             if (candidate.ToString().AsSpan().Contains(id, StringComparison.Ordinal)) return candidate;
         }
         return null;
     }
 
-    /// <summary>Closes a sender whose link the broker has already detached; whatever it throws says nothing new.</summary>
-    private static async Task CloseQuietlyAsync(IPublisher sender)
+    /// <summary>
+    /// Closes a sender whose link the broker has already detached, or a connection that is given up; whatever it throws
+    /// says nothing new.
+    /// </summary>
+    private static async Task CloseQuietlyAsync(ILifeCycle closable)
     {
-        try { await sender.CloseAsync(); }
+        try { await closable.CloseAsync(); }
         catch (Exception)
         {
-            // The link is already gone.
+            // The link or the connection is already gone.
         }
     }
 
@@ -466,7 +571,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
 
     /// <summary>
     /// Makes every later publish report an <see cref="OutboxPublishStatus.Outage"/>, waits until the sends in flight have
-    /// ended and closes the links. Idempotent. The connection stays open: the caller owns it.
+    /// ended, and closes the links and then the connection. Idempotent.
     /// </summary>
     public ValueTask DisposeAsync()
     {
@@ -487,6 +592,21 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             try { await sender.Publisher.CloseAsync(); }
             catch (Exception ex) { (errors ??= []).Add(ex); }
         }
+        // A replacement still connecting finishes first, so the connection closed here is the last one opened.
+        await _replacing.WaitAsync();
+        try
+        {
+            var connection = Connection;
+            connection.ChangeState -= OnConnectionStateChanged;
+            try { await connection.CloseAsync(); }
+            // A connection that is closed already, by the broker or by a failed replacement, has nothing left to close.
+            catch (Exception ex) when (connection.State != State.Closed) { (errors ??= []).Add(ex); }
+            catch (Exception)
+            {
+                // Closed already.
+            }
+        }
+        finally { _replacing.Release(); }
         if (errors is not null) OutboxThrowHelper.ThrowAggregate(errors);
     }
 }

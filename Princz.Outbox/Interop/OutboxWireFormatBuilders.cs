@@ -57,6 +57,7 @@ public sealed class MassTransitWireFormat
         if (_entityName is not null && !_publish)
             ThrowHelper.ThrowArgumentException($"{type}: EntityName names the exchange of Publish(), and Publish() is not set. Add Publish(), or remove EntityName.");
         var destination = _destination.Build(_publish ? _entityName ?? OutboxWireNames.MassTransitEntityName(type) : null);
+        OutboxWireNameRules.RetryNeedsDestination(type, _retry, destination);
         // A Kafka-only format sends no URN, so a type whose URN is not computed needs none.
         var onlyKafka = destination.Topic is not null && destination.Exchange is null;
         var urns = _urns ?? (onlyKafka ? null : OutboxWireNames.MassTransitUrns(type));
@@ -143,8 +144,12 @@ public sealed class WolverineWireFormat
     {
         if (_rawJson && _interop)
             ThrowHelper.ThrowArgumentException($"{type}: RawJson and MassTransitInterop are two different bodies; choose one.");
+        // RawJson sends no type name, so there the name only names the exchange of Publish(); without it, it would be dropped.
+        if (_typeName is not null && _rawJson && !_publish)
+            ThrowHelper.ThrowArgumentException($"{type}: RawJson() sends no type name, and TypeName is used only by Publish(), which is not set. Add Publish(), or remove TypeName.");
         var name = _typeName ?? (_rawJson && !_publish ? null : OutboxWireNames.WolverineTypeName(type));
         var destination = _destination.Build(_publish ? (_publishPrefix is null ? name : $"{_publishPrefix}-{name}") : null);
+        OutboxWireNameRules.RetryNeedsDestination(type, _retry, destination);
         if (_rawJson)
             return Registration(null, null, null, [], [], [], null, destination);
         if (_interop)
@@ -227,6 +232,13 @@ internal static class OutboxWireNameRules
             if (Name(urn, nameof(urns)).Contains(';'))
                 ThrowHelper.ThrowArgumentException(nameof(urns), $"The URN '{urn}' contains ';', which separates URNs in MT-MessageType.");
         return [.. urns];
+    }
+
+    /// <summary>The missing-destination delay applies to the format's own destination; without one it would be ignored.</summary>
+    public static void RetryNeedsDestination(Type type, TimeSpan? retry, OutboxWireDestination destination)
+    {
+        if (retry is not null && destination is { Exchange: null, Topic: null, Subject: null })
+            ThrowHelper.ThrowArgumentException($"{type}: RetryMissingDestinationAfter applies to the format's own destination, and it has none. Add one, or remove RetryMissingDestinationAfter.");
     }
 
     public static TimeSpan Delay(TimeSpan delay) =>

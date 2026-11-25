@@ -46,6 +46,12 @@ public sealed class OutboxMessageBatchTests
         batch.Add(Guid.NewGuid(), 1, 2 << 20, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None);
         ((IPooledResettable)batch).TryReset();
         Assert.Equal(0, batch.PayloadCapacity);
+
+        // The next batch starts at the retained size, not from 128 bytes.
+        batch.Lease(1);
+        batch.ReservePayload(1);
+        Assert.True(batch.PayloadCapacity >= 1 << 20);
+        ((IPooledResettable)batch).TryReset();
     }
 
     [Fact]

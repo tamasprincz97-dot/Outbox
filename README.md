@@ -189,7 +189,12 @@ outage does not spend retries: when no message in a batch succeeds and the failu
 `PublishBatchTimeout` expiries or `Unavailable`, the rows return to the queue and the worker
 retries with a growing pause of up to 30 seconds, then resumes on its own. If a batch had a
 success, `Unavailable` counts against its message too, while `Outage` never does. Retries are
-therefore reserved for messages that fail while the broker is working.
+therefore reserved for messages that fail while the broker is working. One case looks the
+same: as many messages hanging on their own as `PublishParallelism` allows (or a whole small
+batch of them) stall the fresh lane on those rows until they are removed. Set
+`OutboxOptions.ChargeUnavailableAfter` to end such an outage: once fresh batches have published
+nothing for that long, their `Unavailable` messages are charged as on the retry lane. A real
+stall reported only as `Unavailable` that lasts longer then spends retries; `Outage` never does.
 
 `IOutboxStore` separates persistence from `IOutboxPublisher`. Register a custom store
 or publisher before the normal registration helpers. Application-defined stores can
@@ -216,8 +221,6 @@ context's next save ends it and retries its messages. The interceptor marks mess
   other context writes them; context-bound messages end with their context, as on any discard. The same holds after one
   more save on that context that fails inside EF's `try` (the failed retry keeps its claims for the next save), and after
   a nested save that an earlier interceptor suppressed while a later one threw in its `SavingChanges`.
-- A nested save inside the outer save's `SavingChanges` whose own messages fail the id check or serialization, with the
-  exception swallowed, leaves the outer save without its outbox rows.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
   Use the context-bound overload there.
@@ -396,13 +399,16 @@ for mixed JSON/MessagePack tables. Without it, each row's stored format sets the
 a custom format needs `Serializer` to map it, or is sent as `application/octet-stream`.
 Every message carries `message-id`, `type` (the type id), `timestamp` (the id's time), and,
 when stored, `correlation-id` and a `traceparent` header. `RoutingKeyForType` routes by type id,
-resolved once per type. By default this adapter sends the stored bytes as they are, which a default MassTransit endpoint
+resolved once per type; AMQP 0.9.1 limits a routing key to 255 UTF-8 bytes, and a longer one fails every publish of
+that type, each charged to its message. By default this adapter sends the stored bytes as they are, which a default MassTransit endpoint
 or Wolverine listener does not read; register the types they consume in `WireFormats`
 ([MassTransit and Wolverine consumers](#masstransit-and-wolverine-consumers)). `MassTransitOutboxPublisher`
 (`AddMassTransitOutboxPublisher()`) is the other way to reach MassTransit consumers. It pays a deserialize, a MassTransit reserialize and one pipe allocation per
 message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in the publisher comparison (512 B, batch
 100, consumer included) MassTransit measured 2,811 msg/s and 27.5 KB per message against 7,408 msg/s and 3.5 KB
-(`benchmarks/Outbox.Comparisons/results/publishers-final`).
+(`benchmarks/Outbox.Comparisons/results/publishers-final`). `MassTransitOutboxPublisher` does not override
+`PublishAloneAsync`, so a failure of the bus's shared channel is charged to every message in flight on it, not only
+to the one that caused it.
 
 `RabbitMqOutboxPublisherOptions.ZeroCopyBody` (off by default, not measured) lets RabbitMQ.Client 7.3 send each payload
 from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish
@@ -443,7 +449,7 @@ var formats = new OutboxWireFormats()
     .Wolverine<OrderShipped>(w => w.MassTransitInterop().SendToQueue("shipping")) // envelope + type name, UseMassTransitInterop()
     .Wolverine<AuditEntry>(w => w.RawJson().SendToQueue("audit"));        // no type name, for DefaultIncomingMessage<T>()
 services.AddOutboxWireFormats(formats);   // start-up check of each type's serializer, one log line per type
-var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats });
+var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { WireFormats = formats }); // same instance, or the start-up check fails
 ```
 
 - **What is sent.** The MassTransit envelope (`application/vnd.masstransit+json`) holds `messageId` (the row id),
@@ -509,12 +515,14 @@ or encoding returns `Rejected`. A missing format destination uses `RetryMissingD
 on the official `RabbitMQ.AMQP.Client`. Start with `RabbitMqOutboxPublisher`. Choose this one when you need one of the four
 things it gives.
 
-**How to create it.** Create a `RabbitMQ.AMQP.Client.IConnection` at host startup, pass it to
+**How to create it.** Build `RabbitMQ.AMQP.Client.ConnectionSettings` at host startup, pass them to
 `RabbitMqAmqp10OutboxPublisher.CreateAsync` with `RabbitMqAmqp10OutboxPublisherOptions`, and register the result as
-`IOutboxPublisher`. The host owns the connection: dispose the publisher before it. Recovery, queue locality (`Affinity`), OAuth2
-token refresh and `IMetricsReporter` are settings of that connection. `Exchange` and `RoutingKey` name the target; with an empty
-exchange the routing key is a queue name. `CreateAsync` opens the link of `RoutingKey`, so a missing exchange fails at startup. The client's settings builder defaults to
-SASL ANONYMOUS; set `SaslMechanism.Plain` for a user with a password.
+`IOutboxPublisher`. The publisher opens its own connection from the settings, replaces it when it can no longer open a link on
+it, and closes it at dispose; the host cannot share that connection with its consumers. Recovery, queue locality (`Affinity`)
+and OAuth2 token refresh are settings of the connection. `Exchange` and `RoutingKey` name the target; with an empty exchange the
+routing key is a queue name. `CreateAsync` opens the link of `RoutingKey`, so a missing exchange fails at startup, and the
+connection is closed again. The client's settings builder defaults to SASL ANONYMOUS; set `SaslMechanism.Plain` for a user with
+a password.
 
 **What it gives.**
 
@@ -550,12 +558,14 @@ publisher sent a message. A message with a delivery delay also carries the heade
 - It allocates per message: the client builds and encodes a message object for each send, about 4 KB plus the payload in one
   smoke run on a shared VM (a lead, not a measurement). It has no batch path.
 - It needs RabbitMQ 4.0 or later, 4.3 for the queue name and reason, 4.4 for delays.
-- **A message over the broker's size limit must never be sent.** RabbitMQ 4.4 answers it by ending the AMQP session, which
-  `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. Every publish is then an outage until
-  the host replaces the connection and the publisher, and the same row would end the next session. `MaxMessageBytes` dead-letters
-  a larger row without sending it, counting the MassTransit envelope when used. Its default, 16 MiB less 64 KiB,
-  fits a broker with the default `max_message_size`. Set it
-  a little below your broker's limit when that differs.
+- **A message over the broker's size limit costs two connections.** RabbitMQ 4.4 answers it by ending the AMQP session, which
+  `RabbitMQ.AMQP.Client` 1.4.1 shares between all links of a connection and does not replace. The publisher then replaces the
+  connection, at most once a second; the messages in flight with the large one are interrupted and sent again alone, and the
+  large one, sent alone, is dead-lettered and ends the new session too. `MaxMessageBytes` dead-letters a larger row without
+  sending it, which saves both replacements, counting the MassTransit envelope when used. Its default, 16 MiB less 64 KiB, fits a
+  broker with the default `max_message_size`. Set it a little below your broker's limit when that differs.
+- When the connection goes down, the publisher closes its links and publishes are an outage. The client recovers the connection,
+  and the next send on each link opens a new one.
 - A target that is deleted under the publisher (the exchange, or the queue of an empty exchange) is an outage while it is
   missing; a deleted exchange releases one message first (`Unavailable`). The publisher drops the dead link and opens a new one
   when the target exists again, so nothing is charged and no restart is needed. With `RoutingKeyForType`, a missing target of one

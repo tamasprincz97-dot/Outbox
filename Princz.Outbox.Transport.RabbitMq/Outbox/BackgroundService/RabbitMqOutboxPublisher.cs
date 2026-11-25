@@ -14,7 +14,8 @@ public sealed class RabbitMqOutboxPublisherOptions
     /// <summary>
     /// Optional routing key per message type id. Called the first time a message of that type is published, more than once
     /// when two publishes see the type first together, so it must give the same answer for the same type id; the result is
-    /// cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>.
+    /// cached for the publisher's lifetime. Null (or no map) means <see cref="RoutingKey"/>. A key over 255 UTF-8 bytes
+    /// (the AMQP 0.9.1 limit) fails every publish of that type, and each failure is charged to its message.
     /// </summary>
     public Func<int, string?>? RoutingKeyForType { get; set; }
     /// <summary>Overrides the content type of every message, which otherwise comes from the row's stored format.</summary>
@@ -63,7 +64,7 @@ public sealed class RabbitMqOutboxPublisherOptions
 /// format instead (the MassTransit envelope, raw JSON with MassTransit's headers, or Wolverine's type name), to the
 /// destination the format names; a missing destination of a format is the message's failure, not an outage.
 /// </remarks>
-public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     private const int MaxChannelCount = 64;
 
@@ -87,6 +88,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
     private readonly bool _zeroCopy;
     // Null keeps every path as without wire formats; checked once per send.
     private readonly OutboxWireCache<RabbitMqWireFormat>? _wire;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wire?.Formats;
     // Format exchanges the broker reported missing, by name, until a TickCount64 deadline.
     private readonly ConcurrentDictionary<string, long> _missingUntil = new(StringComparer.Ordinal);
     // Set once a mark was ever written, so a confirmed send looks for a mark to clear only then.

@@ -103,8 +103,11 @@ internal static class Program
                         await a.Reset(); await a.Write(input, false); await a.Verify(input, 0);
                         await a.Write(input, true); await a.Verify(input, batchSize);
                         checks.Add(new { a.Name, payloadBytes, batchSize, rollback = a.HasCallerTransaction, rowCount = true, payload = true });
-                        // 50: past the 30 calls after which tiered compilation promotes a method, so no row's first samples run at tier 0.
-                        await a.Reset(); for (var i = 0; i < 50; i++) await a.Write(input, true); await a.Reset();
+                        // Warmed by time, not by a count: 30 calls make a method eligible for tier 1, but the promotion itself
+                        // comes later, in the background. The table is emptied every 50 writes so the warm-up does not grow it.
+                        await a.Reset(); var warmWrites = 0;
+                        await Program.WarmUpAsync($"{a.Name} {payloadBytes} B x {batchSize}", async () => { if (++warmWrites % 50 == 0) await a.Reset(); await a.Write(input, true); });
+                        await a.Reset();
                         for (var sample = 0; sample < samples; sample++)
                         {
                             await a.Reset(); var times = new double[iterations];
@@ -139,6 +142,36 @@ internal static class Program
         Assert(result.Length == names.Length, "Unknown or duplicated library filter"); return result;
     }
     private static async Task<string> Scalar(NpgsqlDataSource db, string sql) { await using var cmd = db.CreateCommand(sql); return (string)(await cmd.ExecuteScalarAsync())!; }
+    /// <summary>Warm-ups of the whole run that reached their cap.</summary>
+    internal static int WarmUpCapsReached;
+
+    /// <summary>
+    /// Runs <paramref name="operation"/> for at least 2 s, then until the operations of the last second are within 2% of
+    /// the second before, so tiered compilation has optimized the cell's code; at most 10 s. On a noisy machine the 2% rule
+    /// may never hold, so each cap reached is printed and counted.
+    /// </summary>
+    internal static async Task WarmUpAsync(string cell, Func<Task> operation)
+    {
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        long previous = 0, current = 0;
+        var second = 1;
+        while (true)
+        {
+            await operation();
+            current++;
+            if (clock.Elapsed.TotalSeconds < second) continue;
+            if (second >= 2 && previous > 0 && Math.Abs(current - previous) <= previous * 0.02) return;
+            if (clock.Elapsed >= TimeSpan.FromSeconds(10))
+            {
+                Interlocked.Increment(ref WarmUpCapsReached);
+                Console.WriteLine($"Warm-up of {cell} reached its 10 s cap: {current} operations in the last second, {previous} in the one before.");
+                return;
+            }
+            (previous, current) = (current, 0);
+            second++;
+        }
+    }
+
     internal static double Median(IEnumerable<double> values) { var a = values.Order().ToArray(); return a.Length % 2 == 1 ? a[a.Length / 2] : (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2; }
     internal static ComparisonMessage[] CreateMessages(int count, int bytes)
     {
