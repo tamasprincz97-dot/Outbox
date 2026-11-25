@@ -7,12 +7,14 @@
 # benchmarks/Outbox.Micro/dedicated-host.md. MICRO_WARMUP, MICRO_ITERATIONS and MICRO_ITERATION_TIME (milliseconds) set
 # the schedule within a process, so a shorter one can be compared with the default (methodology review, fix 11).
 # MICRO_FILTER narrows the cases (default every micro class), e.g. 'Princz.Outbox.Benchmark.Micro.P0*' for the ProtoPromise
-# items of docs/performance/protopromise-benchmarks-guide.md.
+# items of docs/performance/protopromise-benchmarks-guide.md. MICRO_COUNTERS adds BenchmarkDotNet's hardware counters
+# (--counters, e.g. 'InstructionRetired+TotalCycles'); Windows with an administrator shell only; the counts are in the full JSON reports, micro.py does not read them.
 set -uo pipefail
 
 workspace=$PWD
 export OUTBOX_MICRO_ROUNDS="${LATCHKEY_INPUT_ROUNDS:-${OUTBOX_MICRO_ROUNDS:-5}}"
 affinity=${MICRO_AFFINITY:+--affinity $MICRO_AFFINITY}
+counters=${MICRO_COUNTERS:+--counters $MICRO_COUNTERS}
 warmup=${MICRO_WARMUP:-6}
 iterations=${MICRO_ITERATIONS:-12}
 iteration_time=${MICRO_ITERATION_TIME:-250}
@@ -39,7 +41,7 @@ env | grep -E '^(DOTNET|COMPlus)_' > results/micro/environment.txt || true
 # add variance.
 locked dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- \
   --filter "${MICRO_FILTER:-Princz.Outbox.Benchmark.Micro.*}" --launchCount 1 --warmupCount "$warmup" --iterationCount "$iterations" \
-  --iterationTime "$iteration_time" --noOverheadEvaluation --buildTimeout 600 $affinity \
+  --iterationTime "$iteration_time" --noOverheadEvaluation --buildTimeout 600 $affinity $counters \
   --artifacts "$workspace/results/micro" > "$workspace/results/micro.log" 2>&1 \
   || echo "warning: a micro benchmark failed; see the report and results/micro.log."
 

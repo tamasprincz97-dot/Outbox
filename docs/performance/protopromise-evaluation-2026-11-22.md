@@ -99,7 +99,8 @@ commit; its cost is `TryWrite`, which N13 measures, and its reader wakes once pe
 cannot replace.
 
 **P03_PublisherLayers**, **P04_CrossThreadCompletion**, **P05_InboxDelivery** and **P06_SendLock** were added after the
-smoke and out-of-process runs below; the guide describes them. The two cloud VM runs measured them.
+smoke and out-of-process runs below; the guide describes them. The two cloud VM runs and the workstation run measured
+them.
 
 **P01_PublishStateMachine**: the dispatcher's per-message method (await the publisher's waiter, classify, store the
 outcome) on each return type. A batch starts `InFlight` (1 or 16) from one thread, the waiters complete them, and each
@@ -249,7 +250,78 @@ What this lead shows:
   A/A arm, so its noise is inferred from the other items, and its gain is below the 61.6% the host's A/A suggests.
   Whether `await`ing ProtoPromise's lock from a BCL `async` method needs the flowing-context switch is not checked.
 - **The A/A arm is missing from P02 and P06.** For P06 it is the item that needs one most; adding `ControlAgain` there
-  would let the quiet run judge it on its own noise.
+  would let the quiet run judge it on its own noise. (Added since; the workstation run below has it.)
+
+### Workstation, five rounds of P01 to P06 (a lead)
+
+2026-11-22 on the developer workstation: AMD Ryzen 9 9900X, Windows 11 10.0.26200, .NET 10.0.15, BenchmarkDotNet 0.15.8,
+workstation concurrent GC. `MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=5 MICRO_AFFINITY=81920
+bash ci/micro-measure.sh`, with `ControlAgain` in every item: 420 cases in 44 minutes, none failed. Pinned to logical
+processors 14 and 16; boost on, no reserved cores, desktop apps and WSL running, so host class `shared`. Load over the
+run: median 8.3% of all processors (the two pinned threads), queue 0. No hardware counters: they need an administrator
+process, which this run did not have.
+
+Noise: 13 of 15 A/A rows within 5%; P01 `InFlight` 16 completed (-6.6%, 0 of 5) and P04 `InFlight` 1 (+6.0%, 5 of 5)
+are not, so `micro.py` suggests 13.1% for this host. With five rounds, "ahead in every round" is p = 0.03 one-sided per
+row, and about 90 rows were judged. The cases where nothing suspends (`Pending` false, P01) sit in two speed modes of
+about 14 and 26 ns per process, with in-process CV below 1%: those rows cannot be read. Read below are allocation, gaps
+of two times or more, and rows whose round-median ranges do not overlap. Ratio is candidate over `Control`; below 1 is
+faster.
+
+| Item, case | Arm | Median ratio (range of rounds) | Allocation, Control to arm |
+| --- | --- | --- | --- |
+| P01 `InFlight` 1, pending | `PromiseFlowingContext` | 1.13 (1.09 to 1.27), 0 of 5 ahead | 0 B to 0 B |
+| P01 `InFlight` 1, pending | `PromiseAsValueTask` | 1.37 (1.37 to 1.39) | 0 B to 0 B |
+| P01 `InFlight` 16, pending | `PromiseFlowingContext` | 0.94 (0.90 to 1.08), 4 of 5 | 133 B to 0 B |
+| P01 `InFlight` 16, pending | `PromiseAsValueTask` | 1.16 (1.15 to 1.16) | 133 B to 0 B |
+| P01 `InFlight` 64, pending | `AsyncPromise` | 0.90 (0.81 to 0.91), 5 of 5 | 147 B to 0 B |
+| P01 `InFlight` 64, pending | `PromiseFlowingContext` | 0.94 (0.84 to 1.14), 4 of 5 | 147 B to 0 B |
+| P02 | `CancelationSourceToBcl` | 8.1 (7.8 to 8.1) | 0 B to 86 B, Gen1 every round |
+| P02 | `ProtoTokenOnly` | 4.1 (4.0 to 4.2) | 0 B |
+| P03 lock pending | `PromiseLayers` | 1.04 (1.04 to 1.05) | 280 B to 0 B |
+| P03 lock pending | `PromiseFlowingContext` | 1.15 (1.12 to 1.17) | 280 B to 0 B |
+| P03 lock free | `PromiseFlowingContext` | 1.20 (1.17 to 1.23) | 280 B to 0 B |
+| P04 `InFlight` 1 | `PromiseFlowingContext` | 1.05 (0.95 to 1.12), 1 of 5 | 0 B |
+| P04 `InFlight` 16 | `PromiseFlowingContext` | 1.05 (1.01 to 1.09), 0 of 5 | 133 B to 0 B |
+| P04 `InFlight` 16 | `PromiseAsValueTask` | 1.15 (1.08 to 1.20) | 133 B to 0 B |
+| P05 `Deliveries` 1 | `PromiseFlowingContext` | 1.25 (1.19 to 1.44) | 144 B to 144 B |
+| P05 `Deliveries` 16 | `PromiseFlowingContext` | 1.17 (1.13 to 1.19) | 410 B to 144 B |
+| P05 `Deliveries` 16 | `PromiseAsValueTask` | 1.11 (1.06 to 1.12) | 410 B to 144 B |
+| P06 `Waiters` 0 | `ProtoPromiseAsyncLock` | 0.53 (0.53 to 0.53); 27.7 to 14.7 ns | 1 B |
+| P06 `Waiters` 15 | `ProtoPromiseAsyncLock` | 0.49 (0.49 to 0.50) | 1 B |
+| P06 `Waiters` 15 | `Semaphore` | 0.48 (0.48 to 0.48) | 1 B to 1,321 B |
+
+What this lead shows, against the statements above:
+
+- **Allocation: confirmed exactly** on a second OS and CPU: 133 and 147 B to 0 B in P01, 280 B to 0 or 210 B in P03,
+  410 B to 144 B in P05, nothing saved at one in flight.
+- **The flowing-context switch costs time.** The earlier reading that `AsyncPromise` and `PromiseFlowingContext` trade
+  places by launch mode holds only where nothing suspends. Where a call suspends, the flowing arm is slower than the
+  plain promise arm in every round (P01 `InFlight` 1: 50.3 to 58.5 ns against 45.9 to 49.6 ns), and it is slower than
+  `Control` beyond the host's 13.1% in P03 (both cases) and P05 (both cases).
+- **The adoption arms do not win time anywhere.** `PromiseFlowingContext` leads only at P01's 16 and 64 pending, by 6%,
+  4 of 5 rounds, inside the A/A spread; `AsyncPromise` at 64 pending leads 10% in every round, also below 13.1%, and it
+  is the arm the library cannot ship.
+- **`PromiseAsValueTask` is slower whenever a call suspends**: 1.37 at one in flight, 1.15 at 16 and 64, 1.15 in P04 at
+  16. Point 4 of "What stands against it" holds.
+- **The VM's two leans**: P05 `PromiseFlowingContext` slower is confirmed (1.17, beyond the threshold). P04 `InFlight` 1
+  slower is not reproduced (1.05, 1 of 5); P04 itself is the noisiest item (CV up to 16%, one failing A/A row).
+- **P04, cross-thread penalty: still not shown**, but this run cannot show it: the mask gives the process two logical
+  processors, so `Environment.ProcessorCount` and the BCL cache's per-core array are both 2, not 24.
+- **P02: confirmed**, 4.1 and 8.1 times slower, A/A within 2%.
+- **P06: beyond the noise.** ProtoPromise's `AsyncLock` takes half the time of DotNext's lock in every round, at both
+  queue lengths, with a round spread under 1% and an A/A median within 1%. That is about 13 ns per uncontended acquire.
+  It is a separate swap from the return type, and P06 runs every hand-off on one thread, not the channel's cross-thread
+  contention.
+- **The adoption test of "To measure" is not met**: no `PromiseFlowingContext` gain at `InFlight` 16 pending beyond the
+  noise, and it is worse at `InFlight` 1 (1.13, 0 of 5).
+
+Found in the benchmark code, not changed:
+
+- P04 spins two threads on a two-processor mask; it needs three or more processors in the mask to be read.
+- The outcome checks are weaker than the class header says: `_results` is set once and never reset, so an arm that
+  skipped work after its first iteration would still pass; P02 and P06 have no outcome check.
+- P04's promise arms release with `Forget()`, the others read the result.
 
 Why this host cannot decide time, with the probes that showed it (pinning, launches, `DOTNET_TieredPGO=0`) and what
 would reduce the noise: [handover-2026-11-22-protopromise-runs.md](../handover-2026-11-22-protopromise-runs.md).
@@ -351,6 +423,35 @@ What changes in the verdict, for the owner to decide:
 
 Raw CSVs and reports (`counters-*.csv`, `p04-*.csv`, `results/micro`) were kept on the VM and are not committed.
 
+### The workstation and the reserved-cores run against each other
+
+The two runs above were made independently and agree on allocation, on P02 and on P06. Where a call suspends, they
+disagree in direction on time. The ratios are candidate over `Control` (below 1 is faster), with the medians of the
+rounds:
+
+| Item, case | Arm | AMD VM, reserved cores (threshold 20.2%) | Workstation (threshold 13.1%) |
+| --- | --- | --- | --- |
+| P01 16 pending | `PromiseFlowingContext` | 0.62 (+37.7%, 10/10) | 0.94 (4/5, within noise) |
+| P01 16 pending | `PromiseAsValueTask` | 0.68 (+31.7%, 10/10) | 1.16 |
+| P01 64 pending | `AsyncPromise` | 0.53 (+47.2%, 10/10) | 0.90 (5/5, within noise) |
+| P01 1 pending | `PromiseFlowingContext` | 0.87 (+12.6%, 9/10) | 1.13 (0/5) |
+| P01 1 pending | `PromiseAsValueTask` | 0.93 (no difference) | 1.37 |
+| P03 both lock cases | `PromiseFlowingContext` | 0.76 to 0.78 (10/10) | 1.15 to 1.20 |
+| P05 16 | `PromiseFlowingContext` | 0.84 (10/10) | 1.17 |
+| P05 16 | `PromiseAsValueTask` | 0.79 (10/10) | 1.11 |
+| P06 0 and 15 waiters | `ProtoPromiseAsyncLock` | 0.47 to 0.49 | 0.49 to 0.53 |
+
+What differs between the two hosts: the OS (Linux 6.8 against Windows 11), the CPU (EPYC under KVM against a Ryzen 9
+9900X), the runtime patch (10.0.14 against 10.0.15), and the isolation (reserved cores with an idle rest of the VM
+against a pinned mask on a busy desktop with boost on). Both processes saw two processors. Which of these turns the
+result is not known.
+
+The VM's instruction counts say that the promise path does 7 to 33% less work there. Instruction counts on the
+workstation would tell whether the promise path does more work on Windows or does the same work more slowly. That
+decides which run to believe for this decision. This machine exposes `InstructionRetired`, `TotalCycles` and
+`BranchMispredictions` to ETW (`wpr -pmcsources`, with VBS and Hyper-V on), so `MICRO_COUNTERS` can read them from an
+administrator shell. Not run yet.
+
 ## To measure
 
 On a quiet host, out of process (each case in its own process, so the flowing-context switch does not leak):
@@ -363,7 +464,7 @@ MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 bash ci/
 read each item. `MICRO_FILTER` is new in `ci/micro-measure.sh`; without it the script runs every micro class as before.
 
 **The micro workflow now runs these items too.** The commit-message marker `[benchmark-micro]` runs every class in
-`Benchmarks/Micro`, and the six items add 81 cases to the 109 a round had. Five rounds fit the workflow's 180-minute
+`Benchmarks/Micro`, and the six items add 84 cases to the 109 a round had. Five rounds fit the workflow's 180-minute
 timeout by the earlier estimate (101 cases took 58 minutes for five rounds); ten rounds no longer do. Not measured.
 
 What would make internal use worth it: `AsyncPromise` or `PromiseFlowingContext` ahead of `Control` in time at

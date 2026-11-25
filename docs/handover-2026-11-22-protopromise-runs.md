@@ -73,7 +73,7 @@ JIT settings. Only allocation and gaps of several times (P02) can be read on thi
 - BenchmarkDotNet's default build timeout (120 s) is too short for this solution on a cold build with analyzers: the
   first probe failed with "Build Error" and no error line. `ci/micro-measure.sh` passes `--buildTimeout 600`; the
   guide's dry-run and server-GC commands do not.
-- P02 and P06 have no A/A arm (`ControlAgain`). P06 needs one most, because its lead is the one time result of interest.
+- P02 and P06 have no A/A arm (`ControlAgain`). P06 needs one most, because its lead is the one time result of interest. (Added since; the workstation run and the reserved-cores run in the evaluation doc have it.)
 
 ## Not run, not checked
 

@@ -124,7 +124,9 @@ dotnet run -c Release --no-build --project Princz.Outbox.Benchmark -- --filter '
 
 ### Optional: hardware counters, arms interleaved (Linux)
 
-BenchmarkDotNet's hardware counters need Windows (ETW). On Linux, where `perf stat -e instructions:u -- true` prints a
+BenchmarkDotNet's hardware counters need Windows (ETW). There, run Step 3 from an administrator Git Bash with
+`MICRO_COUNTERS='InstructionRetired+TotalCycles+BranchMispredictions'`; `wpr -pmcsources` lists what the CPU exposes, and
+the counts land in the `*-report-full.json` files. On Linux, where `perf stat -e instructions:u -- true` prints a
 count (`benchmarks/Outbox.Gates/host.sh check` says "available"), the benchmark executable has a second mode that runs
 every arm of a case in **one process**, in alternating blocks with the order shuffled per block, and reads user-mode
 instructions retired, cycles and branch misses of the benchmark thread through `perf_event_open`:

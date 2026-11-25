@@ -56,4 +56,7 @@ section "Reserved cores, ten rounds and hardware counters". The earlier run and 
 ## Next steps (the owner's choice)
 
 - Decide whether the per-message time gain changes the verdict, given the one-way, process-wide switch.
-- Repeat on the workstation or the CI runner to turn this lead into a finding.
+- Repeat on the workstation or the CI runner to turn this lead into a finding. A five-round workstation run (time and
+  allocation, no counters) already exists, and where a call suspends it reads the promise arms slower, not faster. See
+  "The workstation and the reserved-cores run against each other" in the evaluation. Instruction counts on the
+  workstation (`MICRO_COUNTERS`, administrator shell) are the next measurement.
