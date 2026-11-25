@@ -234,11 +234,16 @@ handovers.
 |---|---|---|
 | R-2 | Keep `Enclosed` (a failed retry after an early throw keeps its ambient claims until the next save) | keep: it closes an atomicity gap; the cost is a delay, and loss only if the context is then discarded |
 | R-3 | Release ambient claims of a disposed context or ended lease | later, its own change |
-| R-4 | Fix the nested serialization-failure path by checking candidates before the heal | yes, small change, its own task |
+| R-4 | Fix the nested serialization-failure path by checking candidates before the heal | done 2026-11-25 (`EnsureWritable` before the heal; tests `NestedSaveWithAnInvalidMessage_*`) |
 | Push / PR | push `feat/masstransit-wolverine-interop` and open a PR (also needed for M1, the CI micro run) | owner |
 | Every-mode smoke | investigate section 3's every-mode result before M8 | done: not reproduced (section 3) |
 
 ## 7. Not run, not checked
+
+- Full suite on 2026-11-25 with the round-3 open items (R-4, the inbox and layout allocation warm-ups, the harness
+  warm-up) and the AMQP 1.0 owned-connection work, uncommitted on top of `df3522e` (`dotnet test -c Release`, both
+  layouts): SingleTable 1,409/1,409 (15 min 33 s), Split 1,409/1,409 (15 min 19 s). The layout allocation test now
+  allows 5% and passed 10 of 10 runs alone; the flaky result below is not seen again.
 
 - Full suite at `b94d611` (`dotnet test -c Release --no-build`, both layouts): SingleTable passed 1,380/1,380. Split
   passed 1,379/1,380; `OutboxLayoutCrossTests.SteadyStateReadAndSave_AllocatesTheSameInBothLayouts`

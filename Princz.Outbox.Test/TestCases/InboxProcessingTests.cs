@@ -8,13 +8,14 @@ using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Npgsql;
 using Xunit;
+using Xunit.Abstractions;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelper output) : TestDbTestBase(fixture)
 {
     // The id is part of every stored dedup key: changing the hash re-admits every message still inside the retention window.
     [Fact]
@@ -100,22 +101,45 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var repository = new NpgsqlInboxRepository(source);
-        var ids = Enumerable.Range(0, 25).Select(_ => Guid.NewGuid()).ToArray();
 
-        async Task<long> DeliverAsync(Guid messageId)
+        // Each delivery has an id of its own: a repeated id is a dedup hit, which is another path.
+        async Task<long> DeliverAsync()
         {
+            var messageId = Guid.NewGuid();
             var before = GC.GetTotalAllocatedBytes(precise: true);
             await using (var session = await repository.BeginProcessingAsync(messageId, 11))
                 await session!.CommitAsync();
             return GC.GetTotalAllocatedBytes(precise: true) - before;
         }
 
-        for (var i = 0; i < 10; i++) await DeliverAsync(ids[i]);
-        var measured = new long[15];
-        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync(ids[10 + i]);
-        Array.Sort(measured);
+        // Warm until the code is optimized: Npgsql 10.0.3 calls Enum.HasFlag in this path, which boxes (576 B per delivery)
+        // until tiered compilation promotes it, about 1.5 s in when this test runs alone. The bytes stay flat before that,
+        // so the warm-up runs at least 2 s, then until the median of the last 20 deliveries is not lower than the 20 before.
+        const int Window = 20;
+        var warmUp = new List<long>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            warmUp.Add(await DeliverAsync());
+            if (clock.Elapsed >= TimeSpan.FromSeconds(2) && warmUp.Count >= 2 * Window
+                && Median(warmUp[^Window..]) >= Median(warmUp[^(2 * Window)..^Window]))
+                break;
+            if (clock.Elapsed >= TimeSpan.FromSeconds(5))
+                Assert.Fail($"The bytes per delivery were still falling after 5 s of warm-up ({warmUp.Count} deliveries, last median {Median(warmUp[^Window..])} B).");
+        }
+        output.WriteLine($"Warm-up: {clock.Elapsed.TotalSeconds:F1} s, {warmUp.Count} deliveries.");
 
-        Assert.True(measured[7] < 1_800, $"A warm delivery allocated {measured[7]} B.");
+        var measured = new long[15];
+        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync();
+
+        output.WriteLine($"Measured: median {Median(measured)} B of {string.Join(", ", measured)}.");
+        Assert.True(Median(measured) < 1_800,$"A warm delivery allocated {Median(measured)} B.");
+
+        static long Median(IReadOnlyCollection<long> values)
+        {
+            var sorted = values.Order().ToArray();
+            return sorted[sorted.Length / 2];
+        }
     }
 
     [Fact]

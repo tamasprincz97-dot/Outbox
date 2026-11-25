@@ -57,12 +57,22 @@ public sealed record OutboxPartitioning
 
         -- The n-th uuid constant of a stored expression (pg_constraint.conbin), read from the node text alone: unlike
         -- pg_get_constraintdef it never opens the table, so it cannot fail on a table another session drops meanwhile.
+        -- The node text is internal to PostgreSQL: a format this regex does not match raises instead of returning NULL,
+        -- which would read as "no bound" and stop maintenance from creating partitions ahead.
         CREATE OR REPLACE FUNCTION outbox.uuid_constant(expr pg_node_tree, n integer) RETURNS uuid
-        LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $fn$
-            SELECT string_agg(lpad(to_hex((b.v::integer + 256) % 256), 2, '0'), '' ORDER BY b.k)::uuid
+        LANGUAGE plpgsql IMMUTABLE PARALLEL SAFE AS $fn$
+        DECLARE v_id uuid;
+        BEGIN
+            SELECT string_agg(lpad(to_hex((b.v::integer + 256) % 256), 2, '0'), '' ORDER BY b.k)::uuid INTO v_id
             FROM regexp_matches(expr::text, ':consttype 2950 [^\[]*:constvalue 16 \[ ([-0-9 ]+) \]', 'g') WITH ORDINALITY AS m(bytes, i),
                  regexp_split_to_table(trim(m.bytes[1]), ' ') WITH ORDINALITY AS b(v, k)
-            WHERE m.i = n
+            WHERE m.i = n;
+            IF v_id IS NULL THEN
+                RAISE EXCEPTION 'outbox: cannot read uuid constant % of a partition bounds constraint on PostgreSQL %', n, version()
+                    USING HINT = 'The pg_node_tree text format changed; outbox.uuid_constant needs an update.';
+            END IF;
+            RETURN v_id;
+        END
         $fn$;
 
         -- Every table of one parent: attached, pending detach, or standalone (detached, not dropped). Bounds come from the

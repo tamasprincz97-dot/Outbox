@@ -22,6 +22,11 @@ Size: S is under a day, M a few days, L needs its own plan or an owner run of ho
 Done since: section 1 items 1, 2, 4 and 7 (the opt-in `ChargeUnavailableAfter`, the narrowed XX000 catch, the awaited
 poll loop with a limit on the gauge query, the three interop minors); see the top of `performance/release-notes.md`.
 Item 4's gauge query still runs inside the poll loop, now with a 5-second limit.
+Then items 3, 6, 8, 10 and 11 (owner decisions of 2026-11-25): 3 raises on unreadable node text instead of a bounds
+table; 6 and 8 are documented (8's abort-without-dispose stays, as the code comment explains); 10 keeps the slab size;
+11 keeps the table and fixes the docs. Item 5 is done with Option B of the ADR-1 design: the publisher owns its connection,
+replaces it after a failed open, and alone recovers its links (`docs/superpowers/plans/2026-11-25-amqp10-owned-connection.md`).
+Item 9: deferred to just before the first publication.
 
 ## 1. Reliability and correctness fixes in the library
 

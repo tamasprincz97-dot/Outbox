@@ -199,9 +199,13 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         Volatile.Write(ref _released, Pooled);
         EndPayload();
         Count = 0;
-        // An oversized slab goes back to the shared pool; the next batch rents a fresh one.
+        // An oversized slab goes back to the shared pool; the next batch rents a fresh one, starting at the retained size.
         _written = 0;
-        if (_slab.Length > RetainedPayloadBytes) ReturnSlab();
+        if (_slab.Length > RetainedPayloadBytes)
+        {
+            _slabHint = RetainedPayloadBytes;
+            ReturnSlab();
+        }
         if (_messages.Length > RetainedDescriptors)
         {
             ArrayPool<Descriptor>.Shared.Return(_messages);

@@ -11,6 +11,7 @@ using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Xunit;
+using Xunit.Abstractions;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 
@@ -453,7 +454,7 @@ public sealed class OutboxLayoutContractTestsCollection : ICollectionFixture<Lay
 
 /// <summary>§6 tests 8 and 12: a layout against the other layout's database, and allocation parity between the layouts.</summary>
 [Collection(Name)]
-public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
+public sealed class OutboxLayoutCrossTests(LayoutDatabases databases, ITestOutputHelper output)
 {
     internal const string Name = "OutboxLayoutCrossTests";
 
@@ -488,22 +489,40 @@ public sealed class OutboxLayoutCrossTests(LayoutDatabases databases)
         // earlier tests left running and Npgsql's continuations, and whether an await completes synchronously depends on I/O
         // timing; measured one layout after the other, that moved a single layout by up to 640 B on the same code. Adjacent
         // rounds share those conditions, so the median of the paired differences cancels them.
-        var differences = new List<double>();
-        double lastSingle = 0, lastSplit = 0;
-        for (var round = 0; round < 9; round++)
+        // Warm-up: rounds of both layouts until neither layout's bytes per batch fall any more, so neither is measured on code
+        // tiered compilation has not optimized yet. At least two pairs (the first warms the pool and the prepared statements)
+        // and 2 s; at most 5 s, after which it measures anyway and says so.
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        double lastSingle = await single.RoundAsync(), lastSplit = await split.RoundAsync();
+        var warmUpPairs = 1;
+        while (clock.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            double previousSingle = lastSingle, previousSplit = lastSplit;
+            lastSingle = await single.RoundAsync();
+            lastSplit = await split.RoundAsync();
+            warmUpPairs++;
+            if (clock.Elapsed >= TimeSpan.FromSeconds(2) && lastSingle >= previousSingle && lastSplit >= previousSplit) break;
+        }
+        output.WriteLine($"Warm-up: {clock.Elapsed.TotalSeconds:F1} s, {warmUpPairs} pairs{(clock.Elapsed >= TimeSpan.FromSeconds(5) ? " (cap reached)" : "")}.");
+
+        const int Pairs = 16;
+        var differences = new List<double>(Pairs);
+        for (var pair = 0; pair < Pairs; pair++)
         {
             lastSingle = await single.RoundAsync();
             lastSplit = await split.RoundAsync();
-            if (round > 0) differences.Add(lastSplit - lastSingle); // round 0 warms the pool, the prepared statements and the JIT
+            differences.Add(lastSplit - lastSingle);
         }
         differences.Sort();
         var difference = differences[differences.Count / 2];
         var size = Math.Max(lastSingle, lastSplit);
-        // ponytail: process-wide byte counter, so allow 3% (about 50 B of a ~1.7 KB batch). One extra object per message
-        // (>= 24 B x 10 = 240 B) is above it; a per-thread counter would be exact but misses the work Npgsql continues on pool
-        // threads.
-        Assert.True(Math.Abs(difference) <= size * 0.03,
-            $"Per batch, Split minus SingleTable: median {difference:F0} B of about {size:F0} B; pairs {string.Join(", ", differences.Select(d => d.ToString("F0")))}.");
+        var pairs = string.Join(", ", differences.Select(d => d.ToString("F0")));
+        output.WriteLine($"Per batch, Split minus SingleTable: median {difference:F0} B of about {size:F0} B; pairs {pairs}.");
+        // ponytail: process-wide byte counter, so allow 5% (about 87 B of a ~1.75 KB batch): 3% failed at +66 B and -84 B on
+        // the same code. One extra object per message (>= 24 B x 10 = 240 B) is still above it; a per-thread counter would be
+        // exact but misses the work Npgsql continues on pool threads.
+        Assert.True(Math.Abs(difference) <= size * 0.05,
+            $"Per batch, Split minus SingleTable: median {difference:F0} B of about {size:F0} B; pairs {pairs}.");
     }
 
     /// <summary>One layout's warm read-and-complete loop: each round stores 1,000 rows, then reads and completes them in batches of 10.</summary>

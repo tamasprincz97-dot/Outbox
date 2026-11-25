@@ -1,6 +1,8 @@
 # ADR-1: Who owns the AMQP 1.0 connection of `RabbitMqAmqp10OutboxPublisher`
 
-**Status:** Proposed. Nothing in the code changes until the owner decides.
+**Status:** Accepted (Option B, 2026-11-25). Implemented with finding 2 below; finding 1 is not needed, because replacing
+the connection discards what it would have cleared. The `IConnection` overload is removed. Plan:
+`docs/superpowers/plans/2026-11-25-amqp10-owned-connection.md`.
 **Date:** 2026-11-15
 **Deciders:** the owner
 **Related:** `docs/superpowers/plans/2026-11-14-rabbitmq-amqp10-publisher.md` (decision 2, "the caller owns the connection",
@@ -144,11 +146,11 @@ the connection object.
 
 ## Action items (if B is chosen)
 
-1. [ ] Test first: `ASessionTheBrokerEnded_IsReplaced_AndPublishingWorksAgain` (oversized message with no local limit,
+1. [x] Test first: `ASessionTheBrokerEnded_IsReplaced_AndPublishingWorksAgain` (oversized message with no local limit,
    then a normal publish is `Published` within `RetryOpenAfter` plus a reconnect).
-2. [ ] `CreateAsync(ConnectionSettings, ...)` opens and owns the connection; `DisposeAsync` closes it after the links.
-3. [ ] Replace the connection on a failed open that is neither a missing target nor a closed connection, once per
+2. [x] `CreateAsync(ConnectionSettings, ...)` opens and owns the connection; `DisposeAsync` closes it after the links.
+3. [x] Replace the connection on a failed open that is neither a missing target nor a closed connection, once per
    `RetryOpenAfter`; close the old connection quietly.
-4. [ ] Remove or keep the `IConnection` overload (the owner's call; keeping it keeps A's limit for its callers).
-5. [ ] Release notes (breaking change), README "Publishing over AMQP 1.0", `options.md`, the lane's row setup in
-   `PublisherComparison`, the sample apps if they use the package.
+4. [x] Remove or keep the `IConnection` overload (the owner's call; keeping it keeps A's limit for its callers). Removed.
+5. [x] Release notes (breaking change), README "Publishing over AMQP 1.0", `options.md`, the lane's row setup in
+   `PublisherComparison`, the sample apps if they use the package (none does).

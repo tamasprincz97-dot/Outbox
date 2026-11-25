@@ -39,10 +39,11 @@ internal static class Amqp10Outcomes
                 return OutboxPublishResult.Published;
             // The exchange and routing key are fixed, so a missing binding releases every message. As with a basic.return on
             // AMQP 0.9.1, the dispatcher charges it only when another message of the batch was published.
+            // A link the publisher closed because its connection went down or was replaced releases what it still held:
+            // the connection's fault, not the message's.
             case OutcomeState.Released:
-                if (destination is null) return Released;
-                return open ? destination.Missing("No queue is bound for the formatted message.")
-                    : OutboxPublishResult.Outage("The AMQP connection or sender closed before the broker answered.");
+                if (!open) return OutboxPublishResult.Outage("The AMQP connection or sender closed before the broker answered.");
+                return destination is null ? Released : destination.Missing("No queue is bound for the formatted message.");
         }
         // A queue's own refusal says nothing about the link or the broker.
         switch (outcome.Exception?.Reason)
@@ -97,6 +98,21 @@ internal static class Amqp10Outcomes
 
     /// <summary>Whether the code says that the link's target does not exist, or is closed to this user.</summary>
     private static bool IsTargetGone(string code) => code is NotFound or UnauthorizedAccess or ResourceDeleted;
+
+    // Conditions a broker refuses one link's attach with: the session is fine, so replacing the connection would not help.
+    private static readonly string[] LinkFaults =
+    [
+        "amqp:resource-limit-exceeded", "amqp:precondition-failed", "amqp:invalid-field", "amqp:not-allowed",
+        "amqp:not-implemented", "amqp:resource-locked",
+    ];
+
+    /// <summary>
+    /// Whether a failed link open may mean that the session has ended, so that only a new connection opens links again.
+    /// RabbitMQ 4.4 names no condition for an open on a session it ended (the text is the reason it ended it); a refused
+    /// attach names its condition, and a missing target is <see cref="SaysTargetGone"/>.
+    /// </summary>
+    internal static bool MayMeanTheSessionEnded(string text) => !SaysTargetGone(text)
+        && !Array.Exists(LinkFaults, fault => text.Contains(fault, StringComparison.Ordinal));
 
     /// <summary>Whether the text of a failed link open names a code of <see cref="IsTargetGone"/>; the client gives no code.</summary>
     internal static bool SaysTargetGone(string text) => text.Contains(NotFound, StringComparison.Ordinal)

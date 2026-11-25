@@ -737,6 +737,93 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" }, await ReadNamesAsync());
     }
 
+    // R-4. The nested save's own message fails the id check or the serializer. The nested save must fail before it ends the
+    // outer attempt, so the outer save still writes its outbox rows with its business rows. The bad message stays pending
+    // for its context and fails the next save there too: today's behaviour for a bound message that fails the check.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task NestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows(bool withAmbient, bool serializerRefuses)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContextWithRefusingSerializer(nested);
+        Exception? nestedError = null;
+        nested.Run = async _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, serializerRefuses ? Message(RefusingSerializer.Refused) : MessageWithAnIdTooOld("bad"));
+            try { await context.SaveChangesAsync(); }
+            catch (Exception ex) { nestedError = ex; }
+        };
+        context.Products.Add(new Product { Id = 95, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        if (withAmbient) OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+
+        await context.SaveChangesAsync();
+
+        Assert.IsType(serializerRefuses ? typeof(InvalidOperationException) : typeof(ArgumentException), nestedError);
+        var expected = withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" };
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.True(await check.Products.AnyAsync(product => product.Id == 95));
+        Assert.Equal(expected, await ReadNamesAsync());
+        await Assert.ThrowsAsync(nestedError!.GetType(), () => context.SaveChangesAsync());
+        Assert.Equal(expected, await ReadNamesAsync());
+    }
+
+    [Fact]
+    public void SyncNestedSaveWithAnInvalidMessage_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows()
+    {
+        ResetAsync().GetAwaiter().GetResult();
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContextWithRefusingSerializer(nested);
+        Exception? nestedError = null;
+        nested.Run = _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, MessageWithAnIdTooOld("bad"));
+            try { context.SaveChanges(); }
+            catch (Exception ex) { nestedError = ex; }
+            return Task.CompletedTask;
+        };
+        context.Products.Add(new Product { Id = 96, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+
+        context.SaveChanges();
+
+        Assert.IsType<ArgumentException>(nestedError);
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.True(check.Products.Any(product => product.Id == 96));
+        Assert.Equal(new[] { "ambient", "outer" }, ReadNamesAsync().GetAwaiter().GetResult());
+    }
+
+    private FirstMicroserviceDbContext CreateContextWithRefusingSerializer(params IInterceptor[] additionalInterceptors) =>
+        new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString)
+            .AddInterceptors(new OutboxSaveChangesInterceptor(new RefusingSerializer(TestDataFactory.JsonOutboxSerializer), TimeProvider.System))
+            .AddInterceptors(additionalInterceptors)
+            .Options);
+
+    /// <summary>An id whose time is the Unix epoch, before the 2020-01-01 floor of the id check.</summary>
+    private static ProductAddedEvent MessageWithAnIdTooOld(string name) =>
+        Message(name) with { OutboxMessageId = new Guid("00000000-0000-7000-8000-000000000001") };
+
+    /// <summary>The JSON serializer, except that it refuses a message named <see cref="Refused"/>.</summary>
+    private sealed class RefusingSerializer(IOutboxSerializer inner) : IOutboxSerializer
+    {
+        internal const string Refused = "unserializable";
+        public OutboxContentFormat Format => inner.Format;
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload) => Serialize(outboxMessagePayload!, typeof(T));
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, System.Buffers.IBufferWriter<byte> bufferWriter) =>
+            ((IOutboxSerializer)this).Serialize(outboxMessagePayload!, typeof(T), bufferWriter);
+        public OutboxSerializedContent Serialize(object message, Type type) => message is ProductAddedEvent { Name: Refused }
+            ? throw new InvalidOperationException("The serializer refuses this message.")
+            : inner.Serialize(message, type);
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+            inner.Deserialize(data, type, format, encoding);
+    }
+
     // SaveChanges(acceptAllChangesOnSuccess: false) is EF's pattern with a retrying execution strategy: the rows stay Added
     // after a real write, so only the saved count says the attempt was written. Read as failed, the bound row is written again
     // by the next save on this context and the released ambient row by another context (23505).

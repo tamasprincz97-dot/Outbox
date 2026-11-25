@@ -180,7 +180,7 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 
 ## Direct RabbitMQ over AMQP 1.0
 
-`RabbitMqAmqp10OutboxPublisher` in `Princz.Outbox.Transport.RabbitMqAmqp10`, on `RabbitMQ.AMQP.Client` 1.4.1. Register it as `IOutboxPublisher` over a connection the host owns. It awaits the broker's outcome for each message on one sender link per routing key, allocates per message and has no batch path, so `OutboxOptions.BatchPublish` does not change it. The README section "Publishing over AMQP 1.0" has the message mapping and the outcomes.
+`RabbitMqAmqp10OutboxPublisher` in `Princz.Outbox.Transport.RabbitMqAmqp10`, on `RabbitMQ.AMQP.Client` 1.4.1. Register it as `IOutboxPublisher`; `CreateAsync(ConnectionSettings, ...)` opens a connection the publisher owns, replaces it when it can no longer open a link on it (at most once per second), and closes it at dispose. It awaits the broker's outcome for each message on one sender link per routing key, allocates per message and has no batch path, so `OutboxOptions.BatchPublish` does not change it. The README section "Publishing over AMQP 1.0" has the message mapping and the outcomes.
 
 | Option | Default | What it does | Measurement |
 |---|---|---|---|
@@ -190,7 +190,7 @@ The direct RabbitMQ adapter sends stored bytes, including the header. Set `Rabbi
 | `QueueFullRetryDelay` | null (`RetryIntervals`) | The retry delay of a message that a full queue refused (overflow `reject-publish`). It never adds an attempt | none |
 | `MaxMessageBytes` | 16,711,680 (16 MiB less 64 KiB) | A row with more body bytes is dead-lettered without being sent. The body includes the MassTransit envelope if one is used. Null sends everything | none |
 
-Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it: every publish on that connection is then an outage until the host replaces the connection and the publisher. `AnOversizedMessage_WithNoLocalLimit_EndsTheSession_AndEveryLaterPublishOnTheConnectionIsAnOutage` pins this; when it fails, the client or the broker has changed and the limit can be optional again.
+Keep `MaxMessageBytes` below the broker's `max_message_size` (16 MiB by default; the broker counts the whole message, its properties included). RabbitMQ 4.4 answers a larger message by ending the AMQP session, and client 1.4.1 has one session per connection and does not replace it. The publisher then replaces the connection: the messages in flight with the large one are an outage or interrupted until it has, and the large one, sent alone on the new connection, is dead-lettered and ends that session too. `MaxMessageBytes` saves both replacements. `ASessionTheBrokerEnded_IsReplaced_AndPublishingWorksAgain` and `Dispatch_WithOneOversizedRowAndNoLocalLimit_DeadLettersIt_AndCompletesTheRest` pin this. Not measured.
 
 What the publisher does about a link that stops working. These are fixed, not options:
 

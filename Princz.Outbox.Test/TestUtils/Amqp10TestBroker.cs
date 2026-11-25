@@ -1,4 +1,5 @@
 using RabbitMQ.Client;
+using RabbitMQ.AMQP.Client.Impl;
 using Amqp10 = RabbitMQ.AMQP.Client;
 
 namespace Princz.Outbox.Test.TestUtils;
@@ -14,20 +15,27 @@ internal sealed class Amqp10TestBroker : IAsyncDisposable
 
     private readonly RabbitMQ.Client.IConnection _amqp091;
 
-    private Amqp10TestBroker(RabbitMQ.Client.IConnection amqp091, IChannel channel, Amqp10.IConnection amqp10)
+    private Amqp10TestBroker(RabbitMQ.Client.IConnection amqp091, IChannel channel, Amqp10.IConnection amqp10, Amqp10.ConnectionSettings settings)
     {
         _amqp091 = amqp091;
         Channel = channel;
         Connection = amqp10;
+        Settings = settings;
     }
 
     internal IChannel Channel { get; }
+    /// <summary>The test's own AMQP 1.0 connection; a publisher opens its own from <see cref="Settings"/>.</summary>
     internal Amqp10.IConnection Connection { get; }
+    internal Amqp10.ConnectionSettings Settings { get; }
+
+    /// <summary>A new AMQP 1.0 connection, for the internal factory of the publisher, which closes it.</summary>
+    internal Task<Amqp10.IConnection> ConnectAsync(CancellationToken ct) => AmqpConnection.CreateAsync(Settings, null, ct);
 
     internal static async Task<Amqp10TestBroker> OpenAsync(string connectionString)
     {
         var amqp091 = await new ConnectionFactory { Uri = new Uri(connectionString) }.CreateConnectionAsync();
-        return new Amqp10TestBroker(amqp091, await amqp091.CreateChannelAsync(), await RabbitMqPublisherFixture.ConnectAmqp10Async(connectionString));
+        var settings = RabbitMqPublisherFixture.Amqp10Settings(connectionString);
+        return new Amqp10TestBroker(amqp091, await amqp091.CreateChannelAsync(), await AmqpConnection.CreateAsync(settings), settings);
     }
 
     internal static string NewName() => "outbox-amqp10-" + Guid.NewGuid().ToString("N");

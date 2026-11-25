@@ -116,17 +116,14 @@ namespace Princz.Outbox.Test.TestCases
                 return await publisher.PublishAsync(row, ct);
             }
 
-            var connection10 = await RabbitMqPublisherFixture.ConnectAmqp10Async(connectionString);
-            try
-            {
-                await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(connection10,
-                    new RabbitMqAmqp10OutboxPublisherOptions
-                    {
-                        RoutingKey = queue, WireFormats = formats, IdFormat = RabbitMqAmqp10IdFormat.Uuid,
-                    }, ct);
-                return await publisher.PublishAsync(row, ct);
-            }
-            finally { await connection10.CloseAsync(); }
+            // The publisher opens its own connection and closes it at dispose.
+            await using var amqp10Publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+                RabbitMqPublisherFixture.Amqp10Settings(connectionString),
+                new RabbitMqAmqp10OutboxPublisherOptions
+                {
+                    RoutingKey = queue, WireFormats = formats, IdFormat = RabbitMqAmqp10IdFormat.Uuid,
+                }, ct);
+            return await amqp10Publisher.PublishAsync(row, ct);
         }
 
         /// <summary>The queue's count, or 0 when it was never created (MassTransit creates <c>_skipped</c> and <c>_error</c> on first use).</summary>

@@ -38,7 +38,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         var nativeQueue = await broker.DeclareQueueAsync();
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.SendToQueue(envelopeQueue))
             .Wolverine<AmqpNativeOrder>(w => w.SendToQueue(nativeQueue));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = own, RoutingKeyForType = _ => own, IdFormat = RabbitMqAmqp10IdFormat.Uuid, WireFormats = formats,
         });
@@ -73,7 +73,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         var queue = await broker.DeclareQueueAsync();
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.SendToQueue(queue))
             .Wolverine<AmqpNativeOrder>(w => w.SendToQueue(queue));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = queue, WireFormats = formats,
         });
@@ -97,7 +97,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
             else w.SendToQueue(missing);
             w.RetryMissingDestinationAfter(Retry);
         });
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = own, WireFormats = formats,
         });
@@ -119,12 +119,16 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         var own = await broker.DeclareQueueAsync();
         var exchange = await broker.DeclareExchangeAsync();
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.Publish().EntityName(exchange));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        // Only the first connect reaches the broker, so a closed connection cannot be replaced.
+        var connects = 0;
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(ct => Interlocked.Increment(ref connects) == 1
+            ? broker.ConnectAsync(ct)
+            : Task.FromException<RabbitMQ.AMQP.Client.IConnection>(new TimeoutException("No broker.")), new()
         {
             RoutingKey = own, WireFormats = formats,
         });
         Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(Message(EnvelopeType))).Status);
-        await broker.Connection.CloseAsync();
+        await publisher.Connection.CloseAsync();
         Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(Message(EnvelopeType))).Status);
     }
 
@@ -134,7 +138,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         await using var broker = await OpenAsync();
         var own = await broker.DeclareQueueAsync();
         var formats = new OutboxWireFormats().Wolverine<AmqpNativeOrder>(w => w.SendToQueue(own));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = own, WireFormats = formats,
         });
@@ -149,7 +153,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         await using var broker = await OpenAsync();
         var queue = await broker.DeclareQueueAsync();
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.SendToQueue(queue));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = queue, WireFormats = formats,
         });
@@ -176,9 +180,10 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         await using var broker = await OpenAsync();
         var queue = await broker.DeclareQueueAsync();
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.ToTopic("kafka-only"));
-        await Assert.ThrowsAsync<InvalidOperationException>(() => RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection,
+        // Checked before anything connects: a connect would fail with another exception.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => RabbitMqAmqp10OutboxPublisher.CreateAsync(
+            _ => Task.FromException<RabbitMQ.AMQP.Client.IConnection>(new TimeoutException()),
             new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = queue, WireFormats = formats }).AsTask());
-        Assert.Empty(broker.Connection.Publishers);
     }
 
     [Fact]
@@ -188,7 +193,7 @@ public sealed class RabbitMqAmqp10WireFormatTests(RabbitMqPublisherFixture fixtu
         var queue = await broker.DeclareQueueAsync();
         var row = Message(EnvelopeType);
         var formats = new OutboxWireFormats().MassTransit<AmqpEnvelopeOrder>(m => m.SendToQueue(queue));
-        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Connection, new()
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(broker.Settings, new()
         {
             RoutingKey = queue, WireFormats = formats, MaxMessageBytes = row.Content.Length,
         });

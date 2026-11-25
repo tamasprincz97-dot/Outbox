@@ -307,6 +307,18 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
 
     // ------------------------------------------------------------------ schema
 
+    [Fact]
+    public async Task UuidConstant_OfAnExpressionItCannotRead_RaisesInsteadOfReturningNull()
+    {
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.SingleTable, partitioned: true);
+        await using (var create = db.Source.CreateCommand("CREATE TABLE outbox.not_bounds (x int CONSTRAINT not_bounds_x CHECK (x > 0))"))
+            await create.ExecuteNonQueryAsync();
+
+        var error = await Assert.ThrowsAsync<PostgresException>(() => ScalarAsync<Guid>(db.Source,
+            "SELECT outbox.uuid_constant(conbin, 1) FROM pg_constraint WHERE conname = $1", "not_bounds_x"));
+        Assert.Contains("cannot read uuid constant 1", error.MessageText, StringComparison.Ordinal);
+    }
+
     [Theory]
     [MemberData(nameof(Layouts))]
     public async Task EnableSql_PartitionsEveryTable_Contiguously_WithTheMigrationsKeysAndIndexes_AndNoForeignKeyOrDefault(OutboxStorageLayout layout)

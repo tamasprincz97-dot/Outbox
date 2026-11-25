@@ -152,6 +152,10 @@ dotnet $dll stall --stall every --rate 5000 --every 10000 --out artifacts/stall/
 dotnet $dll stall --stall first --out artifacts/stall/first.json               # about 20 s
 ```
 
+Warm-up and tiered compilation: the stall arm warms up by time (`--warmup 5` seconds, open loop) before it measures, which
+is longer than tier-1 promotion of the dispatch path takes (about 1.5 s for Npgsql's paths in the inbox test). The gate
+spawns no child processes, so it sets no `DOTNET_TC_CallCountingDelayMs`; keep `--warmup` at 2 s or more.
+
 - `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep more
   than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and an overloaded run is
   invalid), with an open-loop producer at `--rate`

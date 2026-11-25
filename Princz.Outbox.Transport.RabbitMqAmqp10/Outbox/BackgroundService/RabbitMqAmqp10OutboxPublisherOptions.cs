@@ -53,13 +53,9 @@ public sealed class RabbitMqAmqp10OutboxPublisherOptions
 
     /// <summary>Messages with more content bytes than this are dead-lettered without being sent. The default is
     /// <see cref="DefaultMaxMessageBytes"/>, which fits a broker with the default max_message_size; set it a little below
-    /// your broker's limit when that differs. Null sends everything, which is safe only when no row can exceed the
-    /// broker's limit: a message over it interrupts the messages in flight with it, and RabbitMQ 4.4 ends the session over
-    /// it, after which RabbitMQ.AMQP.Client 1.4.1 can open no link on that connection. Every publish is then an outage
-    /// until the host replaces the connection and the publisher, and the same row ends the next session too.</summary>
+    /// your broker's limit when that differs. Null sends everything: a message over the broker's limit interrupts the
+    /// messages in flight with it, and RabbitMQ 4.4 ends the session over it, after which RabbitMQ.AMQP.Client 1.4.1 can
+    /// open no link on that connection. The publisher then replaces the connection, and the message, sent alone on the new
+    /// one, is dead-lettered and ends that session too: two replacements, during which publishes are an outage.</summary>
     public int? MaxMessageBytes { get; set; } = DefaultMaxMessageBytes;
-
-    /// <summary>For tests: how long a sender may stay not open under an open connection before the publisher replaces it.
-    /// The client reattaches each sender after a recovery, about a second per sender, and gives up after two attempts.</summary>
-    internal TimeSpan SenderRecoveryGrace { get; set; } = TimeSpan.FromSeconds(30);
 }
