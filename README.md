@@ -23,7 +23,7 @@ The library is thirteen packages, named by what they do and then by the technolo
 | `Princz.Outbox.Transport.RabbitMq` | `RabbitMqOutboxPublisher` (AMQP 0.9.1) | RabbitMQ.Client |
 | `Princz.Outbox.Transport.Wolverine` | `WolverineOutboxPublisher` | WolverineFx.RabbitMQ |
 | `Princz.Outbox.Transport.RabbitMqAmqp10` | `RabbitMqAmqp10OutboxPublisher` (AMQP 1.0) | RabbitMQ.AMQP.Client |
-| `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit |
+| `Princz.Outbox.Transport.MassTransit` | `AddMassTransitOutboxPublisher`, `MassTransitOutboxPublisher`, `InboxConsumer<T>` (a wrapper over `InboxProcessor`) | MassTransit 8 (`[8.5.12, 9.0)`; v9 needs a paid licence, and `OutboxWireFormats` reaches v9 consumers without this package) |
 | `Princz.Outbox.Transport.Kafka` | `KafkaOutboxPublisher` | Confluent.Kafka (librdkafka, a native library) |
 | `Princz.Outbox.Transport.KafkaDekaf` | `KafkaDekafOutboxPublisher`, the same records through a Kafka client written in C# | Dekaf |
 | `Princz.Outbox.Transport.Nats` | `NatsOutboxPublisher` | NATS.Client.JetStream |
