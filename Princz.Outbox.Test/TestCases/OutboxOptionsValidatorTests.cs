@@ -150,6 +150,93 @@ public class OutboxOptionsValidatorTests
         Assert.Throws<ArgumentException>(() => new ServiceCollection().AddOutboxListenNotify(source, "Bad Channel"));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void NonPositiveMaxIdAge_IsRejected(int seconds)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { MaxIdAge = TimeSpan.FromSeconds(seconds) });
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.", result.FailureMessage);
+    }
+
+    [Fact]
+    public void PositiveMaxIdAge_IsAllowed()
+        => Assert.True(Validator.Validate(null, new OutboxOptions { MaxIdAge = TimeSpan.FromDays(1) }).Succeeded);
+
+    [Theory]
+    [InlineData(nameof(OutboxOptions.BatchReadTimeout), 0)]
+    [InlineData(nameof(OutboxOptions.BatchReadTimeout), -1)]
+    [InlineData(nameof(OutboxOptions.PublishBatchTimeout), 0)]
+    [InlineData(nameof(OutboxOptions.PublishBatchTimeout), -1)]
+    public void NonPositivePhaseTimeout_IsRejected(string option, int seconds)
+    {
+        var options = new OutboxOptions();
+        typeof(OutboxOptions).GetProperty(option)!.SetValue(options, TimeSpan.FromSeconds(seconds));
+
+        var result = Validator.Validate(null, options);
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be positive.", result.FailureMessage);
+    }
+
+    public static TheoryData<TimeSpan[]?> InvalidRetryIntervals => new()
+    {
+        null,
+        Array.Empty<TimeSpan>(),
+        new[] { TimeSpan.FromSeconds(-1) },
+        new[] { TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(-1) },
+    };
+
+    [Theory]
+    [MemberData(nameof(InvalidRetryIntervals))]
+    public void RetryIntervals_EmptyOrWithANegativeDelay_IsRejected(TimeSpan[]? intervals)
+    {
+        var result = Validator.Validate(null, new OutboxOptions { RetryIntervals = intervals! });
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.RetryIntervals)} must contain nonnegative retry delays.", result.FailureMessage);
+    }
+
+    [Fact]
+    public void RetryIntervals_ZeroDelay_IsAllowed()
+        => Assert.True(Validator.Validate(null, new OutboxOptions { RetryIntervals = [TimeSpan.Zero, TimeSpan.FromSeconds(1)] }).Succeeded);
+
+    [Fact]
+    public void ZeroInboxRetention_IsRejectedAsNonPositive_BeforeTheReplayWindowCheck()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { InboxRetentionDuration = TimeSpan.Zero });
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.InboxRetentionDuration)} must be positive.", result.FailureMessage);
+    }
+
+    [Theory]
+    [InlineData(nameof(OutboxOptions.PollInterval))]
+    [InlineData(nameof(OutboxOptions.CleanupInterval))]
+    [InlineData(nameof(OutboxOptions.RetryPollInterval))]
+    [InlineData(nameof(OutboxOptions.BatchReadTimeout))]
+    [InlineData(nameof(OutboxOptions.PublishBatchTimeout))]
+    public void Timer_AtTheLongestATimerAccepts_IsAllowed_AndOneMillisecondMoreIsRejected(string option)
+    {
+        var longestTimer = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        var property = typeof(OutboxOptions).GetProperty(option)!;
+
+        var atLimit = new OutboxOptions();
+        property.SetValue(atLimit, longestTimer);
+        Assert.True(Validator.Validate(null, atLimit).Succeeded);
+
+        var overLimit = new OutboxOptions();
+        property.SetValue(overLimit, longestTimer + TimeSpan.FromMilliseconds(1));
+        var result = Validator.Validate(null, overLimit);
+        Assert.True(result.Failed);
+        Assert.Equal(
+            $"{nameof(OutboxOptions.PollInterval)}, {nameof(OutboxOptions.CleanupInterval)}, {nameof(OutboxOptions.RetryPollInterval)}, " +
+            $"{nameof(OutboxOptions.BatchReadTimeout)} and {nameof(OutboxOptions.PublishBatchTimeout)} must each be at most {longestTimer.TotalDays:0.#} days.",
+            result.FailureMessage);
+    }
+
     [Fact]
     public void InboxRetentionShorterThanReplayWindow_IsRejected()
     {
