@@ -378,25 +378,90 @@ Lower priority because their audiences are smaller.
   the inbox middleware of point 3.
 - **Licence angle.** MassTransit v9 is commercial; v8 is Apache-2.0. A team that stays on MassTransit 8 for
   consuming and replaces its outbox with this library avoids the v9 licence for that part. Worth one line in the
-  README, without legal advice.
+  README, without legal advice. Section 7 covers the licence, v8's end of support and the open-source fork.
 
-## 7. Recommended order
+## 7. MassTransit's licence, v8's end of support, and the open-source fork
+
+### What the library depends on today
+
+- `Princz.Outbox.Transport.MassTransit` references MassTransit 8.5.12 (`Directory.Packages.props`), which is
+  Apache-2.0. Nothing in the library references the commercial v9.
+- The integration has two layers, and only one of them depends on MassTransit's packages:
+  - **Wire level** (`OutboxWireFormats` on the AMQP 0.9.1, AMQP 1.0, Kafka and NATS publishers). The publishers write
+    the MassTransit envelope or raw JSON themselves and reference no MassTransit package. Any consumer that reads
+    MassTransit's wire format reads it: v8, v9, or a fork. The licence question does not touch this layer. It is also
+    the faster path: 7,408 msg/s against 2,811 msg/s for publishing through `IBus` in the publisher comparison
+    (`benchmarks/Outbox.Comparisons/results/publishers-final`).
+  - **Package level**: `MassTransitOutboxPublisher` (publishes through `IBus`) and `InboxConsumer<T>` (a MassTransit
+    consumer base class). These compile against MassTransit 8.5.12.
+
+### The licence and the end of v8 support
+
+- MassTransit v9 needs a paid licence at run time (`MT_LICENSE`, `MT_LICENSE_PATH` or `cfg.SetLicense(...)`), also on
+  CI agents that run integration tests.
+- v8 stays Apache-2.0, and that grant on the published v8 packages cannot be withdrawn. 8.5.12 shipped on 21 October
+  2026.
+- When v9 was announced (April 2025), the vendor promised security patches and critical fixes for v8 "through at
+  least the end of 2026". Its current documentation gives no end date. From January 2027, assume v8 may receive no
+  more fixes. Then the package-level integration depends on a library that may go unpatched.
+- If this library moved its MassTransit package to v9, every user of that package would need a MassTransit licence.
+
+### The open-source fork: OpenTransit
+
+- **Where.** github.com/OpenTransitLab/OpenTransit, "a free, open-source fork of MassTransit v8 for .NET 10+, built as
+  a community alternative after MassTransit v9 went commercial". It is the only fork with activity found on
+  2026-11-26.
+- **State on 2026-11-26** (read through GitHub's and NuGet's APIs):
+  - 137 stars, 6 forks, 0 open issues;
+  - no GitHub releases, and no NuGet packages found under its own name or owner;
+  - the recent commits (to 28 October 2026) are mostly merges of upstream MassTransit's v8 development branch, plus
+    "Ported RabbitMQ reconnect fixes from version 9" and an update to 8.5.12;
+  - the README, package names and namespaces are still MassTransit's.
+- **What that means.** Today it is a v8 mirror kept patched by one maintainer, not a separate product. There is
+  nothing different to integrate with: its API is v8's. If it starts publishing its own packages (new package ids,
+  same namespaces), the existing code compiles against it unchanged; only a second package build is needed.
+- **The signal to act on.** Published packages and patches that continue after upstream v8 support ends. Until both
+  happen, integrating with the fork would mean depending on an unreleased repository.
+
+### What to do
+
+1. **Make the wire-level interop the primary MassTransit path,** and say so first in the README. It works with
+   every MassTransit variant, needs no licence and is faster. Keep `MassTransitOutboxPublisher` for teams that need
+   MassTransit's own send pipeline.
+2. **Keep the package on v8 and cap it below 9.0.** Today `Directory.Packages.props` pins `8.5.12`, which NuGet reads
+   as `>= 8.5.12` with no upper bound, so a user's own reference to v9 is accepted. Declare the range `[8.5.12,9.0)`
+   in the package's dependency so NuGet never resolves v9 for it, and record the cap in the release notes.
+3. **Keep the MassTransit-dependent code small and in one package.** Only `MassTransitOutboxPublisher` and
+   `InboxConsumer<T>` (and later the bus-outbox drop-in and the inbox filter from section 6) depend on MassTransit's
+   API. That keeps a second build against OpenTransit, or a later removal, cheap.
+4. **Watch OpenTransit.** Check in January 2027, after upstream v8 support is due to end: if the fork ships packages
+   and keeps patching, add a `Princz.Outbox.Transport.OpenTransit` build of the same source.
+5. **Give Wolverine more weight.** It is MIT-licensed, so teams leaving MassTransit for licence reasons often go
+   there. The Wolverine inbox middleware and the Wolverine sample (section 6, points 3 and 5) move up.
+6. **The MassTransit bus-outbox drop-in (section 6) becomes more valuable.** Teams that stay on free v8 for consuming
+   can swap only the outbox for this library. Build it against the v8 API so it also runs on OpenTransit.
+
+## 8. Recommended order
 
 1. G2 (health checks), and a run of the suite on .NET 11 (G1): lowest risk; a `net11.0` target only when needed.
-2. The interop ease-of-use items 1, 2 and 5 (presets, stronger start-up checks, samples) and the README fix at line
-   532: they make what already exists usable.
+2. The interop ease-of-use items 1, 2 and 5 (presets, stronger start-up checks, samples), the README fix at line 532,
+   and section 7's items 1 and 2 (wire level first in the README, the `[8.5.12,9.0)` cap): they make what already
+   exists usable and keep users off the paid version.
 3. G3 (headers), then G4 (delayed delivery) and G5 (expiry), which reuse the header or column work.
-4. The MassTransit bus-outbox drop-in and the inbox filter (section 6), then the Wolverine inbox middleware.
+4. The Wolverine inbox middleware, then the MassTransit bus-outbox drop-in and the inbox filter (section 6), built
+   against the v8 API.
 5. G7 (Azure Service Bus, then SQS).
 6. G6 (ordering per key) with its own design document, then the stream and Kafka key items that depend on it.
 7. G12 (SQL Server) only on a real user's request.
+8. In January 2027: check OpenTransit (section 7, item 4).
 
 Each item needs a plan with tests and, for anything on the dispatch path, a measurement before it is described as
 measured.
 
-## 8. Not checked
+## 9. Not checked
 
 - No competitor feature was tried; the comparison relies on their documentation.
 - No item here is prototyped, and the effort column is a guess.
 - The suite was not run on .NET 11 (G1), and the EF inbox session question (G9) was not checked.
 - Whether the AMQP 0.9.1 and AMQP 1.0 publishers behave correctly against a stream queue is not tested.
+- The OpenTransit facts are from one day's reading of its repository; its maintainers were not asked about plans.
