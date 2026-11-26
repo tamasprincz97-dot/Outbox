@@ -32,6 +32,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Already transitive; listed directly because Stryker.NET looks for the project to mutate among direct references only (mutation/README.md). -->
+    <ProjectReference Include="..\Princz.Outbox\Princz.Outbox.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.RabbitMq\Princz.Outbox.Transport.RabbitMq.csproj" />
     <ProjectReference Include="..\Princz.Outbox.Transport.MassTransit\Princz.Outbox.Transport.MassTransit.csproj" />
