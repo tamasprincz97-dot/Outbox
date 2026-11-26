@@ -7,7 +7,7 @@ namespace Princz.Outbox.Persistence.EFCore;
 public sealed class InboxMessageEntity
 {
     public Guid MessageId { get; set; }
-    /// <summary>The consumer's <c>InboxConsumer&lt;T&gt;.ConsumerId</c>.</summary>
+    /// <summary>The consumer id passed to <c>InboxProcessor.ProcessAsync</c> (<c>InboxConsumer&lt;T&gt;.ConsumerId</c> for a MassTransit consumer).</summary>
     public int ConsumerId { get; set; }
     /// <summary>Stamped by the database (clock_timestamp()) when the marker is inserted.</summary>
     public DateTime ProcessedOnUtc { get; set; }

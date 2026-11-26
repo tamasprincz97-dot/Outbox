@@ -1,59 +1,30 @@
-using System.Diagnostics;
-using System.Runtime.CompilerServices;
 using MassTransit;
 using Microsoft.Extensions.Logging;
 
 namespace Princz.Outbox.Transport.MassTransit;
 
-/// <summary>Deduplicates through the repository's database transaction alone.</summary>
+/// <summary>
+/// A MassTransit consumer that deduplicates through the repository's database transaction alone: a wrapper over
+/// <see cref="InboxProcessor.ProcessAsync{TState}"/>, keyed on the message's <see cref="IOutboxEvent.OutboxMessageId"/> and
+/// <see cref="ConsumerId"/>. A consumer on another transport calls the processor directly.
+/// </summary>
 public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class, IOutboxEvent
 {
     private readonly IInboxRepository _inboxRepository = inboxRepository;
     private readonly ILogger<InboxConsumer<T>> _logger = logger;
     private int? _consumerId;
 
+    /// <summary>
+    /// Runs <see cref="InboxProcessor.ProcessAsync{TState}"/> for the delivery with this consumer's logger. The task completes
+    /// for a duplicate too, so MassTransit acknowledges it; an unset <see cref="IOutboxEvent.OutboxMessageId"/> fails it with
+    /// <see cref="ArgumentException"/> before any database work.
+    /// </summary>
     public async Task Consume(ConsumeContext<T> context)
     {
-        var ct = context.CancellationToken;
         var message = context.Message;
-        // A producer outside this library may leave the id unset; deduplicating on it would drop every later message.
-        var messageId = OutboxEventId.Of(message);
-        var consumerId = _consumerId ??= ConsumerId;
-
-        using (OutboxLogger.BeginMessageScope(_logger, messageId))
-        {
-            // The marker remains uncommitted until the handler succeeds. PostgreSQL
-            // serializes conflicting inserts; an unfinished delivery is never acked.
-            await _inboxRepository.ExecuteProcessingAsync(
-                static (state, token) => state.Consumer.ProcessAsync(state.Message, state.MessageId, state.ConsumerId, token),
-                (Consumer: this, Message: message, MessageId: messageId, ConsumerId: consumerId), ct);
-        }
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask ProcessAsync(T message, Guid messageId, int consumerId, CancellationToken ct)
-    {
-        await using var session = await _inboxRepository.BeginProcessingAsync(messageId, consumerId, ct);
-        if (session is null)
-        {
-            OutboxInstrumentation.InboxDuplicatesDetected.Add(1);
-            OutboxLogger.LogInboxDuplicateMessage(_logger, messageId);
-            return;
-        }
-
-        var histogram = OutboxInstrumentation.InboxHandlerDuration;
-        var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
-        try
-        {
-            // Session disposal rolls back the marker and enlisted writes after a failed handler.
-            await ConsumeMessage(message, session, ct);
-            await session.CommitAsync(ct);
-        }
-        finally
-        {
-            if (handlerStarted != 0)
-                histogram.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
-        }
+        await InboxProcessor.ProcessAsync(_inboxRepository, message.OutboxMessageId, _consumerId ??= ConsumerId,
+            static (state, session, ct) => new ValueTask(state.Consumer.ConsumeMessage(state.Message, session, ct)),
+            (Consumer: this, Message: message), _logger, context.CancellationToken);
     }
 
     /// <summary>
@@ -63,9 +34,10 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     protected abstract Task ConsumeMessage(T message, IInboxProcessingSession session, CancellationToken ct);
 
     /// <summary>
-    /// The dedup key's consumer half: a stable 32-bit FNV-1a hash of the consumer's full type name, so renaming or
-    /// moving the class changes it and re-admits messages still inside the inbox retention window. A generic consumer's
-    /// type arguments count by namespace and name only, so an assembly version bump keeps the id.
+    /// The dedup key's consumer half: <see cref="InboxConsumerId.Of(Type)"/> of the consumer's type, a stable 32-bit FNV-1a
+    /// hash of its full type name, so renaming or moving the class changes it and re-admits messages still inside the inbox
+    /// retention window. A generic consumer's type arguments count by namespace and name only, so an assembly version bump
+    /// keeps the id.
     /// </summary>
     /// <remarks>
     /// Two consumers of the same message whose names hash alike would share markers, so one would skip what the other
