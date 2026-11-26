@@ -43,7 +43,7 @@ including tests and docs, not including measurement runs.
 
 | # | Gap | Who has it | Blocks | Effort | Risk |
 |---|---|---|---|---|---|
-| G1 | .NET 8 target | CAP (net8/9/10), MassTransit, Wolverine, Brighter | every team still on .NET 8 LTS | 2-4 | low |
+| G1 | .NET 11 run and target next to .NET 10 | competitors ship per runtime | nothing today (a `net10.0` package runs on .NET 11) | 1-3 | low |
 | G2 | Health checks | Wolverine, Brighter, CAP | Kubernetes readiness and liveness | 1-2 | low |
 | G3 | Custom headers per message | all | tenant ids, schema versions, routing metadata | 3-5 | medium (schema) |
 | G4 | Delayed or scheduled delivery | all five | timeouts, reminders, sagas | 3-5 | medium |
@@ -66,19 +66,21 @@ is the better way to reach those users.
 
 ## 4. The gaps in detail
 
-### G1. A .NET 8 target
+### G1. A .NET 11 target next to .NET 10
 
-- **What is missing.** Every project targets `net10.0` only. .NET 8 is the LTS many teams run until November 2026,
-  and .NET 9 is still in support. CAP ships for .NET 8, 9 and 10.
-- **Why it matters.** It is the cheapest way to reach the most users: no feature changes, only reach.
-- **Design sketch.** `<TargetFrameworks>net8.0;net10.0</TargetFrameworks>` in the library projects (not the tests
-  and benchmarks at first). Find the .NET 9 and 10 APIs in use (for example `Lock`, newer `Guid.CreateVersion7`,
-  collection expressions over new types, `Task.WhenEach`) and either polyfill them or guard them with `#if NET10_0`.
-  EF Core 10 and Npgsql 10 do not run on .NET 8, so the EF and Npgsql packages need their 8.x or 9.x versions per
-  target, and the migrations must still compare equal to `outbox.sql`.
-- **Tests.** Run the suite on both targets in CI; the `PackageBoundaryTests` rules apply per target.
-- **Risk.** The performance work leans on .NET 10 codegen; .NET 8 numbers will differ and need their own baseline.
-  Describe .NET 8 as supported, not as measured.
+- **No older target.** Support for .NET 8 (LTS) and .NET 9 (STS) ended on 10 November 2026, so a `net8.0` target is
+  not worth adding. Competitors that still list it (CAP lists .NET 8, 9 and 10) target a runtime without security
+  fixes.
+- **What is missing.** .NET 11 shipped in November 2026 (this machine has SDK 11.0.100 and runtime 11.0.0), and the
+  supported runtimes are now .NET 10 (LTS) and .NET 11 (STS). Every project targets `net10.0` only. A `net10.0`
+  package runs on .NET 11 as it is, so nothing is blocked; a second target only matters when a dependency ships
+  .NET 11-only builds or the library wants a .NET 11 API.
+- **Design sketch.** Run the suite on the .NET 11 runtime first (`DOTNET_ROLL_FORWARD=Major` or a test project that
+  targets `net11.0`) to find breaks. Add `net11.0` to `<TargetFrameworks>` only when EF Core 11 and Npgsql 11 are
+  wanted, since the EF and Npgsql packages then differ per target and the migrations must still compare equal to
+  `outbox.sql`.
+- **Risk.** The performance numbers were taken on .NET 10; .NET 11 numbers need their own baseline. Describe .NET 11 as
+  supported, not as measured.
 
 ### G2. Health checks
 
@@ -380,7 +382,7 @@ Lower priority because their audiences are smaller.
 
 ## 7. Recommended order
 
-1. G1 (.NET 8 target) and G2 (health checks): widest reach, lowest risk.
+1. G2 (health checks), and a run of the suite on .NET 11 (G1): lowest risk; a `net11.0` target only when needed.
 2. The interop ease-of-use items 1, 2 and 5 (presets, stronger start-up checks, samples) and the README fix at line
    532: they make what already exists usable.
 3. G3 (headers), then G4 (delayed delivery) and G5 (expiry), which reuse the header or column work.
@@ -396,5 +398,5 @@ measured.
 
 - No competitor feature was tried; the comparison relies on their documentation.
 - No item here is prototyped, and the effort column is a guess.
-- The .NET 8 API audit (G1) and the EF inbox session question (G9) were not done.
+- The suite was not run on .NET 11 (G1), and the EF inbox session question (G9) was not checked.
 - Whether the AMQP 0.9.1 and AMQP 1.0 publishers behave correctly against a stream queue is not tested.
