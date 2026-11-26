@@ -2,8 +2,19 @@ using System.Collections.Concurrent;
 
 namespace Princz.Outbox;
 
-/// <summary>The default <c>InboxConsumer&lt;T&gt;.ConsumerId</c>: 32-bit FNV-1a over the UTF-16 code units of the type's stable name.</summary>
-internal static class InboxConsumerId
+/// <summary>
+/// The default consumer half of the inbox dedup key: a 32-bit FNV-1a hash over the UTF-16 code units of a consumer type's
+/// stable name. <c>InboxConsumer&lt;T&gt;.ConsumerId</c> defaults to <see cref="Of(Type)"/> of the consumer's type, so a
+/// consumer on another transport that passes the same value to <see cref="InboxProcessor.ProcessAsync{TState}"/> shares its
+/// markers.
+/// </summary>
+/// <remarks>
+/// The value is stored in every inbox row, so it never changes between versions; tests pin it. Renaming or moving a consumer
+/// type changes its id and re-admits messages still inside the inbox retention window; to keep an id across a rename, store
+/// today's value as a constant. Two consumers of one message whose names hash alike share markers, so one skips what the
+/// other processed; the odds are about n^2 / 2^33 for n consumers.
+/// </remarks>
+public static class InboxConsumerId
 {
     // MassTransit builds a consumer per message, and a generic consumer's stable name is a new string each time.
     // ponytail: keeps every consumer type alive, so a collectible assembly's consumer cannot unload; use a
@@ -14,7 +25,17 @@ internal static class InboxConsumerId
     private const uint FnvPrime = 16777619u;
     private const int BitsPerByte = 8;
 
-    internal static int Of(Type consumerType) => Ids.GetOrAdd(consumerType, static type => Of(StableName(type)));
+    /// <summary>
+    /// The id of <paramref name="consumerType"/>: the hash of its full name, where a closed generic type spells its type
+    /// arguments by namespace and name only, so an assembly version bump keeps the id. Cached per type, so a call allocates
+    /// nothing after the first for that type.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="consumerType"/> is null.</exception>
+    public static int Of(Type consumerType)
+    {
+        ArgumentNullException.ThrowIfNull(consumerType);
+        return Ids.GetOrAdd(consumerType, static type => Of(StableName(type)));
+    }
 
     internal static int Of(string name)
     {
