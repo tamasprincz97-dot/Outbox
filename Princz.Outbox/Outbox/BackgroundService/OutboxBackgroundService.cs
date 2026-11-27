@@ -132,8 +132,10 @@ internal sealed class OutboxBackgroundService(
         try
         {
             var (oldest, deadLetters) = await store.GetBacklogAsync(limit.Token);
-            OutboxInstrumentation.OldestPendingAgeSeconds =
+            var ageSeconds =
                 oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
+            OutboxInstrumentation.OldestPendingAgeSeconds = ageSeconds;
+            dispatchState?.PendingAgeRefreshed(TimeSpan.FromSeconds(ageSeconds));
             if (deadLetters is { } count) OutboxInstrumentation.DeadLetterCount = count;
         }
         // ponytail: a failed refresh keeps the last value and is not logged; the drain hits the same database and logs it.

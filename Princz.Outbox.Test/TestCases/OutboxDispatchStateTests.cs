@@ -91,6 +91,30 @@ public class OutboxDispatchStateTests
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(OutboxDispatchState));
     }
 
+    [Fact]
+    public async Task Refresh_WritesThePendingAgeToItsOwnState()
+    {
+        var clock = new SettableClock(T0);
+        var state = new OutboxDispatchState();
+        await using var services = new ServiceCollection().BuildServiceProvider();
+        var options = Options.Create(new OutboxOptions());
+        using var worker = new OutboxBackgroundService(options, NullLogger<OutboxBackgroundService>.Instance, new OutboxNotifier(),
+            new OutboxPipeline(services.GetRequiredService<IServiceScopeFactory>(), options), clock,
+            new BacklogStore(T0.UtcDateTime.AddSeconds(-42)), state);
+
+        Assert.Equal(TimeSpan.Zero, state.OldestPendingAge);
+        await worker.RefreshOldestPendingAgeAsync(default);
+        Assert.Equal(TimeSpan.FromSeconds(42), state.OldestPendingAge);
+    }
+
+    private sealed class BacklogStore(DateTime oldest) : IOutboxStore
+    {
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => ValueTask.FromResult(new OutboxBacklog(oldest, 0));
+    }
+
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, OutboxDispatchState state, TimeProvider clock) =>
         new(store, publisher, Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance, clock, state);
 

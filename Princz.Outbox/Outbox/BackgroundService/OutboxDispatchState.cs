@@ -16,6 +16,7 @@ public sealed class OutboxDispatchState
     private long _workerStarted;
     private long _lastFreshBatchStarted;
     private long _outageSince;
+    private long _oldestPendingAge; // TimeSpan ticks
 
     /// <summary>When the background worker of this process started; null when no worker runs here (dispatcher only).</summary>
     public DateTimeOffset? WorkerStartedAt => Read(ref _workerStarted);
@@ -30,11 +31,13 @@ public sealed class OutboxDispatchState
     public DateTimeOffset? OutageSince => Read(ref _outageSince);
 
     /// <summary>
-    /// Age of the oldest message dispatchable now, as the <c>outbox.oldest_pending_age</c> gauge reports it: refreshed by the
-    /// worker at most every 5 seconds, zero when nothing is pending or nothing refreshed it. Process-wide, like the gauge, so two
-    /// hosts in one process share it.
+    /// Age of the oldest message dispatchable now (a fresh one, or a retry already due), the value the worker last gave the
+    /// <c>outbox.oldest_pending_age</c> gauge: refreshed at most every 5 seconds; zero when nothing is pending, when no worker
+    /// runs here, or before its first refresh. A failed refresh keeps the last value. Unlike the gauge, it belongs to this host.
     /// </summary>
-    public static TimeSpan OldestPendingAge => TimeSpan.FromSeconds(OutboxInstrumentation.OldestPendingAgeSeconds);
+    public TimeSpan OldestPendingAge => TimeSpan.FromTicks(Volatile.Read(ref _oldestPendingAge));
+
+    internal void PendingAgeRefreshed(TimeSpan age) => Volatile.Write(ref _oldestPendingAge, age.Ticks);
 
     internal void WorkerStarted(DateTimeOffset now) => Volatile.Write(ref _workerStarted, now.UtcTicks);
 
