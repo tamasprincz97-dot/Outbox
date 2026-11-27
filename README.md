@@ -30,6 +30,7 @@ The library is thirteen packages, named by what they do and then by the technolo
 | `Princz.Outbox.Serialization.MemoryPack` | `AddMemoryPackSerializer` | MemoryPack |
 | `Princz.Outbox.Serialization.MessagePack` | `AddRabbitMqOutboxSerializer`, `AddMessagePackOutboxSerializer` | MessagePack |
 | `Princz.Outbox.Compression.Zstd` | `AddZstdDictionaryOutboxSerializer` | ZstdSharp |
+| `Princz.Outbox.Diagnostics.HealthChecks` | `AddOutboxChecks`: backlog, broker and worker health checks ([Health checks](#health-checks)) | Microsoft.Extensions.Diagnostics.HealthChecks |
 
 A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
 
@@ -732,6 +733,33 @@ Limits to know before choosing it:
 - In the batch path and the isolated retry, a send that waits for topic metadata or for room in the client's buffer cannot be canceled, because the client may still read the message: it can pass its deadline by up to the maximum block.
 - With `OutboxOptions.BatchPublish` and more than one dispatch lane, a batch waits for the sends of the other lanes: the client's flush, which the batch path needs, first waits for everything the producer holds, on every partition. A slow partition then holds back batches for the others. Not measured yet; leave `BatchPublish` off for this publisher where that matters, since single publishes do not flush.
 - A `transactional.id` is not supported, and the publisher cannot see one in the configuration.
+
+## Health checks
+
+`Princz.Outbox.Diagnostics.HealthChecks` adds three checks that read the dispatcher's state in this process. A probe
+queries neither the database nor the broker.
+
+```csharp
+builder.Services.AddHealthChecks().AddOutboxChecks(o => o.UnhealthyOutage = TimeSpan.FromMinutes(5));
+
+app.MapHealthChecks("/health/live", new() { Predicate = r => r.Tags.Contains("live") });
+app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Tags.Contains("ready") });
+```
+
+| Check | Tags | Reports |
+|---|---|---|
+| `outbox-backlog` | `outbox` | `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge` (5 min). Never `Unhealthy` |
+| `outbox-broker` | `outbox`, `ready` | `Unhealthy` when the fresh lane's broker outage has lasted longer than `UnhealthyOutage` (2 min) |
+| `outbox-worker` | `outbox`, `live` | `Unhealthy` when no fresh batch has started for longer than `StallAfter` (125 s at the default options); `Healthy` when this process runs no worker |
+
+- A backlog never fails a probe, on purpose: it is shared by every instance, and taking instances out of service would
+  slow the drain. ASP.NET Core answers 200 for `Degraded` unless `ResultStatusCodes` says otherwise.
+- The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Its default
+  covers one batch's read, publish and save limits, the longest pause after an outage or an error, and one poll; set
+  `StallAfter` when you change those options a lot.
+- The broker check counts the fresh lane's outage only. A retry lane that fails while the broker works is not an outage.
+- The values come from `OutboxDispatchState`, which you can also read for a dashboard. The defaults are chosen, not
+  measured ([options](docs/performance/options.md#health-checks)).
 
 ## Performance choices and evidence
 

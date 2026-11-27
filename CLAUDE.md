@@ -8,7 +8,7 @@ A producer writes its messages as rows inside its own business transaction (`IOu
 
 ## Packages
 
-The library is fourteen projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
+The library is fifteen projects, one package each, named by category and then technology. A namespace is its package's name; `Princz.Outbox.Abstractions` and `Princz.Outbox` share the namespace `Princz.Outbox`.
 
 - `Princz.Outbox.Abstractions`: the event interfaces, the ids and the seam interfaces (store, publisher, serializer, unit of work, notifier, retention, inbox repository). It references only the ULID package and grants no internals.
 - `Princz.Outbox`: the dispatcher, hosted services, options, telemetry, type registry, JSON serializer and the transport-neutral inbox processor (`InboxProcessor`). It references no database and no broker client.
@@ -17,6 +17,7 @@ The library is fourteen projects, one package each, named by category and then t
 - `Princz.Outbox.Transport.RabbitMq` (AMQP 0.9.1), `Princz.Outbox.Transport.RabbitMqAmqp10` (AMQP 1.0), `Princz.Outbox.Transport.MassTransit`, `Princz.Outbox.Transport.Kafka` (Confluent.Kafka), `Princz.Outbox.Transport.KafkaDekaf` (Dekaf, opt-in) and `Princz.Outbox.Transport.Nats` provide publishers. MassTransit also holds `InboxConsumer<T>`, a wrapper over the core's `InboxProcessor`.
 - `Princz.Outbox.Transport.Wolverine` publishes through configured Wolverine RabbitMQ endpoints.
 - `Princz.Outbox.Serialization.MemoryPack`, `Princz.Outbox.Serialization.MessagePack`, `Princz.Outbox.Compression.Zstd`: the codecs.
+- `Princz.Outbox.Diagnostics.HealthChecks`: the backlog, broker and worker health checks over the core's `OutboxDispatchState`.
 
 Put new code in the project whose dependency it needs, and a new contract in the Abstractions. `PackageBoundaryTests` holds the dependency rules and the namespace rule.
 

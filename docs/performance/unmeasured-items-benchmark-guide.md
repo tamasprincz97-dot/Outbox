@@ -75,6 +75,7 @@ Check that both exist (`git cat-file -e <commit>`). If a commit is missing, repo
 | U14 | Inbox processor and `InboxConsumer<T>` allocations | `--inbox` lane, `Princz-consumer-inmemory` (first and duplicate) | R8 |
 | U15 | Gates stall arm changes (`--stall every` lateness rule, `--stall first` idle wait) | the stall arm itself, as a smoke check | R9 |
 | U16 | E5 autovacuum, three arms (owner decision of round 2) | `benchmarks/Experiments/e5-autovacuum` | R10 (optional, long) |
+| U17 | `OutboxDispatchState`: one clock read and one volatile write per fresh batch (health checks) | micro dispatcher session against a base before `feat/health-checks`; the comparison lanes' `endtoend` rows | R4 (rerun with `MICRO_BASE_COMMIT` = the branch's base), R2 |
 
 **No harness exists for these**, so nothing here measures them. List them in the report as "no harness":
 

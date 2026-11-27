@@ -280,6 +280,21 @@ Metrics include `outbox.read_duration`, `outbox.save_duration` (outcomes and com
 
 For a data source used only for dispatch, `No Reset On Close=true` skips Npgsql's state reset on each pool return. A local run showed about 23% more store operations per second, which matters little at batch 100. Do not set it on a source other code shares.
 
+## Health checks
+
+`OutboxHealthCheckOptions` (`Princz.Outbox.Diagnostics.HealthChecks`). Every default is chosen, not measured.
+
+- `DegradedPendingAge`, 5 minutes: the backlog check's `Degraded` threshold. It has no `Unhealthy` threshold, because a
+  backlog is shared by every instance and failing a probe on it would take away the instances that drain it.
+- `UnhealthyOutage`, 2 minutes: the broker check fails readiness after the fresh lane's outage has lasted this long.
+  Shorter outages are expected (the worker pauses 1, 2, 4 ... 30 s and tries again).
+- `StallAfter`, null: the worker check's limit. Null means `BatchReadTimeout + PublishBatchTimeout + 60 s + PollInterval`
+  (125 s at the defaults): one batch can take its read and publish limits plus the 30-second save limit, the worker
+  can pause up to 30 seconds after an outage or an error, and an idle worker starts a batch every `PollInterval`. A
+  shorter limit (for example `PollInterval × 3 + 30 s`, 45 s) would fail liveness during a healthy, slow batch.
+- Cost on the dispatch path: one clock read and one volatile write per fresh batch (`OutboxDispatchState`), not
+  measured; the allocation tests show no change.
+
 ## Measurement and acceptance
 
 The `benchmarks/Outbox.Tuning` harness:
