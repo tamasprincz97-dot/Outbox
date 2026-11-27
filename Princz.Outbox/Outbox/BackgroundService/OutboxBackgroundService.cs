@@ -15,7 +15,8 @@ internal sealed class OutboxBackgroundService(
     IOutboxNotifier notifier,
     OutboxPipeline pipeline,
     TimeProvider? timeProvider = null,
-    IOutboxStore? store = null) : Microsoft.Extensions.Hosting.BackgroundService
+    IOutboxStore? store = null,
+    OutboxDispatchState? dispatchState = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
@@ -26,6 +27,7 @@ internal sealed class OutboxBackgroundService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
+        dispatchState?.WorkerStarted(_timeProvider.GetUtcNow());
         var poll = PollAsync(stoppingToken); // ends only when the host stops; awaited in the finally
         notifier.Wake(); // drain any backlog left from before startup
 
@@ -77,12 +79,14 @@ internal sealed class OutboxBackgroundService(
         if (result.PublisherUnavailable)
         {
             OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
+            dispatchState?.OutageStarted(_timeProvider.GetUtcNow());
         }
         // A failed read says nothing about the broker, so only a clean drain ends an outage.
         else if (_consecutiveOutages > 0 && error is null)
         {
             OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
             _consecutiveOutages = 0;
+            dispatchState?.OutageEnded();
         }
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         return mayHaveMore;

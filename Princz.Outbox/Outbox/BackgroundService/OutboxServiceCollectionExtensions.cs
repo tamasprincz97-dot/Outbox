@@ -16,6 +16,7 @@ public static class OutboxServiceCollectionExtensions
     public static IServiceCollection AddOutboxProcessorBackgroundService(this IServiceCollection services)
     {
         services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
+        services.TryAddSingleton<OutboxDispatchState>();
         services.TryAddSingleton<OutboxPipeline>();
         services.AddHostedService<OutboxBackgroundService>();
         services.AddHostedService<OutboxRetryService>();
@@ -35,6 +36,7 @@ public static class OutboxServiceCollectionExtensions
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         // One dispatcher serves every batch: it keeps no per-batch state. A registered store and publisher must be singletons.
         services.TryAddSingleton<OutboxDispatcher>();
+        services.TryAddSingleton<OutboxDispatchState>();
         services.TryAddSingleton<OutboxPipeline>();
         return services;
     }

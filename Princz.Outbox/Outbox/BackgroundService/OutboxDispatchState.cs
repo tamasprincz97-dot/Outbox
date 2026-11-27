@@ -1,0 +1,50 @@
+namespace Princz.Outbox;
+
+/// <summary>
+/// A read-only view of this process's fresh lane, for health checks and dashboards: when the worker started, when its last
+/// fresh batch started, and since when the broker has been in an outage. A singleton registered by
+/// <see cref="OutboxServiceCollectionExtensions.AddOutboxDispatcher"/> and
+/// <see cref="OutboxServiceCollectionExtensions.AddOutboxProcessorBackgroundService"/>.
+/// </summary>
+/// <remarks>
+/// Every read is a fresh, lock-free snapshot of one value; two properties read one after the other may come from different
+/// moments. Only fresh-lane batches count: the retry lane runs on its own and would hide a fresh lane that hangs.
+/// </remarks>
+public sealed class OutboxDispatchState
+{
+    // UTC ticks; 0 means "not yet" or "none".
+    private long _workerStarted;
+    private long _lastFreshBatchStarted;
+    private long _outageSince;
+
+    /// <summary>When the background worker of this process started; null when no worker runs here (dispatcher only).</summary>
+    public DateTimeOffset? WorkerStartedAt => Read(ref _workerStarted);
+
+    /// <summary>
+    /// When the last fresh batch of this process started, empty batches included (an idle worker starts one every
+    /// <see cref="OutboxOptions.PollInterval"/>). Null before the first one.
+    /// </summary>
+    public DateTimeOffset? LastFreshBatchStartedAt => Read(ref _lastFreshBatchStarted);
+
+    /// <summary>When the worker's current broker outage began (its first drain that published nothing); null when there is none.</summary>
+    public DateTimeOffset? OutageSince => Read(ref _outageSince);
+
+    /// <summary>
+    /// Age of the oldest message dispatchable now, as the <c>outbox.oldest_pending_age</c> gauge reports it: refreshed by the
+    /// worker at most every 5 seconds, zero when nothing is pending or nothing refreshed it. Process-wide, like the gauge, so two
+    /// hosts in one process share it.
+    /// </summary>
+    public static TimeSpan OldestPendingAge => TimeSpan.FromSeconds(OutboxInstrumentation.OldestPendingAgeSeconds);
+
+    internal void WorkerStarted(DateTimeOffset now) => Volatile.Write(ref _workerStarted, now.UtcTicks);
+
+    internal void FreshBatchStarted(DateTimeOffset now) => Volatile.Write(ref _lastFreshBatchStarted, now.UtcTicks);
+
+    /// <summary>Keeps the first value while an outage lasts.</summary>
+    internal void OutageStarted(DateTimeOffset now) => Interlocked.CompareExchange(ref _outageSince, now.UtcTicks, 0);
+
+    internal void OutageEnded() => Volatile.Write(ref _outageSince, 0);
+
+    private static DateTimeOffset? Read(ref long ticks) =>
+        Volatile.Read(ref ticks) is var value and not 0 ? new DateTimeOffset(value, TimeSpan.Zero) : null;
+}

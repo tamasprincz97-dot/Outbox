@@ -26,7 +26,8 @@ public sealed class OutboxDispatcher(
     IOutboxPublisher publisher,
     IOptions<OutboxOptions> options,
     ILogger<OutboxDispatcher> logger,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    OutboxDispatchState? dispatchState = null)
 {
     private readonly OutboxOptions _options = options.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
@@ -69,6 +70,8 @@ public sealed class OutboxDispatcher(
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain, CancellationToken ct)
     {
+        // The start, not the end, so this needs no finally: a batch that hangs is as old as its start either way.
+        if (lane == OutboxReadLane.Fresh) dispatchState?.FreshBatchStarted(_timeProvider.GetUtcNow());
         var transactionStarted = Stopwatch.GetTimestamp();
         // One limit for reading, then publishing, then saving: the phases follow each other, so a batch takes one source.
         if (!_deadlines.TryDequeue(out var deadline)) deadline = new OutboxPhaseDeadline();
