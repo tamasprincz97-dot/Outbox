@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Princz.Outbox.Test.TestCases;
 
-/// <summary>What the fresh lane writes to <see cref="OutboxDispatchState"/>, which the health checks read.</summary>
+/// <summary>What the pipeline and the worker write to <see cref="OutboxDispatchState"/>, which the health checks read.</summary>
 public class OutboxDispatchStateTests
 {
     private static readonly DateTimeOffset T0 = new(2026, 11, 27, 12, 0, 0, TimeSpan.Zero);
@@ -16,31 +16,56 @@ public class OutboxDispatchStateTests
     public async Task FreshDispatch_RecordsEachBatchStart()
     {
         var clock = new SettableClock(T0);
-        var state = new OutboxDispatchState();
-        var dispatcher = Dispatcher(new MemoryOutboxStore(1), new ScriptedPublisher(), state, clock);
+        await using var services = Services(new MemoryOutboxStore(1), new ScriptedPublisher(), clock);
+        var state = services.GetRequiredService<OutboxDispatchState>();
+        var pipeline = services.GetRequiredService<OutboxPipeline>();
 
-        await dispatcher.DispatchAsync();
+        await pipeline.DispatchAsync();
         Assert.Equal(T0, state.LastFreshBatchStartedAt);
 
         clock.Now = T0.AddSeconds(7);
-        await dispatcher.DispatchAsync();
+        await pipeline.DispatchAsync();
         Assert.Equal(T0.AddSeconds(7), state.LastFreshBatchStartedAt);
     }
 
     [Fact]
     public async Task RetryLaneDispatch_LeavesTheFreshBatchStartAlone()
     {
-        var state = new OutboxDispatchState();
-        await Dispatcher(new MemoryOutboxStore(1), new ScriptedPublisher(), state, new SettableClock(T0)).DispatchAsync(OutboxReadLane.Due);
-        Assert.Null(state.LastFreshBatchStartedAt);
+        await using var services = Services(new MemoryOutboxStore(1), new ScriptedPublisher(), new SettableClock(T0));
+        await services.GetRequiredService<OutboxPipeline>().RunBatchAsync(OutboxReadLane.Due, default);
+        Assert.Null(services.GetRequiredService<OutboxDispatchState>().LastFreshBatchStartedAt);
     }
 
     [Fact]
     public async Task EmptyFreshDispatch_StillRecordsTheStart()
     {
+        await using var services = Services(new MemoryOutboxStore(0), new ScriptedPublisher(), new SettableClock(T0));
+        await services.GetRequiredService<OutboxPipeline>().DispatchAsync();
+        Assert.Equal(T0, services.GetRequiredService<OutboxDispatchState>().LastFreshBatchStartedAt);
+    }
+
+    [Fact]
+    public async Task AFailingDispatcherResolve_StillRecordsTheStart()
+    {
+        var services = new ServiceCollection().AddLogging().AddSingleton<TimeProvider>(new SettableClock(T0))
+            .AddSingleton<OutboxDispatcher>(_ => throw new InvalidOperationException("broker not reachable yet"))
+            .AddOutboxDispatcher().BuildServiceProvider();
+        await using var _ = services;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () => await services.GetRequiredService<OutboxPipeline>().DispatchAsync());
+        Assert.Equal(T0, services.GetRequiredService<OutboxDispatchState>().LastFreshBatchStartedAt);
+    }
+
+    [Fact]
+    public async Task HandBuiltDispatcher_StillMovesTheFreshBatchStart()
+    {
         var state = new OutboxDispatchState();
-        await Dispatcher(new MemoryOutboxStore(0), new ScriptedPublisher(), state, new SettableClock(T0)).DispatchAsync();
-        Assert.Equal(T0, state.LastFreshBatchStartedAt);
+        var store = new ScriptedStore(state);
+        var publisher = new ScriptedPublisher();
+        // Registered before AddOutboxDispatcher, so its TryAdd keeps this one, which knows nothing of the state.
+        await RunWorkerUntilAsync(store, publisher, state, () => state.LastFreshBatchStartedAt is not null && store.Reads >= 1,
+            services => services.AddSingleton(_ => new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions()),
+                NullLogger<OutboxDispatcher>.Instance)));
+        Assert.NotNull(state.LastFreshBatchStartedAt);
     }
 
     [Fact]
@@ -72,20 +97,35 @@ public class OutboxDispatchStateTests
     }
 
     [Fact]
-    public async Task Worker_SetsWorkerStartedAt_AndTheDispatcherAloneDoesNot()
+    public async Task ADrainThatAcknowledgesNothing_KeepsOutageSince()
     {
+        // As with ChargeUnavailableAfter: the broker is still down, but the drain's messages are charged instead of an outage.
         var state = new OutboxDispatchState();
-        Assert.Null(state.WorkerStartedAt);
-        await Dispatcher(new MemoryOutboxStore(1), new ScriptedPublisher(), state, new SettableClock(T0)).DispatchAsync();
-        Assert.Null(state.WorkerStartedAt);
+        var publisher = new ScriptedPublisher(outages: 1, failures: 1);
+        var store = new ScriptedStore(state);
+        await RunWorkerUntilAsync(store, publisher, state, () => store.Reads >= 3 && state.OutageSince is null);
 
+        Assert.NotNull(store.OutageSinceAtRead[1]);
+        Assert.Equal(store.OutageSinceAtRead[1], store.OutageSinceAtRead[2]);
+    }
+
+    [Fact]
+    public async Task Worker_SetsWorkerStartedAt_AndThePipelineAloneDoesNot()
+    {
+        await using (var services = Services(new MemoryOutboxStore(1), new ScriptedPublisher(), new SettableClock(T0)))
+        {
+            await services.GetRequiredService<OutboxPipeline>().DispatchAsync();
+            Assert.Null(services.GetRequiredService<OutboxDispatchState>().WorkerStartedAt);
+        }
+
+        var state = new OutboxDispatchState();
         var store = new ScriptedStore(state);
         await RunWorkerUntilAsync(store, new ScriptedPublisher(), state, () => store.Reads >= 1);
         Assert.NotNull(state.WorkerStartedAt);
     }
 
     [Fact]
-    public void Registration_GivesOneStateToTheDispatcherAndTheWorker()
+    public void Registration_GivesOneStateToThePipelineAndTheWorker()
     {
         var services = new ServiceCollection().AddOutboxDispatcher().AddOutboxProcessorBackgroundService();
         Assert.Single(services, descriptor => descriptor.ServiceType == typeof(OutboxDispatchState));
@@ -107,26 +147,18 @@ public class OutboxDispatchStateTests
         Assert.Equal(TimeSpan.FromSeconds(42), state.OldestPendingAge);
     }
 
-    private sealed class BacklogStore(DateTime oldest) : IOutboxStore
-    {
-        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
-        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => ValueTask.FromResult(new OutboxBacklog(oldest, 0));
-    }
+    private static ServiceProvider Services(IOutboxStore store, IOutboxPublisher publisher, TimeProvider clock) =>
+        new ServiceCollection().AddLogging().AddSingleton(store).AddSingleton(publisher).AddSingleton(clock)
+            .AddOutboxDispatcher().BuildServiceProvider();
 
-    private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, OutboxDispatchState state, TimeProvider clock) =>
-        new(store, publisher, Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance, clock, state);
-
-    private static async Task RunWorkerUntilAsync(IOutboxStore store, IOutboxPublisher publisher, OutboxDispatchState state, Func<bool> done)
+    private static async Task RunWorkerUntilAsync(IOutboxStore store, IOutboxPublisher publisher, OutboxDispatchState state, Func<bool> done,
+        Action<IServiceCollection>? configure = null)
     {
-        var services = new ServiceCollection()
-            .AddLogging()
-            .AddSingleton(store)
-            .AddSingleton(publisher)
-            .AddSingleton(state)
-            .AddOutboxDispatcher()
-            .BuildServiceProvider();
+        var collection = new ServiceCollection().AddLogging().AddSingleton(store).AddSingleton(publisher).AddSingleton(state);
+        configure?.Invoke(collection);
+        // A short poll, so a drain that ends without more work is followed by the next one quickly.
+        collection.AddOutboxDispatcher().Configure<OutboxOptions>(o => o.PollInterval = TimeSpan.FromMilliseconds(200));
+        var services = collection.BuildServiceProvider();
         await using var _ = services;
         var notifier = services.GetRequiredService<IOutboxNotifier>();
         using var worker = new OutboxBackgroundService(services.GetRequiredService<IOptions<OutboxOptions>>(),
@@ -151,12 +183,16 @@ public class OutboxDispatchStateTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    /// <summary>Returns <c>Outage</c> for the first <paramref name="outages"/> publishes, then <c>Published</c>.</summary>
-    private sealed class ScriptedPublisher(int outages = 0) : IOutboxPublisher
+    /// <summary>Returns <c>Outage</c> for the first <paramref name="outages"/> publishes, <c>Failed</c> for the next <paramref name="failures"/>, then <c>Published</c>.</summary>
+    private sealed class ScriptedPublisher(int outages = 0, int failures = 0) : IOutboxPublisher
     {
         private int _calls;
-        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
-            new(Interlocked.Increment(ref _calls) <= outages ? OutboxPublishResult.Outage("down") : OutboxPublishResult.Published);
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            var call = Interlocked.Increment(ref _calls);
+            return new(call <= outages ? OutboxPublishResult.Outage("down")
+                : call <= outages + failures ? OutboxPublishResult.Failed("charged") : OutboxPublishResult.Published);
+        }
     }
 
     /// <summary>One message per read; records <see cref="OutboxDispatchState.OutageSince"/> as each read begins.</summary>
@@ -178,5 +214,13 @@ public class OutboxDispatchStateTests
         public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    private sealed class BacklogStore(DateTime oldest) : IOutboxStore
+    {
+        public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
+        public ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default) => ValueTask.FromResult(new OutboxBacklog(oldest, 0));
     }
 }

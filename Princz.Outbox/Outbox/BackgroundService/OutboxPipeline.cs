@@ -12,9 +12,11 @@ namespace Princz.Outbox;
 /// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
-public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options)
+public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, OutboxDispatchState? dispatchState = null)
 {
     private readonly IOptions<OutboxOptions> _options = options;
+    // Written here, before the dispatcher is resolved, so a hand-built dispatcher or a failing resolve still shows progress.
+    private readonly OutboxDispatchState? _dispatchState = dispatchState;
     // Resolved on the first batch, not at startup, so building the pipeline does not build the publisher.
     // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
     private readonly Lazy<OutboxDispatcher> _dispatcher = new(() =>
@@ -99,8 +101,11 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         a.Released + b.Released, a.PublisherUnavailable || b.PublisherUnavailable);
 
     /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
-    internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
-        _dispatcher.Value.DispatchAsync(lane, ct);
+    internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct)
+    {
+        if (lane == OutboxReadLane.Fresh) _dispatchState?.FreshBatchStarted();
+        return _dispatcher.Value.DispatchAsync(lane, ct);
+    }
 
     /// <summary>
     /// One drain's shared state: its lanes add their outcomes and report errors under its lock. It keeps its lane and chain
@@ -127,6 +132,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
             // start but stop at the gate before reading.
             bool mayHaveMore;
+            pipeline._dispatchState?.FreshBatchStarted();
             try { mayHaveMore = AddOutcomes(await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, null, _ct)); }
             catch (Exception ex)
             {
@@ -171,6 +177,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                 while (MayRead())
                 {
                     OutboxDispatchResult result;
+                    pipeline._dispatchState?.FreshBatchStarted();
                     try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, _ct); }
                     catch (Exception ex)
                     {

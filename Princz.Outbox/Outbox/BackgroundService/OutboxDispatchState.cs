@@ -10,8 +10,9 @@ namespace Princz.Outbox;
 /// Every read is a fresh, lock-free snapshot of one value; two properties read one after the other may come from different
 /// moments. Only fresh-lane batches count: the retry lane runs on its own and would hide a fresh lane that hangs.
 /// </remarks>
-public sealed class OutboxDispatchState
+public sealed class OutboxDispatchState(TimeProvider? timeProvider = null)
 {
+    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
     // UTC ticks; 0 means "not yet" or "none".
     private long _workerStarted;
     private long _lastFreshBatchStarted;
@@ -40,6 +41,8 @@ public sealed class OutboxDispatchState
     internal void PendingAgeRefreshed(TimeSpan age) => Volatile.Write(ref _oldestPendingAge, age.Ticks);
 
     internal void WorkerStarted(DateTimeOffset now) => Volatile.Write(ref _workerStarted, now.UtcTicks);
+
+    internal void FreshBatchStarted() => FreshBatchStarted(_clock.GetUtcNow());
 
     internal void FreshBatchStarted(DateTimeOffset now) => Volatile.Write(ref _lastFreshBatchStarted, now.UtcTicks);
 

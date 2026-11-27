@@ -86,8 +86,10 @@ internal sealed class OutboxBackgroundService(
         {
             OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
             _consecutiveOutages = 0;
-            dispatchState?.OutageEnded();
         }
+        // The state's outage ends only when a drain shows the broker working: a drain whose messages were charged instead
+        // (ChargeUnavailableAfter) or all failed proves nothing, so the worker's own count may end before it.
+        if (error is null && !result.PublisherUnavailable && (result.Acknowledged > 0 || result.Acquired == 0)) dispatchState?.OutageEnded();
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         return mayHaveMore;
     }
