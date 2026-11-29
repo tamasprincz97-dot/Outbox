@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M05_InsertHolders-20261127-184703</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>627.6 ns</td><td>5.90 ns</td><td>4.60 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>1</td><td>528.1 ns</td><td>0.98 ns</td><td>0.77 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>2</td><td>526.6 ns</td><td>3.27 ns</td><td>2.55 ns</td><td>0.83</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>631.0 ns</td><td>1.64 ns</td><td>1.18 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>628.1 ns</td><td>3.27 ns</td><td>2.55 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>3</td><td>527.3 ns</td><td>1.13 ns</td><td>0.88 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>4</td><td>527.7 ns</td><td>2.90 ns</td><td>2.27 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>629.4 ns</td><td>2.61 ns</td><td>2.04 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>629.2 ns</td><td>3.99 ns</td><td>3.12 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>5</td><td>524.5 ns</td><td>2.57 ns</td><td>2.01 ns</td><td>0.83</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>6</td><td>530.8 ns</td><td>3.38 ns</td><td>2.64 ns</td><td>0.82</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>645.3 ns</td><td>2.66 ns</td><td>2.08 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>628.8 ns</td><td>5.67 ns</td><td>4.42 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>7</td><td>525.4 ns</td><td>2.23 ns</td><td>1.74 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>8</td><td>527.6 ns</td><td>2.31 ns</td><td>1.80 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>627.1 ns</td><td>4.92 ns</td><td>3.84 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>628.1 ns</td><td>2.10 ns</td><td>1.64 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>9</td><td>526.2 ns</td><td>2.96 ns</td><td>2.31 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>InlineHolders</td><td>10</td><td>527.4 ns</td><td>2.09 ns</td><td>1.51 ns</td><td>0.84</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>630.5 ns</td><td>6.66 ns</td><td>5.20 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

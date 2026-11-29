@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M10_FailedRowFetch-20261127-190018</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>10.564 &mu;s</td><td>0.0315 &mu;s</td><td>0.0228 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>1</td><td>8.736 &mu;s</td><td>0.0233 &mu;s</td><td>0.0169 &mu;s</td><td>0.83</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>2</td><td>8.603 &mu;s</td><td>0.0118 &mu;s</td><td>0.0078 &mu;s</td><td>0.88</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>9.770 &mu;s</td><td>0.0284 &mu;s</td><td>0.0222 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>9.764 &mu;s</td><td>0.0215 &mu;s</td><td>0.0168 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>3</td><td>9.852 &mu;s</td><td>0.0127 &mu;s</td><td>0.0092 &mu;s</td><td>1.01</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>4</td><td>8.610 &mu;s</td><td>0.0144 &mu;s</td><td>0.0113 &mu;s</td><td>0.88</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>9.760 &mu;s</td><td>0.0222 &mu;s</td><td>0.0160 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>14.422 &mu;s</td><td>0.0272 &mu;s</td><td>0.0197 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>5</td><td>8.750 &mu;s</td><td>0.0210 &mu;s</td><td>0.0152 &mu;s</td><td>0.61</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>6</td><td>8.616 &mu;s</td><td>0.0177 &mu;s</td><td>0.0138 &mu;s</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>9.981 &mu;s</td><td>0.0227 &mu;s</td><td>0.0164 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>10.580 &mu;s</td><td>0.0146 &mu;s</td><td>0.0096 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>7</td><td>8.616 &mu;s</td><td>0.0173 &mu;s</td><td>0.0135 &mu;s</td><td>0.81</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>8</td><td>12.350 &mu;s</td><td>0.0139 &mu;s</td><td>0.0092 &mu;s</td><td>1.26</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>9.773 &mu;s</td><td>0.0359 &mu;s</td><td>0.0280 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>10.599 &mu;s</td><td>0.0264 &mu;s</td><td>0.0206 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>9</td><td>10.508 &mu;s</td><td>0.0199 &mu;s</td><td>0.0144 &mu;s</td><td>0.99</td><td>-</td><td>NA</td>
+</tr><tr><td>FetchOnce</td><td>10</td><td>8.621 &mu;s</td><td>0.0192 &mu;s</td><td>0.0150 &mu;s</td><td>0.81</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>10.586 &mu;s</td><td>0.0100 &mu;s</td><td>0.0073 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

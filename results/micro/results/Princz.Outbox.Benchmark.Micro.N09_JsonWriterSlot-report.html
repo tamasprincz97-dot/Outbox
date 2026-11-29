@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N09_JsonWriterSlot-20261127-201000</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>79.82 ns</td><td>0.543 ns</td><td>0.424 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>1</td><td>78.62 ns</td><td>0.329 ns</td><td>0.257 ns</td><td>0.98</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>2</td><td>76.79 ns</td><td>0.529 ns</td><td>0.413 ns</td><td>0.94</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>81.54 ns</td><td>0.478 ns</td><td>0.373 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>83.43 ns</td><td>0.286 ns</td><td>0.207 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>3</td><td>78.35 ns</td><td>0.357 ns</td><td>0.258 ns</td><td>0.94</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>4</td><td>80.60 ns</td><td>0.449 ns</td><td>0.350 ns</td><td>0.97</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>83.11 ns</td><td>0.458 ns</td><td>0.358 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>86.02 ns</td><td>0.259 ns</td><td>0.202 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>5</td><td>82.60 ns</td><td>0.499 ns</td><td>0.390 ns</td><td>0.96</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>6</td><td>77.46 ns</td><td>0.400 ns</td><td>0.289 ns</td><td>0.87</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>88.87 ns</td><td>0.149 ns</td><td>0.108 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>80.86 ns</td><td>0.361 ns</td><td>0.261 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>7</td><td>92.50 ns</td><td>0.362 ns</td><td>0.262 ns</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>8</td><td>76.30 ns</td><td>0.503 ns</td><td>0.393 ns</td><td>0.97</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>78.53 ns</td><td>0.369 ns</td><td>0.288 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>85.71 ns</td><td>0.385 ns</td><td>0.301 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>9</td><td>77.82 ns</td><td>0.532 ns</td><td>0.415 ns</td><td>0.91</td><td>-</td><td>NA</td>
+</tr><tr><td>ThreadSlot</td><td>10</td><td>76.93 ns</td><td>0.196 ns</td><td>0.141 ns</td><td>0.98</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>78.82 ns</td><td>0.267 ns</td><td>0.177 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

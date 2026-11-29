@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M18_SkipInit-20261127-191934</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>439.6 ns</td><td>1.36 ns</td><td>0.98 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>1</td><td>373.9 ns</td><td>1.20 ns</td><td>0.94 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>2</td><td>373.7 ns</td><td>0.46 ns</td><td>0.33 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>375.2 ns</td><td>1.04 ns</td><td>0.81 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>375.8 ns</td><td>1.54 ns</td><td>1.20 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>3</td><td>373.9 ns</td><td>0.79 ns</td><td>0.57 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>4</td><td>373.8 ns</td><td>1.10 ns</td><td>0.86 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>374.8 ns</td><td>0.62 ns</td><td>0.45 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>374.8 ns</td><td>0.35 ns</td><td>0.27 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>5</td><td>373.4 ns</td><td>0.62 ns</td><td>0.41 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>6</td><td>373.8 ns</td><td>0.82 ns</td><td>0.54 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>441.3 ns</td><td>1.32 ns</td><td>1.03 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>374.9 ns</td><td>1.57 ns</td><td>1.13 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>7</td><td>374.0 ns</td><td>0.99 ns</td><td>0.77 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>8</td><td>374.7 ns</td><td>1.38 ns</td><td>1.07 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>375.0 ns</td><td>0.82 ns</td><td>0.60 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>440.8 ns</td><td>1.01 ns</td><td>0.79 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>9</td><td>374.5 ns</td><td>1.38 ns</td><td>1.08 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>SkipInit</td><td>10</td><td>374.4 ns</td><td>1.46 ns</td><td>1.14 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>375.3 ns</td><td>1.44 ns</td><td>1.13 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

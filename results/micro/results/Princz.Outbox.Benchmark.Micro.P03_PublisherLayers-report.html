@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.P03_PublisherLayers-20261127-221213</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method         </th><th>LockPending</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>False</td><td>1</td><td>94.70 ns</td><td>0.550 ns</td><td>0.430 ns</td><td>1.00</td><td>0.01</td><td>0.0167</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>1</td><td>92.22 ns</td><td>0.473 ns</td><td>0.313 ns</td><td>0.97</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>1</td><td>103.22 ns</td><td>0.413 ns</td><td>0.322 ns</td><td>1.09</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>1</td><td>109.80 ns</td><td>0.345 ns</td><td>0.269 ns</td><td>1.16</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>1</td><td>96.59 ns</td><td>0.610 ns</td><td>0.404 ns</td><td>1.02</td><td>0.01</td><td>0.0123</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>2</td><td>93.99 ns</td><td>0.762 ns</td><td>0.595 ns</td><td>1.01</td><td>0.01</td><td>0.0124</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>2</td><td>108.06 ns</td><td>0.289 ns</td><td>0.209 ns</td><td>1.16</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>2</td><td>101.46 ns</td><td>0.204 ns</td><td>0.148 ns</td><td>1.09</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>2</td><td>96.78 ns</td><td>0.647 ns</td><td>0.468 ns</td><td>1.04</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>2</td><td>93.41 ns</td><td>0.856 ns</td><td>0.668 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>3</td><td>93.27 ns</td><td>0.613 ns</td><td>0.479 ns</td><td>1.00</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>3</td><td>90.63 ns</td><td>0.601 ns</td><td>0.469 ns</td><td>0.97</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>3</td><td>100.09 ns</td><td>0.228 ns</td><td>0.178 ns</td><td>1.07</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>3</td><td>111.02 ns</td><td>0.397 ns</td><td>0.310 ns</td><td>1.19</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>3</td><td>103.53 ns</td><td>0.824 ns</td><td>0.545 ns</td><td>1.11</td><td>0.01</td><td>0.0124</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>4</td><td>95.62 ns</td><td>0.609 ns</td><td>0.440 ns</td><td>1.05</td><td>0.01</td><td>0.0122</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>4</td><td>117.13 ns</td><td>0.245 ns</td><td>0.177 ns</td><td>1.28</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>4</td><td>103.76 ns</td><td>0.267 ns</td><td>0.209 ns</td><td>1.14</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>4</td><td>91.89 ns</td><td>0.455 ns</td><td>0.355 ns</td><td>1.01</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>4</td><td>91.35 ns</td><td>0.817 ns</td><td>0.591 ns</td><td>1.00</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>5</td><td>103.91 ns</td><td>1.064 ns</td><td>0.831 ns</td><td>1.00</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>5</td><td>90.60 ns</td><td>0.827 ns</td><td>0.646 ns</td><td>0.87</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>5</td><td>114.19 ns</td><td>0.172 ns</td><td>0.114 ns</td><td>1.10</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>5</td><td>117.04 ns</td><td>4.684 ns</td><td>3.387 ns</td><td>1.13</td><td>0.03</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>5</td><td>99.02 ns</td><td>1.073 ns</td><td>0.776 ns</td><td>0.95</td><td>0.01</td><td>0.0123</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>6</td><td>100.16 ns</td><td>0.314 ns</td><td>0.245 ns</td><td>1.11</td><td>0.01</td><td>0.0124</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>6</td><td>107.86 ns</td><td>0.223 ns</td><td>0.174 ns</td><td>1.19</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>6</td><td>100.37 ns</td><td>0.185 ns</td><td>0.144 ns</td><td>1.11</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>6</td><td>91.74 ns</td><td>0.871 ns</td><td>0.680 ns</td><td>1.02</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>6</td><td>90.37 ns</td><td>0.793 ns</td><td>0.573 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>7</td><td>93.79 ns</td><td>0.557 ns</td><td>0.435 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>7</td><td>92.91 ns</td><td>0.606 ns</td><td>0.438 ns</td><td>0.99</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>7</td><td>101.51 ns</td><td>0.208 ns</td><td>0.162 ns</td><td>1.08</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>7</td><td>111.76 ns</td><td>0.259 ns</td><td>0.202 ns</td><td>1.19</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>7</td><td>102.45 ns</td><td>0.783 ns</td><td>0.518 ns</td><td>1.09</td><td>0.01</td><td>0.0123</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>8</td><td>100.56 ns</td><td>0.405 ns</td><td>0.316 ns</td><td>1.01</td><td>0.01</td><td>0.0124</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>8</td><td>109.04 ns</td><td>0.360 ns</td><td>0.281 ns</td><td>1.10</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>8</td><td>101.98 ns</td><td>0.187 ns</td><td>0.146 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>8</td><td>94.30 ns</td><td>0.788 ns</td><td>0.615 ns</td><td>0.95</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>8</td><td>99.27 ns</td><td>1.078 ns</td><td>0.842 ns</td><td>1.00</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>9</td><td>94.41 ns</td><td>0.331 ns</td><td>0.219 ns</td><td>1.00</td><td>0.00</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>9</td><td>90.55 ns</td><td>0.925 ns</td><td>0.722 ns</td><td>0.96</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>9</td><td>105.42 ns</td><td>0.470 ns</td><td>0.367 ns</td><td>1.12</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>9</td><td>118.13 ns</td><td>0.286 ns</td><td>0.223 ns</td><td>1.25</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>9</td><td>99.37 ns</td><td>0.443 ns</td><td>0.346 ns</td><td>1.05</td><td>0.00</td><td>0.0122</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>False</td><td>10</td><td>95.96 ns</td><td>0.653 ns</td><td>0.432 ns</td><td>0.95</td><td>0.01</td><td>0.0125</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>False</td><td>10</td><td>107.80 ns</td><td>0.314 ns</td><td>0.227 ns</td><td>1.07</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>False</td><td>10</td><td>101.74 ns</td><td>0.220 ns</td><td>0.145 ns</td><td>1.01</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>False</td><td>10</td><td>92.04 ns</td><td>0.877 ns</td><td>0.685 ns</td><td>0.91</td><td>0.01</td><td>0.0167</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>False</td><td>10</td><td>101.02 ns</td><td>0.817 ns</td><td>0.638 ns</td><td>1.00</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>1</td><td>112.33 ns</td><td>1.968 ns</td><td>1.302 ns</td><td>1.00</td><td>0.02</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>1</td><td>111.43 ns</td><td>0.806 ns</td><td>0.583 ns</td><td>0.99</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>1</td><td>133.62 ns</td><td>0.209 ns</td><td>0.163 ns</td><td>1.19</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>1</td><td>125.14 ns</td><td>0.406 ns</td><td>0.317 ns</td><td>1.11</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>1</td><td>113.08 ns</td><td>1.310 ns</td><td>1.023 ns</td><td>1.01</td><td>0.01</td><td>0.0121</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>2</td><td>112.13 ns</td><td>1.158 ns</td><td>0.766 ns</td><td>0.99</td><td>0.01</td><td>0.0125</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>2</td><td>140.89 ns</td><td>0.432 ns</td><td>0.338 ns</td><td>1.24</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>2</td><td>120.29 ns</td><td>0.260 ns</td><td>0.203 ns</td><td>1.06</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>2</td><td>113.85 ns</td><td>0.948 ns</td><td>0.685 ns</td><td>1.00</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>2</td><td>113.63 ns</td><td>0.916 ns</td><td>0.662 ns</td><td>1.00</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>3</td><td>117.48 ns</td><td>0.888 ns</td><td>0.693 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>3</td><td>118.82 ns</td><td>0.629 ns</td><td>0.491 ns</td><td>1.01</td><td>0.01</td><td>0.0167</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>3</td><td>117.40 ns</td><td>0.370 ns</td><td>0.289 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>3</td><td>129.09 ns</td><td>0.463 ns</td><td>0.361 ns</td><td>1.10</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>3</td><td>109.83 ns</td><td>0.462 ns</td><td>0.305 ns</td><td>0.93</td><td>0.01</td><td>0.0122</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>4</td><td>108.53 ns</td><td>0.469 ns</td><td>0.366 ns</td><td>0.95</td><td>0.01</td><td>0.0125</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>4</td><td>134.88 ns</td><td>0.837 ns</td><td>0.654 ns</td><td>1.18</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>4</td><td>123.52 ns</td><td>0.148 ns</td><td>0.098 ns</td><td>1.08</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>4</td><td>115.03 ns</td><td>0.636 ns</td><td>0.379 ns</td><td>1.01</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>4</td><td>114.17 ns</td><td>1.554 ns</td><td>1.213 ns</td><td>1.00</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>5</td><td>116.94 ns</td><td>1.439 ns</td><td>1.124 ns</td><td>1.00</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>5</td><td>114.15 ns</td><td>0.885 ns</td><td>0.640 ns</td><td>0.98</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>5</td><td>115.55 ns</td><td>0.665 ns</td><td>0.519 ns</td><td>0.99</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>5</td><td>129.42 ns</td><td>0.446 ns</td><td>0.348 ns</td><td>1.11</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>5</td><td>112.04 ns</td><td>0.403 ns</td><td>0.314 ns</td><td>0.96</td><td>0.01</td><td>0.0125</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>6</td><td>109.25 ns</td><td>0.261 ns</td><td>0.189 ns</td><td>0.95</td><td>0.01</td><td>0.0122</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>6</td><td>132.07 ns</td><td>0.263 ns</td><td>0.190 ns</td><td>1.15</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>6</td><td>118.97 ns</td><td>0.319 ns</td><td>0.249 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>6</td><td>118.97 ns</td><td>1.445 ns</td><td>1.045 ns</td><td>1.03</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>6</td><td>114.99 ns</td><td>0.918 ns</td><td>0.717 ns</td><td>1.00</td><td>0.01</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>7</td><td>119.53 ns</td><td>2.118 ns</td><td>1.531 ns</td><td>1.00</td><td>0.02</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>7</td><td>115.32 ns</td><td>1.436 ns</td><td>1.121 ns</td><td>0.96</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>7</td><td>130.71 ns</td><td>0.371 ns</td><td>0.290 ns</td><td>1.09</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>7</td><td>129.70 ns</td><td>0.520 ns</td><td>0.406 ns</td><td>1.09</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>7</td><td>110.30 ns</td><td>0.559 ns</td><td>0.437 ns</td><td>0.92</td><td>0.01</td><td>0.0124</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>8</td><td>108.73 ns</td><td>0.471 ns</td><td>0.368 ns</td><td>0.95</td><td>0.00</td><td>0.0122</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>8</td><td>129.30 ns</td><td>0.432 ns</td><td>0.337 ns</td><td>1.13</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>8</td><td>130.78 ns</td><td>0.322 ns</td><td>0.251 ns</td><td>1.15</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>8</td><td>114.09 ns</td><td>1.055 ns</td><td>0.698 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>8</td><td>114.07 ns</td><td>0.495 ns</td><td>0.358 ns</td><td>1.00</td><td>0.00</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>9</td><td>114.79 ns</td><td>1.158 ns</td><td>0.838 ns</td><td>1.00</td><td>0.01</td><td>0.0164</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>9</td><td>113.78 ns</td><td>0.947 ns</td><td>0.739 ns</td><td>0.99</td><td>0.01</td><td>0.0167</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>9</td><td>117.59 ns</td><td>0.341 ns</td><td>0.267 ns</td><td>1.02</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>9</td><td>127.97 ns</td><td>0.316 ns</td><td>0.246 ns</td><td>1.11</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>9</td><td>110.90 ns</td><td>0.505 ns</td><td>0.394 ns</td><td>0.97</td><td>0.01</td><td>0.0121</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseInnerLayer</td><td>True</td><td>10</td><td>113.62 ns</td><td>1.258 ns</td><td>0.909 ns</td><td>1.01</td><td>0.01</td><td>0.0121</td><td>210 B</td><td>0.75</td>
+</tr><tr><td>PromiseFlowingContext</td><td>True</td><td>10</td><td>130.73 ns</td><td>0.464 ns</td><td>0.362 ns</td><td>1.16</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>PromiseLayers</td><td>True</td><td>10</td><td>117.01 ns</td><td>0.190 ns</td><td>0.137 ns</td><td>1.04</td><td>0.00</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ControlAgain</td><td>True</td><td>10</td><td>115.70 ns</td><td>1.591 ns</td><td>1.242 ns</td><td>1.03</td><td>0.01</td><td>0.0166</td><td>280 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>True</td><td>10</td><td>112.50 ns</td><td>0.489 ns</td><td>0.382 ns</td><td>1.00</td><td>0.00</td><td>0.0165</td><td>280 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

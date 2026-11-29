@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.I01_MassTransitEnvelopeWrite-20261127-181919</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Bytes</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>256</td><td>1</td><td>8.017 &mu;s</td><td>0.0630 &mu;s</td><td>0.0492 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>1</td><td>24.463 &mu;s</td><td>0.0931 &mu;s</td><td>0.0727 &mu;s</td><td>3.05</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>2</td><td>24.625 &mu;s</td><td>0.1193 &mu;s</td><td>0.0931 &mu;s</td><td>2.10</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>2</td><td>11.726 &mu;s</td><td>0.0528 &mu;s</td><td>0.0412 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>3</td><td>8.126 &mu;s</td><td>0.0758 &mu;s</td><td>0.0592 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>3</td><td>24.408 &mu;s</td><td>0.0712 &mu;s</td><td>0.0515 &mu;s</td><td>3.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>4</td><td>24.479 &mu;s</td><td>0.1016 &mu;s</td><td>0.0793 &mu;s</td><td>3.03</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>4</td><td>8.091 &mu;s</td><td>0.0598 &mu;s</td><td>0.0467 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>5</td><td>8.432 &mu;s</td><td>0.0350 &mu;s</td><td>0.0253 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>5</td><td>24.660 &mu;s</td><td>0.1084 &mu;s</td><td>0.0784 &mu;s</td><td>2.92</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>6</td><td>24.607 &mu;s</td><td>0.1025 &mu;s</td><td>0.0741 &mu;s</td><td>3.05</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>6</td><td>8.073 &mu;s</td><td>0.0667 &mu;s</td><td>0.0520 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>7</td><td>8.107 &mu;s</td><td>0.0641 &mu;s</td><td>0.0501 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>7</td><td>24.524 &mu;s</td><td>0.1162 &mu;s</td><td>0.0840 &mu;s</td><td>3.03</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>8</td><td>24.443 &mu;s</td><td>0.0841 &mu;s</td><td>0.0656 &mu;s</td><td>3.02</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>8</td><td>8.084 &mu;s</td><td>0.0517 &mu;s</td><td>0.0404 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>9</td><td>8.222 &mu;s</td><td>0.0317 &mu;s</td><td>0.0248 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>9</td><td>24.353 &mu;s</td><td>0.0443 &mu;s</td><td>0.0293 &mu;s</td><td>2.96</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>256</td><td>10</td><td>24.500 &mu;s</td><td>0.1158 &mu;s</td><td>0.0904 &mu;s</td><td>3.06</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>256</td><td>10</td><td>8.015 &mu;s</td><td>0.0484 &mu;s</td><td>0.0378 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>1</td><td>25.652 &mu;s</td><td>0.0711 &mu;s</td><td>0.0555 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>1</td><td>43.501 &mu;s</td><td>0.1728 &mu;s</td><td>0.1349 &mu;s</td><td>1.70</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>2</td><td>43.229 &mu;s</td><td>0.1206 &mu;s</td><td>0.0872 &mu;s</td><td>1.76</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>2</td><td>24.601 &mu;s</td><td>0.0905 &mu;s</td><td>0.0706 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>3</td><td>25.858 &mu;s</td><td>0.0815 &mu;s</td><td>0.0637 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>3</td><td>43.610 &mu;s</td><td>0.2175 &mu;s</td><td>0.1698 &mu;s</td><td>1.69</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>4</td><td>43.880 &mu;s</td><td>0.1843 &mu;s</td><td>0.1439 &mu;s</td><td>1.35</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>4</td><td>32.422 &mu;s</td><td>0.1571 &mu;s</td><td>0.1227 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>5</td><td>24.544 &mu;s</td><td>0.0605 &mu;s</td><td>0.0472 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>5</td><td>43.084 &mu;s</td><td>0.0566 &mu;s</td><td>0.0374 &mu;s</td><td>1.76</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>6</td><td>43.385 &mu;s</td><td>0.1691 &mu;s</td><td>0.1320 &mu;s</td><td>1.72</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>6</td><td>25.244 &mu;s</td><td>0.1035 &mu;s</td><td>0.0808 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>7</td><td>24.566 &mu;s</td><td>0.0870 &mu;s</td><td>0.0679 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>7</td><td>43.197 &mu;s</td><td>0.1497 &mu;s</td><td>0.1082 &mu;s</td><td>1.76</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>8</td><td>43.793 &mu;s</td><td>0.1613 &mu;s</td><td>0.1259 &mu;s</td><td>1.79</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>8</td><td>24.510 &mu;s</td><td>0.0545 &mu;s</td><td>0.0394 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>9</td><td>26.002 &mu;s</td><td>0.0944 &mu;s</td><td>0.0737 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>9</td><td>43.623 &mu;s</td><td>0.1745 &mu;s</td><td>0.1261 &mu;s</td><td>1.68</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Envelope</td><td>4096</td><td>10</td><td>43.637 &mu;s</td><td>0.1008 &mu;s</td><td>0.0667 &mu;s</td><td>1.76</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4096</td><td>10</td><td>24.842 &mu;s</td><td>0.0404 &mu;s</td><td>0.0292 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

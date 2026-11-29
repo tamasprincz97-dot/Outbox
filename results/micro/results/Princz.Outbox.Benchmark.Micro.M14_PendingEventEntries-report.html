@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M14_PendingEventEntries-20261127-190909</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>71.76 ns</td><td>1.304 ns</td><td>0.943 ns</td><td>1.00</td><td>0.02</td><td>0.0534</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>ValueEntries</td><td>1</td><td>36.62 ns</td><td>0.204 ns</td><td>0.159 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ValueEntries</td><td>2</td><td>36.62 ns</td><td>0.171 ns</td><td>0.134 ns</td><td>0.50</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>2</td><td>73.50 ns</td><td>2.380 ns</td><td>1.721 ns</td><td>1.00</td><td>0.03</td><td>0.0535</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>3</td><td>71.94 ns</td><td>1.974 ns</td><td>1.427 ns</td><td>1.00</td><td>0.03</td><td>0.0534</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>ValueEntries</td><td>3</td><td>36.85 ns</td><td>0.187 ns</td><td>0.146 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ValueEntries</td><td>4</td><td>37.63 ns</td><td>0.115 ns</td><td>0.083 ns</td><td>0.52</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>4</td><td>72.06 ns</td><td>1.368 ns</td><td>0.905 ns</td><td>1.00</td><td>0.02</td><td>0.0535</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>5</td><td>71.93 ns</td><td>1.692 ns</td><td>1.223 ns</td><td>1.00</td><td>0.02</td><td>0.0535</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>ValueEntries</td><td>5</td><td>36.54 ns</td><td>0.062 ns</td><td>0.044 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ValueEntries</td><td>6</td><td>36.77 ns</td><td>0.179 ns</td><td>0.130 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>6</td><td>72.40 ns</td><td>2.265 ns</td><td>1.769 ns</td><td>1.00</td><td>0.03</td><td>0.0534</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>7</td><td>72.42 ns</td><td>1.769 ns</td><td>1.381 ns</td><td>1.00</td><td>0.03</td><td>0.0533</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>ValueEntries</td><td>7</td><td>36.51 ns</td><td>0.074 ns</td><td>0.058 ns</td><td>0.50</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ValueEntries</td><td>8</td><td>36.62 ns</td><td>0.182 ns</td><td>0.142 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>8</td><td>72.44 ns</td><td>1.614 ns</td><td>1.167 ns</td><td>1.00</td><td>0.02</td><td>0.0533</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>9</td><td>72.45 ns</td><td>1.863 ns</td><td>1.454 ns</td><td>1.00</td><td>0.03</td><td>0.0533</td><td>896 B</td><td>1.00</td>
+</tr><tr><td>ValueEntries</td><td>9</td><td>36.90 ns</td><td>0.275 ns</td><td>0.215 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>ValueEntries</td><td>10</td><td>36.35 ns</td><td>0.147 ns</td><td>0.115 ns</td><td>0.51</td><td>0.01</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>10</td><td>71.71 ns</td><td>1.475 ns</td><td>1.151 ns</td><td>1.00</td><td>0.02</td><td>0.0535</td><td>896 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

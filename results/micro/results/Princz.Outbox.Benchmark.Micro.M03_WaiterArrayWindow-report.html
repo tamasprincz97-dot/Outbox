@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M03_WaiterArrayWindow-20261127-184022</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>1.788 &mu;s</td><td>0.0097 &mu;s</td><td>0.0076 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>1</td><td>1.676 &mu;s</td><td>0.0249 &mu;s</td><td>0.0165 &mu;s</td><td>0.94</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>1</td><td>1.670 &mu;s</td><td>0.0088 &mu;s</td><td>0.0064 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>1</td><td>1.665 &mu;s</td><td>0.0098 &mu;s</td><td>0.0076 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>2</td><td>1.667 &mu;s</td><td>0.0080 &mu;s</td><td>0.0058 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>2</td><td>1.667 &mu;s</td><td>0.0107 &mu;s</td><td>0.0084 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>2</td><td>1.675 &mu;s</td><td>0.0144 &mu;s</td><td>0.0113 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>1.793 &mu;s</td><td>0.0117 &mu;s</td><td>0.0092 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>1.793 &mu;s</td><td>0.0099 &mu;s</td><td>0.0077 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>3</td><td>1.679 &mu;s</td><td>0.0205 &mu;s</td><td>0.0160 &mu;s</td><td>0.94</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>3</td><td>1.669 &mu;s</td><td>0.0088 &mu;s</td><td>0.0069 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>3</td><td>1.660 &mu;s</td><td>0.0042 &mu;s</td><td>0.0028 &mu;s</td><td>0.93</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>4</td><td>1.665 &mu;s</td><td>0.0074 &mu;s</td><td>0.0053 &mu;s</td><td>0.85</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>4</td><td>1.669 &mu;s</td><td>0.0109 &mu;s</td><td>0.0079 &mu;s</td><td>0.86</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>4</td><td>1.682 &mu;s</td><td>0.0165 &mu;s</td><td>0.0129 &mu;s</td><td>0.86</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>1.952 &mu;s</td><td>0.0124 &mu;s</td><td>0.0097 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>1.789 &mu;s</td><td>0.0077 &mu;s</td><td>0.0060 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>5</td><td>1.672 &mu;s</td><td>0.0113 &mu;s</td><td>0.0081 &mu;s</td><td>0.94</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>5</td><td>1.664 &mu;s</td><td>0.0033 &mu;s</td><td>0.0024 &mu;s</td><td>0.93</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>5</td><td>1.667 &mu;s</td><td>0.0116 &mu;s</td><td>0.0091 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>6</td><td>1.669 &mu;s</td><td>0.0111 &mu;s</td><td>0.0087 &mu;s</td><td>0.86</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>6</td><td>1.668 &mu;s</td><td>0.0072 &mu;s</td><td>0.0052 &mu;s</td><td>0.86</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>6</td><td>1.531 &mu;s</td><td>0.0237 &mu;s</td><td>0.0171 &mu;s</td><td>0.79</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>1.945 &mu;s</td><td>0.0078 &mu;s</td><td>0.0051 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>1.793 &mu;s</td><td>0.0121 &mu;s</td><td>0.0095 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>7</td><td>1.674 &mu;s</td><td>0.0113 &mu;s</td><td>0.0088 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>7</td><td>1.672 &mu;s</td><td>0.0106 &mu;s</td><td>0.0083 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>7</td><td>1.662 &mu;s</td><td>0.0087 &mu;s</td><td>0.0068 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>8</td><td>1.663 &mu;s</td><td>0.0044 &mu;s</td><td>0.0034 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>8</td><td>1.670 &mu;s</td><td>0.0093 &mu;s</td><td>0.0073 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>8</td><td>1.671 &mu;s</td><td>0.0084 &mu;s</td><td>0.0061 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>1.792 &mu;s</td><td>0.0133 &mu;s</td><td>0.0104 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>1.954 &mu;s</td><td>0.0123 &mu;s</td><td>0.0096 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>9</td><td>1.691 &mu;s</td><td>0.0385 &mu;s</td><td>0.0301 &mu;s</td><td>0.87</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>9</td><td>1.546 &mu;s</td><td>0.0703 &mu;s</td><td>0.0549 &mu;s</td><td>0.79</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>9</td><td>1.667 &mu;s</td><td>0.0099 &mu;s</td><td>0.0077 &mu;s</td><td>0.85</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ClearLiveOnly</td><td>10</td><td>1.667 &mu;s</td><td>0.0093 &mu;s</td><td>0.0073 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowMasked</td><td>10</td><td>1.669 &mu;s</td><td>0.0163 &mu;s</td><td>0.0118 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>WindowSized</td><td>10</td><td>1.676 &mu;s</td><td>0.0131 &mu;s</td><td>0.0094 &mu;s</td><td>0.93</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>1.800 &mu;s</td><td>0.0222 &mu;s</td><td>0.0173 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

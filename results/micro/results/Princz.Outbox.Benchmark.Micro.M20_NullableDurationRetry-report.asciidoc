@@ -1,0 +1,44 @@
+....
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+
+EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+....
+[options="header"]
+|===
+|Method        |Round  |Mean      |Error      |StdDev     |Ratio  |Allocated  |Alloc Ratio  
+|Control       |1      |  1.750 μs|  0.0067 μs|  0.0053 μs|   1.00|          -|           NA
+|ControlAgain  |1      |  1.753 μs|  0.0067 μs|  0.0053 μs|   1.00|          -|           NA
+|Packed        |1      |  1.671 μs|  0.0080 μs|  0.0062 μs|   0.95|          -|           NA
+|Packed        |2      |  1.656 μs|  0.0140 μs|  0.0109 μs|   0.94|          -|           NA
+|ControlAgain  |2      |  1.742 μs|  0.0089 μs|  0.0065 μs|   0.99|          -|           NA
+|Control       |2      |  1.753 μs|  0.0080 μs|  0.0062 μs|   1.00|          -|           NA
+|Control       |3      |  1.747 μs|  0.0032 μs|  0.0021 μs|   1.00|          -|           NA
+|ControlAgain  |3      |  1.740 μs|  0.0070 μs|  0.0054 μs|   1.00|          -|           NA
+|Packed        |3      |  1.674 μs|  0.0089 μs|  0.0069 μs|   0.96|          -|           NA
+|Packed        |4      |  1.693 μs|  0.0026 μs|  0.0019 μs|   0.96|          -|           NA
+|ControlAgain  |4      |  1.745 μs|  0.0092 μs|  0.0071 μs|   0.99|          -|           NA
+|Control       |4      |  1.758 μs|  0.0051 μs|  0.0040 μs|   1.00|          -|           NA
+|Control       |5      |  1.748 μs|  0.0056 μs|  0.0043 μs|   1.00|          -|           NA
+|ControlAgain  |5      |  1.738 μs|  0.0074 μs|  0.0058 μs|   0.99|          -|           NA
+|Packed        |5      |  1.627 μs|  0.0058 μs|  0.0042 μs|   0.93|          -|           NA
+|Packed        |6      |  1.603 μs|  0.0078 μs|  0.0061 μs|   0.92|          -|           NA
+|ControlAgain  |6      |  1.741 μs|  0.0055 μs|  0.0040 μs|   0.99|          -|           NA
+|Control       |6      |  1.750 μs|  0.0052 μs|  0.0037 μs|   1.00|          -|           NA
+|Control       |7      |  1.752 μs|  0.0040 μs|  0.0029 μs|   1.00|          -|           NA
+|ControlAgain  |7      |  1.746 μs|  0.0079 μs|  0.0062 μs|   1.00|          -|           NA
+|Packed        |7      |  1.646 μs|  0.0047 μs|  0.0031 μs|   0.94|          -|           NA
+|Packed        |8      |  1.641 μs|  0.0061 μs|  0.0044 μs|   0.94|          -|           NA
+|ControlAgain  |8      |  1.740 μs|  0.0088 μs|  0.0064 μs|   1.00|          -|           NA
+|Control       |8      |  1.739 μs|  0.0047 μs|  0.0037 μs|   1.00|          -|           NA
+|Control       |9      |  1.755 μs|  0.0066 μs|  0.0051 μs|   1.00|          -|           NA
+|ControlAgain  |9      |  1.822 μs|  0.0061 μs|  0.0040 μs|   1.04|          -|           NA
+|Packed        |9      |  1.666 μs|  0.0040 μs|  0.0026 μs|   0.95|          -|           NA
+|Packed        |10     |  1.641 μs|  0.0072 μs|  0.0056 μs|   0.93|          -|           NA
+|ControlAgain  |10     |  1.740 μs|  0.0068 μs|  0.0053 μs|   0.99|          -|           NA
+|Control       |10     |  1.758 μs|  0.0071 μs|  0.0055 μs|   1.00|          -|           NA
+|===

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N25_Amqp10SendGate-20261127-210405</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method  </th><th>Threads</th><th>Round</th><th>Mean  </th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>1</td><td>27.520 &mu;s</td><td>0.1639 &mu;s</td><td>0.1185 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>1</td><td>7.330 &mu;s</td><td>0.0091 &mu;s</td><td>0.0071 &mu;s</td><td>0.27</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>2</td><td>7.330 &mu;s</td><td>0.0068 &mu;s</td><td>0.0045 &mu;s</td><td>0.27</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>2</td><td>27.595 &mu;s</td><td>0.0839 &mu;s</td><td>0.0655 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>3</td><td>27.732 &mu;s</td><td>0.0520 &mu;s</td><td>0.0406 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>3</td><td>7.338 &mu;s</td><td>0.0092 &mu;s</td><td>0.0072 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>4</td><td>7.342 &mu;s</td><td>0.0119 &mu;s</td><td>0.0079 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>4</td><td>28.016 &mu;s</td><td>0.0709 &mu;s</td><td>0.0513 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>5</td><td>28.045 &mu;s</td><td>0.0381 &mu;s</td><td>0.0252 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>5</td><td>7.353 &mu;s</td><td>0.0157 &mu;s</td><td>0.0123 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>6</td><td>7.341 &mu;s</td><td>0.0087 &mu;s</td><td>0.0057 &mu;s</td><td>0.27</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>6</td><td>27.613 &mu;s</td><td>0.0599 &mu;s</td><td>0.0433 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>7</td><td>28.038 &mu;s</td><td>0.1507 &mu;s</td><td>0.1177 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>7</td><td>7.345 &mu;s</td><td>0.0103 &mu;s</td><td>0.0080 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>8</td><td>7.347 &mu;s</td><td>0.0272 &mu;s</td><td>0.0197 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>8</td><td>28.062 &mu;s</td><td>0.1256 &mu;s</td><td>0.0980 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>9</td><td>28.056 &mu;s</td><td>0.0554 &mu;s</td><td>0.0432 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>9</td><td>7.355 &mu;s</td><td>0.0277 &mu;s</td><td>0.0216 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>10</td><td>7.349 &mu;s</td><td>0.0119 &mu;s</td><td>0.0086 &mu;s</td><td>0.26</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>10</td><td>28.060 &mu;s</td><td>0.0365 &mu;s</td><td>0.0285 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>1</td><td>121.801 &mu;s</td><td>0.8277 &mu;s</td><td>0.5475 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>1</td><td>23.297 &mu;s</td><td>0.1521 &mu;s</td><td>0.1187 &mu;s</td><td>0.19</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>2</td><td>23.288 &mu;s</td><td>0.1820 &mu;s</td><td>0.1421 &mu;s</td><td>0.17</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>2</td><td>141.290 &mu;s</td><td>13.6400 &mu;s</td><td>10.6492 &mu;s</td><td>1.01</td><td>0.10</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>3</td><td>123.251 &mu;s</td><td>2.8405 &mu;s</td><td>2.2177 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>3</td><td>23.647 &mu;s</td><td>0.1422 &mu;s</td><td>0.1111 &mu;s</td><td>0.19</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>4</td><td>23.564 &mu;s</td><td>0.2674 &mu;s</td><td>0.2088 &mu;s</td><td>0.15</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>4</td><td>153.804 &mu;s</td><td>1.5444 &mu;s</td><td>1.2058 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>5</td><td>124.769 &mu;s</td><td>2.5120 &mu;s</td><td>1.9612 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>5</td><td>23.474 &mu;s</td><td>0.2438 &mu;s</td><td>0.1904 &mu;s</td><td>0.19</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>6</td><td>23.360 &mu;s</td><td>0.0737 &mu;s</td><td>0.0533 &mu;s</td><td>0.17</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>6</td><td>137.555 &mu;s</td><td>1.9392 &mu;s</td><td>1.5140 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>7</td><td>134.214 &mu;s</td><td>2.3582 &mu;s</td><td>1.8411 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>7</td><td>23.604 &mu;s</td><td>0.3474 &mu;s</td><td>0.2712 &mu;s</td><td>0.18</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>8</td><td>23.331 &mu;s</td><td>0.1690 &mu;s</td><td>0.1222 &mu;s</td><td>0.18</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>8</td><td>128.625 &mu;s</td><td>1.5642 &mu;s</td><td>1.2212 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>9</td><td>132.720 &mu;s</td><td>1.5858 &mu;s</td><td>1.2381 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>9</td><td>23.540 &mu;s</td><td>0.2301 &mu;s</td><td>0.1664 &mu;s</td><td>0.18</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>10</td><td>23.300 &mu;s</td><td>0.1974 &mu;s</td><td>0.1427 &mu;s</td><td>0.16</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>10</td><td>144.190 &mu;s</td><td>4.2582 &mu;s</td><td>3.3245 &mu;s</td><td>1.00</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>1</td><td>522.958 &mu;s</td><td>49.7794 &mu;s</td><td>38.8645 &mu;s</td><td>1.00</td><td>0.10</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>1</td><td>45.913 &mu;s</td><td>0.2370 &mu;s</td><td>0.1714 &mu;s</td><td>0.09</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>2</td><td>46.306 &mu;s</td><td>0.5336 &mu;s</td><td>0.3859 &mu;s</td><td>0.09</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>2</td><td>514.267 &mu;s</td><td>53.3851 &mu;s</td><td>41.6796 &mu;s</td><td>1.01</td><td>0.11</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>3</td><td>560.872 &mu;s</td><td>2.8733 &mu;s</td><td>2.0776 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>3</td><td>46.249 &mu;s</td><td>0.4322 &mu;s</td><td>0.3125 &mu;s</td><td>0.08</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>4</td><td>46.020 &mu;s</td><td>0.4183 &mu;s</td><td>0.3266 &mu;s</td><td>0.09</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>4</td><td>512.587 &mu;s</td><td>57.0563 &mu;s</td><td>44.5458 &mu;s</td><td>1.01</td><td>0.12</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>5</td><td>543.478 &mu;s</td><td>31.1794 &mu;s</td><td>22.5447 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>5</td><td>46.269 &mu;s</td><td>0.2636 &mu;s</td><td>0.2058 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>6</td><td>46.507 &mu;s</td><td>0.4993 &mu;s</td><td>0.3898 &mu;s</td><td>0.08</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>6</td><td>547.897 &mu;s</td><td>6.6309 &mu;s</td><td>5.1770 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>7</td><td>498.680 &mu;s</td><td>56.8893 &mu;s</td><td>44.4154 &mu;s</td><td>1.01</td><td>0.12</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>7</td><td>46.355 &mu;s</td><td>0.6282 &mu;s</td><td>0.4905 &mu;s</td><td>0.09</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>8</td><td>46.142 &mu;s</td><td>0.4809 &mu;s</td><td>0.3754 &mu;s</td><td>0.09</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>8</td><td>506.469 &mu;s</td><td>54.9473 &mu;s</td><td>42.8993 &mu;s</td><td>1.01</td><td>0.12</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>9</td><td>542.482 &mu;s</td><td>26.6994 &mu;s</td><td>20.8451 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>9</td><td>46.258 &mu;s</td><td>0.3337 &mu;s</td><td>0.2413 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>10</td><td>46.417 &mu;s</td><td>0.5191 &mu;s</td><td>0.4053 &mu;s</td><td>0.10</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>10</td><td>466.970 &mu;s</td><td>3.4463 &mu;s</td><td>2.6907 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>1</td><td>1,400.398 &mu;s</td><td>74.8872 &mu;s</td><td>58.4670 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>1</td><td>120.299 &mu;s</td><td>2.4691 &mu;s</td><td>1.9277 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>2</td><td>122.497 &mu;s</td><td>2.7414 &mu;s</td><td>1.9822 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>2</td><td>1,324.724 &mu;s</td><td>36.9106 &mu;s</td><td>28.8174 &mu;s</td><td>1.00</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>3</td><td>1,264.083 &mu;s</td><td>29.4720 &mu;s</td><td>23.0098 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>3</td><td>120.919 &mu;s</td><td>3.6095 &mu;s</td><td>2.8181 &mu;s</td><td>0.10</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>4</td><td>119.428 &mu;s</td><td>2.0618 &mu;s</td><td>1.4908 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>4</td><td>1,338.703 &mu;s</td><td>45.9306 &mu;s</td><td>35.8596 &mu;s</td><td>1.00</td><td>0.04</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>5</td><td>1,321.165 &mu;s</td><td>58.0140 &mu;s</td><td>45.2935 &mu;s</td><td>1.00</td><td>0.05</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>5</td><td>122.305 &mu;s</td><td>2.5778 &mu;s</td><td>2.0126 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>6</td><td>121.242 &mu;s</td><td>2.9166 &mu;s</td><td>2.1089 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>6</td><td>1,328.095 &mu;s</td><td>26.5046 &mu;s</td><td>19.1645 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>7</td><td>1,326.893 &mu;s</td><td>72.8620 &mu;s</td><td>56.8858 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>7</td><td>120.219 &mu;s</td><td>2.5126 &mu;s</td><td>1.6619 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>8</td><td>118.975 &mu;s</td><td>1.3482 &mu;s</td><td>1.0526 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>8</td><td>1,307.029 &mu;s</td><td>41.6151 &mu;s</td><td>32.4903 &mu;s</td><td>1.00</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>9</td><td>1,259.020 &mu;s</td><td>35.8342 &mu;s</td><td>27.9770 &mu;s</td><td>1.00</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>9</td><td>120.600 &mu;s</td><td>2.6313 &mu;s</td><td>1.9026 &mu;s</td><td>0.10</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>10</td><td>122.979 &mu;s</td><td>5.0939 &mu;s</td><td>3.6832 &mu;s</td><td>0.09</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>10</td><td>1,325.953 &mu;s</td><td>55.8686 &mu;s</td><td>43.6185 &mu;s</td><td>1.00</td><td>0.04</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M13_ChannelSlots-20261127-190656</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>548.8 ns</td><td>4.92 ns</td><td>3.84 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>1</td><td>580.3 ns</td><td>20.83 ns</td><td>16.26 ns</td><td>1.06</td><td>0.03</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>2</td><td>565.4 ns</td><td>1.48 ns</td><td>0.98 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>548.8 ns</td><td>5.98 ns</td><td>4.67 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>547.4 ns</td><td>6.67 ns</td><td>5.20 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>3</td><td>566.1 ns</td><td>3.24 ns</td><td>2.53 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>4</td><td>565.8 ns</td><td>3.47 ns</td><td>2.30 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>547.9 ns</td><td>5.59 ns</td><td>4.36 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>548.0 ns</td><td>5.36 ns</td><td>4.18 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>5</td><td>564.9 ns</td><td>1.93 ns</td><td>1.28 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>6</td><td>565.5 ns</td><td>1.97 ns</td><td>1.54 ns</td><td>1.04</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>546.3 ns</td><td>5.47 ns</td><td>4.27 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>547.0 ns</td><td>4.41 ns</td><td>3.44 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>7</td><td>565.5 ns</td><td>2.49 ns</td><td>1.94 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>8</td><td>565.3 ns</td><td>1.66 ns</td><td>1.30 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>549.9 ns</td><td>5.97 ns</td><td>4.66 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>547.6 ns</td><td>5.54 ns</td><td>4.32 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>9</td><td>566.8 ns</td><td>3.34 ns</td><td>2.42 ns</td><td>1.04</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>ValueSlots</td><td>10</td><td>565.7 ns</td><td>2.36 ns</td><td>1.84 ns</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>549.0 ns</td><td>6.52 ns</td><td>5.09 ns</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

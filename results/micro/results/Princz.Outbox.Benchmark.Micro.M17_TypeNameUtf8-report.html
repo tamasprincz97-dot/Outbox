@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M17_TypeNameUtf8-20261127-191712</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>598.9 ns</td><td>5.03 ns</td><td>3.93 ns</td><td>1.00</td><td>0.2676</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>DirectUtf8</td><td>1</td><td>357.8 ns</td><td>3.80 ns</td><td>2.96 ns</td><td>0.60</td><td>0.1213</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>DirectUtf8</td><td>2</td><td>356.5 ns</td><td>2.96 ns</td><td>2.31 ns</td><td>0.56</td><td>0.1215</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>Control</td><td>2</td><td>637.1 ns</td><td>8.97 ns</td><td>5.93 ns</td><td>1.00</td><td>0.2670</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>3</td><td>604.3 ns</td><td>5.19 ns</td><td>3.75 ns</td><td>1.00</td><td>0.2689</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>DirectUtf8</td><td>3</td><td>358.0 ns</td><td>5.59 ns</td><td>4.37 ns</td><td>0.59</td><td>0.1216</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>DirectUtf8</td><td>4</td><td>359.4 ns</td><td>3.47 ns</td><td>2.71 ns</td><td>0.60</td><td>0.1218</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>Control</td><td>4</td><td>601.2 ns</td><td>2.67 ns</td><td>1.93 ns</td><td>1.00</td><td>0.2685</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>5</td><td>598.7 ns</td><td>2.65 ns</td><td>1.92 ns</td><td>1.00</td><td>0.2691</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>DirectUtf8</td><td>5</td><td>358.5 ns</td><td>3.90 ns</td><td>3.04 ns</td><td>0.60</td><td>0.1217</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>DirectUtf8</td><td>6</td><td>359.6 ns</td><td>4.79 ns</td><td>3.74 ns</td><td>0.59</td><td>0.1215</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>Control</td><td>6</td><td>614.1 ns</td><td>4.45 ns</td><td>3.22 ns</td><td>1.00</td><td>0.2690</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>7</td><td>601.2 ns</td><td>6.09 ns</td><td>4.75 ns</td><td>1.00</td><td>0.2675</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>DirectUtf8</td><td>7</td><td>373.3 ns</td><td>2.32 ns</td><td>1.81 ns</td><td>0.62</td><td>0.1222</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>DirectUtf8</td><td>8</td><td>356.3 ns</td><td>3.27 ns</td><td>2.36 ns</td><td>0.59</td><td>0.1214</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>Control</td><td>8</td><td>601.1 ns</td><td>4.21 ns</td><td>3.29 ns</td><td>1.00</td><td>0.2675</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>9</td><td>614.2 ns</td><td>6.64 ns</td><td>5.18 ns</td><td>1.00</td><td>0.2673</td><td>4.4 KB</td><td>1.00</td>
+</tr><tr><td>DirectUtf8</td><td>9</td><td>358.6 ns</td><td>3.87 ns</td><td>3.02 ns</td><td>0.58</td><td>0.1218</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>DirectUtf8</td><td>10</td><td>366.4 ns</td><td>3.24 ns</td><td>2.53 ns</td><td>0.61</td><td>0.1218</td><td>2 KB</td><td>0.45</td>
+</tr><tr><td>Control</td><td>10</td><td>599.9 ns</td><td>3.14 ns</td><td>2.45 ns</td><td>1.00</td><td>0.2692</td><td>4.4 KB</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

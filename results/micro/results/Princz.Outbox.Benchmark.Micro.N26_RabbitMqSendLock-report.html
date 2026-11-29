@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N26_RabbitMqSendLock-20261127-211217</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Tasks</th><th>Hold</th><th>Round</th><th>Mean </th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>Sync</td><td>1</td><td>27.65 &mu;s</td><td>0.043 &mu;s</td><td>0.031 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>1</td><td>17.63 &mu;s</td><td>0.064 &mu;s</td><td>0.050 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>2</td><td>17.62 &mu;s</td><td>0.031 &mu;s</td><td>0.025 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>2</td><td>27.57 &mu;s</td><td>0.138 &mu;s</td><td>0.099 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>3</td><td>27.28 &mu;s</td><td>0.059 &mu;s</td><td>0.046 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>3</td><td>17.60 &mu;s</td><td>0.037 &mu;s</td><td>0.027 &mu;s</td><td>0.65</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>4</td><td>17.55 &mu;s</td><td>0.204 &mu;s</td><td>0.159 &mu;s</td><td>0.65</td><td>0.01</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>4</td><td>27.20 &mu;s</td><td>0.049 &mu;s</td><td>0.038 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>5</td><td>27.25 &mu;s</td><td>0.063 &mu;s</td><td>0.049 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>5</td><td>17.61 &mu;s</td><td>0.060 &mu;s</td><td>0.046 &mu;s</td><td>0.65</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>6</td><td>17.59 &mu;s</td><td>0.028 &mu;s</td><td>0.020 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>6</td><td>27.59 &mu;s</td><td>0.030 &mu;s</td><td>0.020 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>7</td><td>27.17 &mu;s</td><td>0.048 &mu;s</td><td>0.037 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>7</td><td>17.58 &mu;s</td><td>0.033 &mu;s</td><td>0.026 &mu;s</td><td>0.65</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>8</td><td>17.60 &mu;s</td><td>0.038 &mu;s</td><td>0.029 &mu;s</td><td>0.65</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>8</td><td>27.17 &mu;s</td><td>0.071 &mu;s</td><td>0.055 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>9</td><td>27.59 &mu;s</td><td>0.100 &mu;s</td><td>0.078 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>9</td><td>17.58 &mu;s</td><td>0.018 &mu;s</td><td>0.013 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Sync</td><td>10</td><td>17.55 &mu;s</td><td>0.015 &mu;s</td><td>0.011 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Sync</td><td>10</td><td>27.22 &mu;s</td><td>0.052 &mu;s</td><td>0.035 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>1</td><td>407.16 &mu;s</td><td>1.704 &mu;s</td><td>1.330 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>1</td><td>401.45 &mu;s</td><td>4.120 &mu;s</td><td>2.979 &mu;s</td><td>0.99</td><td>0.01</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>2</td><td>405.63 &mu;s</td><td>8.073 &mu;s</td><td>6.303 &mu;s</td><td>1.01</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>2</td><td>402.35 &mu;s</td><td>8.244 &mu;s</td><td>6.436 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>3</td><td>419.24 &mu;s</td><td>8.707 &mu;s</td><td>6.798 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>3</td><td>400.64 &mu;s</td><td>6.674 &mu;s</td><td>5.211 &mu;s</td><td>0.96</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>4</td><td>392.49 &mu;s</td><td>3.289 &mu;s</td><td>2.568 &mu;s</td><td>0.97</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>4</td><td>403.03 &mu;s</td><td>11.050 &mu;s</td><td>8.627 &mu;s</td><td>1.00</td><td>0.03</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>5</td><td>404.88 &mu;s</td><td>9.283 &mu;s</td><td>7.247 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>5</td><td>401.85 &mu;s</td><td>6.025 &mu;s</td><td>4.704 &mu;s</td><td>0.99</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>6</td><td>405.60 &mu;s</td><td>9.212 &mu;s</td><td>7.192 &mu;s</td><td>0.99</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>6</td><td>408.49 &mu;s</td><td>7.058 &mu;s</td><td>5.511 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>7</td><td>401.79 &mu;s</td><td>7.962 &mu;s</td><td>6.217 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>7</td><td>407.57 &mu;s</td><td>6.697 &mu;s</td><td>5.229 &mu;s</td><td>1.01</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>8</td><td>406.54 &mu;s</td><td>3.631 &mu;s</td><td>2.835 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>8</td><td>407.66 &mu;s</td><td>8.783 &mu;s</td><td>6.857 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>9</td><td>407.05 &mu;s</td><td>8.187 &mu;s</td><td>6.392 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>9</td><td>407.45 &mu;s</td><td>6.570 &mu;s</td><td>5.130 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Semaphore</td><td>1</td><td>Yield</td><td>10</td><td>397.18 &mu;s</td><td>2.034 &mu;s</td><td>1.588 &mu;s</td><td>0.96</td><td>0.01</td><td>-</td><td>192 B</td><td>0.96</td>
+</tr><tr><td>Control</td><td>1</td><td>Yield</td><td>10</td><td>415.81 &mu;s</td><td>7.416 &mu;s</td><td>5.790 &mu;s</td><td>1.00</td><td>0.02</td><td>-</td><td>200 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>1</td><td>27.84 &mu;s</td><td>0.109 &mu;s</td><td>0.085 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>1</td><td>17.61 &mu;s</td><td>0.011 &mu;s</td><td>0.008 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>2</td><td>17.64 &mu;s</td><td>0.016 &mu;s</td><td>0.013 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>2</td><td>27.40 &mu;s</td><td>0.053 &mu;s</td><td>0.035 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>3</td><td>27.74 &mu;s</td><td>0.061 &mu;s</td><td>0.040 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>3</td><td>17.59 &mu;s</td><td>0.025 &mu;s</td><td>0.017 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>4</td><td>17.58 &mu;s</td><td>0.018 &mu;s</td><td>0.013 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>4</td><td>27.71 &mu;s</td><td>0.033 &mu;s</td><td>0.024 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>5</td><td>27.76 &mu;s</td><td>0.058 &mu;s</td><td>0.045 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>5</td><td>17.60 &mu;s</td><td>0.024 &mu;s</td><td>0.019 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>6</td><td>17.60 &mu;s</td><td>0.057 &mu;s</td><td>0.041 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>6</td><td>27.75 &mu;s</td><td>0.075 &mu;s</td><td>0.058 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>7</td><td>27.76 &mu;s</td><td>0.081 &mu;s</td><td>0.058 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>7</td><td>17.58 &mu;s</td><td>0.040 &mu;s</td><td>0.031 &mu;s</td><td>0.63</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>8</td><td>17.59 &mu;s</td><td>0.036 &mu;s</td><td>0.028 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>8</td><td>27.31 &mu;s</td><td>0.039 &mu;s</td><td>0.026 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>9</td><td>27.34 &mu;s</td><td>0.079 &mu;s</td><td>0.057 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>9</td><td>17.57 &mu;s</td><td>0.069 &mu;s</td><td>0.054 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Sync</td><td>10</td><td>17.56 &mu;s</td><td>0.067 &mu;s</td><td>0.053 &mu;s</td><td>0.58</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Sync</td><td>10</td><td>30.14 &mu;s</td><td>0.073 &mu;s</td><td>0.057 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>1</td><td>1,106.69 &mu;s</td><td>111.624 &mu;s</td><td>87.149 &mu;s</td><td>1.01</td><td>0.11</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>1</td><td>1,202.93 &mu;s</td><td>95.996 &mu;s</td><td>74.947 &mu;s</td><td>1.09</td><td>0.10</td><td>20.8333</td><td>385202 B</td><td>566.47</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>2</td><td>1,172.40 &mu;s</td><td>54.334 &mu;s</td><td>39.287 &mu;s</td><td>1.05</td><td>0.07</td><td>22.7273</td><td>385223 B</td><td>566.50</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>2</td><td>1,117.72 &mu;s</td><td>82.404 &mu;s</td><td>64.335 &mu;s</td><td>1.00</td><td>0.08</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>3</td><td>1,114.12 &mu;s</td><td>67.373 &mu;s</td><td>52.601 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>3</td><td>1,207.47 &mu;s</td><td>96.520 &mu;s</td><td>75.357 &mu;s</td><td>1.09</td><td>0.08</td><td>20.8333</td><td>385223 B</td><td>566.50</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>4</td><td>1,144.04 &mu;s</td><td>13.338 &mu;s</td><td>7.937 &mu;s</td><td>1.05</td><td>0.03</td><td>20.8333</td><td>385199 B</td><td>566.47</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>4</td><td>1,086.08 &mu;s</td><td>44.678 &mu;s</td><td>32.305 &mu;s</td><td>1.00</td><td>0.04</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>5</td><td>1,077.25 &mu;s</td><td>57.753 &mu;s</td><td>45.090 &mu;s</td><td>1.00</td><td>0.06</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>5</td><td>1,209.36 &mu;s</td><td>94.538 &mu;s</td><td>73.809 &mu;s</td><td>1.12</td><td>0.08</td><td>18.7500</td><td>385153 B</td><td>566.40</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>6</td><td>1,171.22 &mu;s</td><td>45.713 &mu;s</td><td>30.236 &mu;s</td><td>1.09</td><td>0.07</td><td>18.7500</td><td>385230 B</td><td>566.51</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>6</td><td>1,080.90 &mu;s</td><td>83.912 &mu;s</td><td>65.513 &mu;s</td><td>1.00</td><td>0.08</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>7</td><td>1,139.69 &mu;s</td><td>90.206 &mu;s</td><td>70.427 &mu;s</td><td>1.00</td><td>0.08</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>7</td><td>1,179.93 &mu;s</td><td>44.493 &mu;s</td><td>34.737 &mu;s</td><td>1.04</td><td>0.07</td><td>18.7500</td><td>385214 B</td><td>566.49</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>8</td><td>1,206.01 &mu;s</td><td>104.422 &mu;s</td><td>81.526 &mu;s</td><td>1.12</td><td>0.10</td><td>22.7273</td><td>385196 B</td><td>566.46</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>8</td><td>1,080.74 &mu;s</td><td>99.584 &mu;s</td><td>77.749 &mu;s</td><td>1.00</td><td>0.10</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>9</td><td>1,119.19 &mu;s</td><td>70.910 &mu;s</td><td>55.362 &mu;s</td><td>1.00</td><td>0.07</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>9</td><td>1,179.41 &mu;s</td><td>75.839 &mu;s</td><td>59.210 &mu;s</td><td>1.06</td><td>0.07</td><td>22.7273</td><td>385247 B</td><td>566.54</td>
+</tr><tr><td>Semaphore</td><td>4</td><td>Yield</td><td>10</td><td>1,166.64 &mu;s</td><td>36.268 &mu;s</td><td>23.989 &mu;s</td><td>1.05</td><td>0.08</td><td>18.7500</td><td>385221 B</td><td>566.50</td>
+</tr><tr><td>Control</td><td>4</td><td>Yield</td><td>10</td><td>1,121.48 &mu;s</td><td>110.932 &mu;s</td><td>86.609 &mu;s</td><td>1.01</td><td>0.10</td><td>-</td><td>680 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>1</td><td>27.80 &mu;s</td><td>0.131 &mu;s</td><td>0.087 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>1</td><td>17.68 &mu;s</td><td>0.024 &mu;s</td><td>0.018 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>2</td><td>17.67 &mu;s</td><td>0.025 &mu;s</td><td>0.016 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>2</td><td>27.59 &mu;s</td><td>0.080 &mu;s</td><td>0.063 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>3</td><td>27.73 &mu;s</td><td>0.040 &mu;s</td><td>0.031 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>3</td><td>17.66 &mu;s</td><td>0.053 &mu;s</td><td>0.041 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>4</td><td>17.65 &mu;s</td><td>0.044 &mu;s</td><td>0.031 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>4</td><td>27.47 &mu;s</td><td>0.186 &mu;s</td><td>0.145 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>5</td><td>27.30 &mu;s</td><td>0.051 &mu;s</td><td>0.040 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>5</td><td>17.64 &mu;s</td><td>0.023 &mu;s</td><td>0.017 &mu;s</td><td>0.65</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>6</td><td>17.64 &mu;s</td><td>0.031 &mu;s</td><td>0.024 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>6</td><td>27.63 &mu;s</td><td>0.108 &mu;s</td><td>0.085 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>7</td><td>27.68 &mu;s</td><td>0.072 &mu;s</td><td>0.057 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>7</td><td>17.64 &mu;s</td><td>0.036 &mu;s</td><td>0.028 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>8</td><td>17.62 &mu;s</td><td>0.087 &mu;s</td><td>0.068 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>8</td><td>27.69 &mu;s</td><td>0.076 &mu;s</td><td>0.059 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>9</td><td>27.69 &mu;s</td><td>0.041 &mu;s</td><td>0.030 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>9</td><td>17.66 &mu;s</td><td>0.034 &mu;s</td><td>0.025 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Sync</td><td>10</td><td>17.64 &mu;s</td><td>0.045 &mu;s</td><td>0.033 &mu;s</td><td>0.64</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Sync</td><td>10</td><td>27.66 &mu;s</td><td>0.076 &mu;s</td><td>0.055 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>72 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>1</td><td>1,102.38 &mu;s</td><td>82.519 &mu;s</td><td>59.667 &mu;s</td><td>1.00</td><td>0.07</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>1</td><td>1,217.26 &mu;s</td><td>86.943 &mu;s</td><td>67.880 &mu;s</td><td>1.11</td><td>0.08</td><td>18.7500</td><td>385803 B</td><td>315.20</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>2</td><td>1,162.52 &mu;s</td><td>34.839 &mu;s</td><td>23.044 &mu;s</td><td>1.02</td><td>0.05</td><td>22.7273</td><td>385808 B</td><td>315.20</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>2</td><td>1,144.59 &mu;s</td><td>74.658 &mu;s</td><td>58.288 &mu;s</td><td>1.00</td><td>0.07</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>3</td><td>1,151.41 &mu;s</td><td>90.498 &mu;s</td><td>70.655 &mu;s</td><td>1.00</td><td>0.08</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>3</td><td>1,180.88 &mu;s</td><td>67.578 &mu;s</td><td>48.864 &mu;s</td><td>1.03</td><td>0.07</td><td>18.7500</td><td>385808 B</td><td>315.20</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>4</td><td>1,193.20 &mu;s</td><td>61.358 &mu;s</td><td>40.584 &mu;s</td><td>1.07</td><td>0.05</td><td>18.7500</td><td>385808 B</td><td>315.20</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>4</td><td>1,116.24 &mu;s</td><td>52.905 &mu;s</td><td>41.305 &mu;s</td><td>1.00</td><td>0.05</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>5</td><td>1,139.41 &mu;s</td><td>116.713 &mu;s</td><td>91.122 &mu;s</td><td>1.01</td><td>0.11</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>5</td><td>1,204.56 &mu;s</td><td>52.919 &mu;s</td><td>41.316 &mu;s</td><td>1.06</td><td>0.09</td><td>18.7500</td><td>385806 B</td><td>315.20</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>6</td><td>1,190.99 &mu;s</td><td>65.041 &mu;s</td><td>47.029 &mu;s</td><td>1.05</td><td>0.07</td><td>18.7500</td><td>385756 B</td><td>315.16</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>6</td><td>1,136.80 &mu;s</td><td>85.085 &mu;s</td><td>66.429 &mu;s</td><td>1.00</td><td>0.08</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>7</td><td>1,198.99 &mu;s</td><td>140.266 &mu;s</td><td>109.511 &mu;s</td><td>1.01</td><td>0.12</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>7</td><td>1,231.84 &mu;s</td><td>102.067 &mu;s</td><td>79.687 &mu;s</td><td>1.04</td><td>0.11</td><td>18.7500</td><td>385799 B</td><td>315.20</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>8</td><td>1,201.17 &mu;s</td><td>83.841 &mu;s</td><td>65.458 &mu;s</td><td>1.08</td><td>0.07</td><td>22.3214</td><td>385801 B</td><td>315.20</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>8</td><td>1,113.78 &mu;s</td><td>60.817 &mu;s</td><td>40.227 &mu;s</td><td>1.00</td><td>0.05</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>9</td><td>1,161.33 &mu;s</td><td>74.834 &mu;s</td><td>58.425 &mu;s</td><td>1.00</td><td>0.07</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>9</td><td>1,183.19 &mu;s</td><td>81.049 &mu;s</td><td>58.604 &mu;s</td><td>1.02</td><td>0.07</td><td>18.7500</td><td>385803 B</td><td>315.20</td>
+</tr><tr><td>Semaphore</td><td>8</td><td>Yield</td><td>10</td><td>1,217.25 &mu;s</td><td>77.968 &mu;s</td><td>60.872 &mu;s</td><td>1.08</td><td>0.06</td><td>20.8333</td><td>385803 B</td><td>315.20</td>
+</tr><tr><td>Control</td><td>8</td><td>Yield</td><td>10</td><td>1,130.02 &mu;s</td><td>58.620 &mu;s</td><td>42.386 &mu;s</td><td>1.00</td><td>0.05</td><td>-</td><td>1224 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

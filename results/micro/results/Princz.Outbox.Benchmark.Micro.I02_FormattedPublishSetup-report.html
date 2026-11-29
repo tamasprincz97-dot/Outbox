@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.I02_FormattedPublishSetup-20261127-182330</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method   </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>19.95 &mu;s</td><td>0.165 &mu;s</td><td>0.109 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8249</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>1</td><td>23.73 &mu;s</td><td>0.178 &mu;s</td><td>0.128 &mu;s</td><td>1.19</td><td>0.01</td><td>5.8446</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>2</td><td>23.96 &mu;s</td><td>0.219 &mu;s</td><td>0.158 &mu;s</td><td>1.19</td><td>0.01</td><td>5.8206</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>2</td><td>20.20 &mu;s</td><td>0.215 &mu;s</td><td>0.155 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8047</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>3</td><td>20.23 &mu;s</td><td>0.157 &mu;s</td><td>0.122 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8494</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>3</td><td>23.32 &mu;s</td><td>0.214 &mu;s</td><td>0.155 &mu;s</td><td>1.15</td><td>0.01</td><td>5.8737</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>4</td><td>24.03 &mu;s</td><td>0.212 &mu;s</td><td>0.166 &mu;s</td><td>1.17</td><td>0.01</td><td>5.8474</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>4</td><td>20.62 &mu;s</td><td>0.194 &mu;s</td><td>0.152 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8311</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>5</td><td>20.11 &mu;s</td><td>0.220 &mu;s</td><td>0.159 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8269</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>5</td><td>23.80 &mu;s</td><td>0.174 &mu;s</td><td>0.136 &mu;s</td><td>1.18</td><td>0.01</td><td>5.8535</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>6</td><td>23.74 &mu;s</td><td>0.129 &mu;s</td><td>0.085 &mu;s</td><td>1.23</td><td>0.01</td><td>5.8623</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>6</td><td>19.26 &mu;s</td><td>0.322 &mu;s</td><td>0.233 &mu;s</td><td>1.00</td><td>0.02</td><td>5.8263</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>7</td><td>20.48 &mu;s</td><td>0.166 &mu;s</td><td>0.130 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8082</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>7</td><td>23.71 &mu;s</td><td>0.232 &mu;s</td><td>0.181 &mu;s</td><td>1.16</td><td>0.01</td><td>5.8009</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>8</td><td>23.74 &mu;s</td><td>0.234 &mu;s</td><td>0.182 &mu;s</td><td>1.15</td><td>0.02</td><td>5.8623</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>8</td><td>20.62 &mu;s</td><td>0.335 &mu;s</td><td>0.262 &mu;s</td><td>1.00</td><td>0.02</td><td>5.8594</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>9</td><td>20.22 &mu;s</td><td>0.177 &mu;s</td><td>0.139 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8494</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>9</td><td>23.53 &mu;s</td><td>0.199 &mu;s</td><td>0.144 &mu;s</td><td>1.16</td><td>0.01</td><td>5.8681</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>WolverineNative</td><td>10</td><td>23.79 &mu;s</td><td>0.197 &mu;s</td><td>0.143 &mu;s</td><td>1.18</td><td>0.01</td><td>5.8535</td><td>96 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>10</td><td>20.20 &mu;s</td><td>0.238 &mu;s</td><td>0.172 &mu;s</td><td>1.00</td><td>0.01</td><td>5.8419</td><td>96 KB</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

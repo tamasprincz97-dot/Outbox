@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.P06_SendLock-20261127-224200</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method         </th><th>Waiters</th><th>Round</th><th>Mean </th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Gen0</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>0</td><td>1</td><td>26.63 ns</td><td>0.049 ns</td><td>0.035 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>1</td><td>26.52 ns</td><td>0.058 ns</td><td>0.045 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>1</td><td>14.18 ns</td><td>0.054 ns</td><td>0.042 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>1</td><td>17.15 ns</td><td>0.055 ns</td><td>0.033 ns</td><td>0.64</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>2</td><td>17.76 ns</td><td>0.166 ns</td><td>0.130 ns</td><td>0.67</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>2</td><td>14.15 ns</td><td>0.030 ns</td><td>0.020 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>2</td><td>26.38 ns</td><td>0.083 ns</td><td>0.065 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>2</td><td>26.70 ns</td><td>0.108 ns</td><td>0.084 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>3</td><td>26.71 ns</td><td>0.090 ns</td><td>0.065 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>3</td><td>27.20 ns</td><td>0.061 ns</td><td>0.048 ns</td><td>1.02</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>3</td><td>14.11 ns</td><td>0.032 ns</td><td>0.023 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>3</td><td>18.16 ns</td><td>0.059 ns</td><td>0.039 ns</td><td>0.68</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>4</td><td>17.72 ns</td><td>0.138 ns</td><td>0.108 ns</td><td>0.66</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>4</td><td>14.15 ns</td><td>0.012 ns</td><td>0.008 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>4</td><td>26.59 ns</td><td>0.065 ns</td><td>0.051 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>4</td><td>26.74 ns</td><td>0.148 ns</td><td>0.116 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>5</td><td>26.84 ns</td><td>0.072 ns</td><td>0.056 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>5</td><td>26.55 ns</td><td>0.114 ns</td><td>0.089 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>5</td><td>14.11 ns</td><td>0.021 ns</td><td>0.016 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>5</td><td>17.74 ns</td><td>0.235 ns</td><td>0.183 ns</td><td>0.66</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>6</td><td>17.85 ns</td><td>0.187 ns</td><td>0.146 ns</td><td>0.66</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>6</td><td>14.17 ns</td><td>0.033 ns</td><td>0.024 ns</td><td>0.52</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>6</td><td>27.22 ns</td><td>0.089 ns</td><td>0.070 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>6</td><td>27.08 ns</td><td>0.061 ns</td><td>0.048 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>7</td><td>26.50 ns</td><td>0.274 ns</td><td>0.214 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>7</td><td>26.89 ns</td><td>0.098 ns</td><td>0.076 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>7</td><td>14.13 ns</td><td>0.022 ns</td><td>0.017 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>7</td><td>17.81 ns</td><td>0.197 ns</td><td>0.154 ns</td><td>0.67</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>8</td><td>17.79 ns</td><td>0.159 ns</td><td>0.115 ns</td><td>0.67</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>8</td><td>14.12 ns</td><td>0.025 ns</td><td>0.018 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>8</td><td>26.39 ns</td><td>0.092 ns</td><td>0.072 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>8</td><td>26.60 ns</td><td>0.112 ns</td><td>0.088 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>9</td><td>27.07 ns</td><td>0.051 ns</td><td>0.040 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>9</td><td>26.91 ns</td><td>0.064 ns</td><td>0.050 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>9</td><td>14.18 ns</td><td>0.020 ns</td><td>0.016 ns</td><td>0.52</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>9</td><td>17.19 ns</td><td>0.084 ns</td><td>0.056 ns</td><td>0.64</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>0</td><td>10</td><td>17.85 ns</td><td>0.179 ns</td><td>0.140 ns</td><td>0.66</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>0</td><td>10</td><td>14.18 ns</td><td>0.035 ns</td><td>0.025 ns</td><td>0.53</td><td>0.0001</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>0</td><td>10</td><td>26.80 ns</td><td>0.174 ns</td><td>0.126 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>0</td><td>10</td><td>26.87 ns</td><td>0.086 ns</td><td>0.067 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>1</td><td>1,014.54 ns</td><td>1.871 ns</td><td>1.461 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>1</td><td>1,023.27 ns</td><td>2.883 ns</td><td>2.251 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>1</td><td>503.88 ns</td><td>1.140 ns</td><td>0.754 ns</td><td>0.50</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>1</td><td>495.32 ns</td><td>4.888 ns</td><td>3.233 ns</td><td>0.49</td><td>0.0774</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>2</td><td>495.38 ns</td><td>3.885 ns</td><td>3.033 ns</td><td>0.49</td><td>0.0774</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>2</td><td>504.51 ns</td><td>2.373 ns</td><td>1.853 ns</td><td>0.50</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>2</td><td>1,020.93 ns</td><td>2.740 ns</td><td>1.981 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>2</td><td>1,014.07 ns</td><td>2.245 ns</td><td>1.623 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>3</td><td>1,017.97 ns</td><td>4.611 ns</td><td>3.600 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>3</td><td>1,022.43 ns</td><td>4.561 ns</td><td>3.561 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>3</td><td>503.67 ns</td><td>2.100 ns</td><td>1.519 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>3</td><td>495.22 ns</td><td>3.910 ns</td><td>3.053 ns</td><td>0.49</td><td>0.0784</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>4</td><td>498.60 ns</td><td>3.377 ns</td><td>2.637 ns</td><td>0.49</td><td>0.0773</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>4</td><td>502.63 ns</td><td>2.649 ns</td><td>2.068 ns</td><td>0.50</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>4</td><td>1,014.19 ns</td><td>2.810 ns</td><td>2.194 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>4</td><td>1,010.39 ns</td><td>2.337 ns</td><td>1.824 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>5</td><td>1,016.92 ns</td><td>3.744 ns</td><td>2.923 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>5</td><td>1,023.53 ns</td><td>1.692 ns</td><td>1.119 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>5</td><td>503.20 ns</td><td>2.522 ns</td><td>1.969 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>5</td><td>497.93 ns</td><td>5.519 ns</td><td>4.309 ns</td><td>0.49</td><td>0.0776</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>6</td><td>498.67 ns</td><td>2.565 ns</td><td>2.003 ns</td><td>0.49</td><td>0.0786</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>6</td><td>502.88 ns</td><td>2.471 ns</td><td>1.929 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>6</td><td>1,014.07 ns</td><td>2.888 ns</td><td>1.910 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>6</td><td>1,019.00 ns</td><td>4.595 ns</td><td>3.588 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>7</td><td>1,028.36 ns</td><td>1.877 ns</td><td>1.357 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>7</td><td>1,023.14 ns</td><td>3.117 ns</td><td>2.254 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>7</td><td>503.58 ns</td><td>2.757 ns</td><td>1.994 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>7</td><td>497.49 ns</td><td>2.185 ns</td><td>1.580 ns</td><td>0.48</td><td>0.0774</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>8</td><td>502.13 ns</td><td>19.331 ns</td><td>12.786 ns</td><td>0.49</td><td>0.0777</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>8</td><td>502.17 ns</td><td>2.672 ns</td><td>1.767 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>8</td><td>1,016.07 ns</td><td>3.406 ns</td><td>2.660 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>8</td><td>1,021.05 ns</td><td>3.892 ns</td><td>3.039 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>9</td><td>1,018.12 ns</td><td>3.013 ns</td><td>2.178 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>9</td><td>1,026.68 ns</td><td>2.781 ns</td><td>2.011 ns</td><td>1.01</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>9</td><td>500.25 ns</td><td>1.449 ns</td><td>1.132 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>9</td><td>500.60 ns</td><td>3.037 ns</td><td>2.196 ns</td><td>0.49</td><td>0.0774</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>Semaphore</td><td>15</td><td>10</td><td>498.95 ns</td><td>3.615 ns</td><td>2.823 ns</td><td>0.49</td><td>0.0779</td><td>1321 B</td><td>1,321.00</td>
+</tr><tr><td>ProtoPromiseAsyncLock</td><td>15</td><td>10</td><td>502.84 ns</td><td>2.720 ns</td><td>2.123 ns</td><td>0.49</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>ControlAgain</td><td>15</td><td>10</td><td>1,016.76 ns</td><td>3.881 ns</td><td>3.030 ns</td><td>0.99</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>15</td><td>10</td><td>1,025.60 ns</td><td>1.635 ns</td><td>1.182 ns</td><td>1.00</td><td>-</td><td>1 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

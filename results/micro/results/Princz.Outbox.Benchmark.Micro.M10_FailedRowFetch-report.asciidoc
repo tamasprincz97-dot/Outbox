@@ -1,0 +1,34 @@
+....
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+
+EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+....
+[options="header"]
+|===
+|Method     |Round  |Mean       |Error      |StdDev     |Ratio  |Allocated  |Alloc Ratio  
+|Control    |1      |  10.564 μs|  0.0315 μs|  0.0228 μs|   1.00|          -|           NA
+|FetchOnce  |1      |   8.736 μs|  0.0233 μs|  0.0169 μs|   0.83|          -|           NA
+|FetchOnce  |2      |   8.603 μs|  0.0118 μs|  0.0078 μs|   0.88|          -|           NA
+|Control    |2      |   9.770 μs|  0.0284 μs|  0.0222 μs|   1.00|          -|           NA
+|Control    |3      |   9.764 μs|  0.0215 μs|  0.0168 μs|   1.00|          -|           NA
+|FetchOnce  |3      |   9.852 μs|  0.0127 μs|  0.0092 μs|   1.01|          -|           NA
+|FetchOnce  |4      |   8.610 μs|  0.0144 μs|  0.0113 μs|   0.88|          -|           NA
+|Control    |4      |   9.760 μs|  0.0222 μs|  0.0160 μs|   1.00|          -|           NA
+|Control    |5      |  14.422 μs|  0.0272 μs|  0.0197 μs|   1.00|          -|           NA
+|FetchOnce  |5      |   8.750 μs|  0.0210 μs|  0.0152 μs|   0.61|          -|           NA
+|FetchOnce  |6      |   8.616 μs|  0.0177 μs|  0.0138 μs|   0.86|          -|           NA
+|Control    |6      |   9.981 μs|  0.0227 μs|  0.0164 μs|   1.00|          -|           NA
+|Control    |7      |  10.580 μs|  0.0146 μs|  0.0096 μs|   1.00|          -|           NA
+|FetchOnce  |7      |   8.616 μs|  0.0173 μs|  0.0135 μs|   0.81|          -|           NA
+|FetchOnce  |8      |  12.350 μs|  0.0139 μs|  0.0092 μs|   1.26|          -|           NA
+|Control    |8      |   9.773 μs|  0.0359 μs|  0.0280 μs|   1.00|          -|           NA
+|Control    |9      |  10.599 μs|  0.0264 μs|  0.0206 μs|   1.00|          -|           NA
+|FetchOnce  |9      |  10.508 μs|  0.0199 μs|  0.0144 μs|   0.99|          -|           NA
+|FetchOnce  |10     |   8.621 μs|  0.0192 μs|  0.0150 μs|   0.81|          -|           NA
+|Control    |10     |  10.586 μs|  0.0100 μs|  0.0073 μs|   1.00|          -|           NA
+|===

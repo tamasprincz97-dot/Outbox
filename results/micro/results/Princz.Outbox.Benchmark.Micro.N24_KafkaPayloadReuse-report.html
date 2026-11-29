@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N24_KafkaPayloadReuse-20261127-204354</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Stream</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Gen1</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>Alternating</td><td>1</td><td>37.61 &mu;s</td><td>1.702 &mu;s</td><td>1.329 &mu;s</td><td>1.00</td><td>0.05</td><td>79.6767</td><td>0.5774</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>1</td><td>11.20 &mu;s</td><td>0.081 &mu;s</td><td>0.063 &mu;s</td><td>0.30</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>1</td><td>37.85 &mu;s</td><td>0.982 &mu;s</td><td>0.767 &mu;s</td><td>1.01</td><td>0.04</td><td>79.7018</td><td>0.5734</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>2</td><td>37.39 &mu;s</td><td>1.263 &mu;s</td><td>0.913 &mu;s</td><td>0.98</td><td>0.03</td><td>79.7414</td><td>0.5747</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>2</td><td>11.23 &mu;s</td><td>0.059 &mu;s</td><td>0.046 &mu;s</td><td>0.29</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>2</td><td>38.25 &mu;s</td><td>0.824 &mu;s</td><td>0.643 &mu;s</td><td>1.00</td><td>0.02</td><td>79.7872</td><td>0.5910</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>3</td><td>37.29 &mu;s</td><td>0.712 &mu;s</td><td>0.515 &mu;s</td><td>1.00</td><td>0.02</td><td>79.7122</td><td>0.5643</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>3</td><td>11.08 &mu;s</td><td>0.027 &mu;s</td><td>0.018 &mu;s</td><td>0.30</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>3</td><td>37.47 &mu;s</td><td>1.266 &mu;s</td><td>0.988 &mu;s</td><td>1.00</td><td>0.03</td><td>79.7313</td><td>0.5841</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>4</td><td>37.49 &mu;s</td><td>0.946 &mu;s</td><td>0.739 &mu;s</td><td>0.99</td><td>0.03</td><td>79.7902</td><td>0.5669</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>4</td><td>13.11 &mu;s</td><td>0.066 &mu;s</td><td>0.051 &mu;s</td><td>0.35</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>4</td><td>37.84 &mu;s</td><td>1.241 &mu;s</td><td>0.969 &mu;s</td><td>1.00</td><td>0.03</td><td>79.6911</td><td>0.5828</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>5</td><td>37.36 &mu;s</td><td>0.750 &mu;s</td><td>0.585 &mu;s</td><td>1.00</td><td>0.02</td><td>79.6875</td><td>0.5682</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>5</td><td>11.41 &mu;s</td><td>0.057 &mu;s</td><td>0.044 &mu;s</td><td>0.31</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>5</td><td>37.17 &mu;s</td><td>0.789 &mu;s</td><td>0.570 &mu;s</td><td>1.00</td><td>0.02</td><td>79.7511</td><td>0.5656</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>6</td><td>37.10 &mu;s</td><td>0.442 &mu;s</td><td>0.345 &mu;s</td><td>0.98</td><td>0.02</td><td>79.8122</td><td>0.5869</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>6</td><td>11.31 &mu;s</td><td>0.104 &mu;s</td><td>0.081 &mu;s</td><td>0.30</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>6</td><td>37.89 &mu;s</td><td>0.749 &mu;s</td><td>0.542 &mu;s</td><td>1.00</td><td>0.02</td><td>79.7414</td><td>0.5747</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>7</td><td>37.39 &mu;s</td><td>1.116 &mu;s</td><td>0.871 &mu;s</td><td>1.00</td><td>0.03</td><td>79.7564</td><td>0.5800</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>7</td><td>11.15 &mu;s</td><td>0.070 &mu;s</td><td>0.051 &mu;s</td><td>0.30</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>7</td><td>37.49 &mu;s</td><td>0.760 &mu;s</td><td>0.549 &mu;s</td><td>1.00</td><td>0.03</td><td>79.7717</td><td>0.5855</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>8</td><td>37.88 &mu;s</td><td>0.790 &mu;s</td><td>0.616 &mu;s</td><td>1.01</td><td>0.03</td><td>79.7619</td><td>0.5952</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>8</td><td>11.13 &mu;s</td><td>0.065 &mu;s</td><td>0.047 &mu;s</td><td>0.30</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>8</td><td>37.47 &mu;s</td><td>1.224 &mu;s</td><td>0.956 &mu;s</td><td>1.00</td><td>0.03</td><td>79.6911</td><td>0.5828</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>9</td><td>36.87 &mu;s</td><td>0.555 &mu;s</td><td>0.401 &mu;s</td><td>1.00</td><td>0.01</td><td>79.8122</td><td>0.5869</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>9</td><td>11.45 &mu;s</td><td>0.068 &mu;s</td><td>0.053 &mu;s</td><td>0.31</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>9</td><td>37.10 &mu;s</td><td>1.405 &mu;s</td><td>1.097 &mu;s</td><td>1.01</td><td>0.03</td><td>79.6911</td><td>0.5828</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Alternating</td><td>10</td><td>36.37 &mu;s</td><td>0.485 &mu;s</td><td>0.351 &mu;s</td><td>0.97</td><td>0.02</td><td>79.8122</td><td>0.5869</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Alternating</td><td>10</td><td>11.19 &mu;s</td><td>0.041 &mu;s</td><td>0.032 &mu;s</td><td>0.30</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>Control</td><td>Alternating</td><td>10</td><td>37.63 &mu;s</td><td>0.964 &mu;s</td><td>0.753 &mu;s</td><td>1.00</td><td>0.03</td><td>79.7872</td><td>0.5910</td><td>1335296 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Burst</td><td>1</td><td>17.48 &mu;s</td><td>0.410 &mu;s</td><td>0.320 &mu;s</td><td>1.00</td><td>0.02</td><td>10.0082</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>1</td><td>16.92 &mu;s</td><td>0.160 &mu;s</td><td>0.125 &mu;s</td><td>0.97</td><td>0.02</td><td>6.5508</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>1</td><td>16.92 &mu;s</td><td>0.197 &mu;s</td><td>0.154 &mu;s</td><td>0.97</td><td>0.02</td><td>9.9945</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>2</td><td>17.15 &mu;s</td><td>0.303 &mu;s</td><td>0.201 &mu;s</td><td>0.93</td><td>0.01</td><td>10.0000</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>2</td><td>17.17 &mu;s</td><td>0.185 &mu;s</td><td>0.145 &mu;s</td><td>0.93</td><td>0.01</td><td>6.5431</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>Control</td><td>Burst</td><td>2</td><td>18.43 &mu;s</td><td>0.228 &mu;s</td><td>0.165 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0174</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Burst</td><td>3</td><td>18.50 &mu;s</td><td>0.192 &mu;s</td><td>0.139 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0318</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>3</td><td>17.31 &mu;s</td><td>0.170 &mu;s</td><td>0.123 &mu;s</td><td>0.94</td><td>0.01</td><td>6.5789</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>3</td><td>17.15 &mu;s</td><td>0.328 &mu;s</td><td>0.256 &mu;s</td><td>0.93</td><td>0.01</td><td>9.9812</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>4</td><td>16.99 &mu;s</td><td>0.231 &mu;s</td><td>0.180 &mu;s</td><td>0.92</td><td>0.01</td><td>10.0160</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>4</td><td>16.93 &mu;s</td><td>0.206 &mu;s</td><td>0.149 &mu;s</td><td>0.91</td><td>0.01</td><td>6.5611</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>Control</td><td>Burst</td><td>4</td><td>18.54 &mu;s</td><td>0.232 &mu;s</td><td>0.168 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0151</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Burst</td><td>5</td><td>18.50 &mu;s</td><td>0.494 &mu;s</td><td>0.386 &mu;s</td><td>1.00</td><td>0.03</td><td>10.0263</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>5</td><td>16.99 &mu;s</td><td>0.213 &mu;s</td><td>0.154 &mu;s</td><td>0.92</td><td>0.02</td><td>6.5615</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>5</td><td>16.85 &mu;s</td><td>0.188 &mu;s</td><td>0.147 &mu;s</td><td>0.91</td><td>0.02</td><td>9.9812</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>6</td><td>17.40 &mu;s</td><td>0.241 &mu;s</td><td>0.174 &mu;s</td><td>0.93</td><td>0.01</td><td>10.0300</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>6</td><td>17.02 &mu;s</td><td>0.205 &mu;s</td><td>0.160 &mu;s</td><td>0.91</td><td>0.01</td><td>6.5502</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>Control</td><td>Burst</td><td>6</td><td>18.63 &mu;s</td><td>0.238 &mu;s</td><td>0.186 &mu;s</td><td>1.00</td><td>0.01</td><td>9.9796</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Burst</td><td>7</td><td>18.37 &mu;s</td><td>0.278 &mu;s</td><td>0.184 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0381</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>7</td><td>16.84 &mu;s</td><td>0.224 &mu;s</td><td>0.175 &mu;s</td><td>0.92</td><td>0.01</td><td>6.5229</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>7</td><td>16.97 &mu;s</td><td>0.167 &mu;s</td><td>0.121 &mu;s</td><td>0.92</td><td>0.01</td><td>10.0160</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>8</td><td>17.03 &mu;s</td><td>0.320 &mu;s</td><td>0.231 &mu;s</td><td>0.99</td><td>0.02</td><td>10.0191</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>8</td><td>16.97 &mu;s</td><td>0.237 &mu;s</td><td>0.185 &mu;s</td><td>0.98</td><td>0.01</td><td>6.5368</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>Control</td><td>Burst</td><td>8</td><td>17.29 &mu;s</td><td>0.272 &mu;s</td><td>0.197 &mu;s</td><td>1.00</td><td>0.02</td><td>10.0108</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Burst</td><td>9</td><td>17.42 &mu;s</td><td>0.190 &mu;s</td><td>0.148 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0108</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>9</td><td>16.93 &mu;s</td><td>0.268 &mu;s</td><td>0.210 &mu;s</td><td>0.97</td><td>0.01</td><td>6.5719</td><td>-</td><td>110048 B</td><td>0.66</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>9</td><td>17.20 &mu;s</td><td>0.591 &mu;s</td><td>0.427 &mu;s</td><td>0.99</td><td>0.02</td><td>10.0027</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Burst</td><td>10</td><td>17.11 &mu;s</td><td>0.170 &mu;s</td><td>0.133 &mu;s</td><td>0.99</td><td>0.01</td><td>10.0242</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Burst</td><td>10</td><td>17.02 &mu;s</td><td>0.201 &mu;s</td><td>0.145 &mu;s</td><td>0.98</td><td>0.01</td><td>6.5615</td><td>0.0663</td><td>110049 B</td><td>0.66</td>
+</tr><tr><td>Control</td><td>Burst</td><td>10</td><td>17.34 &mu;s</td><td>0.236 &mu;s</td><td>0.184 &mu;s</td><td>1.00</td><td>0.01</td><td>10.0191</td><td>-</td><td>167936 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>1</td><td>11.62 &mu;s</td><td>0.061 &mu;s</td><td>0.048 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>1</td><td>10.56 &mu;s</td><td>0.074 &mu;s</td><td>0.054 &mu;s</td><td>0.91</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>1</td><td>10.46 &mu;s</td><td>0.069 &mu;s</td><td>0.054 &mu;s</td><td>0.90</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>2</td><td>10.58 &mu;s</td><td>0.053 &mu;s</td><td>0.041 &mu;s</td><td>0.92</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>2</td><td>10.35 &mu;s</td><td>0.071 &mu;s</td><td>0.055 &mu;s</td><td>0.90</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>2</td><td>11.45 &mu;s</td><td>0.079 &mu;s</td><td>0.061 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>3</td><td>11.43 &mu;s</td><td>0.052 &mu;s</td><td>0.040 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>3</td><td>10.13 &mu;s</td><td>0.059 &mu;s</td><td>0.042 &mu;s</td><td>0.89</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>3</td><td>10.43 &mu;s</td><td>0.038 &mu;s</td><td>0.025 &mu;s</td><td>0.91</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>4</td><td>10.32 &mu;s</td><td>0.102 &mu;s</td><td>0.080 &mu;s</td><td>0.89</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>4</td><td>10.66 &mu;s</td><td>0.035 &mu;s</td><td>0.028 &mu;s</td><td>0.91</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>4</td><td>11.66 &mu;s</td><td>0.043 &mu;s</td><td>0.031 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>5</td><td>11.68 &mu;s</td><td>0.047 &mu;s</td><td>0.036 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>5</td><td>10.75 &mu;s</td><td>0.051 &mu;s</td><td>0.040 &mu;s</td><td>0.92</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>5</td><td>10.85 &mu;s</td><td>0.024 &mu;s</td><td>0.016 &mu;s</td><td>0.93</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>6</td><td>10.42 &mu;s</td><td>0.082 &mu;s</td><td>0.064 &mu;s</td><td>0.90</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>6</td><td>10.48 &mu;s</td><td>0.031 &mu;s</td><td>0.023 &mu;s</td><td>0.90</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>6</td><td>11.64 &mu;s</td><td>0.109 &mu;s</td><td>0.085 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>7</td><td>11.41 &mu;s</td><td>0.026 &mu;s</td><td>0.019 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>7</td><td>10.46 &mu;s</td><td>0.066 &mu;s</td><td>0.048 &mu;s</td><td>0.92</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>7</td><td>10.39 &mu;s</td><td>0.041 &mu;s</td><td>0.030 &mu;s</td><td>0.91</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>8</td><td>10.87 &mu;s</td><td>0.052 &mu;s</td><td>0.034 &mu;s</td><td>0.93</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>8</td><td>10.54 &mu;s</td><td>0.042 &mu;s</td><td>0.031 &mu;s</td><td>0.91</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>8</td><td>11.64 &mu;s</td><td>0.052 &mu;s</td><td>0.040 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>9</td><td>11.68 &mu;s</td><td>0.059 &mu;s</td><td>0.046 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>9</td><td>10.50 &mu;s</td><td>0.069 &mu;s</td><td>0.050 &mu;s</td><td>0.90</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>9</td><td>10.40 &mu;s</td><td>0.036 &mu;s</td><td>0.024 &mu;s</td><td>0.89</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>AlternateOff</td><td>Fixed</td><td>10</td><td>10.53 &mu;s</td><td>0.053 &mu;s</td><td>0.041 &mu;s</td><td>0.90</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Alternate</td><td>Fixed</td><td>10</td><td>10.99 &mu;s</td><td>0.044 &mu;s</td><td>0.034 &mu;s</td><td>0.94</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Fixed</td><td>10</td><td>11.68 &mu;s</td><td>0.062 &mu;s</td><td>0.048 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>1</td><td>36.33 &mu;s</td><td>0.958 &mu;s</td><td>0.748 &mu;s</td><td>1.00</td><td>0.03</td><td>62.6395</td><td>0.1395</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>1</td><td>35.83 &mu;s</td><td>0.874 &mu;s</td><td>0.683 &mu;s</td><td>0.99</td><td>0.03</td><td>62.3626</td><td>0.4121</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>1</td><td>35.43 &mu;s</td><td>1.310 &mu;s</td><td>0.947 &mu;s</td><td>0.98</td><td>0.03</td><td>62.7677</td><td>0.1338</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>2</td><td>35.18 &mu;s</td><td>1.497 &mu;s</td><td>1.169 &mu;s</td><td>1.00</td><td>0.04</td><td>62.7671</td><td>0.1335</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>2</td><td>35.38 &mu;s</td><td>0.560 &mu;s</td><td>0.437 &mu;s</td><td>1.00</td><td>0.03</td><td>62.3617</td><td>0.4148</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>2</td><td>35.28 &mu;s</td><td>1.177 &mu;s</td><td>0.919 &mu;s</td><td>1.00</td><td>0.04</td><td>62.7729</td><td>0.1365</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>3</td><td>35.73 &mu;s</td><td>1.039 &mu;s</td><td>0.751 &mu;s</td><td>1.00</td><td>0.03</td><td>62.6386</td><td>0.1386</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>3</td><td>35.46 &mu;s</td><td>1.113 &mu;s</td><td>0.869 &mu;s</td><td>0.99</td><td>0.03</td><td>62.3611</td><td>0.4167</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>3</td><td>34.66 &mu;s</td><td>1.037 &mu;s</td><td>0.750 &mu;s</td><td>0.97</td><td>0.03</td><td>62.7648</td><td>0.1324</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>4</td><td>34.69 &mu;s</td><td>0.838 &mu;s</td><td>0.655 &mu;s</td><td>0.94</td><td>0.02</td><td>62.7626</td><td>0.1313</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>4</td><td>35.15 &mu;s</td><td>0.772 &mu;s</td><td>0.603 &mu;s</td><td>0.95</td><td>0.02</td><td>62.3592</td><td>0.4223</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>4</td><td>36.89 &mu;s</td><td>0.837 &mu;s</td><td>0.653 &mu;s</td><td>1.00</td><td>0.02</td><td>62.6437</td><td>0.1437</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>5</td><td>36.60 &mu;s</td><td>0.575 &mu;s</td><td>0.449 &mu;s</td><td>1.00</td><td>0.02</td><td>62.6383</td><td>0.1383</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>5</td><td>35.70 &mu;s</td><td>1.210 &mu;s</td><td>0.944 &mu;s</td><td>0.98</td><td>0.03</td><td>62.3557</td><td>0.4330</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>5</td><td>35.16 &mu;s</td><td>1.014 &mu;s</td><td>0.733 &mu;s</td><td>0.96</td><td>0.02</td><td>62.7688</td><td>0.1344</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>6</td><td>35.36 &mu;s</td><td>0.754 &mu;s</td><td>0.588 &mu;s</td><td>0.99</td><td>0.02</td><td>62.7706</td><td>0.1353</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>6</td><td>35.70 &mu;s</td><td>0.738 &mu;s</td><td>0.576 &mu;s</td><td>1.00</td><td>0.02</td><td>62.3560</td><td>0.4320</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>6</td><td>35.63 &mu;s</td><td>0.343 &mu;s</td><td>0.227 &mu;s</td><td>1.00</td><td>0.01</td><td>62.7729</td><td>0.1365</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>7</td><td>36.04 &mu;s</td><td>0.923 &mu;s</td><td>0.720 &mu;s</td><td>1.00</td><td>0.03</td><td>62.6398</td><td>0.1398</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>7</td><td>34.89 &mu;s</td><td>0.693 &mu;s</td><td>0.501 &mu;s</td><td>0.97</td><td>0.02</td><td>62.3656</td><td>0.4032</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>7</td><td>34.39 &mu;s</td><td>1.392 &mu;s</td><td>1.007 &mu;s</td><td>0.95</td><td>0.03</td><td>62.7682</td><td>0.1341</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>8</td><td>34.65 &mu;s</td><td>1.147 &mu;s</td><td>0.896 &mu;s</td><td>0.97</td><td>0.03</td><td>62.7648</td><td>0.1324</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>8</td><td>36.44 &mu;s</td><td>0.858 &mu;s</td><td>0.670 &mu;s</td><td>1.02</td><td>0.02</td><td>62.3632</td><td>0.4103</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>8</td><td>35.66 &mu;s</td><td>0.768 &mu;s</td><td>0.600 &mu;s</td><td>1.00</td><td>0.02</td><td>62.6380</td><td>0.1380</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>9</td><td>36.37 &mu;s</td><td>1.112 &mu;s</td><td>0.868 &mu;s</td><td>1.00</td><td>0.03</td><td>62.6392</td><td>0.1392</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>9</td><td>35.79 &mu;s</td><td>1.134 &mu;s</td><td>0.885 &mu;s</td><td>0.98</td><td>0.03</td><td>62.3567</td><td>0.4300</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>9</td><td>34.18 &mu;s</td><td>0.891 &mu;s</td><td>0.695 &mu;s</td><td>0.94</td><td>0.03</td><td>62.7706</td><td>0.1353</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Jitter</td><td>10</td><td>34.49 &mu;s</td><td>0.688 &mu;s</td><td>0.497 &mu;s</td><td>0.96</td><td>0.03</td><td>62.7599</td><td>0.1299</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Jitter</td><td>10</td><td>35.06 &mu;s</td><td>0.817 &mu;s</td><td>0.540 &mu;s</td><td>0.98</td><td>0.03</td><td>62.3620</td><td>0.4139</td><td>1044888 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Jitter</td><td>10</td><td>35.78 &mu;s</td><td>1.173 &mu;s</td><td>0.916 &mu;s</td><td>1.00</td><td>0.03</td><td>62.6377</td><td>0.1377</td><td>1050016 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>1</td><td>35.00 &mu;s</td><td>0.873 &mu;s</td><td>0.682 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4769</td><td>0.4130</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>1</td><td>36.56 &mu;s</td><td>0.944 &mu;s</td><td>0.737 &mu;s</td><td>1.04</td><td>0.03</td><td>74.4921</td><td>0.5643</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>1</td><td>35.47 &mu;s</td><td>1.424 &mu;s</td><td>1.112 &mu;s</td><td>1.01</td><td>0.04</td><td>74.4444</td><td>0.4167</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>2</td><td>34.85 &mu;s</td><td>0.652 &mu;s</td><td>0.509 &mu;s</td><td>0.94</td><td>0.02</td><td>74.4826</td><td>0.4085</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>2</td><td>36.92 &mu;s</td><td>0.754 &mu;s</td><td>0.499 &mu;s</td><td>0.99</td><td>0.02</td><td>74.4118</td><td>0.5882</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>2</td><td>37.25 &mu;s</td><td>0.898 &mu;s</td><td>0.701 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4590</td><td>0.4271</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>3</td><td>36.54 &mu;s</td><td>0.798 &mu;s</td><td>0.623 &mu;s</td><td>1.00</td><td>0.02</td><td>74.3848</td><td>0.4195</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>3</td><td>36.02 &mu;s</td><td>0.909 &mu;s</td><td>0.657 &mu;s</td><td>0.99</td><td>0.02</td><td>74.4180</td><td>0.5543</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>3</td><td>35.61 &mu;s</td><td>0.898 &mu;s</td><td>0.701 &mu;s</td><td>0.97</td><td>0.02</td><td>74.4769</td><td>0.4130</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>4</td><td>35.52 &mu;s</td><td>0.636 &mu;s</td><td>0.497 &mu;s</td><td>0.98</td><td>0.02</td><td>74.4978</td><td>0.4185</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>4</td><td>36.94 &mu;s</td><td>0.543 &mu;s</td><td>0.424 &mu;s</td><td>1.01</td><td>0.01</td><td>74.4804</td><td>0.5774</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>4</td><td>36.40 &mu;s</td><td>0.368 &mu;s</td><td>0.288 &mu;s</td><td>1.00</td><td>0.01</td><td>74.4863</td><td>0.4281</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>5</td><td>35.93 &mu;s</td><td>1.094 &mu;s</td><td>0.791 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4769</td><td>0.4130</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>5</td><td>36.89 &mu;s</td><td>1.106 &mu;s</td><td>0.863 &mu;s</td><td>1.03</td><td>0.03</td><td>74.4921</td><td>0.5643</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>5</td><td>35.25 &mu;s</td><td>0.804 &mu;s</td><td>0.628 &mu;s</td><td>0.98</td><td>0.03</td><td>74.4978</td><td>0.4185</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>6</td><td>35.19 &mu;s</td><td>0.871 &mu;s</td><td>0.576 &mu;s</td><td>0.96</td><td>0.02</td><td>74.4565</td><td>0.4076</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>6</td><td>37.15 &mu;s</td><td>0.761 &mu;s</td><td>0.594 &mu;s</td><td>1.01</td><td>0.02</td><td>74.4048</td><td>0.5669</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>6</td><td>36.65 &mu;s</td><td>0.763 &mu;s</td><td>0.596 &mu;s</td><td>1.00</td><td>0.02</td><td>74.4382</td><td>0.4213</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>7</td><td>35.84 &mu;s</td><td>1.110 &mu;s</td><td>0.802 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4243</td><td>0.4112</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>7</td><td>36.83 &mu;s</td><td>0.954 &mu;s</td><td>0.744 &mu;s</td><td>1.03</td><td>0.03</td><td>74.3707</td><td>0.5721</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>7</td><td>35.35 &mu;s</td><td>1.102 &mu;s</td><td>0.860 &mu;s</td><td>0.99</td><td>0.03</td><td>74.4826</td><td>0.4085</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>8</td><td>34.74 &mu;s</td><td>0.715 &mu;s</td><td>0.558 &mu;s</td><td>0.97</td><td>0.03</td><td>74.4881</td><td>0.4041</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>8</td><td>36.38 &mu;s</td><td>0.994 &mu;s</td><td>0.776 &mu;s</td><td>1.01</td><td>0.03</td><td>74.3707</td><td>0.5721</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>8</td><td>35.87 &mu;s</td><td>1.055 &mu;s</td><td>0.763 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4505</td><td>0.4121</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>9</td><td>35.87 &mu;s</td><td>0.586 &mu;s</td><td>0.458 &mu;s</td><td>1.00</td><td>0.02</td><td>74.4710</td><td>0.4176</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>9</td><td>36.99 &mu;s</td><td>0.725 &mu;s</td><td>0.524 &mu;s</td><td>1.03</td><td>0.02</td><td>74.4863</td><td>0.5708</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>9</td><td>35.36 &mu;s</td><td>0.617 &mu;s</td><td>0.482 &mu;s</td><td>0.99</td><td>0.02</td><td>74.4769</td><td>0.4130</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Rotating</td><td>10</td><td>35.57 &mu;s</td><td>0.752 &mu;s</td><td>0.543 &mu;s</td><td>1.00</td><td>0.03</td><td>74.4243</td><td>0.4112</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Rotating</td><td>10</td><td>36.40 &mu;s</td><td>1.492 &mu;s</td><td>1.165 &mu;s</td><td>1.02</td><td>0.04</td><td>74.3778</td><td>0.5656</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Rotating</td><td>10</td><td>35.64 &mu;s</td><td>0.999 &mu;s</td><td>0.780 &mu;s</td><td>1.00</td><td>0.03</td><td>74.3916</td><td>0.4148</td><td>1246696 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>1</td><td>17.36 &mu;s</td><td>0.379 &mu;s</td><td>0.274 &mu;s</td><td>1.00</td><td>0.02</td><td>15.1210</td><td>0.0672</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>1</td><td>16.42 &mu;s</td><td>0.211 &mu;s</td><td>0.165 &mu;s</td><td>0.95</td><td>0.02</td><td>11.6099</td><td>0.0645</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>1</td><td>17.63 &mu;s</td><td>0.295 &mu;s</td><td>0.214 &mu;s</td><td>1.02</td><td>0.02</td><td>15.0791</td><td>0.0682</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>2</td><td>18.13 &mu;s</td><td>0.149 &mu;s</td><td>0.107 &mu;s</td><td>1.07</td><td>0.01</td><td>15.1153</td><td>0.0703</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>2</td><td>16.00 &mu;s</td><td>0.252 &mu;s</td><td>0.197 &mu;s</td><td>0.94</td><td>0.01</td><td>11.6222</td><td>0.0618</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>2</td><td>16.98 &mu;s</td><td>0.102 &mu;s</td><td>0.067 &mu;s</td><td>1.00</td><td>0.01</td><td>15.0815</td><td>0.0679</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>3</td><td>17.21 &mu;s</td><td>0.318 &mu;s</td><td>0.248 &mu;s</td><td>1.00</td><td>0.02</td><td>15.0791</td><td>0.0682</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>3</td><td>16.18 &mu;s</td><td>0.275 &mu;s</td><td>0.214 &mu;s</td><td>0.94</td><td>0.02</td><td>11.6081</td><td>0.0656</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>3</td><td>17.65 &mu;s</td><td>0.546 &mu;s</td><td>0.426 &mu;s</td><td>1.03</td><td>0.03</td><td>15.1076</td><td>0.0690</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>4</td><td>17.07 &mu;s</td><td>0.207 &mu;s</td><td>0.161 &mu;s</td><td>0.98</td><td>0.02</td><td>15.1113</td><td>0.0663</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>4</td><td>15.91 &mu;s</td><td>0.319 &mu;s</td><td>0.231 &mu;s</td><td>0.91</td><td>0.02</td><td>11.5973</td><td>0.0627</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>4</td><td>17.41 &mu;s</td><td>0.310 &mu;s</td><td>0.224 &mu;s</td><td>1.00</td><td>0.02</td><td>15.1210</td><td>0.0672</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>5</td><td>17.44 &mu;s</td><td>0.440 &mu;s</td><td>0.344 &mu;s</td><td>1.00</td><td>0.03</td><td>15.0719</td><td>0.0691</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>5</td><td>15.86 &mu;s</td><td>0.259 &mu;s</td><td>0.202 &mu;s</td><td>0.91</td><td>0.02</td><td>11.5947</td><td>0.0620</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>5</td><td>17.18 &mu;s</td><td>0.407 &mu;s</td><td>0.294 &mu;s</td><td>0.99</td><td>0.02</td><td>15.0908</td><td>0.0668</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>6</td><td>17.60 &mu;s</td><td>0.361 &mu;s</td><td>0.282 &mu;s</td><td>0.96</td><td>0.02</td><td>15.1130</td><td>0.0706</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>6</td><td>15.99 &mu;s</td><td>0.259 &mu;s</td><td>0.171 &mu;s</td><td>0.87</td><td>0.02</td><td>11.5947</td><td>0.0620</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>6</td><td>18.40 &mu;s</td><td>0.379 &mu;s</td><td>0.274 &mu;s</td><td>1.00</td><td>0.02</td><td>15.0689</td><td>0.0718</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>7</td><td>17.18 &mu;s</td><td>0.126 &mu;s</td><td>0.083 &mu;s</td><td>1.00</td><td>0.01</td><td>15.0764</td><td>0.0708</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>7</td><td>16.06 &mu;s</td><td>0.372 &mu;s</td><td>0.290 &mu;s</td><td>0.94</td><td>0.02</td><td>11.6127</td><td>0.0652</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>7</td><td>17.72 &mu;s</td><td>0.196 &mu;s</td><td>0.130 &mu;s</td><td>1.03</td><td>0.01</td><td>15.1053</td><td>0.0693</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>8</td><td>17.76 &mu;s</td><td>0.187 &mu;s</td><td>0.146 &mu;s</td><td>0.98</td><td>0.01</td><td>15.1243</td><td>0.0691</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>8</td><td>16.13 &mu;s</td><td>0.320 &mu;s</td><td>0.250 &mu;s</td><td>0.89</td><td>0.02</td><td>11.6190</td><td>0.0638</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>8</td><td>18.18 &mu;s</td><td>0.253 &mu;s</td><td>0.198 &mu;s</td><td>1.00</td><td>0.01</td><td>15.1130</td><td>0.0706</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>9</td><td>17.36 &mu;s</td><td>0.299 &mu;s</td><td>0.233 &mu;s</td><td>1.00</td><td>0.02</td><td>15.0723</td><td>0.0670</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>9</td><td>15.90 &mu;s</td><td>0.102 &mu;s</td><td>0.080 &mu;s</td><td>0.92</td><td>0.01</td><td>11.6178</td><td>0.0621</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>9</td><td>17.61 &mu;s</td><td>0.350 &mu;s</td><td>0.273 &mu;s</td><td>1.02</td><td>0.02</td><td>15.1076</td><td>0.0690</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>AlternateOff</td><td>Skewed</td><td>10</td><td>19.04 &mu;s</td><td>0.299 &mu;s</td><td>0.216 &mu;s</td><td>1.08</td><td>0.02</td><td>15.1173</td><td>0.0752</td><td>253096 B</td><td>1.00</td>
+</tr><tr><td>Alternate</td><td>Skewed</td><td>10</td><td>15.90 &mu;s</td><td>0.292 &mu;s</td><td>0.228 &mu;s</td><td>0.91</td><td>0.02</td><td>11.6206</td><td>0.0628</td><td>194480 B</td><td>0.77</td>
+</tr><tr><td>Control</td><td>Skewed</td><td>10</td><td>17.56 &mu;s</td><td>0.286 &mu;s</td><td>0.224 &mu;s</td><td>1.00</td><td>0.02</td><td>15.0979</td><td>0.0680</td><td>253096 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

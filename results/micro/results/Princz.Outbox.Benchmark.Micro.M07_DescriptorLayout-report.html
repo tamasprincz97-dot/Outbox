@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M07_DescriptorLayout-20261127-185230</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>4.848 &mu;s</td><td>0.0084 &mu;s</td><td>0.0066 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>1</td><td>4.346 &mu;s</td><td>0.0086 &mu;s</td><td>0.0067 &mu;s</td><td>0.90</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>2</td><td>4.524 &mu;s</td><td>0.0157 &mu;s</td><td>0.0123 &mu;s</td><td>1.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>4.459 &mu;s</td><td>0.0112 &mu;s</td><td>0.0088 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>4.639 &mu;s</td><td>0.0051 &mu;s</td><td>0.0033 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>3</td><td>4.518 &mu;s</td><td>0.0077 &mu;s</td><td>0.0056 &mu;s</td><td>0.97</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>4</td><td>4.796 &mu;s</td><td>0.0059 &mu;s</td><td>0.0039 &mu;s</td><td>1.03</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>4.646 &mu;s</td><td>0.0166 &mu;s</td><td>0.0130 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>4.640 &mu;s</td><td>0.0053 &mu;s</td><td>0.0035 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>5</td><td>4.340 &mu;s</td><td>0.0081 &mu;s</td><td>0.0059 &mu;s</td><td>0.94</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>6</td><td>4.521 &mu;s</td><td>0.0084 &mu;s</td><td>0.0060 &mu;s</td><td>0.97</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>4.647 &mu;s</td><td>0.0172 &mu;s</td><td>0.0124 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>4.650 &mu;s</td><td>0.0132 &mu;s</td><td>0.0103 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>7</td><td>4.791 &mu;s</td><td>0.0114 &mu;s</td><td>0.0075 &mu;s</td><td>1.03</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>8</td><td>4.605 &mu;s</td><td>0.0111 &mu;s</td><td>0.0087 &mu;s</td><td>0.95</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>4.853 &mu;s</td><td>0.0065 &mu;s</td><td>0.0043 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>4.863 &mu;s</td><td>0.0187 &mu;s</td><td>0.0146 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>9</td><td>4.792 &mu;s</td><td>0.0107 &mu;s</td><td>0.0083 &mu;s</td><td>0.99</td><td>-</td><td>NA</td>
+</tr><tr><td>Sequential</td><td>10</td><td>4.607 &mu;s</td><td>0.0072 &mu;s</td><td>0.0056 &mu;s</td><td>0.99</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>4.650 &mu;s</td><td>0.0113 &mu;s</td><td>0.0082 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

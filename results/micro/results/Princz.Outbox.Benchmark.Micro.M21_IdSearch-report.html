@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M21_IdSearch-20261127-192816</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method    </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>398.6 ns</td><td>2.42 ns</td><td>1.89 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>1</td><td>258.5 ns</td><td>1.82 ns</td><td>1.20 ns</td><td>0.65</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>1</td><td>283.3 ns</td><td>4.56 ns</td><td>3.56 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>1</td><td>341.9 ns</td><td>3.07 ns</td><td>2.40 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>2</td><td>341.1 ns</td><td>3.34 ns</td><td>2.61 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>2</td><td>285.9 ns</td><td>6.49 ns</td><td>5.06 ns</td><td>0.72</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>2</td><td>263.0 ns</td><td>5.18 ns</td><td>4.04 ns</td><td>0.66</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>398.0 ns</td><td>1.34 ns</td><td>0.89 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>398.1 ns</td><td>0.92 ns</td><td>0.61 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>3</td><td>262.3 ns</td><td>4.55 ns</td><td>3.55 ns</td><td>0.66</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>3</td><td>284.6 ns</td><td>5.31 ns</td><td>4.14 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>3</td><td>341.4 ns</td><td>3.21 ns</td><td>2.50 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>4</td><td>342.0 ns</td><td>3.39 ns</td><td>2.64 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>4</td><td>284.6 ns</td><td>4.92 ns</td><td>3.84 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>4</td><td>263.5 ns</td><td>3.07 ns</td><td>2.22 ns</td><td>0.66</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>398.8 ns</td><td>1.72 ns</td><td>1.34 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>399.2 ns</td><td>1.73 ns</td><td>1.25 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>5</td><td>260.8 ns</td><td>4.81 ns</td><td>3.76 ns</td><td>0.65</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>5</td><td>286.0 ns</td><td>5.32 ns</td><td>4.15 ns</td><td>0.72</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>5</td><td>339.2 ns</td><td>2.30 ns</td><td>1.52 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>6</td><td>341.5 ns</td><td>2.74 ns</td><td>2.14 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>6</td><td>281.6 ns</td><td>4.06 ns</td><td>2.94 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>6</td><td>261.1 ns</td><td>4.35 ns</td><td>3.40 ns</td><td>0.66</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>398.2 ns</td><td>0.99 ns</td><td>0.77 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>398.4 ns</td><td>1.76 ns</td><td>1.37 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>7</td><td>260.8 ns</td><td>4.59 ns</td><td>3.58 ns</td><td>0.65</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>7</td><td>283.7 ns</td><td>5.00 ns</td><td>3.90 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>7</td><td>342.2 ns</td><td>3.05 ns</td><td>2.38 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>8</td><td>341.9 ns</td><td>4.26 ns</td><td>3.32 ns</td><td>0.86</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>8</td><td>286.7 ns</td><td>4.60 ns</td><td>3.59 ns</td><td>0.72</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>8</td><td>263.0 ns</td><td>4.84 ns</td><td>3.78 ns</td><td>0.66</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>399.2 ns</td><td>1.54 ns</td><td>1.12 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>399.7 ns</td><td>2.43 ns</td><td>1.90 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>9</td><td>258.0 ns</td><td>1.12 ns</td><td>0.74 ns</td><td>0.65</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>9</td><td>283.8 ns</td><td>4.66 ns</td><td>3.64 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>9</td><td>338.4 ns</td><td>3.36 ns</td><td>2.63 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>Vector128Compare</td><td>10</td><td>339.4 ns</td><td>2.95 ns</td><td>2.14 ns</td><td>0.85</td><td>-</td><td>NA</td>
+</tr><tr><td>CopyThenIndexOf</td><td>10</td><td>284.2 ns</td><td>4.96 ns</td><td>3.87 ns</td><td>0.71</td><td>-</td><td>NA</td>
+</tr><tr><td>SpanIndexOf</td><td>10</td><td>260.5 ns</td><td>5.06 ns</td><td>3.95 ns</td><td>0.65</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>398.8 ns</td><td>1.54 ns</td><td>1.02 ns</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

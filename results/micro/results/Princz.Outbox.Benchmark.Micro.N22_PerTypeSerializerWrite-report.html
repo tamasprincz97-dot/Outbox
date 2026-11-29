@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N22_PerTypeSerializerWrite-20261127-203817</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>7.058 &mu;s</td><td>0.0268 &mu;s</td><td>0.0194 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>1</td><td>6.855 &mu;s</td><td>0.0209 &mu;s</td><td>0.0163 &mu;s</td><td>0.97</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>2</td><td>7.007 &mu;s</td><td>0.0390 &mu;s</td><td>0.0304 &mu;s</td><td>0.99</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>7.111 &mu;s</td><td>0.0322 &mu;s</td><td>0.0252 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>7.603 &mu;s</td><td>0.0916 &mu;s</td><td>0.0715 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>3</td><td>7.443 &mu;s</td><td>0.0316 &mu;s</td><td>0.0247 &mu;s</td><td>0.98</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>4</td><td>7.350 &mu;s</td><td>0.0551 &mu;s</td><td>0.0430 &mu;s</td><td>0.98</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>7.483 &mu;s</td><td>0.0368 &mu;s</td><td>0.0287 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>8.147 &mu;s</td><td>0.0421 &mu;s</td><td>0.0328 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>5</td><td>7.030 &mu;s</td><td>0.0346 &mu;s</td><td>0.0250 &mu;s</td><td>0.86</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>6</td><td>7.198 &mu;s</td><td>0.0268 &mu;s</td><td>0.0209 &mu;s</td><td>1.02</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>7.049 &mu;s</td><td>0.0459 &mu;s</td><td>0.0358 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>7.436 &mu;s</td><td>0.0581 &mu;s</td><td>0.0453 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>7</td><td>7.662 &mu;s</td><td>0.0219 &mu;s</td><td>0.0145 &mu;s</td><td>1.03</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>8</td><td>8.001 &mu;s</td><td>0.3765 &mu;s</td><td>0.2940 &mu;s</td><td>1.13</td><td>0.04</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>7.088 &mu;s</td><td>0.0424 &mu;s</td><td>0.0331 &mu;s</td><td>1.00</td><td>0.01</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>7.297 &mu;s</td><td>0.0223 &mu;s</td><td>0.0148 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>9</td><td>6.839 &mu;s</td><td>0.0397 &mu;s</td><td>0.0310 &mu;s</td><td>0.94</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Selector</td><td>10</td><td>6.898 &mu;s</td><td>0.0415 &mu;s</td><td>0.0324 &mu;s</td><td>0.98</td><td>0.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>7.047 &mu;s</td><td>0.0227 &mu;s</td><td>0.0164 &mu;s</td><td>1.00</td><td>0.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

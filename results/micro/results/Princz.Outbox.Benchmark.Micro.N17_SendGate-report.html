@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N17_SendGate-20261127-202453</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method  </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>16.632 &mu;s</td><td>0.0359 &mu;s</td><td>0.0259 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>1</td><td>7.155 &mu;s</td><td>0.0126 &mu;s</td><td>0.0091 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>2</td><td>7.152 &mu;s</td><td>0.0082 &mu;s</td><td>0.0064 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>16.642 &mu;s</td><td>0.0399 &mu;s</td><td>0.0264 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>16.613 &mu;s</td><td>0.0144 &mu;s</td><td>0.0095 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>3</td><td>7.161 &mu;s</td><td>0.0139 &mu;s</td><td>0.0109 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>4</td><td>7.171 &mu;s</td><td>0.0295 &mu;s</td><td>0.0213 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>16.619 &mu;s</td><td>0.0168 &mu;s</td><td>0.0111 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>16.631 &mu;s</td><td>0.0346 &mu;s</td><td>0.0229 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>5</td><td>7.167 &mu;s</td><td>0.0209 &mu;s</td><td>0.0151 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>6</td><td>7.161 &mu;s</td><td>0.0120 &mu;s</td><td>0.0094 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>16.636 &mu;s</td><td>0.0424 &mu;s</td><td>0.0331 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>16.640 &mu;s</td><td>0.0345 &mu;s</td><td>0.0228 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>7</td><td>7.165 &mu;s</td><td>0.0161 &mu;s</td><td>0.0126 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>8</td><td>7.160 &mu;s</td><td>0.0071 &mu;s</td><td>0.0055 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>16.646 &mu;s</td><td>0.0383 &mu;s</td><td>0.0277 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>16.653 &mu;s</td><td>0.0343 &mu;s</td><td>0.0248 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>9</td><td>7.163 &mu;s</td><td>0.0108 &mu;s</td><td>0.0085 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>CountThenCheck</td><td>10</td><td>7.165 &mu;s</td><td>0.0172 &mu;s</td><td>0.0124 &mu;s</td><td>0.43</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>16.654 &mu;s</td><td>0.0673 &mu;s</td><td>0.0525 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M15_DeadLetterRows-20261127-191124</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method</th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Gen1</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>7.414 &mu;s</td><td>0.2373 &mu;s</td><td>0.1853 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8304</td><td>2.6006</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>ValueRows</td><td>1</td><td>6.604 &mu;s</td><td>0.2289 &mu;s</td><td>0.1787 &mu;s</td><td>0.89</td><td>0.03</td><td>8.3317</td><td>2.0768</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Presized</td><td>1</td><td>5.891 &mu;s</td><td>0.1057 &mu;s</td><td>0.0825 &mu;s</td><td>0.80</td><td>0.02</td><td>7.6944</td><td>2.5341</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>Presized</td><td>2</td><td>6.115 &mu;s</td><td>0.0755 &mu;s</td><td>0.0590 &mu;s</td><td>0.83</td><td>0.01</td><td>7.6923</td><td>2.5412</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>ValueRows</td><td>2</td><td>6.394 &mu;s</td><td>0.2360 &mu;s</td><td>0.1843 &mu;s</td><td>0.87</td><td>0.03</td><td>8.3215</td><td>2.0613</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Control</td><td>2</td><td>7.376 &mu;s</td><td>0.1423 &mu;s</td><td>0.1111 &mu;s</td><td>1.00</td><td>0.02</td><td>7.8458</td><td>2.6054</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>3</td><td>7.351 &mu;s</td><td>0.1924 &mu;s</td><td>0.1503 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8235</td><td>2.5785</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>ValueRows</td><td>3</td><td>6.276 &mu;s</td><td>0.1781 &mu;s</td><td>0.1391 &mu;s</td><td>0.85</td><td>0.03</td><td>8.3254</td><td>2.0636</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Presized</td><td>3</td><td>5.807 &mu;s</td><td>0.2118 &mu;s</td><td>0.1654 &mu;s</td><td>0.79</td><td>0.03</td><td>7.6985</td><td>2.5365</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>Presized</td><td>4</td><td>5.637 &mu;s</td><td>0.0781 &mu;s</td><td>0.0565 &mu;s</td><td>0.75</td><td>0.02</td><td>7.6957</td><td>2.5356</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>ValueRows</td><td>4</td><td>6.406 &mu;s</td><td>0.1898 &mu;s</td><td>0.1373 &mu;s</td><td>0.86</td><td>0.02</td><td>8.3317</td><td>2.0768</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Control</td><td>4</td><td>7.486 &mu;s</td><td>0.1944 &mu;s</td><td>0.1406 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8280</td><td>2.5990</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>5</td><td>7.550 &mu;s</td><td>0.3867 &mu;s</td><td>0.3019 &mu;s</td><td>1.00</td><td>0.05</td><td>7.8471</td><td>2.5849</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>ValueRows</td><td>5</td><td>6.317 &mu;s</td><td>0.2051 &mu;s</td><td>0.1601 &mu;s</td><td>0.84</td><td>0.04</td><td>8.3317</td><td>2.0647</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Presized</td><td>5</td><td>6.086 &mu;s</td><td>0.1139 &mu;s</td><td>0.0824 &mu;s</td><td>0.81</td><td>0.03</td><td>7.6960</td><td>2.5335</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>Presized</td><td>6</td><td>6.123 &mu;s</td><td>0.2112 &mu;s</td><td>0.1649 &mu;s</td><td>0.82</td><td>0.03</td><td>7.7015</td><td>2.5432</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>ValueRows</td><td>6</td><td>6.509 &mu;s</td><td>0.1095 &mu;s</td><td>0.0855 &mu;s</td><td>0.88</td><td>0.02</td><td>8.3283</td><td>2.0758</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Control</td><td>6</td><td>7.441 &mu;s</td><td>0.2144 &mu;s</td><td>0.1674 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8402</td><td>2.6042</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>7</td><td>7.500 &mu;s</td><td>0.2230 &mu;s</td><td>0.1741 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8233</td><td>2.5982</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>ValueRows</td><td>7</td><td>6.291 &mu;s</td><td>0.1697 &mu;s</td><td>0.1227 &mu;s</td><td>0.84</td><td>0.02</td><td>8.3170</td><td>2.0548</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Presized</td><td>7</td><td>5.998 &mu;s</td><td>0.1906 &mu;s</td><td>0.1488 &mu;s</td><td>0.80</td><td>0.03</td><td>7.6984</td><td>2.5505</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>Presized</td><td>8</td><td>6.119 &mu;s</td><td>0.0752 &mu;s</td><td>0.0587 &mu;s</td><td>0.82</td><td>0.02</td><td>7.6938</td><td>2.5321</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>ValueRows</td><td>8</td><td>6.532 &mu;s</td><td>0.1711 &mu;s</td><td>0.1336 &mu;s</td><td>0.87</td><td>0.02</td><td>8.3212</td><td>2.0738</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Control</td><td>8</td><td>7.508 &mu;s</td><td>0.2001 &mu;s</td><td>0.1563 &mu;s</td><td>1.00</td><td>0.03</td><td>7.8268</td><td>2.5803</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>Control</td><td>9</td><td>7.543 &mu;s</td><td>0.1678 &mu;s</td><td>0.1310 &mu;s</td><td>1.00</td><td>0.02</td><td>7.8347</td><td>2.6017</td><td>128.21 KB</td><td>1.00</td>
+</tr><tr><td>ValueRows</td><td>9</td><td>6.279 &mu;s</td><td>0.1465 &mu;s</td><td>0.1144 &mu;s</td><td>0.83</td><td>0.02</td><td>8.3318</td><td>2.0651</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Presized</td><td>9</td><td>5.971 &mu;s</td><td>0.1542 &mu;s</td><td>0.1204 &mu;s</td><td>0.79</td><td>0.02</td><td>7.7080</td><td>2.5539</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>Presized</td><td>10</td><td>6.020 &mu;s</td><td>0.1472 &mu;s</td><td>0.1149 &mu;s</td><td>0.80</td><td>0.02</td><td>7.7087</td><td>2.5380</td><td>126.1 KB</td><td>0.98</td>
+</tr><tr><td>ValueRows</td><td>10</td><td>6.422 &mu;s</td><td>0.1587 &mu;s</td><td>0.1239 &mu;s</td><td>0.86</td><td>0.02</td><td>8.3282</td><td>2.0627</td><td>136.09 KB</td><td>1.06</td>
+</tr><tr><td>Control</td><td>10</td><td>7.510 &mu;s</td><td>0.1476 &mu;s</td><td>0.1152 &mu;s</td><td>1.00</td><td>0.02</td><td>7.8411</td><td>2.6042</td><td>128.21 KB</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.N14_ForwardingStateMachine-20261127-201840</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method      </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Gen0</th><th>Gen1</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>64.42 &mu;s</td><td>0.585 &mu;s</td><td>0.457 &mu;s</td><td>1.00</td><td>16.2037</td><td>0.2572</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>1</td><td>15.08 &mu;s</td><td>0.047 &mu;s</td><td>0.037 &mu;s</td><td>0.23</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>2</td><td>15.45 &mu;s</td><td>0.056 &mu;s</td><td>0.044 &mu;s</td><td>0.21</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>Control</td><td>2</td><td>74.57 &mu;s</td><td>0.784 &mu;s</td><td>0.519 &mu;s</td><td>1.00</td><td>15.9953</td><td>-</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>Control</td><td>3</td><td>63.71 &mu;s</td><td>0.504 &mu;s</td><td>0.364 &mu;s</td><td>1.00</td><td>16.1943</td><td>0.2530</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>3</td><td>15.13 &mu;s</td><td>0.029 &mu;s</td><td>0.022 &mu;s</td><td>0.24</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>4</td><td>18.81 &mu;s</td><td>0.073 &mu;s</td><td>0.057 &mu;s</td><td>0.30</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>Control</td><td>4</td><td>63.58 &mu;s</td><td>0.519 &mu;s</td><td>0.375 &mu;s</td><td>1.00</td><td>16.1943</td><td>0.2530</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>Control</td><td>5</td><td>64.84 &mu;s</td><td>0.621 &mu;s</td><td>0.485 &mu;s</td><td>1.00</td><td>16.2707</td><td>0.2583</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>5</td><td>15.30 &mu;s</td><td>0.019 &mu;s</td><td>0.014 &mu;s</td><td>0.24</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>6</td><td>14.92 &mu;s</td><td>0.040 &mu;s</td><td>0.031 &mu;s</td><td>0.22</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>Control</td><td>6</td><td>67.09 &mu;s</td><td>0.592 &mu;s</td><td>0.462 &mu;s</td><td>1.00</td><td>16.0256</td><td>-</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>Control</td><td>7</td><td>71.63 &mu;s</td><td>0.511 &mu;s</td><td>0.338 &mu;s</td><td>1.00</td><td>16.1932</td><td>-</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>7</td><td>14.93 &mu;s</td><td>0.037 &mu;s</td><td>0.029 &mu;s</td><td>0.21</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>8</td><td>14.87 &mu;s</td><td>0.017 &mu;s</td><td>0.012 &mu;s</td><td>0.22</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>Control</td><td>8</td><td>67.92 &mu;s</td><td>0.722 &mu;s</td><td>0.522 &mu;s</td><td>1.00</td><td>16.0944</td><td>-</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>Control</td><td>9</td><td>63.41 &mu;s</td><td>0.540 &mu;s</td><td>0.357 &mu;s</td><td>1.00</td><td>16.1943</td><td>0.2530</td><td>272456 B</td><td>1.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>9</td><td>15.15 &mu;s</td><td>0.028 &mu;s</td><td>0.020 &mu;s</td><td>0.24</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>WaiterIsThePublish</td><td>10</td><td>15.06 &mu;s</td><td>0.040 &mu;s</td><td>0.029 &mu;s</td><td>0.22</td><td>-</td><td>-</td><td>72 B</td><td>0.000</td>
+</tr><tr><td>Control</td><td>10</td><td>68.20 &mu;s</td><td>0.772 &mu;s</td><td>0.558 &mu;s</td><td>1.00</td><td>16.2338</td><td>-</td><td>272456 B</td><td>1.000</td>
+</tr></tbody></table>
+</body>
+</html>

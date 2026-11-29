@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>Princz.Outbox.Benchmark.Micro.M22_UlidGeneration-20261127-193244</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.15.8, Windows 11 (10.0.26200.9974/25H2/2025Update/HudsonValley2)
+AMD Ryzen 9 9900X 4.40GHz, 1 CPU, 24 logical and 12 physical cores
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-AOWPTP : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>EvaluateOverhead=False  IterationCount=12  IterationTime=250ms  
+LaunchCount=1  WarmupCount=6  
+</code></pre>
+
+<table>
+<thead><tr><th>Method      </th><th>Round</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>Control</td><td>1</td><td>26.88 &mu;s</td><td>0.077 &mu;s</td><td>0.056 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>1</td><td>28.52 &mu;s</td><td>0.028 &mu;s</td><td>0.019 &mu;s</td><td>1.06</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>1</td><td>31.96 &mu;s</td><td>0.064 &mu;s</td><td>0.042 &mu;s</td><td>1.19</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>2</td><td>30.52 &mu;s</td><td>0.042 &mu;s</td><td>0.028 &mu;s</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>2</td><td>28.55 &mu;s</td><td>0.051 &mu;s</td><td>0.037 &mu;s</td><td>1.06</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>2</td><td>26.84 &mu;s</td><td>0.045 &mu;s</td><td>0.030 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>3</td><td>27.08 &mu;s</td><td>0.023 &mu;s</td><td>0.018 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>3</td><td>28.56 &mu;s</td><td>0.045 &mu;s</td><td>0.035 &mu;s</td><td>1.05</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>3</td><td>30.55 &mu;s</td><td>0.067 &mu;s</td><td>0.045 &mu;s</td><td>1.13</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>4</td><td>30.55 &mu;s</td><td>0.058 &mu;s</td><td>0.042 &mu;s</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>4</td><td>26.76 &mu;s</td><td>0.046 &mu;s</td><td>0.033 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>4</td><td>26.85 &mu;s</td><td>0.040 &mu;s</td><td>0.031 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>5</td><td>26.85 &mu;s</td><td>0.034 &mu;s</td><td>0.027 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>5</td><td>26.75 &mu;s</td><td>0.097 &mu;s</td><td>0.070 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>5</td><td>30.53 &mu;s</td><td>0.038 &mu;s</td><td>0.025 &mu;s</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>6</td><td>30.54 &mu;s</td><td>0.060 &mu;s</td><td>0.044 &mu;s</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>6</td><td>28.51 &mu;s</td><td>0.039 &mu;s</td><td>0.030 &mu;s</td><td>1.06</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>6</td><td>26.87 &mu;s</td><td>0.049 &mu;s</td><td>0.035 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>7</td><td>26.88 &mu;s</td><td>0.056 &mu;s</td><td>0.037 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>7</td><td>28.59 &mu;s</td><td>0.045 &mu;s</td><td>0.032 &mu;s</td><td>1.06</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>7</td><td>32.00 &mu;s</td><td>0.050 &mu;s</td><td>0.033 &mu;s</td><td>1.19</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>8</td><td>30.60 &mu;s</td><td>0.052 &mu;s</td><td>0.038 &mu;s</td><td>1.14</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>8</td><td>26.79 &mu;s</td><td>0.077 &mu;s</td><td>0.060 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>8</td><td>26.88 &mu;s</td><td>0.053 &mu;s</td><td>0.035 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>9</td><td>27.04 &mu;s</td><td>0.326 &mu;s</td><td>0.236 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>9</td><td>26.78 &mu;s</td><td>0.087 &mu;s</td><td>0.063 &mu;s</td><td>0.99</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>9</td><td>31.98 &mu;s</td><td>0.048 &mu;s</td><td>0.038 &mu;s</td><td>1.18</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicRandom</td><td>10</td><td>30.90 &mu;s</td><td>0.048 &mu;s</td><td>0.038 &mu;s</td><td>1.15</td><td>-</td><td>NA</td>
+</tr><tr><td>MonotonicIncrement</td><td>10</td><td>26.80 &mu;s</td><td>0.065 &mu;s</td><td>0.047 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr><tr><td>Control</td><td>10</td><td>26.87 &mu;s</td><td>0.053 &mu;s</td><td>0.039 &mu;s</td><td>1.00</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>
