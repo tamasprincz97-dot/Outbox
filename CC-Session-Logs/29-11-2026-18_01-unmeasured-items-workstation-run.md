@@ -29,9 +29,9 @@ not measured; a follow-up plan of eight tasks exists and is not started.
      corrected.
 - **The notes.** `docs/performance/release-notes.md` has a new top entry and 28 changed entries; `docs/performance/options.md`
   has 5 changed paragraphs. Each says what the run of 2026-11-27 showed and points at the results document.
-- **Branches.** This branch is `8d50e90` plus `caf2efc` (the guide) plus the commit of this session. It is not pushed
-  and has no pull request. `feat/masstransit-wolverine-interop` (pushed at `0c125f3`, local at `8d50e90`) does not have
-  these documents: merging this branch into it is a next step.
+- **Branches.** This branch is `8d50e90` plus `caf2efc` (the guide) plus the commit of this session (`a8ae19d`). It was
+  fast-forwarded into `feat/masstransit-wolverine-interop` on 2026-11-29 and that branch was pushed (origin already had
+  `caf2efc`). There is no pull request.
 - **No library change, no harness change.** The session changed documents and added data, charts and scripts only.
   No build and no test was run, because nothing that compiles changed.
 
@@ -164,7 +164,7 @@ R-4 nested saves with EF's `retry_count`).
    7. N24 gets a stream with a 32 KiB message (`512, 32768, 1024, 512`), which measures the U4 fix.
    8. The reruns on the quiet Linux host: R1, R7, U12 against `f7613c2~1`, E16 (the gate of `ZeroCopyBody`), N24
       with the new stream, the zero-copy row at size, the stall arm at `--rate 2500`.
-2. **Merge this branch into `feat/masstransit-wolverine-interop`**, or cherry-pick its two commits. Nothing is pushed.
+2. **Merge this branch into `feat/masstransit-wolverine-interop`.** Done on 2026-11-29 as a fast-forward, and pushed.
 3. **Owner decisions this session left open:**
    - Whether `ZeroCopyBody` and `IOutboxContentLease` go if E16 on the quiet host does not show the owner arm ahead in
      processor time. The gate says yes; the decision is the owner's.
@@ -216,5 +216,5 @@ a result and time a lead. Decisions D1 to D11 are in `docs/performance/unmeasure
 release notes and `options.md` carry them. To continue: have the owner review
 `docs/superpowers/plans/2026-11-28-unmeasured-items-follow-up.md`, implement its tasks 1 to 7 (harness only), then the
 owner runs task 8 on the quiet Linux host; E16 there decides `ZeroCopyBody`, and R1 there decides whether any lane
-throughput can be read at all. This branch (`claude/vps-benchmark-guide-773a20`) is not pushed and not merged into
-`feat/masstransit-wolverine-interop`.
+throughput can be read at all. This branch (`claude/vps-benchmark-guide-773a20`) is merged into
+`feat/masstransit-wolverine-interop`, which is pushed.
