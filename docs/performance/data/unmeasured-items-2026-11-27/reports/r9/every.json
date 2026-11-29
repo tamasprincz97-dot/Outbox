@@ -1,0 +1,32 @@
+{
+  "mode": "every",
+  "every": 10000,
+  "stallMs": 2000,
+  "targetRate": 5000,
+  "offeredRate": 5000,
+  "confirmedRate": 4310,
+  "lateInWindow": 15036,
+  "overloaded": true,
+  "valid": false,
+  "stalledLanes": 1,
+  "confirmedInWindow": 149998,
+  "stalledPublishes": 17,
+  "failures": 0,
+  "drained": true,
+  "freshReadsPerSecond": 43.1,
+  "schedulerMaxLagMs": 85.3002,
+  "notStalledBatches": {
+    "n": 148498,
+    "p50": 4019,
+    "p99": 7181,
+    "p999": 7412,
+    "max": 7439
+  },
+  "stalledBatches": {
+    "n": 1500,
+    "p50": 5025,
+    "p99": 7452,
+    "p999": 7455,
+    "max": 7455
+  }
+}

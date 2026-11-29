@@ -1,0 +1,37 @@
+lane,row,payload_bytes,batch_size,run,side,settings,n,msgs_median,msgs_min,msgs_max,ms_per_op_median,alloc_median,alloc_min,alloc_max,alloc_base_median,alloc_delta_bytes,alloc_delta_pct,alloc_ranges_overlap,alloc_mwu_p,msgs_base_median,msgs_ratio,msgs_ranges_overlap,msgs_mwu_p
+inbox-first,Princz-repository,468,1,r8-inbox,head,R8 5x40,5,658.651,644.62,689.195,1.51825,2260.4,2243,2276.2,,,,,,,,,
+inbox-first,Princz-repository,468,1,r1-b,head,run-ci 3x20,3,670.439,667.365,671.713,1.49156,2243.6,2237.2,2275.6,,,,,,,,,
+inbox-first,Princz-repository,468,1,r2-head2,head,run-ci 3x20,3,687.158,686.863,695.802,1.45527,2252.8,2237.2,2282,,,,,,,,,
+inbox-first,Princz-repository,468,1,r2-base,base,run-ci 3x20,3,691.931,675.66,694.828,1.44523,2246.8,2237.2,2265.2,,,,,,,,,
+inbox-first,Princz-repository,468,1,r2-base2,base,run-ci 3x20,3,678.7,670.749,695.522,1.47341,2251.6,2250,2253.2,,,,,,,,,
+inbox-first,Princz-repository,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,679.288,,,,2248.2,,,2250.8,-2.6,-0.115514,True,1,685.316,0.991205,True,0.484848
+inbox-first,Princz-consumer-inmemory,468,1,r8-inbox,head,R8 5x40,5,584.959,567.637,616.518,1.70952,26750.2,26712.2,26884.6,,,,,,,,,
+inbox-first,Princz-consumer-inmemory,468,1,r1-b,head,run-ci 3x20,3,591.712,587.641,600.606,1.69001,26864,26765.2,26882.8,,,,,,,,,
+inbox-first,Princz-consumer-inmemory,468,1,r2-head2,head,run-ci 3x20,3,614.63,595.445,616.202,1.62699,26928,26842,26940.4,,,,,,,,,
+inbox-first,Princz-consumer-inmemory,468,1,r2-base,base,run-ci 3x20,3,579.786,562.533,595.399,1.72478,26836.4,26794.4,26857.2,,,,,,,,,
+inbox-first,Princz-consumer-inmemory,468,1,r2-base2,base,run-ci 3x20,3,612.533,590.638,626.588,1.63257,26815.2,26730,26939.2,,,,,,,,,
+inbox-first,Princz-consumer-inmemory,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,598.026,,,,26873.4,,,26825.8,47.6,0.177441,True,0.24026,593.019,1.00844,True,0.484848
+inbox-first,MassTransit-consumer-inmemory,468,1,r8-inbox,head,R8 5x40,5,59.6094,57.5783,62.3013,16.7759,328912,325157,329041,,,,,,,,,
+inbox-first,MassTransit-consumer-inmemory,468,1,r1-b,head,run-ci 3x20,3,59.5068,59.2939,60.5736,16.8048,329207,329163,329717,,,,,,,,,
+inbox-first,MassTransit-consumer-inmemory,468,1,r2-head2,head,run-ci 3x20,3,60.3533,59.9609,61.3333,16.5691,329261,329177,329532,,,,,,,,,
+inbox-first,MassTransit-consumer-inmemory,468,1,r2-base,base,run-ci 3x20,3,59.0524,58.1576,60.6154,16.9341,328990,328893,329347,,,,,,,,,
+inbox-first,MassTransit-consumer-inmemory,468,1,r2-base2,base,run-ci 3x20,3,61.0423,60.2251,61.0867,16.3821,328918,328822,329412,,,,,,,,,
+inbox-first,MassTransit-consumer-inmemory,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,60.1571,,,,329234,,,328954,279.8,0.0850575,True,0.132035,60.4202,0.995644,True,1
+inbox-duplicate,Princz-repository,468,1,r8-inbox,head,R8 5x40,5,1915.08,1748.7,2019.76,0.522172,2150.2,2137.2,2159.4,,,,,,,,,
+inbox-duplicate,Princz-repository,468,1,r1-b,head,run-ci 3x20,3,1967.61,1915.62,2048.11,0.50823,2173.2,2145.6,2182.4,,,,,,,,,
+inbox-duplicate,Princz-repository,468,1,r2-head2,head,run-ci 3x20,3,1986.61,1975.52,2043.84,0.50337,2154.8,2145.6,2200.8,,,,,,,,,
+inbox-duplicate,Princz-repository,468,1,r2-base,base,run-ci 3x20,3,1798.3,1787.34,1840.64,0.55608,2145.6,2099.6,2175.6,,,,,,,,,
+inbox-duplicate,Princz-repository,468,1,r2-base2,base,run-ci 3x20,3,1936.88,1873.68,1973.3,0.516295,2154.8,2145.6,2154.8,,,,,,,,,
+inbox-duplicate,Princz-repository,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,1981.07,,,,2164,,,2150.2,13.8,0.641801,True,0.309524,1857.16,1.06672,True,0.0151515
+inbox-duplicate,Princz-consumer-inmemory,468,1,r8-inbox,head,R8 5x40,5,1506.07,1441.46,1552.17,0.66398,26609.8,26560.2,26630.8,,,,,,,,,
+inbox-duplicate,Princz-consumer-inmemory,468,1,r1-b,head,run-ci 3x20,3,1506.36,1419.81,1518.55,0.66385,26635.2,26588,26762,,,,,,,,,
+inbox-duplicate,Princz-consumer-inmemory,468,1,r2-head2,head,run-ci 3x20,3,1608.82,1391.09,1634.16,0.621575,26619.6,26614,26622.4,,,,,,,,,
+inbox-duplicate,Princz-consumer-inmemory,468,1,r2-base,base,run-ci 3x20,3,1403.9,1388.85,1467.45,0.7123,26584,26555.2,26650.8,,,,,,,,,
+inbox-duplicate,Princz-consumer-inmemory,468,1,r2-base2,base,run-ci 3x20,3,1475.21,1469.58,1511.52,0.67787,26610.4,26600,26646,,,,,,,,,
+inbox-duplicate,Princz-consumer-inmemory,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,1512.45,,,,26621,,,26605.2,15.8,0.0593869,True,0.393939,1468.52,1.02992,True,0.24026
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,r8-inbox,head,R8 5x40,5,245.282,239.902,256.429,4.07693,141264,140430,141298,,,,,,,,,
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,r1-b,head,run-ci 3x20,3,246.512,241.098,250.554,4.05659,141561,141473,141576,,,,,,,,,
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,r2-head2,head,run-ci 3x20,3,249.957,248.432,253.552,4.00069,141386,141312,141416,,,,,,,,,
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,r2-base,base,run-ci 3x20,3,246.284,240.893,248.82,4.06036,141330,141266,141379,,,,,,,,,
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,r2-base2,base,run-ci 3x20,3,251.002,244.947,257.207,3.98403,141340,141279,141448,,,,,,,,,
+inbox-duplicate,MassTransit-consumer-inmemory,468,1,run-ci head (r1-b+r2-head2) vs base (r2-base+r2-base2),head vs base,run-ci 3x20 pooled,6,249.194,,,,141444,,,141335,109.4,0.0774047,True,0.0649351,247.552,1.00663,True,0.818182

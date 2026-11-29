@@ -8,6 +8,10 @@ results and decides.
 Written on 2026-11-27 from the release notes, the harness READMEs and `ci/`. None of the commands below has been run
 on a VPS yet. The time figures are estimates, not measurements.
 
+R1 to R9 ran on a Windows workstation on 2026-11-27: [unmeasured-items-results-2026-11-27.md](unmeasured-items-results-2026-11-27.md)
+has the numbers, the decisions and what is still open (U9, U12, U16, and every throughput on a quiet host). That run
+corrected the `compare_results.py` commands below, which had the arguments in the wrong order.
+
 ## 0. Rules for the agent
 
 - **Disposable infrastructure only.** The harnesses truncate the outbox schemas. Use the containers from
@@ -97,7 +101,7 @@ The warm-up rule changed, so the noise floor is unknown. Run the CI lane script 
 ```bash
 bash benchmarks/Outbox.Comparisons/run-ci.sh ~/results/r1-a
 bash benchmarks/Outbox.Comparisons/run-ci.sh ~/results/r1-b
-python3 benchmarks/Outbox.Comparisons/compare_results.py ~/results/r1-a ~/results/r1-b ~/results/r1-report.md
+python3 benchmarks/Outbox.Comparisons/compare_results.py --baseline ~/results/r1-a ~/results/r1-b ~/results/r1-report.md
 ```
 
 Grep the logs for the warm-up cap line ("cap reached"): every cell that hit the 10 s cap is listed in the report. The
@@ -109,10 +113,11 @@ A/A spread per lane is the noise floor for R2 and R3. If `compare_results.py` ta
 ```bash
 (cd ../outbox-base-micro && bash benchmarks/Outbox.Comparisons/run-ci.sh ~/results/r2-base)
 bash benchmarks/Outbox.Comparisons/run-ci.sh ~/results/r2-head
-python3 benchmarks/Outbox.Comparisons/compare_results.py ~/results/r2-base ~/results/r2-head ~/results/r2-report.md
+python3 benchmarks/Outbox.Comparisons/compare_results.py --baseline ~/results/r2-base ~/results/r2-head ~/results/r2-report.md
 ```
 
-- Measure base first, then head, then base and head once more, so drift lands on both: `r2-base2`, `r2-head2`.
+- Measure base first, then head, then base and head once more, so drift lands on both: `r2-base2`, `r2-head2`. The
+  report of all four: `compare_results.py --baseline ~/results/r2-base --baseline-recheck ~/results/r2-base2 --recheck ~/results/r2-head2 ~/results/r2-head ~/results/r2-report.md`.
 - Rows that are new since the base (AMQP 1.0, Dekaf, `-zerocopy`) have no base value. Report them as absolute values.
 - U12: find the deadline commit with `git log --format='%h %ad' -S OutboxPhaseDeadline -- Princz.Outbox | tail -1`. If it
   is older than `6c89de58`, R2 says nothing about U12; mark U12 "needs its own base" and skip it.

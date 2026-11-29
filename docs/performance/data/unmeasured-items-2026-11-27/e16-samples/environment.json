@@ -1,0 +1,21 @@
+{
+  "host": "DESKTOP-5T60OOJ",
+  "processors": 24,
+  "runtime": ".NET 10.0.15",
+  "client": "7.3.0-beta.0\u002Bd024acc2d0fbcb1413b12fb5ffcf1dc7077b0800",
+  "serverGc": false,
+  "gcLatencyMode": "Interactive",
+  "arguments": {
+    "amqp": "localhost",
+    "sizes": [
+      512,
+      8192,
+      65536,
+      1048576
+    ],
+    "messages": 4000,
+    "inFlight": 16,
+    "rounds": 10,
+    "armBytes": 268435456
+  }
+}
