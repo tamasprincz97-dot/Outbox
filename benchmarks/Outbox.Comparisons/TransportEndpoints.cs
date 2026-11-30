@@ -91,6 +91,8 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> receive
         using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = Bootstrap }).Build();
         try { await admin.DeleteTopicsAsync([_topic]); }
         catch (DeleteTopicsException) { }
+        // A broker that stops answering here must not replace the cell's own error, which an await using would lose.
+        catch (KafkaException error) { Console.Error.WriteLine($"topic {_topic} not deleted: {error.Message}"); }
     }
 }
 

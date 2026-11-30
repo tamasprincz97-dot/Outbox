@@ -111,12 +111,14 @@ public class N23_WolverineSendWait : MicroBenchmark
 /// commit: it keeps the last array only, and does the same header work as the scratch for a message without encoding,
 /// correlation id or traceparent. One operation fills <see cref="MicroBenchmark.Rows"/> messages whose lengths follow
 /// <see cref="Stream"/>: one length, two alternating, three rotating, JSON-like jitter of 900 to 1,100 bytes, runs of 8 of
-/// one length (<c>Burst</c>), or 90% of one length and 10% spread over 16 others (<c>Skewed</c>), all from a fixed seed.
+/// one length (<c>Burst</c>), 90% of one length and 10% spread over 16 others (<c>Skewed</c>), all from a fixed seed, or
+/// 512, 32,768, 1,024 and 512 bytes repeated (<c>LargeBetween</c>): with the fix, <c>Alternate</c> keeps its 512 B array
+/// across the 32 KiB message, which is above the 16 KiB alternate limit.
 /// </summary>
 public class N24_KafkaPayloadReuse : MicroBenchmark
 {
     private const int MaxKeptPayload = 1 << 20;
-    private readonly byte[] _slab = new byte[4096];
+    private readonly byte[] _slab = new byte[32768];
     private OutboxStoredMessage[] _messages = [];
     private byte[] _type = [];
     private byte[] _contentType = [];
@@ -127,14 +129,15 @@ public class N24_KafkaPayloadReuse : MicroBenchmark
     private readonly ControlHeader _contentTypeHeader = new(KafkaOutboxHeaders.ContentType);
     private readonly Headers?[] _headerSets = new Headers?[8];
 
-    [Params("Fixed", "Alternating", "Rotating", "Jitter", "Burst", "Skewed")]
+    [Params("Fixed", "Alternating", "Rotating", "Jitter", "Burst", "Skewed", "LargeBetween")]
     public string Stream { get; set; } = "Fixed";
 
     [GlobalSetup]
     public void Setup()
     {
         var random = new Random(4211);
-        random.NextBytes(_slab);
+        // The first 4 KiB only, so the seeded streams below draw the same lengths as before LargeBetween needed a larger slab.
+        random.NextBytes(_slab.AsSpan(0, 4096));
         int[] lengths = Stream switch
         {
             "Fixed" => [.. Enumerable.Repeat(1024, Rows)],
@@ -143,6 +146,7 @@ public class N24_KafkaPayloadReuse : MicroBenchmark
             "Jitter" => [.. Enumerable.Range(0, Rows).Select(_ => random.Next(900, 1101))],
             "Burst" => Burst(random),
             "Skewed" => [.. Enumerable.Range(0, Rows).Select(_ => random.Next(10) == 0 ? 600 + 100 * random.Next(16) : 1024)],
+            "LargeBetween" => [.. Enumerable.Range(0, Rows).Select(i => (i % 4) switch { 1 => 32768, 2 => 1024, _ => 512 })],
             _ => throw new ArgumentOutOfRangeException(nameof(Stream), Stream, null),
         };
         var ids = Ids(Rows);

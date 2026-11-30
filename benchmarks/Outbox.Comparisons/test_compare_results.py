@@ -213,6 +213,20 @@ class CompareResultsTests(unittest.TestCase):
             json.dump(rows("RabbitMQ.Client-confirmed-raw"), f)
         self.assertEqual(2, self.compare(now, self.write("base", run_rows())))
 
+    def test_report_names_a_lane_without_environment_and_compares_the_rest(self):
+        lanes = run_rows(allocated=13000.0)
+        del lanes["publishers"]
+        now = self.write("now", lanes)
+        os.makedirs(os.path.join(now, "publishers"))
+        with open(os.path.join(now, "publishers", "samples.json"), "w", encoding="utf-8") as f:
+            json.dump(rows("RabbitMQ.Client-confirmed-raw"), f)
+        self.assertEqual(2, self.compare(now, self.write("base", run_rows())))
+        with open(self.report, encoding="utf-8") as f:
+            report = f.read()
+        self.assertIn("publishers: lane incomplete (no environment.json), not compared", report)
+        self.assertIn("producer/Princz/512B/batch100: allocations", report)
+        self.assertNotIn("publishers/RabbitMQ.Client-confirmed-raw: measured on the base commit", report)
+
     def test_missing_lane_is_invalid_even_without_baseline(self):
         self.assertEqual(2, self.compare(self.write("now", {"producer": rows("Princz")})))
 

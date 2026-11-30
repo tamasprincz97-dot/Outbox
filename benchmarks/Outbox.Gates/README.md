@@ -148,7 +148,7 @@ migrates the schema and truncates `outbox.outbox_messages`.
 dotnet build benchmarks/Outbox.Gates -c Release
 dll=benchmarks/Outbox.Gates/bin/Release/net10.0/Outbox.Gates.dll
 dotnet $dll stall --stall every --out artifacts/stall/capacity.json             # capacity only, about 10 s
-dotnet $dll stall --stall every --rate 5000 --every 10000 --out artifacts/stall/every.json   # about 40 s
+dotnet $dll stall --stall every --rate 2500 --every 10000 --out artifacts/stall/every.json   # about 40 s
 dotnet $dll stall --stall first --out artifacts/stall/first.json               # about 20 s
 ```
 
@@ -156,9 +156,9 @@ Warm-up and tiered compilation: the stall arm warms up by time (`--warmup 5` sec
 is longer than tier-1 promotion of the dispatch path takes (about 1.5 s for Npgsql's paths in the inbox test). The gate
 spawns no child processes, so it sets no `DOTNET_TC_CallCountingDelayMs`; keep `--warmup` at 2 s or more.
 
-- `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep more
-  than half of the lanes stalled, `--rate` x stall seconds / `--every` > `ConcurrentBatches` / 2, and an overloaded run is
-  invalid), with an open-loop producer at `--rate`
+- `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep the
+  worker stalled more than half of the time, `--rate` x stall seconds / `--every` > 0.5, because a stall stops new claims
+  until its drain ends; an overloaded run is invalid), with an open-loop producer at `--rate`
   msg/s for `--warmup 5` plus `--duration 30` seconds. Without `--rate` it only measures capacity (closed loop of 64
   single-message producers, nothing stalled, `--capacity-seconds 10`) and prints it with `--load 0.5` of it as a
   suggested rate (`capacityRate` and `suggestedRate` in the JSON), and measures nothing else: a rate calibrated per

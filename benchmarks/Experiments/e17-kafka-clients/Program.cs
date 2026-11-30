@@ -26,6 +26,7 @@
 // and the bytes the GC has committed, at the end of a run and at their highest during it (read every 100 ms, which
 // allocates a few hundred bytes per read inside the cell). memory.csv has the same at four moments per size: before a
 // client exists, idle after a warm-up, drained after the last cell, and after disposal.
+// Each topic keeps at most 1 GiB (retention.bytes) and is deleted when its size ends.
 // Topics are created and deleted by a second process (this program with --admin), so with --arm confluent or --arm
 // dekaf one client is alone in the measuring process: the only way its memory and thread count say something about it.
 //
@@ -173,6 +174,9 @@ internal static class Program
                 {
                     if (confluent is not null) await confluent.DisposeAsync();
                     if (dekaf is not null) await dekaf.DisposeAsync();
+                    // Each size frees its topics on the broker when it ends; the delete after the loop stays for a size that was cut short.
+                    var sized = plain.Concat(flushed).ToList();
+                    if (await RunAdminAsync("delete", bootstrap, sized, []) == 0) topics.RemoveAll(sized.Contains);
                 }
                 await SettleAsync();
                 phases.Add(ReadPhase(size, "disposed"));
@@ -384,12 +388,17 @@ internal static class Program
                 await admin.DeleteTopicsAsync(Names(args[3]));
                 return 0;
             }
+            // Every topic keeps at most 1 GiB in 256 MiB segments, so a run that is stopped before its deletes cannot fill the
+            // broker's disk (the run of 2026-11-27 wrote an estimated 28 GB). Nothing consumes, so no measurement reads what is dropped.
+            static Dictionary<string, string> Bounded() => new() { ["retention.bytes"] = "1073741824", ["segment.bytes"] = "268435456" };
             await admin.CreateTopicsAsync(
-                Names(args[3]).Select(name => new TopicSpecification { Name = name, NumPartitions = 1, ReplicationFactor = 1 })
-                .Concat(Names(args[4]).Select(name => new TopicSpecification
+                Names(args[3]).Select(name => new TopicSpecification { Name = name, NumPartitions = 1, ReplicationFactor = 1, Configs = Bounded() })
+                .Concat(Names(args[4]).Select(name =>
                 {
+                    var configs = Bounded();
                     // Every append waits for a disk flush, which is what makes this partition slow.
-                    Name = name, NumPartitions = 1, ReplicationFactor = 1, Configs = new Dictionary<string, string> { ["flush.messages"] = "1" },
+                    configs["flush.messages"] = "1";
+                    return new TopicSpecification { Name = name, NumPartitions = 1, ReplicationFactor = 1, Configs = configs };
                 })));
             return 0;
         }

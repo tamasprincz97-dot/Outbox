@@ -111,6 +111,9 @@ CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"
 OVERSUBSCRIBED = "oversubscribed: not judged"
+# A case whose A/A arm strays further from Control in some round than the candidate's median does: the host moved more
+# than the change, so the candidate's verdict would be the host's.
+AA_WIDER = "not judged: the A/A arm moves more than the candidate"
 STATES = {gates.MET: FASTER, gates.NOT_SHOWN: LEVEL, gates.UNCLEAR: LEVEL, gates.WORSE: SLOWER, gates.MISSING: MISSING}
 # Launch modes: every process steady (CV below MODE_CV), but the round medians apart by more than MODE_RATIO (max / min).
 MODE_CV, MODE_RATIO = 0.02, 1.15
@@ -235,6 +238,15 @@ def processor_count(directory):
     return min(counts) if counts else None
 
 
+def wider_than(again, control, candidate):
+    """True when the A/A arm's largest |ratio - 1| over its rounds is at least the candidate's |median ratio - 1|."""
+    if not again:
+        return False
+    aa = [again["ns"][r] / control["ns"][r] for r in again["ns"].keys() & control["ns"].keys()]
+    arm = [candidate["ns"][r] / control["ns"][r] for r in candidate["ns"].keys() & control["ns"].keys()]
+    return bool(aa and arm) and max(abs(r - 1) for r in aa) >= abs(statistics.median(arm) - 1)
+
+
 def judge(cells, threshold, calibration=False, processors=None):
     """One Row per candidate arm and case, in item order; with calibration, one per A/A arm (ControlAgain) instead.
 
@@ -257,6 +269,8 @@ def judge(cells, threshold, calibration=False, processors=None):
         state, text = STATES[verdict.state], verdict.text
         if oversubscribed(arm, processors):
             state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} cores minus one; {text}", ()
+        elif not calibration and state in (FASTER, SLOWER) and wider_than(cells.get(arm._replace(method=CALIBRATION)), control, candidate):
+            state, text, modes = AA_WIDER, AA_WIDER, ()
         rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes))
     return rows
 
@@ -282,9 +296,9 @@ def item_state(rows):
     """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost. Oversubscribed
     cases do not count, unless they are all there is; an arm not measured makes the item not measured. A contended item
     is judged by its cases above one thread only; with none judged (the runner has too few cores) it is oversubscribed."""
-    states = {row.state for row in rows} - {OVERSUBSCRIBED}
+    states = {row.state for row in rows} - {OVERSUBSCRIBED, AA_WIDER}
     if not states:
-        return OVERSUBSCRIBED
+        return AA_WIDER if any(row.state == AA_WIDER for row in rows) else OVERSUBSCRIBED
     if MISSING in states:
         return MISSING
     if rows[0].item in CONTENDED:
@@ -353,7 +367,9 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
               f"**{FASTER}**: ahead in every round (nine of ten) by at least the threshold. **{SLOWER}**: behind in every round (nine of ten) by at least it. "
               f"**{LEVEL}**: neither, on this host. **{MISSING}**: an arm or its control has fewer than {gates.MIN_SAMPLES} rounds. "
               f"**{OVERSUBSCRIBED}**: a case with more contending threads than the runner's cores minus one (physical cores where "
-              "recorded), shown but not judged; an item with contending threads is judged by its cases above one thread.", "",
+              "recorded), shown but not judged; an item with contending threads is judged by its cases above one thread. "
+              f"**{AA_WIDER}**: the case has a `{CALIBRATION}` arm, and in some round it lies further from `{CONTROL}` than the "
+              "candidate's median does; the arm does not count toward its item.", "",
               f"**{LAUNCH_MODES}**: the arm or its control is steady within each process (CV below {MODE_CV:.0%}), but its round medians lie "
               f"more than {MODE_RATIO - 1:.0%} apart, or a round lies further than the threshold from the arm's median. Its processes landed in "
               "different speed modes, which the pairing by round does not cancel, so no recommendation is made. "
@@ -375,7 +391,7 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
     for row in rows:
         decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
         single = row.item in CONTENDED and (threads(row.item, row.case) or 0) <= 1 and row.state != MISSING
-        advice = "not judged" if row.state == OVERSUBSCRIBED else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
+        advice = "not judged" if row.state in (OVERSUBSCRIBED, AA_WIDER) else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
     lines.append("")

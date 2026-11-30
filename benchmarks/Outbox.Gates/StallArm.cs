@@ -168,12 +168,13 @@ internal static class StallArm
             await Write(new { Mode = "every", CapacityRate = capacity, SuggestedRate = suggested });
             return 0;
         }
-        // Each stall holds a lane for --stall-ms; above half of the lanes the run measures backlog growth, not dispatch.
+        // A stall stops new claims until its drain ends, so it costs the whole worker, not one lane: stalled more than half of
+        // the time, the run measures backlog growth, not dispatch.
         var stallSeconds = Num("--stall-ms", 2000) / 1000;
-        var busyLanes = every > 0 ? rate * stallSeconds / every : 0;
-        if (busyLanes > 0.5 * ConcurrentBatches)
+        var stalledShare = every > 0 ? rate * stallSeconds / every : 0;
+        if (stalledShare > 0.5)
         {
-            Console.WriteLine($"invalid settings: --rate {rate} with a {stallSeconds} s stall every {every} publishes keeps {busyLanes:F1} of {ConcurrentBatches} lanes stalled; keep it at or below {0.5 * ConcurrentBatches} (raise --every or lower --rate)");
+            Console.WriteLine($"invalid settings: --rate {rate} with a {stallSeconds} s stall every {every} publishes keeps the worker stalled {stalledShare:P0} of the time; keep it at or below 50% (raise --every or lower --rate)");
             return 2;
         }
         samples.Clear();
@@ -234,7 +235,7 @@ internal static class StallArm
         var summary = new
         {
             Mode = "every", Every = every, StallMs = Num("--stall-ms", 2000), TargetRate = rate, OfferedRate = offeredRate,
-            ConfirmedRate = confirmedRate, LateInWindow = late, Overloaded = overloaded, Valid = drained && !overloaded, StalledLanes = busyLanes,
+            ConfirmedRate = confirmedRate, LateInWindow = late, Overloaded = overloaded, Valid = drained && !overloaded, StalledShare = stalledShare,
             ConfirmedInWindow = window.Length, StalledPublishes = publisher.Stalled, Failures = failures, Drained = drained,
             FreshReadsPerSecond = (readsAtEnd - readsAtStart) / duration, SchedulerMaxLagMs = maxLag * 1000 / Freq,
             NotStalledBatches = healthy, StalledBatches = stalled,

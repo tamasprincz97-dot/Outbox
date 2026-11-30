@@ -199,6 +199,19 @@ class MicroTests(unittest.TestCase):
         text = micro.render(rows, [], failures, "shared", micro.judge(worse, 0.05, calibration=True))
         self.assertIn("Suggested threshold for this host: 8.0%", text)
 
+    def test_an_item_whose_control_again_moves_more_than_its_arm_is_not_judged(self):
+        # P01 on 2026-11-27: printed faster while its ControlAgain moved from 0.57x to 1.44x of Control in the same case.
+        again = [570, 1440, 800, 1200, 900, 1100, 950, 1050, 1000, 1000]
+        benchmarks = [benchmark("P01_PublishStateMachine", m, v, r)
+                      for r in range(1, 11) for m, v in (("Control", 1000), ("ControlAgain", again[r - 1]), ("Collapsed", 910))]
+        rows, _ = self.rows(benchmarks)
+        self.assertEqual([(row.arm, row.state) for row in rows], [("Collapsed", micro.AA_WIDER)])
+        self.assertEqual(rows[0].text, "not judged: the A/A arm moves more than the candidate")
+        self.assertNotEqual(micro.item_state(rows), micro.FASTER)
+        calm = [benchmark("P01_PublishStateMachine", m, v, r)
+                for r in range(1, 11) for m, v in (("Control", 1000), ("ControlAgain", 1010), ("Collapsed", 910))]
+        self.assertEqual(self.rows(calm)[0][0].state, micro.FASTER)
+
     def test_the_header_names_the_runtime_the_gc_and_the_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             write(directory, [benchmark("M02_UuidTimestamp", "Control", 1000, 1)])

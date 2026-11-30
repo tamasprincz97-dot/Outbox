@@ -53,7 +53,9 @@ disassembly, or a job with `DOTNET_TieredPGO=0`.
 **Calibration (A/A).** A method named `ControlAgain` runs the same code as `Control`. It is never a candidate: the report
 lists it under "Calibration (A/A)" with its per-round ratio range, median gain and ahead count, and suggests a threshold
 for the host, the larger of the class's and twice the worst A/A median gain. The suggestion is advice; the verdicts use
-the class's threshold.
+the class's threshold. One rule does use it: a faster or slower arm whose case has a `ControlAgain` that, in some round,
+lies further from `Control` than the arm's median does is "not judged: the A/A arm moves more than the candidate", and
+does not count toward its item.
 
 The report's header names the runtime and CPU (from the full JSON), the GC mode (from BenchmarkDotNet's log) and the
 `DOTNET_` and `COMPlus_` variables `ci/micro-measure.sh` wrote to `environment.txt`.
