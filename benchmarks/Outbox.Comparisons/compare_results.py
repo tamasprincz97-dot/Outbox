@@ -48,8 +48,11 @@ def load(root):
     cells, problems = {}, []
     for lane in LANES:
         samples_path = os.path.join(root, lane, "samples.json")
-        if not os.path.isfile(samples_path) or not os.path.isfile(os.path.join(root, lane, "environment.json")):
-            problems.append(f"lane {lane} did not finish")
+        if not os.path.isfile(samples_path):
+            problems.append(f"lane {lane} did not run (no samples.json)")
+            continue
+        if not os.path.isfile(os.path.join(root, lane, "environment.json")):
+            problems.append(f"{lane}: lane incomplete (no environment.json), not compared")
             continue
         try:
             with open(samples_path, encoding="utf-8") as f:
@@ -201,12 +204,13 @@ def main():
     current, problems = load(args.current)
     # A base commit can predate a lane, so only cells present on both sides are compared.
     baseline = load(args.baseline)[0] if args.baseline and os.path.isdir(args.baseline) else {}
-    if not problems:
-        keep_lower(current, args.recheck)
-        keep_lower(baseline, args.baseline_recheck)
-    rows, regressions, warnings, retired = ([], [], [], {}) if problems else compare(current, baseline)
+    # A lane that failed stays out; the lanes that finished are still compared, and the run still exits 2.
+    keep_lower(current, args.recheck)
+    keep_lower(baseline, args.baseline_recheck)
+    lanes = {key[0] for key in current}
+    rows, regressions, warnings, retired = compare(current, {k: v for k, v in baseline.items() if k[0] in lanes})
     with open(args.output, "w", encoding="utf-8") as f:
-        f.write(render(rows, regressions, warnings, retired, problems, bool(baseline), None if problems else read_complete(current)))
+        f.write(render(rows, regressions, warnings, retired, problems, bool(baseline), read_complete(current)))
     for problem in problems:
         print(f"::error::{problem}")
     for regression in regressions:

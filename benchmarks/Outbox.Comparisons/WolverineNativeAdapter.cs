@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using JasperFx.CodeGeneration;
 using MassTransit;
 using Microsoft.Extensions.DependencyInjection;
@@ -46,7 +47,7 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
         WolverineNativeMode.Flush => "committed-publish-flushed-unconfirmed-rabbitmq-deleted-and-consumer",
         WolverineNativeMode.Confirmed => "committed-publish-flushed-confirmed-rabbitmq-deleted-and-consumer",
         WolverineNativeMode.Pass => "stored-rows-read-confirmed-rabbitmq-deleted-and-consumer",
-        _ => throw new NotSupportedException(Name),
+        _ => ThrowHelper.ThrowNotSupportedException<string>(Name),
     };
     protected override string Table => "wolverine.wolverine_outgoing_envelopes";
     protected override string PayloadSelect => $"select body from {Table} limit 1";

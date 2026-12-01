@@ -1,4 +1,5 @@
 ﻿using System.Buffers;
+using System.Runtime.InteropServices;
 using DotNext.Buffers;
 using Npgsql;
 using NpgsqlTypes;
@@ -17,6 +18,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     private readonly List<Guid> _ids = new(16);
     private readonly List<int> _types = new(16);
     private readonly List<short> _encodings = new(16);
+    private readonly List<short> _formats = new(16);
     // Null elements for untraced or uncorrelated rows: adding one allocates nothing once the list has grown.
     private readonly List<string?> _traceParents = new(16);
     private readonly List<Guid?> _correlations = new(16);
@@ -27,36 +29,41 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     // same round trip. A provider uses only one. The insert alone has positional parameters, so moving it to another
     // connection finds that connection's statement; Npgsql re-parses named ones into a new SQL string on every move. The
     // two-statement shape keeps named parameters, which positional ones cannot replace across two statements.
-    private NpgsqlCommand? _insert, _insertAndEnd;
+    // Each shape has a twin with a format per row, for a commit whose rows differ in format (per-type serializers). A
+    // commit with one format, which is every commit without per-type serializers, sends the scalar shape as before.
+    private NpgsqlCommand? _insert, _insertAndEnd, _insertFormats, _insertFormatsAndEnd;
     private NpgsqlCommand? _bound;
 
     internal int Count => _ids.Count;
 
     private const int FormatParameter = 3;
 
-    // A parameter belongs to one command, so each shape has its own; both share the value lists. Unnamed parameters are
+    // A parameter belongs to one command, so each shape has its own; all share the value lists. Unnamed parameters are
     // positional, in this order ($1 to $7).
-    private NpgsqlCommand Create(string sql, bool named) => new(sql)
+    private NpgsqlCommand Create(string sql, bool named, bool perRowFormat) => new(sql)
     {
         Parameters =
         {
             new NpgsqlParameter<List<Guid>>(named ? "ids" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _ids },
             new NpgsqlParameter<List<int>>(named ? "types" : "", NpgsqlDbType.Array | NpgsqlDbType.Integer) { TypedValue = _types },
             new NpgsqlParameter<List<short>>(named ? "encodings" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _encodings },
-            // Constant per serializer, so one value for the whole statement; set by Bind.
-            new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint),
+            // One value for the whole statement, set by Bind, unless the rows differ in format.
+            perRowFormat
+                ? new NpgsqlParameter<List<short>>(named ? "formats" : "", NpgsqlDbType.Array | NpgsqlDbType.Smallint) { TypedValue = _formats }
+                : new NpgsqlParameter<short>(named ? "format" : "", NpgsqlDbType.Smallint),
             new NpgsqlParameter<List<string?>>(named ? "traceparents" : "", NpgsqlDbType.Array | NpgsqlDbType.Text) { TypedValue = _traceParents },
             new NpgsqlParameter<List<Guid?>>(named ? "correlations" : "", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { TypedValue = _correlations },
             new NpgsqlParameter<List<ReadOnlyMemory<byte>>>(named ? "contents" : "", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { TypedValue = _contents },
         }
     };
 
-    internal void Add(Guid id, int typeId, int offset, int length, OutboxContentEncoding encoding,
+    internal void Add(Guid id, int typeId, int offset, int length, OutboxContentEncoding encoding, OutboxContentFormat format,
         string? traceParent = null, Guid? correlationId = null)
     {
         _ids.Add(id);
         _types.Add(typeId);
         _encodings.Add((short)encoding);
+        _formats.Add((short)format);
         _traceParents.Add(traceParent);
         _correlations.Add(correlationId);
         _positions.Add((offset, length));
@@ -66,15 +73,24 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     /// Binds the insert to this unit's connection and payloads. With <paramref name="end"/>, one Sync covers the insert and
     /// the COMMIT, so a failed insert skips the COMMIT.
     /// </summary>
-    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlyMemory<byte> content,
-        OutboxContentFormat format, bool end)
+    internal NpgsqlCommand Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlyMemory<byte> content, bool end)
     {
         foreach (var (offset, length) in _positions)
             _contents.Add(content.Slice(offset, length));
-        _bound = end
-            ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true)
-            : _insert ??= Create(sql.InsertUnnestPositional, named: false);
-        ((NpgsqlParameter<short>)_bound.Parameters[FormatParameter]).TypedValue = (short)format;
+        var formats = CollectionsMarshal.AsSpan(_formats);
+        if (formats.Length == 0 || !formats.ContainsAnyExcept(formats[0]))
+        {
+            _bound = end
+                ? _insertAndEnd ??= Create($"{sql.InsertUnnest};\nCOMMIT", named: true, perRowFormat: false)
+                : _insert ??= Create(sql.InsertUnnestPositional, named: false, perRowFormat: false);
+            ((NpgsqlParameter<short>)_bound.Parameters[FormatParameter]).TypedValue = formats.Length == 0 ? default : formats[0];
+        }
+        else
+        {
+            _bound = end
+                ? _insertFormatsAndEnd ??= Create($"{sql.InsertUnnestFormats};\nCOMMIT", named: true, perRowFormat: true)
+                : _insertFormats ??= Create(sql.InsertUnnestFormatsPositional, named: false, perRowFormat: true);
+        }
         return _bound.Bind(connection, transaction);
     }
 
@@ -83,6 +99,7 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         _ids.Clear();
         _types.Clear();
         _encodings.Clear();
+        _formats.Clear();
         _traceParents.Clear();
         _correlations.Clear();
         _positions.Clear();
@@ -100,6 +117,8 @@ internal sealed class NpgsqlArrayWriteBuffer(OutboxLayoutSql sql) : IPooledReset
         TryReset();
         _insert?.Dispose();
         _insertAndEnd?.Dispose();
+        _insertFormats?.Dispose();
+        _insertFormatsAndEnd?.Dispose();
         Payload.Dispose();
     }
 }

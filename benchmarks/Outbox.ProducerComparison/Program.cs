@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Diagnostics;
 using System.Reflection;
@@ -41,16 +42,16 @@ internal static class Program
         var output = Path.GetFullPath(Arg("--output", "artifacts/producer-comparison/result.json"));
         var random = args.Contains("--random");
         if (!Writers.Contains(writer) || count < 1 || characters < 1 || warmups < 0 || iterations < 1)
-            throw new ArgumentException("Select a supported writer and positive batch/payload/iterations.");
+            ThrowHelper.ThrowArgumentException("Select a supported writer and positive batch/payload/iterations.");
         var connectionString = Environment.GetEnvironmentVariable("OUTBOX_PRODUCER_CONNECTION")
-            ?? throw new InvalidOperationException("Set OUTBOX_PRODUCER_CONNECTION to a disposable database; its value is never printed.");
+            ?? ThrowHelper.ThrowInvalidOperationException<string>("Set OUTBOX_PRODUCER_CONNECTION to a disposable database; its value is never printed.");
         var sourceOptions = new NpgsqlConnectionStringBuilder(connectionString)
         {
             ApplicationName = "outbox-producer-" + writer, MaxPoolSize = 15, MinPoolSize = 0,
             Multiplexing = false, MaxAutoPrepare = 0
         };
         if (sourceOptions.Database?.StartsWith("outbox_producer", StringComparison.Ordinal) != true)
-            throw new InvalidOperationException("Use a disposable database whose name starts with outbox_producer; this harness truncates outbox rows.");
+            ThrowHelper.ThrowInvalidOperationException("Use a disposable database whose name starts with outbox_producer; this harness truncates outbox rows.");
         var adminOptions = new NpgsqlConnectionStringBuilder(sourceOptions.ConnectionString) { ApplicationName = "outbox-producer-admin", MaxPoolSize = 1 };
         await using var admin = NpgsqlDataSource.Create(adminOptions.ConnectionString);
         await using var source = NpgsqlDataSource.Create(sourceOptions.ConnectionString);
@@ -106,7 +107,7 @@ internal static class Program
         var walBytes = await WalSince(admin, measureLsn!);
         var expectedCount = (long)(warmups + iterations) * count;
         var actualCount = long.Parse((await Scalar(admin, "SELECT count(*) FROM outbox.outbox_messages"))!);
-        if (actualCount != expectedCount) throw new InvalidOperationException("Final committed count mismatch.");
+        if (actualCount != expectedCount) ThrowHelper.ThrowInvalidOperationException("Final committed count mismatch.");
         var connectionCounts = await Connections(admin, sourceOptions.ApplicationName!);
         await source.DisposeAsync();
         var retainedAfter = CollectRetained();
@@ -161,7 +162,7 @@ internal static class Program
     {
         await using var command = new NpgsqlCommand("UPDATE public.outbox_producer_business SET value=value+1, parent_id=$1 WHERE id=1", unit.Connection, unit.Transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = badParent ? 999 : 1 });
-        if (await command.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Business update count mismatch.");
+        if (await command.ExecuteNonQueryAsync() != 1) ThrowHelper.ThrowInvalidOperationException("Business update count mismatch.");
     }
 
     private static async Task SetupBusiness(NpgsqlDataSource source) => await Sql(source, """
@@ -187,12 +188,12 @@ internal static class Program
             {
                 if (!expected.Remove(reader.GetGuid(0), out var bytes) || !reader.GetFieldValue<byte[]>(1).AsSpan().SequenceEqual(bytes)
                     || reader.GetInt32(2) != TypeId || !reader.IsDBNull(3))
-                    throw new InvalidOperationException("Committed ID/payload/type/state mismatch.");
+                    ThrowHelper.ThrowInvalidOperationException("Committed ID/payload/type/state mismatch.");
             }
         }
-        if (expected.Count != 0) throw new InvalidOperationException("Missing committed rows.");
+        if (expected.Count != 0) ThrowHelper.ThrowInvalidOperationException("Missing committed rows.");
         if (long.Parse((await Scalar(source, "SELECT value FROM public.outbox_producer_business WHERE id=1"))!) != business)
-            throw new InvalidOperationException("Business update and outbox commit are not atomic.");
+            ThrowHelper.ThrowInvalidOperationException("Business update and outbox commit are not atomic.");
     }
 
     private static async Task VerifyAll(NpgsqlDataSource source, IOutboxSerializer serializer, string payload, int batch, int operations)
@@ -212,32 +213,32 @@ internal static class Program
             {
                 var id = reader.GetGuid(0);
                 if (!remaining.Remove(id) || reader.GetInt32(1) != TypeId || !reader.IsDBNull(2))
-                    throw new InvalidOperationException("Unexpected or incorrectly typed/state committed row.");
+                    ThrowHelper.ThrowInvalidOperationException("Unexpected or incorrectly typed/state committed row.");
                 var length = reader.GetInt32(3);
                 value.OutboxMessageId = id;
                 expected.ResetWrittenCount();
                 serializer.Serialize(value, expected);
-                if (expected.WrittenCount != length) throw new InvalidOperationException("Committed payload length mismatch.");
+                if (expected.WrittenCount != length) ThrowHelper.ThrowInvalidOperationException("Committed payload length mismatch.");
                 if (scratch is null || scratch.Length < length)
                 {
                     if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch);
                     scratch = ArrayPool<byte>.Shared.Rent(length);
                 }
                 await using (var stream = reader.GetStream(4)) await stream.ReadExactlyAsync(scratch.AsMemory(0, length));
-                if (!scratch.AsSpan(0, length).SequenceEqual(expected.WrittenSpan)) throw new InvalidOperationException("Committed payload bytes mismatch.");
+                if (!scratch.AsSpan(0, length).SequenceEqual(expected.WrittenSpan)) ThrowHelper.ThrowInvalidOperationException("Committed payload bytes mismatch.");
             }
         }
         finally { if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch); }
-        if (remaining.Count != 0) throw new InvalidOperationException("Committed IDs missing.");
+        if (remaining.Count != 0) ThrowHelper.ThrowInvalidOperationException("Committed IDs missing.");
         if (long.Parse((await Scalar(source, "SELECT value FROM public.outbox_producer_business WHERE id=1"))!) != operations)
-            throw new InvalidOperationException("Final business counter mismatch.");
+            ThrowHelper.ThrowInvalidOperationException("Final business counter mismatch.");
     }
 
     private static async Task AssertEmpty(NpgsqlDataSource source)
     {
         if (await Scalar(source, "SELECT count(*) FROM outbox.outbox_messages") != "0"
             || await Scalar(source, "SELECT value FROM public.outbox_producer_business WHERE id=1") != "0")
-            throw new InvalidOperationException("Failure or disposal committed business/outbox data.");
+            ThrowHelper.ThrowInvalidOperationException("Failure or disposal committed business/outbox data.");
     }
 
     private static async Task<List<string>> Check(NpgsqlDataSource admin, NpgsqlDataSource source, IOutboxSerializer serializer)
@@ -289,7 +290,7 @@ internal static class Program
                 foreach (var message in messages) unit.AddOutboxMessage(message);
                 await Business(unit);
                 using var cancellation = new CancellationTokenSource(); cancellation.Cancel();
-                try { await unit.CommitAsync(cancellation.Token); throw new InvalidOperationException("Pre-cancel accepted."); }
+                try { await unit.CommitAsync(cancellation.Token); ThrowHelper.ThrowInvalidOperationException("Pre-cancel accepted."); }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
             }
             await AssertEmpty(admin); checks.Add(writer + ":pre-cancel-rolls-back");
@@ -323,7 +324,7 @@ internal static class Program
                 {
                     await WaitForLock(admin, pid);
                     cancellation.Cancel();
-                    try { await pending; throw new InvalidOperationException("Blocked commit ignored cancellation."); }
+                    try { await pending; ThrowHelper.ThrowInvalidOperationException("Blocked commit ignored cancellation."); }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
                     catch (PostgresException error) when (cancellation.IsCancellationRequested && error.SqlState == PostgresErrorCodes.QueryCanceled) { }
                 }
@@ -340,7 +341,7 @@ internal static class Program
             await using (var owned = await factory()) { var unit = (INpgsqlOutboxUnitOfWork)owned; await Business(unit); await unit.CommitAsync(); }
             if (await Scalar(admin, "SELECT count(*) FROM outbox.outbox_messages") != "0"
                 || await Scalar(admin, "SELECT value FROM public.outbox_producer_business WHERE id=1") != "1")
-                throw new InvalidOperationException("Empty outbox failed business commit.");
+                ThrowHelper.ThrowInvalidOperationException("Empty outbox failed business commit.");
             checks.Add(writer + ":empty-outbox-business-commit");
         }
         await Reset(admin);
@@ -357,12 +358,12 @@ internal static class Program
             if (await query.ExecuteScalarAsync() is true) return;
             await Task.Delay(10);
         }
-        throw new TimeoutException("Commit never reached a database lock wait.");
+        ThrowHelper.ThrowTimeoutException("Commit never reached a database lock wait.");
     }
 
     private static async Task ExpectSql(Func<Task> operation, string state)
     {
-        try { await operation(); throw new InvalidOperationException("Expected SQL failure " + state); }
+        try { await operation(); ThrowHelper.ThrowInvalidOperationException("Expected SQL failure " + state); }
         catch (PostgresException error) when (error.SqlState == state) { }
     }
 

@@ -1,4 +1,5 @@
-﻿using Microsoft.Extensions.DependencyInjection;
+﻿using CommunityToolkit.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
@@ -46,6 +47,22 @@ public static class OutboxServiceCollectionExtensions
     {
         var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
         services.TryAddSingleton<IOutboxSerializer>(serializer);
+        return services;
+    }
+
+    /// <summary>
+    /// Registers an <see cref="OutboxSerializers"/> as the <see cref="IOutboxSerializer"/>: <paramref name="defaultSerializer"/>
+    /// writes every type that <paramref name="configure"/> gives no serializer of its own.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">An <see cref="IOutboxSerializer"/> is already registered. Serializer
+    /// registrations are first-wins, so this one would be ignored and the writers would store the other's format.</exception>
+    public static IServiceCollection AddOutboxSerializers(this IServiceCollection services, IOutboxSerializer defaultSerializer,
+        Action<OutboxSerializersBuilder> configure)
+    {
+        if (services.Any(d => d.ServiceType == typeof(IOutboxSerializer)))
+            ThrowHelper.ThrowInvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Call {nameof(AddOutboxSerializers)} " +
+                "instead of the other serializer registration, and pass that serializer as the default or as a type's serializer.");
+        services.AddSingleton<IOutboxSerializer>(new OutboxSerializers(defaultSerializer, configure));
         return services;
     }
 

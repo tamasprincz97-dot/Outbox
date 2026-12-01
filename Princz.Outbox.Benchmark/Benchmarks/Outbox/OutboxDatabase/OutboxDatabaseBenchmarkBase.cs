@@ -1,4 +1,5 @@
-﻿using System.Data;
+﻿using CommunityToolkit.Diagnostics;
+using System.Data;
 using BenchmarkDotNet.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.ObjectPool;
@@ -120,7 +121,7 @@ public abstract class OutboxDatabaseBenchmarkBase
             using var show = _dataSource.CreateCommand($"SHOW {setting}");
             var value = show.ExecuteScalar() as string;
             if (value != "on")
-                throw new InvalidOperationException($"The benchmark server has {setting} = {value}; fsync and synchronous_commit must both be on.");
+                ThrowHelper.ThrowInvalidOperationException($"The benchmark server has {setting} = {value}; fsync and synchronous_commit must both be on.");
         }
 
         var ids = new List<Guid>();

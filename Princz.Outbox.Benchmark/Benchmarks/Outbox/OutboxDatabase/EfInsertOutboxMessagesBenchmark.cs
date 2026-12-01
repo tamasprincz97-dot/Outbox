@@ -1,4 +1,5 @@
-﻿using BenchmarkDotNet.Attributes;
+﻿using CommunityToolkit.Diagnostics;
+using BenchmarkDotNet.Attributes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -49,9 +50,9 @@ public class EfInsertOutboxMessagesBenchmark
         using var readBack = _readBack.CreateDbContext();
         using var sentState = _sentState.CreateDbContext();
         if (Generated(sent) != ValueGenerated.Never || Generated(sentState) != ValueGenerated.Never || Generated(readBack) != ValueGenerated.OnAdd)
-            throw new InvalidOperationException("retry_count must be ValueGenerated.Never in OutboxDbContext and SentState, and OnAdd in ReadBack.");
+            ThrowHelper.ThrowInvalidOperationException("retry_count must be ValueGenerated.Never in OutboxDbContext and SentState, and OnAdd in ReadBack.");
         if (Inserted(sent) != PropertySaveBehavior.Ignore || Inserted(sentState) != PropertySaveBehavior.Save || Inserted(readBack) != PropertySaveBehavior.Save)
-            throw new InvalidOperationException("The dispatch state must be left out of the INSERT in OutboxDbContext only.");
+            ThrowHelper.ThrowInvalidOperationException("The dispatch state must be left out of the INSERT in OutboxDbContext only.");
     }
 
     private static ValueGenerated Generated(DbContext db) =>

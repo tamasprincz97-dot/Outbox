@@ -7,6 +7,7 @@
 // Options (defaults): --reps 3 --payloads 512,8192 --arms update,delete --rate 1000 --warmup 10 --seconds 45
 //   --backlog 10000 --cleanup-interval 10 --retention 0 --parallelism 32 --concurrent-batches 1 --output <project>/results
 // Connection strings: OUTBOX_COMPARISON_CONNECTION and OUTBOX_COMPARISON_AMQP, same defaults as benchmarks/Outbox.Tuning.
+using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
@@ -152,7 +153,7 @@ internal static class Program
     private static async Task<int> Child()
     {
         var arm = Arg("--arm", "update");
-        if (arm is not ("update" or "delete")) throw new ArgumentException("--arm must be update or delete");
+        if (arm is not ("update" or "delete")) ThrowHelper.ThrowArgumentException("--arm must be update or delete");
         var payload = IntArg("--payload", 512);
         var rep = IntArg("--rep", 0);
         var order = IntArg("--order", 0);
@@ -430,7 +431,7 @@ internal static class Program
         var deadline = Stopwatch.GetTimestamp() + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
         while (!condition())
         {
-            if (Stopwatch.GetTimestamp() > deadline) throw new TimeoutException($"Not all messages arrived during {what}.");
+            if (Stopwatch.GetTimestamp() > deadline) ThrowHelper.ThrowTimeoutException($"Not all messages arrived during {what}.");
             await Task.Delay(5);
         }
     }

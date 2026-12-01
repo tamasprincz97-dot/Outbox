@@ -1,0 +1,11 @@
+     size arm       msg/s median         msg/s range  cpu us/msg median    cpu us/msg range  B/msg median
+      512 A-copy           13643     12209-14290                  21.48      3.91-117.19              812
+      512 B-owner          14057     12922-14414                  29.30     15.62-58.59               812
+     8192 A-copy            9222      8683-9559                   76.17     54.69-113.28              851
+     8192 B-owner           9236      8876-9657                   89.84     35.16-109.38              863
+    65536 A-copy            2259      2149-2330                  333.98    304.69-371.09              890
+    65536 B-owner           2402      2263-2472                  373.05    332.03-429.69              909
+  1048576 A-copy             169       165-174                  3906.25   3234.86-4455.57            1025
+  1048576 B-owner            197       187-206                  4333.50   3967.29-4943.85             941
+Samples: C:\Users\tamas\source\repos\Outbox-wt\review-round3\benchmarks\Experiments\e16-body-owner\results\e16-20261127-121425
+A decision needs a quiet host, at least ten rounds, and ranges that do not overlap.

@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Data;
 using System.Diagnostics;
 using System.Globalization;
@@ -83,7 +84,7 @@ internal static class ReadSplit
                 var start = Stopwatch.GetTimestamp();
                 var batch = await store.ReadBatchAsync(batchSize);
                 var readMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                if (batch.Messages.Count != batchSize) throw new InvalidOperationException($"The read claimed {batch.Messages.Count} of {batchSize} rows.");
+                if (batch.Messages.Count != batchSize) ThrowHelper.ThrowInvalidOperationException($"The read claimed {batch.Messages.Count} of {batchSize} rows.");
                 start = Stopwatch.GetTimestamp();
                 await batch.DisposeAsync();
                 if (i >= 0) (read[i], rollback[i]) = (readMs, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
@@ -101,7 +102,7 @@ internal static class ReadSplit
                     var start = Stopwatch.GetTimestamp();
                     var batch = await store.ReadBatchAsync(batchSize);
                     var emptyMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-                    if (batch.Messages.Count != 0) throw new InvalidOperationException("A read claimed a row that another transaction holds.");
+                    if (batch.Messages.Count != 0) ThrowHelper.ThrowInvalidOperationException("A read claimed a row that another transaction holds.");
                     await batch.DisposeAsync();
                     if (i >= 0) empty[i] = emptyMs;
                 }

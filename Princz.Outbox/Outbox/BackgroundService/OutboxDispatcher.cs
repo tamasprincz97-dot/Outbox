@@ -39,6 +39,9 @@ public sealed class OutboxDispatcher(
     private readonly ConcurrentQueue<OutboxPhaseDeadline> _deadlines = new();
     private static readonly TimeSpan OutcomeGracePeriod = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SaveTimeout = TimeSpan.FromSeconds(30);
+    // TimeProvider timestamp of the first fresh batch of the current outage that found the broker unavailable and published
+    // nothing; 0 when there is none. Shared by concurrent fresh batches. Used only with OutboxOptions.ChargeUnavailableAfter.
+    private long _freshOutageSince;
     private enum PublishState : byte { Unfinished, Published, Failed, Rejected, Unavailable, Outage, Interrupted, UnknownType }
     // Type ids already logged as unknown, each with its boxed id (UnknownTypeTag).
     private static readonly ConcurrentDictionary<int, object> s_unknownTypes = new();
@@ -144,9 +147,9 @@ public sealed class OutboxDispatcher(
             var successful = 0;
             var deadLettered = 0;
             // A success proves the broker is reachable, so timeouts and unavailability in the same
-            // batch belong to their messages. Without one, this is an outage and spends no retries.
-            // ponytail: as many individually hanging messages as the publish parallelism also look like an
-            // outage and stall dispatch until one is removed; add an outage time limit if that occurs.
+            // batch belong to their messages. Without one, this is an outage and spends no retries. As many individually
+            // hanging messages as the publish parallelism look the same and would stall the fresh lane on its head rows for good,
+            // so OutboxOptions.ChargeUnavailableAfter can put a time limit on such an outage (FreshOutageExpired).
             // The due lane reads only rows that already failed, so a batch of them may have no success to prove the broker
             // reachable. There only an outage independent of the message is an outage; otherwise a row that keeps failing as
             // unavailable would never spend a retry and, keeping its next_retry_at, would stay first and block the lane.
@@ -155,6 +158,9 @@ public sealed class OutboxDispatcher(
             var brokerReachable = lane == OutboxReadLane.Due;
             for (var i = 0; i < count && !brokerReachable; i++)
                 brokerReachable = outcomes[i].State == PublishState.Published;
+            if (lane == OutboxReadLane.Fresh && _options.ChargeUnavailableAfter is { } outageLimit)
+                brokerReachable = brokerReachable || FreshOutageExpired(outcomes.AsSpan(0, count), outageLimit);
+            if (lane == OutboxReadLane.Fresh && brokerReachable) Volatile.Write(ref _freshOutageSince, 0);
             var publisherUnavailable = false;
             var unknownTypes = 0;
             // Every id at once into the success array, which the loop compacts in place: successful never passes i.
@@ -260,6 +266,29 @@ public sealed class OutboxDispatcher(
                 StopBatchActivity();
             }
         }
+    }
+
+    /// <summary>
+    /// For a fresh batch that published nothing: whether its <see cref="PublishState.Unavailable"/> outcomes are charged because
+    /// such batches have kept the broker unavailable for <paramref name="limit"/>. The first of them starts the clock. An
+    /// <see cref="PublishState.Outage"/> is broker-wide evidence, so it restarts the clock and is never charged.
+    /// </summary>
+    private bool FreshOutageExpired(ReadOnlySpan<PublishResult> outcomes, TimeSpan limit)
+    {
+        var unavailable = false;
+        foreach (ref readonly var outcome in outcomes)
+        {
+            if (outcome.State == PublishState.Outage)
+            {
+                Volatile.Write(ref _freshOutageSince, 0);
+                return false;
+            }
+            unavailable |= outcome.State == PublishState.Unavailable;
+        }
+        if (!unavailable) return false;
+        var now = _timeProvider.GetTimestamp();
+        var since = Interlocked.CompareExchange(ref _freshOutageSince, now, 0);
+        return since != 0 && _timeProvider.GetElapsedTime(since, now) >= limit;
     }
 
     /// <summary>

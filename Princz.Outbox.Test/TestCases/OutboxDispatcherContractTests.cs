@@ -256,6 +256,48 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     }
 
     [Fact]
+    public async Task ChargeUnavailableAfter_EndsAFreshOutageOfHangingMessages_AndAnOutageRestartsItsClock()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var clock = new ManualClock();
+        var outcome = OutboxPublishResult.Unavailable("hangs");
+        var dispatcher = new OutboxDispatcher(store, new DelegatePublisher(_ => outcome), Options.Create(new OutboxOptions
+        {
+            BatchSize = 10, PublishParallelism = 2, PublishBatchTimeout = TimeSpan.FromSeconds(5),
+            RetryIntervals = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2)], ChargeUnavailableAfter = TimeSpan.FromMinutes(1),
+        }), NullLogger<OutboxDispatcher>.Instance, clock);
+
+        // The first batch starts the clock; until the limit the batches stay outages.
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        clock.Advance(TimeSpan.FromSeconds(59));
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+
+        // A publisher's outage is broker-wide evidence: never charged, and the clock starts again after it.
+        outcome = OutboxPublishResult.Outage("connection closed");
+        clock.Advance(TimeSpan.FromMinutes(5));
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        outcome = OutboxPublishResult.Unavailable("hangs");
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+            Assert.All(await db.OutboxMessages.ToListAsync(), m => Assert.Equal(0, m.RetryCount));
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var charged = await dispatcher.DispatchAsync();
+        Assert.False(charged.PublisherUnavailable);
+        Assert.Equal(2, charged.Retried);
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks = 1;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        public void Advance(TimeSpan by) => _ticks += by.Ticks;
+    }
+
+    [Fact]
     public async Task InterruptedMessages_AreRepublishedAloneAndOnlyTheOneThatFailsAloneSpendsARetry()
     {
         await SeedAsync(4);

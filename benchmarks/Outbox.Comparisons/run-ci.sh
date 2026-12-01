@@ -21,9 +21,21 @@ mkdir -p "$results"
   docker ps --format '{{.Names}} {{.Image}}'
 } > "$results/environment.txt" 2>&1
 
-dotnet "$comparison" --samples "$samples" --iterations 20 --output "$results/producer"
-dotnet "$comparison" --storage --samples "$samples" --iterations 10 --output "$results"
-dotnet "$comparison" --process --samples "$samples" --iterations 40 --output "$results/process"
-dotnet "$comparison" --publishers --samples "$samples" --iterations 10 --output "$results/publishers"
-dotnet "$comparison" --broker --samples "$samples" --iterations 10 --output "$results/endtoend"
-dotnet "$comparison" --inbox --samples "$samples" --iterations 20 --output "$results"
+# A failed lane is recorded and the next lane still runs: one slow broker acknowledgement must not cost the others.
+rm -f "$results/failed-lanes.txt"
+lane() {
+  local name=$1
+  shift
+  if ! dotnet "$comparison" "$@"; then
+    echo "$name" >> "$results/failed-lanes.txt"
+    echo "lane $name failed, continuing" >&2
+  fi
+}
+
+lane producer --samples "$samples" --iterations 20 --output "$results/producer"
+lane storage --storage --samples "$samples" --iterations 10 --output "$results"
+lane process --process --samples "$samples" --iterations 40 --output "$results/process"
+lane publishers --publishers --samples "$samples" --iterations 10 --output "$results/publishers"
+lane endtoend --broker --samples "$samples" --iterations 10 --output "$results/endtoend"
+lane inbox --inbox --samples "$samples" --iterations 20 --output "$results"
+[ ! -s "$results/failed-lanes.txt" ]

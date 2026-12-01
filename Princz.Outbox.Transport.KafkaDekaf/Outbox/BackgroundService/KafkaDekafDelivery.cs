@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Threading.Tasks.Sources;
 using Dekaf.Producer;
 using Dekaf.Serialization;
@@ -28,7 +29,7 @@ internal struct KafkaDekafRecordHeaders
 
     /// <summary>Writes the headers of <paramref name="stored"/> and returns them with the record's key (null for none).</summary>
     internal Headers Fill(in OutboxStoredMessage stored, bool keyByCorrelationId, byte[] type, byte[] contentType, byte[]? contentEncoding,
-        out byte[]? key)
+        out byte[]? key, KafkaDekafWireFormat? wire = null)
     {
         _headers.Clear();
         stored.Id.TryFormat(_id, out _, "D");
@@ -51,6 +52,21 @@ internal struct KafkaDekafRecordHeaders
             if (_traceParent.Length < traceParent.Length) _traceParent = new byte[traceParent.Length];
             traceParent.CopyTo(_traceParent);
             _headers.Add(new Header(KafkaDekafOutboxHeaders.TraceParent, _traceParent.AsMemory(0, traceParent.Length)));
+        }
+        if (wire is not null)
+        {
+            foreach (var header in wire.Headers)
+            {
+                ReadOnlyMemory<byte> value = header.Value switch
+                {
+                    OutboxWireValue.Constant => header.Constant,
+                    OutboxWireValue.RowId => _id,
+                    OutboxWireValue.CorrelationId => stored.CorrelationId is null ? default : _correlationId,
+                    OutboxWireValue.TraceParent => _traceParent.AsMemory(0, traceParent.Length),
+                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<ReadOnlyMemory<byte>>(nameof(wire)),
+                };
+                if (!value.IsEmpty) _headers.Add(new Header(header.Name, value));
+            }
         }
         // No timestamp is set, so the record carries the send time: the id's time would make a backlogged row break the
         // broker's message.timestamp.before.max.ms and age out of retention as soon as it is appended.
@@ -97,8 +113,9 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
     /// <summary>The topic of the record in flight, and whether this send finds out if a topic that failed is back.</summary>
     internal KafkaDekafOutboxPublisher.Topic? Topic;
     internal bool Probe;
+    internal KafkaDekafWireFormat? FormatDestination { get; private set; }
 
-    internal void Arm(KafkaDekafOutboxPublisher.Topic topic, bool probe)
+    internal void Arm(KafkaDekafOutboxPublisher.Topic topic, bool probe, KafkaDekafWireFormat? destination = null)
     {
         _core.Reset();
         _settled = 0;
@@ -106,6 +123,7 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
         _owners = WaiterAndClient;
         Topic = topic;
         Probe = probe;
+        FormatDestination = destination;
         if (!_renewHeaders) return;
         _renewHeaders = false;
         _headers = new KafkaDekafRecordHeaders();
@@ -130,7 +148,8 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
     }
 
     /// <summary>The client's delivery handler: the outcome of the record.</summary>
-    private void Report(RecordMetadata metadata, Exception? error) => Settle(error, KafkaDekafOutboxPublisher.Classify(error, _owner.Isolated));
+    private void Report(RecordMetadata metadata, Exception? error) =>
+        Settle(error, KafkaDekafOutboxPublisher.Classify(error, _owner.Isolated, FormatDestination));
 
     /// <summary>Decides the result and gives back the client's share: from the handler, or for a hand-over that failed outside it.</summary>
     internal void Settle(Exception? error, OutboxPublishResult result)
@@ -165,7 +184,9 @@ internal sealed class KafkaDekafDeliveryWaiter : IValueTaskSource<OutboxPublishR
 
     private void Release()
     {
-        if (Interlocked.Decrement(ref _owners) == 0) _owner.Recycle(this);
+        if (Interlocked.Decrement(ref _owners) != 0) return;
+        FormatDestination = null;
+        _owner.Recycle(this);
     }
 
     public OutboxPublishResult GetResult(short token)

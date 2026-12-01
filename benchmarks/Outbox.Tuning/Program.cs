@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
@@ -61,9 +62,9 @@ internal static class Program
         var random = args.Contains("--random");
         var profile = args.Contains("--profile");
         QueueType = Arg("--queue-type", "classic");
-        if (QueueType is not ("classic" or "quorum")) throw new ArgumentException("queue-type must be classic or quorum.");
+        if (QueueType is not ("classic" or "quorum")) ThrowHelper.ThrowArgumentException("queue-type must be classic or quorum.");
         var payloads = Arg("--payloads", "512,8192").Split(',').Select(int.Parse).ToArray();
-        if (samples <= 0 || iterations <= 0 || payloads.Any(p => p <= 0)) throw new ArgumentOutOfRangeException(nameof(args));
+        if (samples <= 0 || iterations <= 0 || payloads.Any(p => p <= 0)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args));
         Directory.CreateDirectory(output);
         MessageTypeHelper.Add(TypeId, typeof(Event));
         var adminSettings = new NpgsqlConnectionStringBuilder(ConnectionString)
@@ -84,7 +85,7 @@ internal static class Program
             Stages.AddOrUpdate(instrument.Name, (measurement, 1), (_, old) => (old.Total + measurement, old.Count + 1)));
         metrics.Start();
         var cases = Cases(stage).Where(c => (filter.Length == 0 || c.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)) && (only.Count == 0 || only.Contains(c.Name))).ToArray();
-        if (cases.Length == 0) throw new ArgumentException("No matching benchmark cases.");
+        if (cases.Length == 0) ThrowHelper.ThrowArgumentException("No matching benchmark cases.");
         var all = new List<Result>();
         using var observationLifetime = new CancellationTokenSource();
         var waits = new ConcurrentDictionary<string, long>();
@@ -238,7 +239,7 @@ internal static class Program
             "memorypack" => new MemoryPackOutboxSerializer(),
             "messagepack" => new MessagePackOutboxSerializer(false),
             "messagepack-lz4" => new MessagePackOutboxSerializer(true),
-            _ => throw new ArgumentException(config.Codec)
+            _ => ThrowHelper.ThrowArgumentException<IOutboxSerializer>(config.Codec)
         };
         await using var broker = await new ConnectionFactory
         {
@@ -258,7 +259,7 @@ internal static class Program
             {
                 var message = (Event)serializer.DeserializeMemory(delivery.Body, typeof(Event), serializer.Format, delivery.BasicProperties.ContentEncoding is null ? OutboxContentEncoding.None : OutboxContentEncoding.MessagePackLz4BlockArray)!;
                 if (!expectedPayloads.TryGetValue(message.OutboxMessageId, out var expectedText) || message.Text != expectedText)
-                    throw new InvalidOperationException("Consumer decoded the wrong payload.");
+                    ThrowHelper.ThrowInvalidOperationException("Consumer decoded the wrong payload.");
                 await receiver.BasicAckAsync(delivery.DeliveryTag, false);
                 receipts.Writer.TryWrite(message.OutboxMessageId);
             }
@@ -317,13 +318,13 @@ internal static class Program
                     result = drained.Result;
                 }
                 if (result.Acquired == 0 || result.Retried != 0 || result.PublisherUnavailable)
-                    throw new InvalidOperationException("Dispatch did not preserve the workload contract.");
+                    ThrowHelper.ThrowInvalidOperationException("Dispatch did not preserve the workload contract.");
                 completed += result.Acknowledged;
             }
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             for (var i = 0; i < config.Batch * config.WorkBatches; i++)
-                if (!expected.Remove(await receipts.Reader.ReadAsync(deadline.Token))) throw new InvalidOperationException("Duplicate or wrong delivery.");
-            if (expected.Count != 0 || receipts.Reader.TryRead(out _)) throw new InvalidOperationException("Missing or unexpected delivery.");
+                if (!expected.Remove(await receipts.Reader.ReadAsync(deadline.Token))) ThrowHelper.ThrowInvalidOperationException("Duplicate or wrong delivery.");
+            if (expected.Count != 0 || receipts.Reader.TryRead(out _)) ThrowHelper.ThrowInvalidOperationException("Missing or unexpected delivery.");
             return (save, Stopwatch.GetElapsedTime(publishStart).TotalMilliseconds);
         }
 
@@ -348,7 +349,7 @@ internal static class Program
         var walTotal = decimal.Parse((await Scalar(admin, "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '" + wal + "'::pg_lsn)::text"))!);
         var count = long.Parse((await Scalar(admin, "SELECT count(*) FROM outbox.outbox_messages WHERE processed_on_utc IS NOT NULL"))!);
         var messages = iterations * config.Batch * config.WorkBatches;
-        if (count != (iterations + (long)Warmups) * config.Batch * config.WorkBatches) throw new InvalidOperationException("Wrong completed row count.");
+        if (count != (iterations + (long)Warmups) * config.Batch * config.WorkBatches) ThrowHelper.ThrowInvalidOperationException("Wrong completed row count.");
         Array.Sort(times);
         int? retainedPreparedConnections = null;
         int? databaseSessions = config.ConnectionLimit > 0

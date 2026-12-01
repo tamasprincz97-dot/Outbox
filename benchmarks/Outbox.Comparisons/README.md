@@ -69,6 +69,8 @@ The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comm
 - `Dekaf-confirmed-raw-linger5-fsync-batch-p16`: the pair of the Confluent `-fsync` row, with the same linger of 5 ms.
 - `NATS.JetStream-confirmed-raw-p4`, `-p16`, `-batch-p16`, `-p64`: `NatsOutboxPublisher`, a JetStream PubAck per message on one connection.
 
+The publisher lane's payloads are 512, 8192 and 51200 bytes. `OUTBOX_COMPARISON_PAYLOADS` (comma-separated byte counts, 1 to 4,194,304) replaces them, for example `262144,1048576` for the `-zerocopy` rows against their controls; sizes above 51,200 B are meant for the RabbitMQ rows and are not part of the CI allocation gate.
+
 Each broker uses one node. Default Kafka and JetStream rows acknowledge without waiting for an fsync. RabbitMQ classic queues can confirm after a write or after the consumer takes the message, without requiring an fsync. The Kafka `-fsync` publisher row varies Kafka's own flush policy. These runs measure confirmation and arrival in the configured topology and establish no cross-broker crash-durability equivalence. [RabbitMQ storage and confirms](https://www.rabbitmq.com/blog/2025/01/17/how-are-the-messages-stored)
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.

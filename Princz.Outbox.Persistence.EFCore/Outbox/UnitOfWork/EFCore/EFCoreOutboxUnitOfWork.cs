@@ -39,13 +39,14 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
     public OutboxMessageEntity CreateOutboxMessageObject<TK>(TK message) where TK : IOutboxEvent
     {
         var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
-        var (content, encoding) = _outboxSerializer.Serialize(message);
+        var serializer = _outboxSerializer.For(typeof(TK));
+        var (content, encoding) = serializer.Serialize(message);
         return new OutboxMessageEntity()
         {
             Id = id,
             TypeId = MessageTypeHelper.GetIdFromType<TK>(),
             Content = content,
-            ContentFormat = _outboxSerializer.Format,
+            ContentFormat = serializer.Format,
             ContentEncoding = encoding,
             TraceParent = OutboxEventId.CurrentTraceParent(),
             CorrelationId = OutboxEventId.CorrelationOf(message),

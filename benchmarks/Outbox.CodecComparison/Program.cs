@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Diagnostics;
 using System.Reflection;
@@ -33,7 +34,7 @@ internal static class Program
         var minimumMilliseconds = int.Parse(Arg("--minimum-ms", "200"));
         var sample = int.Parse(Arg("--sample", "0"));
         var output = Path.GetFullPath(Arg("--output", "artifacts/codec-streaming/codec.json"));
-        if (chars < 1 || iterations < 1 || minimumMilliseconds < 0 || concurrency is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(args));
+        if (chars < 1 || iterations < 1 || minimumMilliseconds < 0 || concurrency is < 1 or > 64) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args));
         var text = Text(chars, entropy);
         var codec = CreateCodec(name, text);
         using var writer = new ReusableWriter();
@@ -41,10 +42,12 @@ internal static class Program
         var wire = writer.WrittenMemory.ToArray();
         Validate(codec.Decode(wire), text);
         var checks = new List<string> { "generic-buffer-writer-encode;runtime-type-memory-decode;exact-guid-number-and-full-text-roundtrip" };
-        object metrics;
-        if (mode == "micro") metrics = Micro(codec, writer, wire, text, iterations, minimumMilliseconds);
-        else if (mode == "broker") metrics = await Broker(codec, text, wire, iterations, concurrency, checks);
-        else throw new ArgumentException("mode must be micro or broker");
+        object metrics = mode switch
+        {
+            "micro" => Micro(codec, writer, wire, text, iterations, minimumMilliseconds),
+            "broker" => await Broker(codec, text, wire, iterations, concurrency, checks),
+            _ => ThrowHelper.ThrowArgumentException<object>("mode must be micro or broker"),
+        };
         var assemblies = new[] { Assembly.GetExecutingAssembly(), typeof(IOutboxSerializer).Assembly,
             typeof(MemoryPackSerializer).Assembly, typeof(MessagePackSerializer).Assembly,
             typeof(MessagePackOutboxSerializer).Assembly, typeof(ConnectionFactory).Assembly };
@@ -127,8 +130,8 @@ internal static class Program
                 {
                     if (delivery.BasicProperties.ContentType != contentType || !delivery.BasicProperties.Persistent ||
                         !Guid.TryParse(delivery.BasicProperties.MessageId, out var id) || !expected.Contains(id) || !seen.Add(id))
-                        throw new InvalidOperationException("Wrong content type, persistence, identity or duplicate receipt.");
-                    if (seen.Count == 1 && !delivery.Body.Span.SequenceEqual(wire)) throw new InvalidOperationException("Wire bytes changed.");
+                        ThrowHelper.ThrowInvalidOperationException("Wrong content type, persistence, identity or duplicate receipt.");
+                    if (seen.Count == 1 && !delivery.Body.Span.SequenceEqual(wire)) ThrowHelper.ThrowInvalidOperationException("Wire bytes changed.");
                     Validate(codec.Decode(delivery.Body), text);
                     await receiver.BasicAckAsync(delivery.DeliveryTag, false, ct);
                     if (seen.Count == expectedCount) drained.TrySetResult();
@@ -156,7 +159,7 @@ internal static class Program
                     }
                     await Task.WhenAll(jobs);
                     await drained.Task.WaitAsync(ct);
-                    if (seen.Count != expected.Count) throw new InvalidOperationException("Missing receipt.");
+                    if (seen.Count != expected.Count) ThrowHelper.ThrowInvalidOperationException("Missing receipt.");
                     async Task PublishRange(int workerIndex)
                     {
                         var writer = writers[workerIndex];
@@ -180,7 +183,7 @@ internal static class Program
                 process.Refresh();
                 var cpuMs = (process.TotalProcessorTime - cpu).TotalMilliseconds;
                 var queueState = await receiver.QueueDeclarePassiveAsync(queue, ct);
-                if (queueState.MessageCount != 0) throw new InvalidOperationException("Queue was not drained.");
+                if (queueState.MessageCount != 0) ThrowHelper.ThrowInvalidOperationException("Queue was not drained.");
                 var liveManagedBytesAfter = GC.GetTotalMemory(true);
                 return new { messagesPerSecond = iterations / elapsed.TotalSeconds,
                     allocatedBytesPerMessage = (double)allocation / iterations,
@@ -210,7 +213,7 @@ internal static class Program
             "contractless" or "contractless-lz4" => new Codec<PlainPayload>(new MessagePackOutboxSerializer(name.EndsWith("-lz4", StringComparison.Ordinal),
                 options: ContractlessStandardResolver.Options), new PlainPayload { Id = payload.Id, Number = payload.Number, Text = payload.Text }, MessagePackOutboxSerializer.ContentType),
             "contractless-lz4-pooled" => RabbitMqDefault(payload),
-            _ => throw new ArgumentException("Unknown codec " + name)
+            _ => ThrowHelper.ThrowArgumentException<ICodec>("Unknown codec " + name)
         };
     }
 
@@ -226,7 +229,7 @@ internal static class Program
     private static void Validate(IPayload payload, string text)
     {
         if (payload.Id != Guid.Parse("a1b2c3d4-e5f6-7890-abcd-ef1234567890") || payload.Number != 42 || payload.Text != text)
-            throw new InvalidOperationException("Decoded data differs.");
+            ThrowHelper.ThrowInvalidOperationException("Decoded data differs.");
     }
     private static string Text(int chars, bool entropy)
     {
@@ -256,7 +259,7 @@ internal static class Program
         public ReadOnlyMemory<byte> WrittenMemory => _buffer.AsMemory(0, _written);
         public int Capacity => _buffer.Length;
         public void Reset() => _written = 0;
-        public void Advance(int count) { if ((uint)count > (uint)(_buffer.Length - _written)) throw new ArgumentOutOfRangeException(nameof(count)); _written += count; }
+        public void Advance(int count) { if ((uint)count > (uint)(_buffer.Length - _written)) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(count)); _written += count; }
         public Memory<byte> GetMemory(int sizeHint = 0) { Ensure(sizeHint); return _buffer.AsMemory(_written); }
         public Span<byte> GetSpan(int sizeHint = 0) { Ensure(sizeHint); return _buffer.AsSpan(_written); }
         private void Ensure(int sizeHint)

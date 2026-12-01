@@ -8,9 +8,10 @@ public interface IInboxRepository
     /// completed delivery is already durable. Concurrent attempts wait for the transaction
     /// owning the same key; cancellation or a database timeout must fail the delivery.
     /// Dispose the returned session to roll back, or commit it after the handler succeeds.
+    /// Call it inside <see cref="ExecuteProcessingAsync{TState}"/>; <c>InboxProcessor.ProcessAsync</c> (Princz.Outbox) does both.
     /// </summary>
     /// <param name="messageId">The message's outbox id; never <see cref="Guid.Empty"/>.</param>
-    /// <param name="consumerId">The consumer half of the dedup key, stable for one consumer (<c>InboxConsumer&lt;T&gt;.ConsumerId</c>).</param>
+    /// <param name="consumerId">The consumer half of the dedup key, stable for one consumer: a fixed value or <c>InboxConsumerId.Of</c> of its type, the default of <c>InboxConsumer&lt;T&gt;.ConsumerId</c>.</param>
     /// <param name="ct">Cancels the claim; the delivery then fails.</param>
     ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default);
 

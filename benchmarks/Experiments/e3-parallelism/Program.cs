@@ -9,6 +9,7 @@
 // PostgreSQL: the disposable server the other benchmarks use (OUTBOX_COMPARISON_CONNECTION, default 127.0.0.1:55432); outbox.outbox_messages is TRUNCATED.
 // RabbitMQ: a Testcontainers rabbitmq:4-alpine started by the orchestrator, because the stall phase runs `docker pause` on it.
 // The orchestrator runs every arm in a fresh child process, shuffling the arm order in each repetition.
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
@@ -129,11 +130,11 @@ internal static class Program
     private static async Task<object> PrepareDatabase(NpgsqlDataSource admin)
     {
         if (await Scalar(admin, "SHOW synchronous_commit") != "on" || await Scalar(admin, "SHOW fsync") != "on")
-            throw new InvalidOperationException("E3 requires synchronous_commit=on and fsync=on.");
+            ThrowHelper.ThrowInvalidOperationException("E3 requires synchronous_commit=on and fsync=on.");
         await using var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(admin).Options);
         var applied = (await context.Database.GetAppliedMigrationsAsync()).ToArray();
         if (!string.IsNullOrEmpty(await Scalar(admin, "SELECT to_regclass('outbox.outbox_messages')::text")) && applied.Length == 0)
-            throw new InvalidOperationException("outbox.outbox_messages has no migration history; use a disposable database.");
+            ThrowHelper.ThrowInvalidOperationException("outbox.outbox_messages has no migration history; use a disposable database.");
         await context.Database.MigrateAsync();
         await Sql(admin, $"""
             INSERT INTO outbox.outbox_message_types(id, assembly_qualified_type_name)
@@ -245,7 +246,7 @@ internal static class Program
         var cpuMs = (Process.GetCurrentProcess().TotalProcessorTime - cpu).TotalMilliseconds;
         publisher.Recording = false;
         if (!await WaitUntil(async () => await Count(admin, ThroughputType, "processed_on_utc IS NULL") == 0, TimeSpan.FromSeconds(30)))
-            throw new InvalidOperationException("Throughput rows were delivered but not completed.");
+            ThrowHelper.ThrowInvalidOperationException("Throughput rows were delivered but not completed.");
         var throughputRetries = await Count(admin, ThroughputType, "true", "coalesce(sum(retry_count), 0)");
         var latencies = publisher.Sorted();
 
@@ -470,7 +471,7 @@ internal static class Program
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
-        if (process.ExitCode != 0) throw new InvalidOperationException($"{file} {string.Join(' ', arguments)}: {(await stderr).Trim()}");
+        if (process.ExitCode != 0) ThrowHelper.ThrowInvalidOperationException($"{file} {string.Join(' ', arguments)}: {(await stderr).Trim()}");
         return (await stdout).Trim();
     }
 

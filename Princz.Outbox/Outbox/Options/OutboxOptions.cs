@@ -104,6 +104,18 @@ public sealed class OutboxOptions
     public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// A time limit on an outage the fresh lane infers only from <c>Unavailable</c> outcomes (publish timeouts included). Default:
+    /// null, no limit. A fresh batch with no successful publish counts as an outage and spends no retries, and the lane reads the
+    /// same rows again after a pause. As many messages hanging on their own as <see cref="PublishParallelism"/> allows (or a whole
+    /// small batch of them) look the same, so without a limit they stall the fresh lane until they are removed. With a limit,
+    /// once such batches have published nothing for this long, their <c>Unavailable</c> messages are charged a retry, as on the
+    /// retry lane, and move there. A batch with a success, or a publisher's <c>Outage</c>, restarts the clock; an <c>Outage</c> is
+    /// never charged. The cost: a real broker stall that the publisher reports only as <c>Unavailable</c> and that lasts longer
+    /// than this spends retries and can dead-letter messages. Keep it well above the longest stall to ride out.
+    /// </summary>
+    public TimeSpan? ChargeUnavailableAfter { get; set; }
+
+    /// <summary>
     /// How often the retry lane looks for retries whose time has come. Default: 1 second. Each poll dispatches due retries one
     /// batch at a time until a batch comes back short, on its own connection, beside the fresh drain. A retry is therefore
     /// sent up to this long after its <see cref="RetryIntervals"/> delay; a zero delay retries on the next poll.
@@ -194,6 +206,9 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
 
         if (options.PublishBatchTimeout <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");
+
+        if (options.ChargeUnavailableAfter < TimeSpan.Zero)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ChargeUnavailableAfter)} must be nonnegative when set.");
 
         if (options.RetryPollInterval <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be positive.");

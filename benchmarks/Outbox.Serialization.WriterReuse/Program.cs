@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Diagnostics;
 using System.Reflection;
@@ -13,22 +14,22 @@ var argsByName = new Dictionary<string, string>(StringComparer.Ordinal);
 for (var i = 0; i < args.Length; i += 2)
 {
     if (i + 1 == args.Length || !args[i].StartsWith("--", StringComparison.Ordinal))
-        throw new ArgumentException("Arguments must be --name value pairs.");
+        ThrowHelper.ThrowArgumentException("Arguments must be --name value pairs.");
     argsByName.Add(args[i], args[i + 1]);
 }
-string Required(string name) => argsByName.TryGetValue(name, out var value) ? value : throw new ArgumentException($"Missing {name}");
+string Required(string name) => argsByName.TryGetValue(name, out var value) ? value : ThrowHelper.ThrowArgumentException<string>($"Missing {name}");
 
 var label = Required("--label");
 var optionsMode = Required("--options");
 var characterCount = int.Parse(Required("--chars"));
-if (characterCount is not (512 or 8192 or 131072)) throw new ArgumentException("Unexpected payload size.");
+if (characterCount is not (512 or 8192 or 131072)) ThrowHelper.ThrowArgumentException("Unexpected payload size.");
 var outputPath = Path.GetFullPath(Required("--output"));
 var expectedAssemblyHash = Required("--expected-assembly-sha256");
 var serializerAssembly = typeof(SystemTextJsonOutboxSerializer).Assembly;
 var objectPoolAssembly = typeof(DefaultObjectPool<>).Assembly;
 var actualAssemblyHash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(serializerAssembly.Location)));
 if (!actualAssemblyHash.Equals(expectedAssemblyHash, StringComparison.OrdinalIgnoreCase))
-    throw new InvalidOperationException($"Loaded assembly hash mismatch: {actualAssemblyHash}");
+    ThrowHelper.ThrowInvalidOperationException($"Loaded assembly hash mismatch: {actualAssemblyHash}");
 
 const int warmupCount = 1000;
 const int measuredCount = 10000;
@@ -47,7 +48,7 @@ var jsonOptions = optionsMode switch
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         TypeInfoResolver = ProbeJsonContext.Default
     },
-    _ => throw new ArgumentException("--options must be reflection or generated")
+    _ => ThrowHelper.ThrowArgumentException<JsonSerializerOptions>("--options must be reflection or generated")
 };
 var serializer = new SystemTextJsonOutboxSerializer(jsonOptions);
 var destination = new ArrayBufferWriter<byte>();
@@ -72,7 +73,7 @@ for (var round = 0; round < roundCount; round++)
     VerifyRoundtrip();
     if (destination.WrittenCount != serializedByteCount ||
         Convert.ToHexStringLower(SHA256.HashData(destination.WrittenSpan)) != serializedHash)
-        throw new InvalidOperationException("Output changed between rounds.");
+        ThrowHelper.ThrowInvalidOperationException("Output changed between rounds.");
     rounds.Add(new RoundResult(round + 1, measuredCount, threadAllocated,
         (double)threadAllocated / measuredCount, processAllocated,
         (double)processAllocated / measuredCount, elapsed.TotalMilliseconds));
@@ -131,7 +132,7 @@ void VerifyRoundtrip()
 {
     var recovered = (ProbeEvent?)serializer.Deserialize(destination.WrittenSpan, typeof(ProbeEvent), serializer.Format, OutboxContentEncoding.None);
     if (recovered is null || recovered.Id != payload.Id || recovered.Text != payload.Text || recovered.Number != payload.Number)
-        throw new InvalidOperationException("Actual serializer roundtrip failed.");
+        ThrowHelper.ThrowInvalidOperationException("Actual serializer roundtrip failed.");
 }
 
 RetainedSample CollectRetained()

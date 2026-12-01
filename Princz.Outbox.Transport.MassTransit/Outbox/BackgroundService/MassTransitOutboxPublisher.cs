@@ -1,10 +1,18 @@
 using CommunityToolkit.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Text;
 using MassTransit;
 
 namespace Princz.Outbox.Transport.MassTransit;
 
-/// <summary>Preserves MassTransit's normal message serialization and transport contract.</summary>
+/// <summary>
+/// Preserves MassTransit's normal message serialization and transport contract. The message carries the row id as its
+/// message id, a stored correlation id, and a stored traceparent as the trace a MassTransit consumer continues. While the
+/// broker is down the bus retries the send itself, so a publish waits until <c>ct</c> ends it and throws
+/// <see cref="OperationCanceledException"/>, which the dispatcher counts as an outage. Any other exception is the message's
+/// failure.
+/// </summary>
 public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutboxSerializer serializer) : IOutboxPublisher
 {
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -13,18 +21,35 @@ public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutbo
         if (!MessageTypeHelper.TryGetTypeFromId(message.TypeId, out var type)) return OutboxPublishResult.UnknownType;
         var payload = serializer.DeserializeMemory(message.Content, type, message.Format, message.Encoding)
             ?? ThrowHelper.ThrowInvalidOperationException<object>($"Outbox message {message.Id} deserialized to null.");
-        await endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId), ct);
+        // The stored trace reaches the consumer in one of two ways. Without a listener on MassTransit's source, the header
+        // the pipe sets is the one sent. With a listener, MassTransit replaces that header with its own send activity, and
+        // that activity takes its trace from the current one. A malformed traceparent is left out, as the dispatcher does.
+        string? traceParent = null;
+        Activity? parent = null;
+        if (TraceParentUtf8.TryParse(message.TraceParent.Span, out var trace))
+        {
+            // The text is made here: the row's memory belongs to its batch, and the pipe may run after an await.
+            traceParent = Encoding.ASCII.GetString(message.TraceParent.Span);
+            // ponytail: this activity has no source, so no exporter sees it and MassTransit's send span names a parent span
+            // that no backend has (the trace id is right). Create it from the outbox's ActivitySource when that gap matters.
+            parent = new Activity("outbox.publish").SetParentId(trace.TraceId, trace.SpanId, trace.TraceFlags).Start();
+        }
+        // Stopping it puts back the activity that was current before, also when the publish throws.
+        using (parent)
+            await endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId, traceParent), ct);
         return OutboxPublishResult.Published;
     }
 
     /// <summary>Sends the row id as MassTransit's message id, so the transport carries the same id as the outbox and the inbox,
-    /// and a stored correlation id as MassTransit's correlation id.</summary>
-    private sealed class MessageIdPipe(Guid id, Guid? correlationId) : IPipe<PublishContext>
+    /// a stored correlation id as MassTransit's correlation id, and a stored traceparent as the header a MassTransit consumer
+    /// continues its trace from.</summary>
+    private sealed class MessageIdPipe(Guid id, Guid? correlationId, string? traceParent) : IPipe<PublishContext>
     {
         public Task Send(PublishContext context)
         {
             context.MessageId = id;
             if (correlationId is not null) context.CorrelationId = correlationId;
+            if (traceParent is not null) context.Headers.Set("MT-Activity-Id", traceParent);
             return Task.CompletedTask;
         }
 

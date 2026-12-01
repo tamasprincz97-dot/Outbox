@@ -8,6 +8,8 @@ public sealed class NatsOutboxPublisherOptions
     /// stream must capture it; a publish to a subject that no stream captures is <see cref="OutboxPublishStatus.Unavailable"/>.
     /// </summary>
     public string Subject { get; set; } = string.Empty;
+    /// <summary>Optional Wolverine wire formats. A format subject overrides this publisher's subject selection.</summary>
+    public OutboxWireFormats? WireFormats { get; set; }
     /// <summary>
     /// Optional subject per message type id, called when a message of a type id is first published. Concurrent first
     /// publishes of one type id may each call it; the first result is cached for the publisher's lifetime, so it should be

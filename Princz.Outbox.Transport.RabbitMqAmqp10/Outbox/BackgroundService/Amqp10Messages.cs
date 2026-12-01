@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -51,15 +52,21 @@ internal static class Amqp10Messages
     /// the queue may deliver it; null means at once.
     /// </summary>
     internal static AmqpMessage Create(in OutboxStoredMessage message, string? fixedContentType, IOutboxSerializer? serializer, string typeName,
-        RabbitMqAmqp10IdFormat idFormat, long? deliverAtUnixMilliseconds)
+        RabbitMqAmqp10IdFormat idFormat, long? deliverAtUnixMilliseconds, Amqp10WireFormat? wire = null,
+        ReadOnlyMemory<byte>? body = null)
     {
-        var properties = new Properties { ContentType = ContentType(fixedContentType, serializer, message.Format), Subject = typeName };
+        typeName = wire?.TypeName ?? typeName;
+        var properties = new Properties
+        {
+            ContentType = wire?.ContentType ?? ContentType(fixedContentType, serializer, message.Format),
+            Subject = typeName,
+        };
         // An id that is not time ordered has arbitrary bits where the time is, which can be past the last date there is.
         // Such a message goes out without a creation time, so a row is never charged for its id.
         var enqueued = OutboxMessageIds.GetUnixMilliseconds(message.Id);
         if (enqueued <= MaxUnixMilliseconds) properties.CreationTime = DateTime.UnixEpoch.AddMilliseconds(enqueued);
         if (ContentEncoding(message.Encoding) is { } contentEncoding) properties.ContentEncoding = contentEncoding;
-        if (idFormat == RabbitMqAmqp10IdFormat.Uuid)
+        if (wire is null && idFormat == RabbitMqAmqp10IdFormat.Uuid)
         {
             properties.SetMessageId(message.Id);
             if (message.CorrelationId is { } correlation) properties.SetCorrelationId(correlation);
@@ -78,11 +85,27 @@ internal static class Amqp10Messages
             MessageAnnotations = deliverAtUnixMilliseconds is { } at
                 ? new MessageAnnotations { [BasicType] = typeName, [DeliveryTime] = at }
                 : s_annotations.GetOrAdd(typeName, static name => new MessageAnnotations { [BasicType] = name }),
-            BodySection = Body(message.Content),
+            BodySection = Body(body ?? message.Content),
         };
         // No section at all for a row without a trace, so an AMQP 0.9.1 reader gets no headers table.
-        if (!message.TraceParent.IsEmpty)
-            native.ApplicationProperties = new ApplicationProperties { [TraceParent] = Encoding.ASCII.GetString(message.TraceParent.Span) };
+        string? trace = message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span);
+        if (trace is not null) native.ApplicationProperties = new ApplicationProperties { [TraceParent] = trace };
+        if (wire is not null)
+        {
+            foreach (var header in wire.Headers)
+            {
+                var value = header.Value switch
+                {
+                    OutboxWireValue.Constant => header.Constant,
+                    OutboxWireValue.RowId => properties.MessageId,
+                    OutboxWireValue.CorrelationId => properties.CorrelationId,
+                    OutboxWireValue.TraceParent => trace,
+                    _ => ThrowHelper.ThrowArgumentOutOfRangeException<object?>(nameof(wire)),
+                };
+                if (value is not null)
+                    (native.ApplicationProperties ??= new ApplicationProperties())[header.Name] = value;
+            }
+        }
         return new AmqpMessage(native);
     }
 

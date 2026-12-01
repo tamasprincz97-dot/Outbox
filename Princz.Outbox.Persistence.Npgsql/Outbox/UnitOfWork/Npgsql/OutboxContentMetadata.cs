@@ -10,6 +10,7 @@ public readonly struct OutboxContentMetadata(
     int offset,
     int size,
     OutboxContentEncoding encoding,
+    OutboxContentFormat format,
     string? traceParent = null,
     Guid? correlationId = null)
 {
@@ -17,8 +18,10 @@ public readonly struct OutboxContentMetadata(
     public readonly int TypeId = typeId;
     public readonly int Offset = offset;
     public readonly int Size = size;
-    /// <summary>What the serializer applied to this message; the format is the serializer's, the same for every message.</summary>
+    /// <summary>What the serializer applied to this message.</summary>
     public readonly OutboxContentEncoding Encoding = encoding;
+    /// <summary>The format of the serializer that wrote this message; per message, because a type can have its own serializer.</summary>
+    public readonly OutboxContentFormat Format = format;
     /// <summary>The enqueuing Activity's W3C traceparent; null when none was recorded.</summary>
     public readonly string? TraceParent = traceParent;
     /// <summary>The event's business correlation id (<see cref="IOutboxCorrelated"/>); null when it has none.</summary>

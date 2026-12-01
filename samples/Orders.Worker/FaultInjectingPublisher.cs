@@ -18,7 +18,7 @@ namespace Samples.Orders.Worker;
 /// stored JSON with a <see cref="Utf8JsonReader"/>, and the inner call's task is handed back as it is. A publisher reports
 /// outcomes and throws only for bugs and cancellation. <c>SAMPLE_FAULT_INJECTION=off</c> registers the inner publisher alone.
 /// </summary>
-public sealed class FaultInjectingPublisher(IOutboxBatchPublisher inner, ILogger<FaultInjectingPublisher> logger)
+public sealed partial class FaultInjectingPublisher(IOutboxBatchPublisher inner, ILogger<FaultInjectingPublisher> logger)
     : IOutboxBatchPublisher, IAsyncDisposable
 {
     private readonly HashSet<Guid> _replayed = [];
@@ -68,12 +68,12 @@ public sealed class FaultInjectingPublisher(IOutboxBatchPublisher inner, ILogger
             // Rejected once already: an operator replayed it, so let it through. ponytail: forgets on restart.
             lock (_replayed)
                 if (!_replayed.Add(message.Id)) return null;
-            logger.LogWarning("Rejecting {MessageId} for {Customer}: it goes to the dead letters", message.Id, customer);
+            LogRejected(logger, message.Id, customer);
             return OutboxPublishResult.Rejected($"customer {customer} is on the sample's reject list");
         }
         if (message.RetryCount < 2)
         {
-            logger.LogWarning("Failing {MessageId} for {Customer}, attempt {Attempt}", message.Id, customer, message.RetryCount + 1);
+            LogFailed(logger, message.Id, customer, message.RetryCount + 1);
             return OutboxPublishResult.Failed("the sample's flaky rule", retryAfter: TimeSpan.FromSeconds(1));
         }
         return null;
@@ -103,6 +103,12 @@ public sealed class FaultInjectingPublisher(IOutboxBatchPublisher inner, ILogger
 
     private static bool IsNamed(string customer) =>
         customer.StartsWith("poison", StringComparison.Ordinal) || customer.StartsWith("flaky", StringComparison.Ordinal);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Rejecting {MessageId} for {Customer}: it goes to the dead letters")]
+    private static partial void LogRejected(ILogger logger, Guid messageId, string customer);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Failing {MessageId} for {Customer}, attempt {Attempt}")]
+    private static partial void LogFailed(ILogger logger, Guid messageId, string customer, int attempt);
 
     public ValueTask DisposeAsync() => inner is IAsyncDisposable disposable ? disposable.DisposeAsync() : ValueTask.CompletedTask;
 }

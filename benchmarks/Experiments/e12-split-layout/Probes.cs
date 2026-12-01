@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -34,9 +35,9 @@ internal sealed class RawSerializer(OutboxContentFormat format) : IOutboxSeriali
 
     public OutboxSerializedContent Serialize(object message, Type type) => new(Body(message), OutboxContentEncoding.None);
     public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
-        throw new NotSupportedException("E12's publisher never deserializes.");
+        ThrowHelper.ThrowNotSupportedException<object?>("E12's publisher never deserializes.");
 
-    private static byte[] Body<T>(T message) => (message as E12Message)?.Body ?? throw new ArgumentException("E12 writes only E12Message.");
+    private static byte[] Body<T>(T message) => (message as E12Message)?.Body ?? ThrowHelper.ThrowArgumentException<byte[]>("E12 writes only E12Message.");
 }
 
 internal static class Payloads
@@ -84,7 +85,9 @@ internal static class Payloads
                 for (var i = 0; i < bodies.Length; i++)
                     bodies[i] = (i % 50) switch { 0 => large[i % 16], < 10 => medium[i % 16], _ => small[i % 16] };
                 return (bodies, OutboxContentFormat.Json);
-            default: throw new ArgumentException($"Unknown payload {payload}; use one of {string.Join(", ", Arms.AllPayloads)}.");
+            default:
+                return ThrowHelper.ThrowArgumentException<(byte[][] Bodies, OutboxContentFormat Format)>(
+                    $"Unknown payload {payload}; use one of {string.Join(", ", Arms.AllPayloads)}.");
         }
     }
 }
@@ -114,9 +117,16 @@ internal sealed class FakePublisher(Ledger ledger, double failRate) : IOutboxPub
     public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         if (failRate > 0 && (uint)HashCode.Combine(message.Id, message.RetryCount) < failRate * uint.MaxValue)
-            throw new InjectedFailure();
+            ThrowInjectedFailure();
         ledger.Receive(message.Id);
         return new(OutboxPublishResult.Published);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void ThrowInjectedFailure()
+    {
+        InjectedFailure failure = new();
+        throw failure;
     }
 
     private sealed class InjectedFailure() : Exception("E12 injected publish failure");

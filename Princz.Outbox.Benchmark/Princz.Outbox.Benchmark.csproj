@@ -21,6 +21,10 @@
 		<PackageReference Include="CommunityToolkit.HighPerformance" />
 		<PackageReference Include="DotNext.Unsafe" />
 		<PackageReference Include="Ulid" />
+		<!-- Only for the ProtoPromise evaluation (P01, P02). -->
+		<PackageReference Include="ProtoPromise" />
+		<!-- Only for the WhenAny arm of N23, which keeps the rejected design measurable. -->
+		<PackageReference Include="ValueTaskSupplement" />
 	</ItemGroup>
 
 	<ItemGroup>
@@ -31,5 +35,15 @@
 		<ProjectReference Include="..\Princz.Outbox.Test\Princz.Outbox.Test.csproj" />
 		<ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
 	</ItemGroup>
+
+	<!-- WolverineFx (through the test project) brings the NewId package, whose MassTransit.NewId type MassTransit.Abstractions
+	     also contains (CS0433). The alias hides the package's copy, so GuidBenchmark keeps MassTransit's. -->
+	<Target Name="AliasNewIdPackage" BeforeTargets="FindReferenceAssembliesForReferences;ResolveReferences">
+		<ItemGroup>
+			<ReferencePath Condition="'%(FileName)' == 'NewId'">
+				<Aliases>NewIdPackage</Aliases>
+			</ReferencePath>
+		</ItemGroup>
+	</Target>
 
 </Project>

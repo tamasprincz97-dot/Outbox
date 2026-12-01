@@ -26,7 +26,7 @@ internal sealed class OutboxBackgroundService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
-        _ = PollAsync(stoppingToken); // ends only when the host stops
+        var poll = PollAsync(stoppingToken); // ends only when the host stops; awaited in the finally
         notifier.Wake(); // drain any backlog left from before startup
 
         var consecutiveErrors = 0;
@@ -61,6 +61,9 @@ internal sealed class OutboxBackgroundService(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
+            // The loop above ends only on a stop, which also ends the poll; awaiting it keeps it from outliving the worker.
+            try { await poll; }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
             OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
     }
@@ -119,9 +122,12 @@ internal sealed class OutboxBackgroundService(
         var now = _timeProvider.GetUtcNow();
         if (now - _oldestPendingRefreshedAt < OldestPendingRefreshInterval) return;
         _oldestPendingRefreshedAt = now;
+        // The poll loop waits for this query before its next wake, so a hung database may hold it up to this limit, not forever.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(OldestPendingRefreshInterval);
         try
         {
-            var (oldest, deadLetters) = await store.GetBacklogAsync(ct);
+            var (oldest, deadLetters) = await store.GetBacklogAsync(limit.Token);
             OutboxInstrumentation.OldestPendingAgeSeconds =
                 oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
             if (deadLetters is { } count) OutboxInstrumentation.DeadLetterCount = count;

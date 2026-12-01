@@ -323,3 +323,22 @@ In every run of every arm: nothing lost, no foreign or duplicate deliveries, no 
 Lanes cb4 recovery went from 6.07 s to 2.05 s after a backend kill and from 5.62 s to 0.06 s after a restart, with one failed batch instead of four. Lanes cb1 also drops from two exceptions to one after a backend kill. Again nothing lost, duplicated, retried or left pending. Every recovery clause now passes for both ConcurrentBatches values; the verdict stays "keep Pooled" only because clause 1b is still insufficient: the read p50 ranges overlap. Two Docker image builds for the diagnostics image overlapped the first repetitions of this run, so the low ends of the cb4 msg/s ranges (30,486 and 34,870) are probably host noise; the medians match the first run within 5%. What would still change the default is a measured read advantage, which needs a run against a remote server.
 
 The lease-claim experiment (claim in a short transaction instead of holding it during publish), previously called E10 in the tooling review, is now E11.
+
+**Latency sweep (2026-11-22, owner decision K1).** The question left open above: does Lanes read faster once a round trip costs more than on localhost? `--reps 5 --delays 0,0.5,1,2,5 --pg-container outbox-e10-pg`, 2 h 9 min, on the Windows workstation (Docker Desktop, PostgreSQL 17.11-alpine with `benchmarks/postgresql.conf`, 2,560 MB, `checkpoint_timeout=30min`), built from `8e043cd` plus the uncommitted round-2 tree. Each delay is a constant `tc netem` delay on the PostgreSQL container's replies, verified per child with 200 `SELECT 1` round trips. Same phases, arms and rule as above. Cells: median [min-max] of 5 runs.
+
+| one-way delay ms | SELECT 1 p50 ms | cb | pooled msg/s | lanes msg/s | pooled read p50 ms | lanes read p50 ms | lanes/pooled read p50 per rep |
+|---|---|---|---|---|---|---|---|
+| 0 | 0.29 | 1 | 13,144 [13,032-14,057] | 13,681 [11,051-14,012] | 0.82 [0.75-0.85] | 0.82 [0.78-0.85] | 0.97, 1.02, 0.96, 1.14, 0.97 |
+| 0 | 0.29 | 4 | 40,310 [38,845-42,524] | 38,157 [33,714-39,810] | 1.11 [1.08-1.17] | 1.15 [1.12-1.26] | 0.96, 1.04, 1.06, 1.17, 1.03 |
+| 0.5 | 1.35 | 1 | 10,530 [10,162-10,801] | 10,800 [10,505-10,890] | 1.81 [1.79-1.84] | 1.80 [1.75-1.83] | 1.02, 0.99, 0.97, 0.98, 0.98 |
+| 0.5 | 1.36 | 4 | 33,648 [21,954-36,356] | 33,369 [33,296-35,349] | 2.10 [2.04-2.12] | 2.05 [2.03-2.07] | 0.97, 1.00, 0.96, 0.97, 1.01 |
+| 1 | 2.44 | 1 | 8,464 [7,915-8,747] | 8,480 [8,153-8,562] | 2.88 [2.82-2.99] | 2.86 [2.83-2.88] | 0.98, 0.99, 0.96, 0.98, 1.02 |
+| 1 | 2.44 | 4 | 29,995 [28,963-30,985] | 30,366 [28,742-31,142] | 3.01 [3.00-3.06] | 3.00 [2.98-3.02] | 1.00, 0.99, 1.00, 0.98, 1.01 |
+| 2 | 4.45 | 1 | 6,261 [6,138-6,315] | 6,421 [6,106-6,513] | 4.80 [4.77-4.84] | 4.79 [4.78-4.80] | 1.00, 0.99, 1.00, 1.00, 1.00 |
+| 2 | 4.44 | 4 | 22,885 [15,079-23,860] | 23,824 [23,221-24,101] | 4.96 [4.92-5.03] | 4.94 [4.90-4.99] | 1.00, 0.99, 1.00, 0.99, 0.99 |
+| 5 | 10.46 | 1 | 3,537 [3,492-3,584] | 3,564 [3,536-3,591] | 10.83 [10.78-10.83] | 10.78 [10.78-10.80] | 1.00, 1.00, 1.00, 1.00, 1.00 |
+| 5 | 10.46 | 4 | 13,730 [12,045-13,832] | 13,551 [13,207-13,837] | 10.91 [10.90-11.23] | 10.88 [10.86-10.94] | 1.00, 0.97, 1.00, 1.00, 1.00 |
+
+Clause 1a (drain not slower) passes everywhere; clause 1b (read p50 lower, ranges apart) is "insufficient" at every delay and both ConcurrentBatches values, so the sweep's line is "no delay in the sweep met the rule" for cb 1 and cb 4. Nothing was lost in P4 or P5 at any delay. The read p50 grows with the round trip in both arms by the same amount: one claim costs about one round trip plus 0.4 to 0.5 ms in either mode, so what Lanes saves (preparation and the pool's connection reset) is below what this host can show even at a 10 ms round trip. The two msg/s ratios of 1.60 and 1.61 come from one slow Pooled repetition each (the low ends 21,954 and 15,079), not from a Lanes advantage.
+
+**Verdict (lead, one host).** Lanes does not help at any round trip from 0.3 to 10.5 ms, at ConcurrentBatches 1 or 4. Not measured: ConcurrentBatches above 4, round trips above 10.5 ms, jitter or packet loss, a real remote server or a pooler. Owner decision K1 said to delete Lanes only if no delay helps; whether to delete it is the owner's call. Files: `benchmarks/Experiments/e10-pooled-vs-lanes/results/summary.md` and `delay-<d>ms/` (git-ignored).

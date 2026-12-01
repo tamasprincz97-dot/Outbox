@@ -24,10 +24,10 @@ public class N19_ResetBoundInserts : MicroBenchmark
     {
         var ids = Ids(1024);
         var rows = new OutboxContentMetadata[1024];
-        for (var i = 0; i < rows.Length; i++) rows[i] = new OutboxContentMetadata(ids[i], 1, i * 16, 16, OutboxContentEncoding.None);
+        for (var i = 0; i < rows.Length; i++) rows[i] = new OutboxContentMetadata(ids[i], 1, i * 16, 16, OutboxContentEncoding.None, OutboxContentFormat.Raw);
         _oneRow = [rows[0]];
         // ! Bind stores the connection and the transaction and never calls them; TryReset drops them again.
-        _afterLargeUnit.Bind(null!, null!, rows, _content, OutboxContentFormat.Raw, end: true);
+        _afterLargeUnit.Bind(null!, null!, rows, _content, end: true);
         _afterLargeUnit.TryReset();
         if (_afterLargeUnit.Cached != 1024) throw new InvalidOperationException("The large unit was not cached.");
     }
@@ -38,7 +38,7 @@ public class N19_ResetBoundInserts : MicroBenchmark
         var retained = true;
         for (var repeat = 0; repeat < Repeats; repeat++)
         {
-            _afterLargeUnit.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
+            _afterLargeUnit.Bind(null!, null!, _oneRow, _content, end: true);
             retained &= _afterLargeUnit.TryReset();
         }
         return retained;
@@ -50,7 +50,7 @@ public class N19_ResetBoundInserts : MicroBenchmark
         var retained = true;
         for (var repeat = 0; repeat < Repeats; repeat++)
         {
-            _smallUnitsOnly.Bind(null!, null!, _oneRow, _content, OutboxContentFormat.Raw, end: true);
+            _smallUnitsOnly.Bind(null!, null!, _oneRow, _content, end: true);
             retained &= _smallUnitsOnly.TryReset();
         }
         return retained;
@@ -93,7 +93,7 @@ public class N19_ResetBoundInserts : MicroBenchmark
         internal int Cached => _inserts.Count;
 
         internal NpgsqlBatch Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlySpan<OutboxContentMetadata> rows,
-            ReadOnlyMemory<byte> content, OutboxContentFormat format, bool end)
+            ReadOnlyMemory<byte> content, bool end)
         {
             var commands = _batch.BatchCommands;
             while (_inserts.Count < rows.Length) _inserts.Add(new Insert(sql.Insert));
@@ -104,7 +104,7 @@ public class N19_ResetBoundInserts : MicroBenchmark
                 ref readonly var row = ref rows[i];
                 insert.Id.TypedValue = row.MessageId;
                 insert.Type.TypedValue = row.TypeId;
-                insert.Format.TypedValue = (short)format;
+                insert.Format.TypedValue = (short)row.Format;
                 insert.Encoding.TypedValue = (short)row.Encoding;
                 insert.Correlation.TypedValue = row.CorrelationId;
                 insert.TraceParent.TypedValue = row.TraceParent;

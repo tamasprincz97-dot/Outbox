@@ -24,12 +24,16 @@ public sealed class RabbitMqPublisherFixture : IAsyncLifetime
     public Task InitializeAsync() => _container.StartAsync();
     public Task DisposeAsync() => _container.DisposeAsync().AsTask();
 
-    /// <summary>A new AMQP 1.0 connection to any broker, with the user and password of its URI; the test closes it.</summary>
-    public static Task<Amqp10.IConnection> ConnectAmqp10Async(string connectionString) => AmqpConnection.CreateAsync(
+    /// <summary>AMQP 1.0 settings for any broker, with the user and password of its URI.</summary>
+    public static Amqp10.ConnectionSettings Amqp10Settings(string connectionString) =>
         Amqp10.ConnectionSettingsBuilder.Create().Uri(new Uri(connectionString))
             // The builder's default is ANONYMOUS, which the broker maps to a guest user this container does not have.
             .SaslMechanism(Amqp10.SaslMechanism.Plain)
-            .ContainerId("outbox-test-" + Guid.NewGuid().ToString("N")).Build());
+            .ContainerId("outbox-test-" + Guid.NewGuid().ToString("N")).Build();
+
+    /// <summary>A new AMQP 1.0 connection to any broker, with the user and password of its URI; the test closes it.</summary>
+    public static Task<Amqp10.IConnection> ConnectAmqp10Async(string connectionString) =>
+        AmqpConnection.CreateAsync(Amqp10Settings(connectionString));
 
     /// <summary>A new AMQP 0.9.1 connection each call, for the direct publisher, for topology and for reading back.</summary>
     public Task<Amqp091.IConnection> ConnectAmqp091Async() =>

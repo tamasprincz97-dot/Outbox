@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Data;
 using Npgsql;
 using NpgsqlTypes;
@@ -96,10 +97,10 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
     }
 
     public ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default) =>
-        throw new NotSupportedException("Not part of experiment E4.");
+        ThrowHelper.ThrowNotSupportedException<ValueTask<IReadOnlyList<OutboxDeadLetter>>>("Not part of experiment E4.");
 
     public ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default) =>
-        throw new NotSupportedException("Not part of experiment E4.");
+        ThrowHelper.ThrowNotSupportedException<ValueTask<int>>("Not part of experiment E4.");
 
     private sealed class Batch(string completeSql, NpgsqlConnection connection, NpgsqlTransaction transaction,
         List<OutboxStoredMessage> messages) : IOutboxReadBatch
@@ -111,7 +112,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
             CancellationToken ct = default)
         {
-            if (Interlocked.Exchange(ref _saved, 1) != 0) throw new InvalidOperationException("Batch already saved.");
+            if (Interlocked.Exchange(ref _saved, 1) != 0) ThrowHelper.ThrowInvalidOperationException("Batch already saved.");
             bool complete = !confirmed.IsEmpty, retry = !failures.IsEmpty;
             var statements = new List<string>(3);
             await using var command = new NpgsqlCommand { Connection = connection, Transaction = transaction };
@@ -149,7 +150,7 @@ internal sealed class ExperimentStore(NpgsqlDataSource dataSource, bool deleteOn
             }
             catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.DivisionByZero)
             {
-                throw new InvalidOperationException("An outbox outcome did not update its row, so the batch was rolled back.", ex);
+                ThrowHelper.ThrowInvalidOperationException("An outbox outcome did not update its row, so the batch was rolled back.", ex);
             }
             return new OutboxSavedOutcomes(confirmed.Length, failures.Length, messages.Count - confirmed.Length - failures.Length);
         }

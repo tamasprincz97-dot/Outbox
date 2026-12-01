@@ -1,0 +1,23 @@
+{
+  "stryker-config": {
+    "project": "Princz.Outbox.csproj",
+    "configuration": "Release",
+    "test-case-filter": "FullyQualifiedName~.Amqp10MessagesTests.|FullyQualifiedName~.Amqp10OutcomesTests.|FullyQualifiedName~.MessageTypeHelperClearCacheTests.|FullyQualifiedName~.MessageTypeHelperTests.|FullyQualifiedName~.OutboxCleanupServiceLoopTests.|FullyQualifiedName~.OutboxDeadLetterTests.|FullyQualifiedName~.OutboxDispatcherBatchPublisherTests.|FullyQualifiedName~.OutboxDispatcherDeadlineTests.|FullyQualifiedName~.OutboxDispatcherDetailTests.|FullyQualifiedName~.OutboxDispatcherWindowTests.|FullyQualifiedName~.OutboxDrainAndMetricsTests.|FullyQualifiedName~.OutboxEventIdTests.|FullyQualifiedName~.OutboxIntegrationBundleTests.|FullyQualifiedName~.OutboxMessageBatchTests.|FullyQualifiedName~.OutboxMessageIdsTests.|FullyQualifiedName~.OutboxNotifierTests.|FullyQualifiedName~.OutboxOldestPendingAgeTests.|FullyQualifiedName~.OutboxOptionsValidatorTests.|FullyQualifiedName~.OutboxPhaseDeadlineTests.|FullyQualifiedName~.OutboxPublishResultTests.|FullyQualifiedName~.OutboxRegistrationCompatibilityTests.|FullyQualifiedName~.OutboxRetryTests.|FullyQualifiedName~.OutboxWireTextTests.|FullyQualifiedName~.SerializationTests.|FullyQualifiedName~.SystemTextJsonWriterReuseTests.|FullyQualifiedName~.TraceParentUtf8Tests.",
+    "mutation-level": "Standard",
+    "coverage-analysis": "perTest",
+    "concurrency": 3,
+    "additional-timeout": 5000,
+    "reporters": [
+      "progress",
+      "cleartext",
+      "html",
+      "json",
+      "markdown"
+    ],
+    "thresholds": {
+      "high": 80,
+      "low": 60,
+      "break": 0
+    }
+  }
+}

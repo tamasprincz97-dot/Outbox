@@ -11,7 +11,8 @@ benchmarks** (`.latchkey/workflows/micro.yml`) and writes the report to the job 
 ## How one item is measured
 
 - **One class is one item.** Its name starts with the item's id: `M02_UuidTimestamp` is rank 2 of the audit, `N01_…`
-  is an idea found after it. `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
+  is an idea found after it, `P01_…` to `P06_…` are the ProtoPromise evaluation
+  ([protopromise-benchmarks-guide.md](../../docs/performance/protopromise-benchmarks-guide.md)). `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
 - **`Control` is the code before the change. Every other method is a candidate**, so the control is in the same build
   and the same process image. Where the library already has the change, the candidate calls the library and the control
   is a copy of the old code; where it does not, the candidate is a prototype in the benchmark.
@@ -52,7 +53,9 @@ disassembly, or a job with `DOTNET_TieredPGO=0`.
 **Calibration (A/A).** A method named `ControlAgain` runs the same code as `Control`. It is never a candidate: the report
 lists it under "Calibration (A/A)" with its per-round ratio range, median gain and ahead count, and suggests a threshold
 for the host, the larger of the class's and twice the worst A/A median gain. The suggestion is advice; the verdicts use
-the class's threshold.
+the class's threshold. One rule does use it: a faster or slower arm whose case has a `ControlAgain` that, in some round,
+lies further from `Control` than the arm's median does is "not judged: the A/A arm moves more than the candidate", and
+does not count toward its item.
 
 The report's header names the runtime and CPU (from the full JSON), the GC mode (from BenchmarkDotNet's log) and the
 `DOTNET_` and `COMPlus_` variables `ci/micro-measure.sh` wrote to `environment.txt`.

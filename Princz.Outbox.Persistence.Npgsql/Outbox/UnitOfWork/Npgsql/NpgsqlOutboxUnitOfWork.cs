@@ -51,7 +51,8 @@ public sealed class NpgsqlOutboxUnitOfWork(
         var id = OutboxEventId.ForEnqueue(message, timeProvider, _maxIdClockSkew, maxIdAge, ref _idUpperMs);
         var offset = bufferWriter.WrittenCount;
 
-        var encoding = serializer.Serialize(message, bufferWriter);
+        var writer = serializer.For(typeof(T));
+        var encoding = writer.Serialize(message, bufferWriter);
 
         var size = bufferWriter.WrittenCount - offset;
 
@@ -62,6 +63,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
             offset: offset,
             size: size,
             encoding: encoding,
+            format: writer.Format,
             traceParent: OutboxEventId.CurrentTraceParent(),
             correlationId: OutboxEventId.CorrelationOf(message)
             );
@@ -94,14 +96,14 @@ public sealed class NpgsqlOutboxUnitOfWork(
         {
             if (_count > 0 && UseBinaryCopy)
             {
-                await WriteCopyAsync(connection, Sql, serializer.Format, _rows.AsMemory(0, _count), bufferWriter.WrittenMemory, ct);
+                await WriteCopyAsync(connection, Sql, _rows.AsMemory(0, _count), bufferWriter.WrittenMemory, ct);
             }
             else if (_count > 0)
             {
                 var buffer = Buffers?.Get() ?? new NpgsqlBatchWriteBuffer(Sql);
                 try
                 {
-                    var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, serializer.Format, CommitWithInsert);
+                    var batch = buffer.Bind(connection, transaction, _rows.AsSpan(0, _count), bufferWriter.WrittenMemory, CommitWithInsert);
                     await batch.PrepareAsync(ct);
                     // The inserts and any combined COMMIT return no rows, so Npgsql reads all results before returning.
                     await using (await batch.ExecuteReaderAsync(ct)) { }
@@ -124,10 +126,10 @@ public sealed class NpgsqlOutboxUnitOfWork(
 
     /// <summary>
     /// Writes the rows with binary COPY, one COPY per target of the layout, in order; each row's payload is its slice of
-    /// <paramref name="content"/>, stored with <paramref name="format"/> and the row's own encoding.
+    /// <paramref name="content"/>, stored with the row's own format and encoding.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    internal static async ValueTask WriteCopyAsync(NpgsqlConnection connection, OutboxLayoutSql sql, OutboxContentFormat format,
+    internal static async ValueTask WriteCopyAsync(NpgsqlConnection connection, OutboxLayoutSql sql,
         ReadOnlyMemory<OutboxContentMetadata> rows, ReadOnlyMemory<byte> content, CancellationToken ct)
     {
         foreach (var target in sql.Copy)
@@ -140,7 +142,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
                 await importer.WriteAsync(message.MessageId, NpgsqlDbType.Uuid, ct);
                 if (target.Columns == CopyColumns.Id) continue;
                 await importer.WriteAsync(message.TypeId, NpgsqlDbType.Integer, ct);
-                await importer.WriteAsync((short)format, NpgsqlDbType.Smallint, ct);
+                await importer.WriteAsync((short)message.Format, NpgsqlDbType.Smallint, ct);
                 await importer.WriteAsync((short)message.Encoding, NpgsqlDbType.Smallint, ct);
                 if (message.CorrelationId is { } correlationId) await importer.WriteAsync(correlationId, NpgsqlDbType.Uuid, ct);
                 else await importer.WriteNullAsync(ct);

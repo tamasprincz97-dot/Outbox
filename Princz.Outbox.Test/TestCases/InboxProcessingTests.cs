@@ -1,6 +1,7 @@
 using System.Reflection;
 using MassTransit;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
@@ -8,13 +9,14 @@ using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Npgsql;
 using Xunit;
+using Xunit.Abstractions;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Transport.MassTransit;
 
 namespace Princz.Outbox.Test.TestCases;
 
-public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBase(fixture)
+public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelper output) : TestDbTestBase(fixture)
 {
     // The id is part of every stored dedup key: changing the hash re-admits every message still inside the retention window.
     [Fact]
@@ -100,22 +102,45 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
     {
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var repository = new NpgsqlInboxRepository(source);
-        var ids = Enumerable.Range(0, 25).Select(_ => Guid.NewGuid()).ToArray();
 
-        async Task<long> DeliverAsync(Guid messageId)
+        // Each delivery has an id of its own: a repeated id is a dedup hit, which is another path.
+        async Task<long> DeliverAsync()
         {
+            var messageId = Guid.NewGuid();
             var before = GC.GetTotalAllocatedBytes(precise: true);
             await using (var session = await repository.BeginProcessingAsync(messageId, 11))
                 await session!.CommitAsync();
             return GC.GetTotalAllocatedBytes(precise: true) - before;
         }
 
-        for (var i = 0; i < 10; i++) await DeliverAsync(ids[i]);
-        var measured = new long[15];
-        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync(ids[10 + i]);
-        Array.Sort(measured);
+        // Warm until the code is optimized: Npgsql 10.0.3 calls Enum.HasFlag in this path, which boxes (576 B per delivery)
+        // until tiered compilation promotes it, about 1.5 s in when this test runs alone. The bytes stay flat before that,
+        // so the warm-up runs at least 2 s, then until the median of the last 20 deliveries is not lower than the 20 before.
+        const int Window = 20;
+        var warmUp = new List<long>();
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        while (true)
+        {
+            warmUp.Add(await DeliverAsync());
+            if (clock.Elapsed >= TimeSpan.FromSeconds(2) && warmUp.Count >= 2 * Window
+                && Median(warmUp[^Window..]) >= Median(warmUp[^(2 * Window)..^Window]))
+                break;
+            if (clock.Elapsed >= TimeSpan.FromSeconds(5))
+                Assert.Fail($"The bytes per delivery were still falling after 5 s of warm-up ({warmUp.Count} deliveries, last median {Median(warmUp[^Window..])} B).");
+        }
+        output.WriteLine($"Warm-up: {clock.Elapsed.TotalSeconds:F1} s, {warmUp.Count} deliveries.");
 
-        Assert.True(measured[7] < 1_800, $"A warm delivery allocated {measured[7]} B.");
+        var measured = new long[15];
+        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync();
+
+        output.WriteLine($"Measured: median {Median(measured)} B of {string.Join(", ", measured)}.");
+        Assert.True(Median(measured) < 1_800,$"A warm delivery allocated {Median(measured)} B.");
+
+        static long Median(IReadOnlyCollection<long> values)
+        {
+            var sorted = values.Order().ToArray();
+            return sorted[sorted.Length / 2];
+        }
     }
 
     [Fact]
@@ -470,6 +495,141 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture) : TestDbTestBas
         Assert.Equal(1, calls);
         await using var observer = TestDbContextFactory.CreateDbContext();
         Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_EmptyMessageId_ThrowsBeforeAnyDatabaseWork()
+    {
+        await using var repository = await CreateRepositoryAsync(directNpgsql: true);
+        var handled = new HandledFlag();
+
+        var exception = Assert.Throws<ArgumentException>(() => InboxProcessor.ProcessAsync(repository.Repository, Guid.Empty, 21,
+            static (flag, _, _) => { flag.Value = true; return ValueTask.CompletedTask; }, handled, NullLogger.Instance));
+
+        Assert.Equal("messageId", exception.ParamName);
+        Assert.False(handled.Value);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.False(await verification.InboxMessages.AnyAsync(x => x.MessageId == Guid.Empty));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_WithTheIdOfAnInboxConsumerType_SharesThatConsumersMarkers(bool directNpgsql)
+    {
+        var message = CreateMessage();
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        var calls = new CallCount();
+        await InboxProcessor.ProcessAsync(repository.Repository, message.OutboxMessageId, InboxConsumerId.Of(typeof(TestConsumer)),
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, NullLogger.Instance);
+
+        var consumerRan = false;
+        await new TestConsumer(repository.Repository, _ => { consumerRan = true; return Task.CompletedTask; }).Consume(CreateContext(message));
+
+        Assert.Equal(1, calls.Value);
+        Assert.False(consumerRan);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal([InboxConsumerId.Of(typeof(TestConsumer))],
+            await observer.InboxMessages.Where(x => x.MessageId == message.OutboxMessageId).Select(x => x.ConsumerId).ToArrayAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_HandlerFailsAfterAnEnlistedWrite_RollsBackBoth_AndTheRedeliveryRuns(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-{id}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessAsync(repository.Repository, id, 22,
+            static async (name, session, ct) =>
+            {
+                await InsertProductAsync(session, name, ct);
+                throw new InvalidOperationException("handler failed");
+            }, name, NullLogger.Instance).AsTask());
+
+        await using (var observer = TestDbContextFactory.CreateDbContext())
+        {
+            Assert.False(await observer.Products.AnyAsync(x => x.Name == name));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == id));
+        }
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 22, static (name, session, ct) => InsertProductAsync(session, name, ct),
+            name, NullLogger.Instance);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+    }
+
+    [Fact]
+    public async Task ProcessAsync_RetryingStrategy_TransientFailure_RunsTheHandlerAgain_AndCommitsOnce()
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-replayed-{id}";
+        var calls = new CallCount();
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(CreateRetryingContext());
+
+        await InboxProcessor.ProcessAsync(repository, id, 23, static (state, session, _) =>
+        {
+            Assert.IsType<FirstMicroserviceDbContext>(session.DbContext).Products.Add(new Product { Name = state.Name });
+            return ++state.Calls.Value == 1 ? throw new NpgsqlException("transient", new TimeoutException()) : ValueTask.CompletedTask;
+        }, (Name: name, Calls: calls), NullLogger.Instance);
+
+        Assert.Equal(2, calls.Value);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == id));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_Duplicate_SkipsTheHandler_LogsAtDebugInsideTheMessageScope(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 24, static (_, _, _) => ValueTask.CompletedTask, 0, NullLogger.Instance);
+        var logger = new ScopeRecordingLogger();
+        var calls = new CallCount();
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 24,
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, logger);
+
+        Assert.Equal(0, calls.Value);
+        var entry = Assert.Single(logger.Entries);
+        Assert.Equal(LogLevel.Debug, entry.Level);
+        Assert.Contains(id.ToString(), entry.Message, StringComparison.Ordinal);
+        Assert.Equal([$"OutboxMessageId: {id}"], entry.Scopes);
+    }
+
+    private static async ValueTask InsertProductAsync(IInboxProcessingSession session, string name, CancellationToken ct)
+    {
+        await using var command = session.Transaction.Connection!.CreateCommand();
+        command.Transaction = session.Transaction;
+        command.CommandText = "INSERT INTO data.products (name) VALUES (@name)";
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = "name";
+        parameter.Value = name;
+        command.Parameters.Add(parameter);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed class HandledFlag { public bool Value; }
+    private sealed class CallCount { public int Value; }
+
+    private sealed class ScopeRecordingLogger : Microsoft.Extensions.Logging.ILogger
+    {
+        private readonly Stack<string> _scopes = new();
+        public List<(LogLevel Level, string Message, string[] Scopes)> Entries { get; } = [];
+        public IDisposable BeginScope<TScope>(TScope state) where TScope : notnull
+        {
+            _scopes.Push(state.ToString()!);
+            return new Pop(_scopes);
+        }
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Entries.Add((logLevel, formatter(state, exception), _scopes.Reverse().ToArray()));
+        private sealed class Pop(Stack<string> scopes) : IDisposable { public void Dispose() => scopes.Pop(); }
     }
 
     private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)

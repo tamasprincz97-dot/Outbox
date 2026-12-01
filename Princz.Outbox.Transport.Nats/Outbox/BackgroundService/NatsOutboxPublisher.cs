@@ -1,6 +1,7 @@
+using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
-using System.Globalization;
+using System.Text;
 using System.Runtime.CompilerServices;
 using NATS.Client.Core;
 using NATS.Client.JetStream;
@@ -39,7 +40,7 @@ namespace Princz.Outbox.Transport.Nats;
 /// <see cref="NatsOutboxHeaders.TraceParent"/> header.
 /// </para>
 /// </remarks>
-public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable
+public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     // Nothing was sent, so a dispatcher still running during host shutdown must not charge the message.
     private static readonly OutboxPublishResult Disposed = OutboxPublishResult.Outage("The publisher is disposed.");
@@ -56,6 +57,8 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     private readonly INatsConnection _connection;
     private readonly string _subject;
     private readonly Func<int, string?>? _subjectForType;
+    private readonly OutboxWireCache<NatsWireFormat>? _wires;
+    OutboxWireFormats? IOutboxWireFormatsPublisher.WireFormats => _wires?.Formats;
     // Cached per type id; a hit allocates nothing.
     private readonly ConcurrentDictionary<int, string> _subjects = new();
     private readonly string? _contentType;
@@ -80,7 +83,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Subject);
         // The client rejects such a subject on every publish, which would charge every message.
         if (options.Subject.AsSpan().IndexOfAny(" \t\r\n") >= 0)
-            throw new ArgumentException("A NATS subject cannot contain whitespace.", nameof(options));
+            ThrowHelper.ThrowArgumentException(nameof(options), "A NATS subject cannot contain whitespace.");
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         if (options.AckTimeout is { } ackTimeout)
         {
@@ -91,6 +94,8 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         _connection = connection;
         _subject = options.Subject;
         _subjectForType = options.SubjectForType;
+        _wires = options.WireFormats is { } formats
+            ? new(formats, OutboxWireTransport.Nats, static format => new NatsWireFormat(format)) : null;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
         // Thrown no-responders tell a subject without a stream apart from an ack timeout, whatever RequestReplyMode says.
@@ -194,17 +199,14 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         {
             // The client would hold the publish until it reconnects or the deadline passes, and the batch its row locks with it.
             if (_connection.ConnectionState is NatsConnectionState.Reconnecting or NatsConnectionState.Failed) return Disconnected;
+            NatsWireFormat? wire = null;
+            if (_wires is not null && !_wires.TryGet(message, out wire, out var rejection)) return rejection;
             var headers = _headers.TryDequeue(out var reused) ? reused : new NatsHeaders();
             try
             {
-                headers[NatsOutboxHeaders.MessageId] = message.Id.ToString("D");
-                headers[NatsOutboxHeaders.Type] = OutboxWireText.TypeName(message.TypeId);
-                headers[NatsOutboxHeaders.ContentType] = ContentTypeOf(message);
-                if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
-                if (message.CorrelationId is { } correlation) headers[NatsOutboxHeaders.CorrelationId] = correlation.ToString("D");
-                if (!message.TraceParent.IsEmpty) headers[NatsOutboxHeaders.TraceParent] = System.Text.Encoding.ASCII.GetString(message.TraceParent.Span);
+                FillHeaders(headers, message, ContentTypeOf(message), wire);
                 // The client copies payload and headers before this completes, also when it first waits for a reconnect.
-                var reply = await _connection.RequestAsync(SubjectFor(message.TypeId), message.Content, headers,
+                var reply = await _connection.RequestAsync(wire?.Subject ?? SubjectFor(message.TypeId), message.Content, headers,
                     NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsJSJsonSerializer<PubAckResponse>.Default, requestOpts: null,
                     _replyOpts, ct);
                 return Classify(reply);
@@ -213,7 +215,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested
                                        || _connection.ConnectionState != NatsConnectionState.Open)
             {
-                return Classify(ex);
+                return Classify(ex, wire?.Subject is null ? null : wire);
             }
             finally
             {
@@ -224,6 +226,34 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         finally
         {
             if (counted) Leave();
+        }
+    }
+
+    internal static void FillHeaders(NatsHeaders headers, in OutboxStoredMessage message, string contentType, NatsWireFormat? wire)
+    {
+        var id = message.Id.ToString("D");
+        var correlation = message.CorrelationId?.ToString("D");
+        var trace = message.TraceParent.IsEmpty ? null : Encoding.ASCII.GetString(message.TraceParent.Span);
+
+        headers[NatsOutboxHeaders.MessageId] = id;
+        headers[NatsOutboxHeaders.Type] = wire?.TypeName ?? OutboxWireText.TypeName(message.TypeId);
+        headers[NatsOutboxHeaders.ContentType] = contentType;
+        if (OutboxContentTypes.ContentEncoding(message.Encoding) is { } encoding) headers[NatsOutboxHeaders.ContentEncoding] = encoding;
+        if (correlation is not null) headers[NatsOutboxHeaders.CorrelationId] = correlation;
+        if (trace is not null) headers[NatsOutboxHeaders.TraceParent] = trace;
+        if (wire is null) return;
+
+        foreach (var header in wire.Headers)
+        {
+            var value = header.Value switch
+            {
+                OutboxWireValue.Constant => header.Constant,
+                OutboxWireValue.RowId => id,
+                OutboxWireValue.CorrelationId => correlation,
+                OutboxWireValue.TraceParent => trace,
+                _ => ThrowHelper.ThrowArgumentOutOfRangeException<string?>(nameof(wire)),
+            };
+            if (value is not null) headers[header.Name] = value;
         }
     }
 
@@ -251,17 +281,19 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         };
     }
 
-    private OutboxPublishResult Classify(Exception ex)
+    private OutboxPublishResult Classify(Exception ex, NatsWireFormat? destination)
     {
         // The client refused this message alone (headers and payload above max_payload), and nothing was sent.
         if (ex is NatsPayloadTooLargeException) return OutboxPublishResult.Rejected(OutboxErrorText.Describe(ex));
         // No message can be sent, whatever happened to this one, so this must not charge it.
         if (_connection.ConnectionState != NatsConnectionState.Open) return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+        if (ex is NatsNoRespondersException)
+        {
+            var text = "No JetStream stream captures the subject. " + OutboxErrorText.Describe(ex);
+            return destination?.Missing(text) ?? OutboxPublishResult.Unavailable(text);
+        }
         return ex switch
         {
-            // No stream captures the subject, which is fixed per type, so nothing was stored. As with an unroutable RabbitMQ
-            // message, the dispatcher charges it only when another message of the batch was published.
-            NatsNoRespondersException => OutboxPublishResult.Unavailable("No JetStream stream captures the subject. " + OutboxErrorText.Describe(ex)),
             // No ack in time (the stream may have stored it), or the writer stayed blocked (it was not sent).
             NatsNoReplyException or NatsTimeoutException or OperationCanceledException => OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)),
             NatsConnectionFailedException or ObjectDisposedException or NatsServerException { IsAuthError: true } =>

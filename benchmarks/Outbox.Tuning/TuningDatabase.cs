@@ -1,3 +1,4 @@
+using CommunityToolkit.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -15,13 +16,13 @@ internal static class TuningDatabase
         var synchronousCommit = await Program.Scalar(source, "SHOW synchronous_commit");
         var fsync = await Program.Scalar(source, "SHOW fsync");
         if (synchronousCommit != "on" || fsync != "on")
-            throw new InvalidOperationException("Tuning requires synchronous_commit=on and fsync=on for durable producer saves.");
+            ThrowHelper.ThrowInvalidOperationException("Tuning requires synchronous_commit=on and fsync=on for durable producer saves.");
 
         await using var context = new OutboxDbContext(new DbContextOptionsBuilder<OutboxDbContext>().UseNpgsql(source).Options);
         var applied = (await context.Database.GetAppliedMigrationsAsync()).ToArray();
         var existing = await Program.Scalar(source, "SELECT to_regclass('outbox.outbox_messages')::text");
         if (!string.IsNullOrEmpty(existing) && !applied.Intersect(context.Database.GetMigrations()).Any())
-            throw new InvalidOperationException("This outbox table has no library migration history. Use a fresh disposable tuning database; the harness will not guess a migration baseline.");
+            ThrowHelper.ThrowInvalidOperationException("This outbox table has no library migration history. Use a fresh disposable tuning database; the harness will not guess a migration baseline.");
 
         // Use the production migrations, including retention indexes, rather than a reduced benchmark schema.
         await context.Database.MigrateAsync();

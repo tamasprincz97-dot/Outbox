@@ -21,6 +21,8 @@ public sealed class Amqp10OutcomesTests
         //  outcome                                                                 alone  open   only   status                           linkDead
         { new PublishOutcome(OutcomeState.Accepted, null),                          false, true,  true,  OutboxPublishStatus.Published,   false },
         { new PublishOutcome(OutcomeState.Released, null),                          false, true,  true,  OutboxPublishStatus.Unavailable, false },
+        // Released by the close of a link whose connection went down or was replaced: nothing to charge.
+        { new PublishOutcome(OutcomeState.Released, null),                          false, false, true,  OutboxPublishStatus.Outage,      false },
         { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "maxlen"),      false, true,  true,  OutboxPublishStatus.Failed,      false },
         { Rejected("amqp:resource-limit-exceeded", by: "q", reason: "unavailable"), false, true,  true,  OutboxPublishStatus.Unavailable, false },
         { Rejected("amqp:internal-error"),                                          false, false, true,  OutboxPublishStatus.Outage,      false },
@@ -103,4 +105,18 @@ public sealed class Amqp10OutcomesTests
         Assert.Equal(OutboxPublishStatus.Outage, Amqp10Outcomes.Classify(new InvalidOperationException("x"), open: false).Status);
         Assert.Equal(OutboxPublishStatus.Failed, Amqp10Outcomes.Classify(new InvalidOperationException("x"), open: true).Status);
     }
+
+    /// <summary>
+    /// A failed open replaces the connection only when nothing names a fault of the link itself: the text RabbitMQ 4.4
+    /// gave for an open on a session it had ended (no condition code) does; a refused attach with a code does not.
+    /// </summary>
+    [Theory]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: message size (16905698 bytes) > maximum message size (16777216 bytes)", true)]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: amqp:resource-limit-exceeded: too many links", false)]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: amqp:precondition-failed: x", false)]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: amqp:invalid-field: x", false)]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: amqp:not-allowed: x", false)]
+    [InlineData("Failed to create sender link, Amqp.AmqpException: amqp:not-found: no exchange", false)]
+    public void AFailedOpen_ReplacesTheConnection_OnlyWhenNoLinkFaultIsNamed(string text, bool replaces) =>
+        Assert.Equal(replaces, Amqp10Outcomes.MayMeanTheSessionEnded(text));
 }

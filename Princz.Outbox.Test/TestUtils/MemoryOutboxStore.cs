@@ -3,12 +3,12 @@ namespace Princz.Outbox.Test.TestUtils;
 
 /// <summary>
 /// Hands the same messages to every read as a new <see cref="FakeOutboxReadBatch"/> and keeps the batches for assertions.
-/// Message i has the one-byte content i.
+/// Message i has the one-byte content i and the type id <paramref name="typeId"/>.
 /// </summary>
-internal sealed class MemoryOutboxStore(int count) : IOutboxStore
+internal sealed class MemoryOutboxStore(int count, int typeId = 1) : IOutboxStore
 {
     internal OutboxStoredMessage[] Messages { get; } = Enumerable.Range(0, count)
-        .Select(i => new OutboxStoredMessage(Guid.NewGuid(), 1, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
+        .Select(i => new OutboxStoredMessage(Guid.NewGuid(), typeId, new byte[] { (byte)i }, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None)).ToArray();
     internal List<FakeOutboxReadBatch> Batches { get; } = [];
 
     public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)

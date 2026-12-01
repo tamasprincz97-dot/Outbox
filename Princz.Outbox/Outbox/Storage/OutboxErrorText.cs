@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace Princz.Outbox;
 
 internal static class OutboxErrorText
@@ -29,8 +27,37 @@ internal static class OutboxErrorText
     internal static string ForStorage(string error)
     {
         var text = error.Replace("\0", string.Empty, StringComparison.Ordinal);
-        if (text.Length > MaxLength) text = text[..MaxLength];
-        // Only text with a surrogate can hold an unpaired one; the round trip replaces those with U+FFFD.
-        return text.AsSpan().ContainsAnyInRange('\uD800', '\uDFFF') ? Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(text)) : text;
+        var length = Math.Min(text.Length, MaxLength);
+        var span = text.AsSpan(0, length);
+        var first = span.IndexOfAnyInRange('\uD800', '\uDFFF');
+        if (first >= 0)
+        {
+            for (var i = first; i < span.Length; i++)
+            {
+                if (!char.IsSurrogate(span[i]))
+                    continue;
+                if (i + 1 < span.Length && char.IsSurrogatePair(span[i], span[i + 1]))
+                {
+                    i++;
+                    continue;
+                }
+
+                return string.Create(length, (Text: text, FirstInvalid: i), static (buffer, state) =>
+                {
+                    state.Text.AsSpan(0, buffer.Length).CopyTo(buffer);
+                    for (var j = state.FirstInvalid; j < buffer.Length; j++)
+                    {
+                        if (!char.IsSurrogate(buffer[j]))
+                            continue;
+                        if (j + 1 < buffer.Length && char.IsSurrogatePair(buffer[j], buffer[j + 1]))
+                            j++;
+                        else
+                            buffer[j] = '\uFFFD';
+                    }
+                });
+            }
+        }
+
+        return length == text.Length ? text : text[..length];
     }
 }

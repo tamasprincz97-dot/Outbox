@@ -44,7 +44,6 @@ internal static class PublisherComparison
             IConnection? connection = null;
             IChannel? reader = null;
             RabbitMqOutboxPublisher? rawPublisher = null;
-            Amqp10.IConnection? amqp10 = null;
             RabbitMqAmqp10OutboxPublisher? amqp10Publisher = null;
             IOutboxPublisher publisher;
             try
@@ -68,9 +67,9 @@ internal static class PublisherComparison
                     else
                     {
                         // The same broker, port and queue over AMQP 1.0; the user and password come from the URI.
-                        amqp10 = await Amqp10.Impl.AmqpConnection.CreateAsync(Amqp10.ConnectionSettingsBuilder.Create().Uri(amqpUri)
-                            .SaslMechanism(Amqp10.SaslMechanism.Plain).ContainerId("outbox-comparisons").Build());
-                        amqp10Publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(amqp10,
+                        // The publisher opens and closes its own connection.
+                        amqp10Publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(Amqp10.ConnectionSettingsBuilder.Create().Uri(amqpUri)
+                                .SaslMechanism(Amqp10.SaslMechanism.Plain).ContainerId("outbox-comparisons").Build(),
                             new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = "outbox-publisher-direct" });
                         publisher = amqp10Publisher;
                     }
@@ -97,9 +96,7 @@ internal static class PublisherComparison
                 try
                 {
                     if (rawPublisher is not null) await rawPublisher.DisposeAsync();
-                    // The publisher before its connection, as a host disposes them.
                     if (amqp10Publisher is not null) await amqp10Publisher.DisposeAsync();
-                    if (amqp10 is not null) { await amqp10.CloseAsync(); amqp10.Dispose(); }
                 }
                 catch (Exception ex) { Console.Error.WriteLine($"{name}: closing the publisher failed: {ex.Message}"); }
                 if (reader is not null) { await reader.QueueDeleteAsync("outbox-publisher-direct"); await reader.DisposeAsync(); }
@@ -118,11 +115,11 @@ internal static class PublisherComparison
         }
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new
         {
-            completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
-            boundary = "Already stored compact JSON -> the real OutboxDispatcher over an in-memory store (no PostgreSQL), so the clock holds its batch copy, outcome bookkeeping and publish path: message by message through its in-flight window, at most -p unconfirmed, over four channels for the direct route; the AMQP 1.0 rows (RabbitMQ.AMQP.Client) await the broker's outcome per message on one sender link; -batch sets OutboxOptions.BatchPublish, so a batch of more than one is one PublishBatchAsync call on one channel with at most -p unconfirmed, and a batch of one takes the single call -> all confirmations and consumer arrival. No input serialization in timing. 50 warm-up operations per cell. Confluent.Kafka rows: KafkaOutboxPublisher at its defaults (acks=all, idempotence, linger.ms 5), one-partition topic; -linger0 sets linger.ms 0. Dekaf rows: KafkaDekafOutboxPublisher at its defaults (acks=all, idempotence, a linger of 0 ms) on the same kind of topic, read by the same Confluent consumer; -linger5 sets a linger of 5 ms, which the Dekaf -fsync row also has, as its Confluent pair does. NATS.JetStream rows: NatsOutboxPublisher, a core request per message answered by a JetStream PubAck, one connection.",
+            completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads = Payloads, runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
+            boundary = "Already stored compact JSON -> the real OutboxDispatcher over an in-memory store (no PostgreSQL), so the clock holds its batch copy, outcome bookkeeping and publish path: message by message through its in-flight window, at most -p unconfirmed, over four channels for the direct route; the AMQP 1.0 rows (RabbitMQ.AMQP.Client) await the broker's outcome per message on one sender link; -batch sets OutboxOptions.BatchPublish, so a batch of more than one is one PublishBatchAsync call on one channel with at most -p unconfirmed, and a batch of one takes the single call -> all confirmations and consumer arrival. No input serialization in timing. Each cell warms up by time: at least 2 s, then until two seconds agree within 2%, at most 10 s. Confluent.Kafka rows: KafkaOutboxPublisher at its defaults (acks=all, idempotence, linger.ms 5), one-partition topic; -linger0 sets linger.ms 0. Dekaf rows: KafkaDekafOutboxPublisher at its defaults (acks=all, idempotence, a linger of 0 ms) on the same kind of topic, read by the same Confluent consumer; -linger5 sets a linger of 5 ms, which the Dekaf -fsync row also has, as its Confluent pair does. NATS.JetStream rows: NatsOutboxPublisher, a core request per message answered by a JetStream PubAck, one connection.",
             durability = "RabbitMQ: persistent messages, durable queues, broker confirms; direct uses mandatory routing. Direct routes to its queue; MT publishes its normal envelope through message-type exchange. Kafka: one broker, replication 1, acks=all is a page-cache append without an fsync, except the -fsync row, whose topic has flush.messages=1. NATS: one server, file storage, replication 1, a PubAck is a page-cache write (sync_interval 2 min). RabbitMQ classic queue confirms can precede fsync. The Kafka -fsync row varies Kafka's flush policy. These rows do not establish equivalent crash durability.",
             allocation = "Process-wide GC.GetTotalAllocatedBytes(true), producer AND consumer allocations; excludes native (librdkafka) and broker memory. The direct, Kafka and NATS consumers read the id and compare the data with a Utf8JsonReader, building no message; the MT consumer's pipeline deserializes as it always does.",
-            limitations = "Transport replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receivers (RabbitMQ consumer, Kafka consumer assigned to the partition, NATS ordered consumer) vs MT envelope and MT consumer pipeline. One row active at a time; sequential row order; local Docker shared host; one broker node each. Not a universal transport ranking. The -zerocopy rows send each body from the dispatcher batch's pooled slab through RabbitMQ.Client's bodyOwner publish; their control rows send the same slab, which the client copies. The largest payload is 51200 bytes, so a gain that grows with payload size shows more in E16 (benchmarks/Experiments/e16-body-owner) than here. This lane's in-memory store ends each batch at once, usually before the client has released its hold, so a -zerocopy row takes a new slab and a new hold object for nearly every batch; a store that saves over a round trip ends the batch later. Their allocation therefore depends on timing and says little about a real store. The RabbitMQ.AMQP.Client rows publish on a connection of their own, the RabbitMQ.Client rows on the connection the consumer uses. The RabbitMQ.AMQP.Client rows publish over AMQP 1.0 to the queue the RabbitMQ.Client rows use, read by the same AMQP 0.9.1 consumer; the broker converts each message. They send on one link, the RabbitMQ.Client rows on four channels."
+            limitations = "Transport replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receivers (RabbitMQ consumer, Kafka consumer assigned to the partition, NATS ordered consumer) vs MT envelope and MT consumer pipeline. One row active at a time; sequential row order; local Docker shared host; one broker node each. Not a universal transport ranking. The -zerocopy rows send each body from the dispatcher batch's pooled slab through RabbitMQ.Client's bodyOwner publish; their control rows send the same slab, which the client copies. The default payloads are 512, 8192 and 51200 bytes; larger ones are opt-in through OUTBOX_COMPARISON_PAYLOADS, are meant for the RabbitMQ rows and are not part of the CI allocation gate. At the default sizes a gain that grows with payload size shows more in E16 (benchmarks/Experiments/e16-body-owner) than here. This lane's in-memory store ends each batch at once, usually before the client has released its hold, so a -zerocopy row takes a new slab and a new hold object for nearly every batch; a store that saves over a round trip ends the batch later. Their allocation therefore depends on timing and says little about a real store. The RabbitMQ.AMQP.Client rows publish on a connection of their own, the RabbitMQ.Client rows on the connection the consumer uses. The RabbitMQ.AMQP.Client rows publish over AMQP 1.0 to the queue the RabbitMQ.Client rows use, read by the same AMQP 0.9.1 consumer; the broker converts each message. They send on one link, the RabbitMQ.Client rows on four channels."
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -130,6 +127,20 @@ internal static class PublisherComparison
     // two Kafka clients alone); unset, every row runs. A selection needs only the brokers of its rows.
     private static readonly string[] SelectedPrefixes =
         Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_PUBLISHERS")?.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
+
+    // OUTBOX_COMPARISON_PAYLOADS sets the payload sizes in bytes, comma-separated (1 to 4,194,304 each); unset, 512, 8192 and 51200.
+    private static readonly int[] Payloads = ReadPayloads(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_PAYLOADS"));
+
+    private static int[] ReadPayloads(string? setting)
+    {
+        if (string.IsNullOrWhiteSpace(setting)) return [512, 8192, 51200];
+        var sizes = setting.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(value => int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var size) ? size : 0)
+            .ToArray();
+        if (sizes.Length == 0 || sizes.Any(size => size is < 1 or > 4_194_304))
+            throw new ArgumentException($"OUTBOX_COMPARISON_PAYLOADS={setting}: each size is a whole number of bytes from 1 to 4194304");
+        return sizes;
+    }
 
     private static bool Selected(string name) =>
         SelectedPrefixes.Length == 0 || SelectedPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
@@ -167,18 +178,18 @@ internal static class PublisherComparison
         using var deadline = new CancellationTokenSource();
         using var stalled = deadline.Token.UnsafeRegister(static writer => ((ChannelWriter<Delivery>)writer!).TryComplete(new TimeoutException("A delivery did not arrive within the operation's limit")), receiver.Writer);
         var delivered = new Delivery[100];
-        foreach (var bytes in new[] { 512, 8192, 51200 })
+        foreach (var bytes in Payloads)
         {
             expected.Set(Program.CreateMessages(1, bytes)[0].Data);
             foreach (var batchSize in new[] { 1, 100 })
             {
                 // One dispatcher per batch size, as a worker keeps one.
                 var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism, BatchPublish = batch }), NullLogger<OutboxDispatcher>.Instance);
-                for (var warm = 0; warm < BrokerComparison.WarmUpOperations; warm++)
+                await Program.WarmUpAsync($"{name} {bytes} B x {batchSize}", async () =>
                 {
                     store.Messages = Stored(Program.CreateMessages(batchSize, bytes));
                     await Publish(dispatcher, batchSize, receiver.Reader, deadline, delivered);
-                }
+                });
                 for (var sample = 0; sample < samples; sample++)
                 {
                     var times = new double[iterations]; long allocated = 0;
