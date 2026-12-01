@@ -305,7 +305,7 @@ Deployment: stop all lease-based workers before starting this version; mixed ver
   MassTransit envelope a body built per message in a buffer the confirm waiter keeps and reuses. A format's destination, type
   name and content type win over `Exchange`, `RoutingKey`, `RoutingKeyForType` and `ContentType` for that type.
   `CreateAsync` throws when a registered type has no RabbitMQ destination (`Validate`). See the README,
-  [MassTransit and Wolverine consumers](../../README.md#masstransit-and-wolverine-consumers).
+  [MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers).
   - New option: `MissingExchangeRetryDelay` (5 s, must be positive), how long a format's exchange that the broker
     reported missing fails its messages without a send.
   - Behaviour changes, only with `WireFormats` set: a row of a type id that `MessageTypeHelper` does not know is

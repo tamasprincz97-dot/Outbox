@@ -79,7 +79,7 @@ Measurement: one workstation run (2026-11-27, [results of 2026-11-27](unmeasured
 ## Wire formats on the AMQP 0.9.1 publisher
 
 `RabbitMqOutboxPublisherOptions.WireFormats`, default null. Registered types go out in a MassTransit or Wolverine format
-(README, [MassTransit and Wolverine consumers](../README.md#masstransit-and-wolverine-consumers)). Without it every path
+(README, [MassTransit and Wolverine consumers](../guide.md#masstransit-and-wolverine-consumers)). Without it every path
 checks one field and sends as before; the batch path also stops sending on a channel as soon as a settled result shows it
 closed, where it used to find out at the next send.
 
