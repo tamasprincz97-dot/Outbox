@@ -4,7 +4,7 @@ The full reference: packages, guarantees, options, transports and their limits. 
 
 ## Packages
 
-The library is thirteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is fourteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -29,7 +29,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 
 ## Projects
 
-- The thirteen package projects above, each in a folder named after its package
+- The fourteen package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](../samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
@@ -519,8 +519,8 @@ need unroutable publishes reported as failures.
 ### MassTransit and Wolverine consumers
 
 `RabbitMqOutboxPublisherOptions.WireFormats` sends chosen message types in the shape a MassTransit 8 or Wolverine 6
-consumer reads, to the destination it listens on, from the stored JSON and without deserializing it. Only the AMQP 0.9.1
-publisher reads it so far; the other publishers follow. A type without an entry is sent as before.
+consumer reads, to the destination it listens on, from the stored JSON and without deserializing it. The AMQP 0.9.1 and 1.0
+and Kafka publishers read it, and the NATS publisher reads its Wolverine formats (see below). A type without an entry is sent as before.
 
 ```csharp
 var formats = new OutboxWireFormats()

@@ -18,15 +18,15 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph Producer["Your service"]
-        App[Business code] -->|one transaction| DB[(PostgreSQL<br/>business rows +<br/>outbox rows)]
+        App[Business code] -->|one transaction| DB[(PostgreSQL<br/>business rows + outbox rows)]
     end
-    DB -->|claim batch<br/>SKIP LOCKED| D[Outbox dispatcher]
-    D -->|publish| B{{Broker<br/>RabbitMQ / Kafka / NATS}}
-    D -->|save outcomes,<br/>commit| DB
+    DB -->|claim batch, SKIP LOCKED| D[Outbox dispatcher]
+    D -->|save outcomes, commit| DB
+    D -->|publish| B{{Broker: RabbitMQ, Kafka or NATS}}
     B --> C[Consumer]
-    C -->|inbox marker +<br/>handler writes,<br/>one transaction| CDB[(Consumer's<br/>PostgreSQL)]
+    C -->|inbox marker + handler writes,<br/>one transaction| CDB[(Consumer's PostgreSQL)]
 ```
 
 1. **Write.** Your code adds messages to a unit of work (or the EF interceptor picks them up). They commit with your business rows, or not at all.
@@ -40,13 +40,13 @@ sequenceDiagram
     participant W as Dispatcher lane
     participant PG as PostgreSQL
     participant MQ as Broker
-    W->>PG: BEGIN; SELECT ... FOR NO KEY UPDATE SKIP LOCKED
+    W->>PG: BEGIN, SELECT FOR NO KEY UPDATE SKIP LOCKED
     PG-->>W: up to BatchSize rows (locked)
     par bounded by PublishParallelism
         W->>MQ: publish message
         MQ-->>W: confirm / nack / return
     end
-    W->>PG: save successes and failures; COMMIT
+    W->>PG: save successes and failures, COMMIT
     Note over W,PG: A crash before COMMIT rolls back.<br/>The rows are claimed again and republished.
 ```
 
@@ -58,46 +58,31 @@ The transaction stays open while the batch publishes, so each phase has a timeou
 stateDiagram-v2
     [*] --> Pending: committed with business data
     Pending --> Published: broker confirmed
-    Pending --> WaitingRetry: Failed (attempt k < N)
-    WaitingRetry --> Pending: delay elapsed (retry lane)
-    Pending --> DeadLetter: Rejected, or attempt N failed
+    Pending --> WaitingRetry: Failed, attempts left
+    WaitingRetry --> Published: retry confirmed
+    WaitingRetry --> DeadLetter: last attempt failed
+    Pending --> DeadLetter: Rejected
     DeadLetter --> Pending: ReplayAsync
-    Published --> [*]: deleted after retention<br/>(or at once with DeleteMessage)
-    Pending --> Pending: Outage / Unavailable<br/>(no attempt spent, backoff)
+    Published --> [*]: deleted after retention, or at once with DeleteMessage
+    DeadLetter --> [*]: deleted after FailedRetentionDuration
 ```
 
-`RetryIntervals` holds N delays and allows N attempts. The default `[5 s, 30 s, 2 min, 10 min, 30 min]` gives 5 attempts. A broker outage spends no attempt. Retries run in their own lane, so a retry backlog does not slow fresh messages.
+`RetryIntervals` holds N delays and allows N attempts. The default `[5 s, 30 s, 2 min, 10 min, 30 min]` gives 5 attempts. A broker outage (`Outage`, or a batch where nothing was published) spends no attempt: the rows go back and the dispatcher backs off. Retries run in their own lane, so a retry backlog does not slow fresh messages.
 
 ## Packages
 
 Reference only what the host uses. All packages ship and version together.
 
 ```mermaid
-flowchart TD
-    A[Abstractions<br/><i>interfaces, ids</i>]
-    Core[Princz.Outbox<br/><i>dispatcher, options, inbox processor</i>]
-    Npg[Persistence.Npgsql]
-    EF[Persistence.EFCore]
-    subgraph Transports
-        R[RabbitMq<br/>AMQP 0.9.1]
-        R10[RabbitMqAmqp10]
-        MT[MassTransit]
-        WV[Wolverine]
-        K[Kafka<br/>Confluent]
-        KD[KafkaDekaf]
-        N[Nats]
-    end
-    subgraph Codecs
-        MP[Serialization.MemoryPack]
-        MSP[Serialization.MessagePack]
-        Z[Compression.Zstd]
-    end
-    Core --> A
-    Npg --> Core
-    EF --> Npg
-    Transports --> Core
-    Codecs --> Core
+flowchart LR
+    EF[Persistence.EFCore] --> Npg[Persistence.Npgsql] --> Core
+    T[Transport.*<br/>RabbitMq, RabbitMqAmqp10,<br/>MassTransit, Wolverine,<br/>Kafka, KafkaDekaf, Nats] --> Core
+    MSP[Serialization.MessagePack] --> Core
+    Core[Princz.Outbox<br/>dispatcher, options,<br/>inbox processor] --> A[Abstractions<br/>interfaces, ids]
+    C[Serialization.MemoryPack<br/>Compression.Zstd] --> A
 ```
+
+An arrow means "references".
 
 | Area | Package | Use it for |
 |---|---|---|
@@ -130,19 +115,20 @@ public sealed record OrderPlaced(Guid OutboxMessageId, long OrderId) : IOutboxEv
 MessageTypeHelper.Add(1, typeof(OrderPlaced)); // once at startup, in every producer and dispatcher
 ```
 
-Use a new id per event (`Guid.CreateVersion7()`). The same id is the row key, the broker message id and the inbox key. Never reuse a type id while rows of it exist.
+Use a new id per event (`Guid.CreateVersion7()`). That id is the row key, the broker message id and the inbox key. Never reuse a type id while rows of it exist.
 
 **3. Register the outbox.**
 
 ```csharp
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
+// connection: an open RabbitMQ.Client IConnection
 var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
 {
     Exchange = "orders",
     RoutingKey = "order.placed",
 });
 
-builder.Services.AddSingleton<IOutboxPublisher>(publisher); // no default publisher
+builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher); // no default publisher; a factory lets the container dispose it
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
 ```
@@ -182,25 +168,25 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 | `AddOutboxListenNotify` | one NOTIFY per burst, after commit | ~0.7 ms | a held LISTEN connection; no PgBouncer transaction mode |
 | `AddOutboxWalWatcher` | none | ~0.1 ms | `wal_level = logical`, a `REPLICATION` role |
 
-The poll always runs as the safety net. Measured in experiment E13; see [the guide](docs/guide.md#guarantees-ordering-tracing-and-correlation).
+A dispatcher in the same process as the producer is signalled at commit; the table is for a dispatcher in its own host. The poll always runs as the safety net. Measured in experiment E13; see [the guide](docs/guide.md#guarantees-ordering-tracing-and-correlation).
 
 ## Choosing a transport
 
 ```mermaid
-flowchart TD
+flowchart LR
     Q{Which broker?}
-    Q -->|RabbitMQ| RQ{Consumers use<br/>MassTransit or Wolverine?}
-    RQ -->|No| R[RabbitMq publisher]
-    RQ -->|Yes| WF[RabbitMq publisher +<br/>WireFormats]
-    RQ -->|Need the bus itself| MT[MassTransit or<br/>Wolverine publisher]
-    Q -->|RabbitMQ, need refusal reasons<br/>or delayed delivery| R10[RabbitMqAmqp10]
+    Q -->|RabbitMQ| RQ{What do you need?}
+    RQ -->|Plain consumers| R[RabbitMq publisher]
+    RQ -->|MassTransit or<br/>Wolverine consumers| WF[RabbitMq publisher<br/>with WireFormats]
+    RQ -->|To publish through<br/>the bus itself| MT[MassTransit or<br/>Wolverine publisher]
+    RQ -->|Refusal reasons or<br/>delayed delivery| R10[RabbitMqAmqp10 publisher]
     Q -->|Kafka| KQ{Native library OK?}
-    KQ -->|Yes| K[Kafka - Confluent]
-    KQ -->|No| KD[KafkaDekaf]
-    Q -->|NATS| N[Nats JetStream]
+    KQ -->|Yes| K[Kafka publisher, Confluent]
+    KQ -->|No| KD[KafkaDekaf publisher]
+    Q -->|NATS| N[Nats publisher, JetStream]
 ```
 
-`WireFormats` sends stored JSON in the shape a MassTransit 8 or Wolverine 6 consumer reads, without deserializing it. It works on the RabbitMQ, AMQP 1.0, Kafka and NATS publishers. The MassTransit publisher deserializes and reserializes each message: in the publisher comparison it ran 2,811 msg/s against 7,408 msg/s for the direct RabbitMQ publisher (512 B, batch 100).
+`WireFormats` sends stored JSON in the shape a MassTransit 8 or Wolverine 6 consumer reads, without deserializing it. It works on the RabbitMQ (AMQP 0.9.1 and 1.0) and Kafka publishers; the NATS publisher takes Wolverine formats only. The MassTransit publisher deserializes and reserializes each message: in the publisher comparison it ran 2,811 msg/s against 7,408 msg/s for the direct RabbitMQ publisher (512 B, batch 100).
 
 See [Direct RabbitMQ publishing](docs/guide.md#direct-rabbitmq-publishing), [MassTransit and Wolverine consumers](docs/guide.md#masstransit-and-wolverine-consumers) and [Direct Kafka and NATS JetStream publishing](docs/guide.md#direct-kafka-and-nats-jetstream-publishing).
 
@@ -212,12 +198,13 @@ sequenceDiagram
     participant H as Your consumer
     participant IP as InboxProcessor
     participant PG as PostgreSQL
-    MQ->>H: delivery (message id)
-    H->>IP: ProcessAsync(id, consumerId, handler)
-    IP->>PG: BEGIN; INSERT inbox marker ON CONFLICT DO NOTHING
+    MQ->>H: delivery with message id
+    H->>IP: ProcessAsync
+    IP->>PG: BEGIN, INSERT marker<br/>ON CONFLICT DO NOTHING
     alt new message
-        IP->>H: run handler (writes on session.Transaction)
-        IP->>PG: COMMIT marker + handler writes
+        IP->>H: run handler
+        H->>PG: writes on session.Transaction
+        IP->>PG: COMMIT marker and writes
     else duplicate
         IP-->>H: handler skipped
     end
@@ -228,18 +215,17 @@ With MassTransit, derive from `InboxConsumer<T>`. With any other client, call `I
 
 ## Payload formats
 
-Each row stores its own format, so you can switch codecs without migrating old rows. Size relative to System.Text.Json (100%), mean of 2,000 messages:
+Each row stores its own format, so you can switch codecs without migrating old rows. Stored size as a share of System.Text.Json, mean of 2,000 messages (lower is smaller):
 
-```mermaid
-xychart-beta
-    title "Payload size vs JSON (%), lower is smaller"
-    x-axis ["MemoryPack", "MessagePack", "MemoryPack+Zstd", "MsgPack native+Zstd", "MsgPack std+Zstd"]
-    y-axis "% of JSON size" 0 --> 100
-    bar [46, 50, 26, 26, 28]
-    bar [72, 60, 20, 18, 20]
-```
+| Format | Small events | Mix (60% small, 30% medium, 10% large) |
+|---|---:|---:|
+| MemoryPack | 46% | 72% |
+| MessagePack | 50% | 60% |
+| MemoryPack + Zstd | 26% | 20% |
+| MessagePack native + Zstd | 26% | 18% |
+| MessagePack standard + Zstd | 28% | 20% |
 
-First bar: small events. Second bar: a mix (60% small, 30% medium, 10% large). Zstd uses level 3 with a trained dictionary; without the dictionary it does not shrink small messages. Encode and decode times are not measured. See [Payload formats](docs/guide.md#payload-formats).
+Zstd uses level 3 with a trained dictionary; without the dictionary it does not shrink small messages. Encode and decode times are not measured. See [Payload formats](docs/guide.md#payload-formats).
 
 ## Build and test
 
