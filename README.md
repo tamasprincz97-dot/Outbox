@@ -10,7 +10,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 | | |
 |---|---|
-| Status | Preview (`1.2.0-preview`). Reference the projects or [install from your organisation’s feed](#install). |
+| Status | Preview (`0.1.0`). Reference the projects or [install from your organisation’s feed](#install). |
 | Runtime | .NET 10 only (`net10.0`) |
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
 | RabbitMQ | RabbitMQ.Client 7.3.0-beta.0, a prerelease. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |

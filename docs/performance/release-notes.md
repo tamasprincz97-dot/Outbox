@@ -1,4 +1,6 @@
-# 1.2.0-preview.3 (unreleased)
+# 0.1.0 (unreleased)
+
+First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 previews below was published there.
 
 Changes for integrating the library into an existing service. Not measured: none of these is on a hot path.
 

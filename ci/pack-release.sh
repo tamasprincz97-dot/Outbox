@@ -7,7 +7,7 @@ version="${1:?Usage: ci/pack-release.sh <version> [out]}"
 out="${2:-artifacts/release}"
 
 if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-  echo "Version '$version' is not SemVer (e.g. 1.2.0 or 1.3.0-preview.1)." >&2
+  echo "Version '$version' is not SemVer (e.g. 0.1.0 or 0.2.0-preview.1)." >&2
   exit 1
 fi
 echo "version=$version"
