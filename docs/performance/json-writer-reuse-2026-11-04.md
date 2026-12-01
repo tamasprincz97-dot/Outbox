@@ -22,7 +22,7 @@ The final focused serializer tests passed **13/13**, and the six storage tests t
 
 The new [allocation harness](../../benchmarks/Outbox.Serialization.WriterReuse/README.md) invokes the real serializer assembly rather than a copied implementation. It verifies the loaded assembly's SHA256 and output/round-trip identity, uses prebuilt payloads and a grown reusable destination, and measures reflection and source-generated metadata independently in fresh processes.
 
-The production/test build succeeded with analyzer warnings. Both isolated harness builds passed with zero warnings/errors. Full-run results: [TRX](../../artifacts/json-writer-reuse/validation/json-writer-regression-rerun.trx); final serializer tests: [TRX](../../artifacts/json-writer-reuse/validation/json-writer-final-focused.trx). The clean full command was:
+The production/test build succeeded with analyzer warnings. Both isolated harness builds passed with zero warnings/errors. Full-run results: TRX; final serializer tests: TRX. The clean full command was:
 
 ```bash
 dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release \
@@ -48,7 +48,7 @@ All 12 processes completed, and every baseline/candidate output hash matched. Se
 
 Baseline core SHA256: `98ab0f676ac7e0a8aece549928e836c7b956f068d52c0bfd155756e16cbacc31`. Candidate core SHA256: `be96a675323d4eb7e51392dd678828d5ea5da54447ceddf4d7c7bdd513ad83c5`. Loaded ObjectPool DLL SHA256 in both: `d43e287e1a4270b8fcca0f24f2918bddd4ab28346d9fb5dfc1d2969ff58f3a20`. The harness verifies loaded binaries in-process and records its own hash, raw sample counters, runtime, output identity and retained-memory scope.
 
-[Raw result summary and provenance](../../artifacts/json-writer-reuse/summary.json). Reproducible source and commands are [tracked with the benchmark](../../benchmarks/Outbox.Serialization.WriterReuse/README.md); generated binaries and raw measurements remain ignored artifacts.
+Raw result summary and provenance. Reproducible source and commands are [tracked with the benchmark](../../benchmarks/Outbox.Serialization.WriterReuse/README.md); generated binaries and raw measurements remain ignored artifacts.
 
 ## Measurement scope
 

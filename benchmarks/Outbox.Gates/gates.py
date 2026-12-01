@@ -20,7 +20,7 @@ of its own (each arm runs in its own process, and the mode belongs to that proce
 much as a real difference would. A check can allow a share of the rounds behind (ahead_share; 0.9 is nine of ten,
 and still every round of five): on the hosted runner one lane lost one or two rounds of ten in most runs to a single
 slow or fast sample while its median gain was 7% to 19%. Arms that are not measured in pairs (BenchmarkDotNet
-launches) keep the rule of .claude/rules/benchmarks.md: ranges that do not overlap, and a gap between the ranges (between
+launches) keep the older rule: ranges that do not overlap, and a gap between the ranges (between
 the nearest samples of the two arms) of at least the threshold. Absolute times are never judged: a plan's absolute
 targets were read on another machine. Standard library only.
 """

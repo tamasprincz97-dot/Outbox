@@ -65,7 +65,7 @@ The prototype rejects publish-after-commit, single-dispatcher mode, asynchronous
 
 ## Fresh-process COPY and CommandPool comparison
 
-The separate [producer](../Outbox.ProducerComparison/README.md) and [dispatch](../Outbox.DispatchComparison/README.md) harnesses isolate database work. Build them and this harness before measurement; the dispatch and confirmed-delivery four-way runs require the existing local `CommandPoolFeed`. Their executables share the name `Outbox.Tuning.dll` for existing friend access and must stay in separate project output directories.
+The separate [producer](../Outbox.ProducerComparison/README.md) and dispatch harnesses isolate database work. Build them and this harness before measurement; the dispatch and confirmed-delivery four-way runs require the existing local `CommandPoolFeed`. Their executables share the name `Outbox.Tuning.dll` for existing friend access and must stay in separate project output directories.
 
 ```bash
 python3 benchmarks/Outbox.Tuning/run-database-comparison.py \

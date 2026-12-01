@@ -41,7 +41,7 @@ At one pending operation the native pooled async builder made the inline model a
 
 Synchronous bounded Guid stack scratch and warmed ArrayPool scratch both allocated approximately zero. Stack scratch can avoid rent/return work, but CompleteAsync takes ReadOnlyMemory<Guid> and awaits I/O. Introducing a copy solely to permit stackalloc has no demonstrated benefit. Never copy reference-bearing descriptors into unmanaged memory: their references must remain GC-tracked.
 
-[Source, raw allocation samples, compiler cases and lifetime checks](../../artifacts/next-ideas/stack-inline/README.md). These are metadata probes, not payload or application throughput results. Historical Windows Outbox.Buffers results were not reused as new Linux evidence.
+Source, raw allocation samples, compiler cases and lifetime checks. These are metadata probes, not payload or application throughput results. Historical Windows Outbox.Buffers results were not reused as new Linux evidence.
 
 ## Native allocators: actual builds and tests
 
@@ -69,7 +69,7 @@ TerraFX is a managed port allocating unmanaged payloads, not a P/Invoke binding 
 - All tracked native requests were freed. XenoAtom retained its exact **4 MiB chunk until Reset**; other native internal cache capacities remain unknown. Requested outstanding bytes reaching zero does not prove zero retained native memory.
 - Whole-process post-release RSS was roughly **32–40 MiB**. Large runtime-reported private-memory values for snmalloc (~256 GiB) and mimalloc (~1 GiB) reflect large address-space mappings here, not measured resident payload memory or proof of a leak.
 
-[Builds, APIs, licenses and provenance](../../artifacts/native-exploration/README.md); [full buffer timing/memory tables and raw samples](../../artifacts/native-exploration/buffer-run-20261104T112938Z/RESULTS.md).
+Builds, APIs, licenses and provenance; full buffer timing/memory tables and raw samples.
 
 ### Actual asynchronous SQL and RabbitMQ boundary
 
@@ -90,7 +90,7 @@ Ordering changed from the earlier diagnostic run, and these short, variable samp
 
 PostgreSQL fsync/synchronous_commit/full_page_writes were on. RabbitMQ used a durable classic queue on one broker, persistent messages, mandatory routing and awaited confirms. This trial excludes business writes, Outbox claim/renew/complete, codecs, consumer business work, concurrent publishers, process loss and sustained fragmentation. It is not an end-to-end Outbox benchmark or crash durability test. Temporary table/queue cleanup completed and dedicated services were stopped.
 
-[Corrected probe source, checks, raw samples, image/dependency/source hashes and limitations](../../artifacts/native-exploration/async-io/README.md). The archived probe DLL SHA256 is `dfe97af89100e4a1d27e9ea6cb5b75548dff2c17bf2ca2214899599f652d4115`; its immutable core DLL SHA256 is `98ab0f676ac7e0a8aece549928e836c7b956f068d52c0bfd155756e16cbacc31`. Previous owner-version evidence is archived separately and superseded.
+Corrected probe source, checks, raw samples, image/dependency/source hashes and limitations. The archived probe DLL SHA256 is `dfe97af89100e4a1d27e9ea6cb5b75548dff2c17bf2ca2214899599f652d4115`; its immutable core DLL SHA256 is `98ab0f676ac7e0a8aece549928e836c7b956f068d52c0bfd155756e16cbacc31`. Previous owner-version evidence is archived separately and superseded.
 
 ## Nino: tested, but no reason to add a production dependency yet
 
@@ -120,7 +120,7 @@ Stored-format adoption would still need a codec/version marker, old-row fallback
 
 **Decision:** retain the existing codecs. Revisit Nino only for a representative application contract that demonstrates a useful improvement through the actual Outbox buffer path and end-to-end workload. JSON writer reuse already provides an allocation reduction without introducing another stored format.
 
-Evidence: [archived source, commands and versions](../../artifacts/next-ideas/library-evaluation/nino/README.md), [raw v4 samples](../../artifacts/next-ideas/library-evaluation/nino/results/perf-v4.json), [raw stable UTF-8 samples](../../artifacts/next-ideas/library-evaluation/nino/results/perf-v3-utf8.json), [complete tables](../../artifacts/next-ideas/library-evaluation/nino/performance-summary.md). Artifacts are ignored, contain only public test data/source, and include SHA256 manifests.
+Evidence: archived source, commands and versions, raw v4 samples, raw stable UTF-8 samples, complete tables. Artifacts are ignored, contain only public test data/source, and include SHA256 manifests.
 
 ## FastEnum: no applicable hot path
 
@@ -130,7 +130,7 @@ No FastEnum dependency or irrelevant enum-parse benchmark was added. Source insp
 
 Provenance is explicit: the NuGet 2.0.8 manifests advertise source **`28539db674d49c6eecc674a72ea27b5ecb051a8f`**; the `v2.0.8` GitHub archive is **`bc1dbec7ece032847356816166c2ae4198922239`**. The four relevant audited implementation files were fetched at the NuGet pin and matched the release-tag copies byte-for-byte. Native comparison source is dotnet/runtime **v10.0.8**, not a measurement of this task's .NET 10.0.14 runtime.
 
-Evidence: [archived audit, exact source pins and commands](../../artifacts/next-ideas/library-evaluation/fastenum/README.md), [call-site/source audit](../../artifacts/next-ideas/library-evaluation/fastenum/audit.md). No performance run was performed for FastEnum.
+Evidence: archived audit, exact source pins and commands, call-site/source audit. No performance run was performed for FastEnum.
 
 ## TurboMqtt: a separate transport choice
 
@@ -144,7 +144,7 @@ The source supplies useful examples of byte-bounded batching and pooled ownershi
 
 The advertised hundreds-of-thousands throughput figure is not a comparable SQL-outbox result. The inspected [MQTT TCP benchmark](https://github.com/petabridge/TurboMqtt/blob/3a06f3cdd498d5789948f20a7fd4c7ae4e92c7b9/benchmarks/TurboMqtt.Benchmarks/Mqtt311/Mqtt311End2EndTcpBenchmarks.cs#L58) uses FakeMqttTcpServer and OperationsPerInvoke = PacketCount * 2, counting publish and receive separately. No TurboMqtt throughput ranking was produced here. Keep it as an application-requested MQTT feature candidate, not a core dependency introduced to make RabbitMQ/SQL faster.
 
-[Exact source review, six checks, runnable project, broker config, resolved package metadata and hashes](../../artifacts/next-ideas/library-evaluation/turbomqtt/README.md).
+Exact source review, six checks, runnable project, broker config, resolved package metadata and hashes.
 
 ## Next implementation priorities
 
@@ -153,7 +153,7 @@ The advertised hundreds-of-thousands throughput figure is not a comparable SQL-o
 3. Benchmark the already checked native Npgsql batching opportunities: producer INSERT+COMMIT and completion N+claim N+1. They target round trips rather than adding another scheduler or allocator.
 4. Consider owner pooling/shared producer-buffer transfer only where allocation stacks show a material cost. Start with a reusable managed owner, then require a reproducible benefit under concurrency, byte limits, cancellation and failures before adding unmanaged storage.
 
-The [prior exploration](next-ideas-2026-11-04.md) contains these smaller candidates and their limits. The transaction-held SELECT FOR UPDATE SKIP LOCKED store remains benchmark-only: its earlier correctness checks passed, but throughput was mixed and it holds a database transaction during broker waits. This continuation supplies no evidence to remove claims from production globally.
+The prior exploration contains these smaller candidates and their limits. The transaction-held SELECT FOR UPDATE SKIP LOCKED store remains benchmark-only: its earlier correctness checks passed, but throughput was mixed and it holds a database transaction during broker waits. This continuation supplies no evidence to remove claims from production globally.
 
 None of these component trials establishes a win over other .NET outbox libraries. That requires repeatable, production-shaped comparisons with matched durability, confirmation, serialization and consumer work. Zero warmed serializer/buffer-owner allocation is useful evidence; it is not zero allocation for the entire SQL/broker pipeline.
 

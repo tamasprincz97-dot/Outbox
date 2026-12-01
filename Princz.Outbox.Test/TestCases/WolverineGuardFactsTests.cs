@@ -19,8 +19,7 @@ namespace Princz.Outbox.Test.TestCases;
 public sealed record WolverineProbeMessage(Guid Id);
 
 /// <summary>
-/// Step 0 of the MassTransit and Wolverine interop design (docs/superpowers/specs/2026-11-18-masstransit-wolverine-interop-design.md,
-/// section 8): pins what WolverineFx 6.59.1 does on a send to a stopped broker, and which public members show it, so the
+/// Step 0 of the MassTransit and Wolverine interop work: it pins what WolverineFx 6.59.1 does on a send to a stopped broker, and which public members show it, so the
 /// start-up guard of the Wolverine publisher rests on tested facts. An upgrade that changes one of them fails here.
 /// </summary>
 public sealed class WolverineGuardFactsTests(ITestOutputHelper output)

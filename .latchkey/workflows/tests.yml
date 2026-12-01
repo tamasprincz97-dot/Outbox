@@ -45,6 +45,16 @@ jobs:
           name: regression-results-${{ matrix.layout }}
           from: ci-artifacts
           path: .
+  # The transport package declares MassTransit [MassTransitFloor, 9.0); the tests job runs on the newest 8.x. This job runs
+  # the whole suite on the floor itself, so the declared floor stays true.
+  masstransit-floor:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: small
+    timeout-minutes: 30
+    steps:
+      - name: Build and test on the MassTransit floor
+        run: bash ci/test-masstransit-floor.sh
   # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged.
   benchmarks-dry:
     needs: decide

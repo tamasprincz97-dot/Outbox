@@ -25,7 +25,7 @@ The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-
 Use ten quiet-host rounds for O-1. The default remains `MarkProcessed` until the owner evaluates the 512 B paired results
 and confirms that the 8 KiB lead holds.
 
-The items of `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md` (B1, C1, C2, E1, A1, A2) were measured here
+The items B1, C1, C2, E1, A1 and A2 were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
 `docs/performance/decision-gates-2026-11-12.md`; what stayed unmeasured is in
 `docs/performance/not-measured-2026-11-12.md`. Their steps and checks are in this file's history before that date.

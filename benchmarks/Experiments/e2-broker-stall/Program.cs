@@ -1,4 +1,4 @@
-// E2: row lock while the broker stalls (docs/reviews/2026-11-08-research-corpus-vs-code.md section 3).
+// E2: row lock while the broker stalls.
 // Run: dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall [-- --reps 3 --stalls 10,60 --cbs 1,4 --rate 200 --pool 10 --skip-fsync]
 // The 300 s extension (about 66 min): -- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300
 // Needs Docker and the PostgreSQL 17 at OUTBOX_COMPARISON_CONNECTION (default: the Outbox.Tuning server on 127.0.0.1:55432); it truncates the outbox tables.

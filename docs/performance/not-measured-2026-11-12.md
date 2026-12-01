@@ -1,6 +1,6 @@
 # What PR #10 leaves unmeasured (2026-11-12)
 
-The items of [the 2026-11-11 plan](../superpowers/plans/2026-11-11-overtake-remaining-lanes.md) were measured and
+The items of the 2026-11-11 plan were measured and
 decided on 2026-11-12. This is the list of what those measurements did not cover, with what each would take. The
 results are in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) (one quiet host) and
 [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md) (five CI runs on a shared runner).

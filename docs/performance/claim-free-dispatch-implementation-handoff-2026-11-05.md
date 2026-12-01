@@ -28,13 +28,13 @@ Keep durable business/outbox saves, existing retry/dead-letter behavior, confirm
 
 | Area | Current behavior / relevant source |
 | --- | --- |
-| Default registration | Both `AddNpgsqlOutboxServices` overloads default `singleDispatcher=false`, selecting [NpgsqlOutboxStore](../../Princz.Outbox/Outbox/Storage/NpgsqlOutboxStore.cs). [Registration](../../Princz.Outbox/Outbox/BackgroundService/ServiceCollectionExtensions.cs) also wires the EF-backed dispatcher. |
-| Storage contract | [IOutboxStore](../../Princz.Outbox/Outbox/Storage/IOutboxStore.cs) exposes `ClaimAsync`, token-fenced outcomes, `RenewAsync`, `ReleaseAsync` and `OutboxLeasedMessage`. |
+| Default registration | Both `AddNpgsqlOutboxServices` overloads default `singleDispatcher=false`, selecting [NpgsqlOutboxStore](../../Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxStore.cs). Registration also wires the EF-backed dispatcher. |
+| Storage contract | [IOutboxStore](../../Princz.Outbox.Abstractions/Outbox/Storage/IOutboxStore.cs) exposes `ClaimAsync`, token-fenced outcomes, `RenewAsync`, `ReleaseAsync` and `OutboxLeasedMessage`. |
 | Dispatcher | [OutboxDispatcher](../../Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs) generates tokens, checks aged claims, creates renewal/cancellation state and writes outcomes through separate store calls. |
 | Overlap | [OutboxPipeline](../../Princz.Outbox/Outbox/BackgroundService/OutboxPipeline.cs) creates one scope per cycle, directly constructs the dispatcher and shares a total publishing gate. Updating DI alone will miss this construction path. |
-| Existing claim-free option | [NpgsqlSingleDispatcherOutboxStore](../../Princz.Outbox/Outbox/Storage/NpgsqlSingleDispatcherOutboxStore.cs) uses a session advisory lock and plain SELECT. It permits one active dispatcher per database; it is not the requested multi-worker row-lock design. |
-| Starting prototype | [RowLockOutboxStore](../../benchmarks/Outbox.Tuning/RowLockOutboxStore.cs), [RowLockChecks](../../benchmarks/Outbox.Tuning/RowLockChecks.cs). Ownership is transaction-based, but this is a single-use benchmark adapter with provisional dispatcher acknowledgements and an external `CommitAsync`. Do not copy those public semantics into production. |
-| Lease-dependent acceleration | `OutboxWriterMode.PublishAfterCommit`, [OutboxCommittedBatchQueue](../../Princz.Outbox/Outbox/BackgroundService/OutboxCommittedBatchQueue.cs) and Npgsql producer code insert leased rows and retain committed bytes locally. They must not silently keep writing claims after the dispatcher changes. |
+| Existing claim-free option | NpgsqlSingleDispatcherOutboxStore uses a session advisory lock and plain SELECT. It permits one active dispatcher per database; it is not the requested multi-worker row-lock design. |
+| Starting prototype | RowLockOutboxStore, RowLockChecks. Ownership is transaction-based, but this is a single-use benchmark adapter with provisional dispatcher acknowledgements and an external `CommitAsync`. Do not copy those public semantics into production. |
+| Lease-dependent acceleration | `OutboxWriterMode.PublishAfterCommit`, OutboxCommittedBatchQueue and Npgsql producer code insert leased rows and retain committed bytes locally. They must not silently keep writing claims after the dispatcher changes. |
 
 The [previous row-lock evaluation](simplification-results-2026-11-04.md) found mixed performance and did not promote the prototype. The [2026-11-05 streaming experiment](rabbitmq-codecs-streaming-2026-11-05.md) still used persisted ID claims. Its streaming results are not measurements of this proposed production flow.
 
@@ -142,7 +142,7 @@ First make the default owned-batch row-lock path correct. Then benchmark increme
 
 If testing `IAsyncEnumerable`, define when yielded pooled memory becomes invalid, await publication before reusing its buffer, and handle cancellation/early disposal. An open reader prevents issuing outcome commands on the same connection until it is closed; account for reader draining/disposal before outcome commit. Row locks and a connection stay live across backpressure. Compare against the same row-lock query fully materialized, as well as a smaller-batch/overlap control using the existing API.
 
-Reuse the [Tuning harness](../../benchmarks/Outbox.Tuning/README.md) and [reader benchmark](../../benchmarks/Outbox.StreamingComparison/README.md) where appropriate. Preserve historical raw results and source/binary hashes; isolate old-contract baselines so changing the production interface does not silently change their meaning.
+Reuse the [Tuning harness](../../benchmarks/Outbox.Tuning/README.md) and reader benchmark where appropriate. Preserve historical raw results and source/binary hashes; isolate old-contract baselines so changing the production interface does not silently change their meaning.
 
 ## Required correctness checks
 

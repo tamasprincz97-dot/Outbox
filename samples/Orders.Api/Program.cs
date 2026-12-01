@@ -15,8 +15,6 @@ var connectionString = builder.Configuration.GetConnectionString("Orders")!;
 SampleTelemetryExtensions.RegisterSampleEvents();
 builder.Services.AddSampleTelemetry();
 
-builder.Services.AddSystemTextJsonSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
-
 // LISTEN/NOTIFY: after each commit that wrote outbox rows, the writers signal the notifier, which sends one NOTIFY on a
 // pooled connection of this data source, outside the business transaction. Orders.Worker LISTENs and wakes in about a
 // millisecond instead of waiting for its poll. The caller owns the data source.
@@ -24,13 +22,13 @@ await using var notifyDataSource = NpgsqlDataSource.Create(connectionString);
 builder.Services.AddOutboxListenNotify(notifyDataSource);
 
 // The interceptor serializes pending messages at SaveChanges and adds them to the same save, so the order row and the
-// outbox row commit together or not at all. The EF writers are built by hand, so they take the notifier themselves.
-builder.Services.AddSingleton(sp => new OutboxSaveChangesInterceptor(sp.GetRequiredService<IOutboxSerializer>(), TimeProvider.System,
-    notifier: sp.GetRequiredService<IOutboxNotifier>()));
+// outbox row commit together or not at all. AddOutboxWriter registers the serializer and the interceptor, which takes the
+// registered notifier; UseOutbox attaches it to the context.
+builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
 // The factory also registers OrdersDbContext as a scoped service for the endpoints.
 builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options
     .UseNpgsql(connectionString)
-    .AddInterceptors(sp.GetRequiredService<OutboxSaveChangesInterceptor>()));
+    .UseOutbox(sp));
 
 // The outbox store, for the admin endpoints only (dead letters, replay, backlog). This API runs no dispatcher:
 // it never calls AddOutboxProcessorBackgroundService, so it needs no publisher. Orders.Worker dispatches.

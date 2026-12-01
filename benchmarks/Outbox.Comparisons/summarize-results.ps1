@@ -8,7 +8,7 @@ function Median([double[]]$Values) {
 }
 $sections = [System.Collections.Generic.List[string]]::new()
 $sections.Add('# Saved local comparison measurements')
-$sections.Add('Generated from raw sample JSON by `benchmarks/Outbox.Comparisons/summarize-results.ps1`. Every B/op value is per transaction/batch. Five sample medians and sample throughput ranges are shown; these are local observations, not confidence bounds. See the main review for exact boundaries and limitations.')
+$sections.Add('Generated from raw sample JSON by `benchmarks/Outbox.Comparisons/summarize-results.ps1`. Every B/op value is per transaction/batch. Five sample medians and sample throughput ranges are shown; these are local observations, not confidence bounds. See [comparison methodology](comparison-2026-11-11.md) for run boundaries and limitations.')
 foreach ($name in @('baseline-v1','pooled-v2','array-candidate','commandpool-candidate','copy-candidate','producer-final','broker-isolated','broker-final','publishers-final')) {
     $directory = Join-Path $RepositoryRoot "benchmarks/Outbox.Comparisons/results/$name"
     $samplePath = Join-Path $directory 'samples.json'
@@ -61,6 +61,6 @@ if (Test-Path -LiteralPath $memoryDirectory) {
         $sections.Add(($lines -join "`n"))
     }
 }
-$target = Join-Path $RepositoryRoot 'docs/reviews/2026-10-31-library-comparison-results.md'
+$target = Join-Path $RepositoryRoot 'docs/performance/2026-10-31-library-comparison-results.md'
 ($sections -join "`n`n") | Set-Content -LiteralPath $target -Encoding utf8
 Write-Output $target

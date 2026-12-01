@@ -6,7 +6,7 @@ New direct RabbitMQ setups use `AddRabbitMqOutboxSerializer()` or `MessagePackOu
 
 The default uses MessagePack's supported `SequencePool` configuration with `ArrayPool<byte>.Shared`. This removed a repeated large allocation without adding a codec or native allocator dependency. Explicit MessagePack options preserve their own pool; the existing lower-level constructor/registration keep their defaults.
 
-Pass the producer's serializer to `RabbitMqOutboxPublisherOptions.Serializer`. The publisher forwards stored bytes and identifies each row's actual content type, including legacy JSON. An explicit `ContentType` overrides every row. The factory setup in the [integration README](../../integrations/Princz.Outbox.MessagePack/README.md) constructs the publisher before host creation without building a temporary service provider. Receivers need the matching decoder, including the existing version header.
+Pass the producer's serializer to `RabbitMqOutboxPublisherOptions.Serializer`. The publisher forwards stored bytes and identifies each row's actual content type, including legacy JSON. An explicit `ContentType` overrides every row. The factory setup in the integration README constructs the publisher before host creation without building a temporary service provider. Receivers need the matching decoder, including the existing version header.
 
 This default favors compressible database/RabbitMQ payloads and ordinary event classes. The measurements do not establish one fastest format for every payload. MemoryPack had the lowest measured encoding CPU cost with generated contracts; plain MessagePack is a useful choice for high-entropy payloads (`useLz4: false`).
 
@@ -63,7 +63,7 @@ Retention is the tradeoff: repeated-text single-encoder process live managed mem
 
 ## Incremental reading
 
-The [standalone harness](../../benchmarks/Outbox.StreamingComparison/README.md) compares:
+The standalone harness compares:
 
 1. `batch`: actual production single-query claim and complete owned batch.
 2. `paired-full`: commit a thin ID claim, then fully materialize a token/ID-fenced payload SELECT.
@@ -96,7 +96,7 @@ Machine: Linux x64, four reported processors, .NET SDK 10.0.403/runtime 10.0.14,
 
 Parent commit was `eaf74a3eed2fc888bdc24ce73d7b65fc060e1dc2`, with measured source changes recorded in manifests. Loaded core DLL SHA-256 was `e88d9473613c4313233afc903e174bb14d9628b5b2c0b17a176aaee6d1ead0b0` in both rounds. Original/final MessagePack integration hashes were `08240b852d9e9cec5ae79a5ddacae9e7d033b7fd14394baf6db86ea1d7aa6d61` / `ca2c32923466dc99e217d4f17ad0a0a36e06e521932a2f3fc358a3abf7fe44ee`. Original/final codec harness hashes were `76dad5e9d49f7c8c13f889a49f55a55ffc6a5a36aa98296bae7d87575feaef05` / `90c960c0a455ee36a13d0738f3b8f33e401feb281693e052fb9c6c07936b30a2`. Streaming harness SHA-256 was `30db5e5ba38149ba4fc4ad8b51139882df0326433982a80ee1747ea7fe2e53a1`.
 
-The codec [runner](../../benchmarks/Outbox.CodecComparison/run-comparison.py) records every sample, source/dependency hash, sample count, median and range. Use `--codecs contractless-lz4,contractless-lz4-pooled --chars 8192,131072 --minimum-ms 1000 --samples 3` for the pool CPU control, and `--mode broker` for its confirmed counterpart. The [streaming runner](../../benchmarks/Outbox.StreamingComparison/run-comparison.py) defaults to the 72-process reader matrix. Build once before measuring; run the runners sequentially.
+The codec [runner](../../benchmarks/Outbox.CodecComparison/run-comparison.py) records every sample, source/dependency hash, sample count, median and range. Use `--codecs contractless-lz4,contractless-lz4-pooled --chars 8192,131072 --minimum-ms 1000 --samples 3` for the pool CPU control, and `--mode broker` for its confirmed counterpart. The streaming runner defaults to the 72-process reader matrix. Build once before measuring; run the runners sequentially.
 
 Reviewable CSVs are in [data](data/): `rabbitmq-codecs-*-2026-11-05.csv` and [incremental-reading-2026-11-05.csv](data/incremental-reading-2026-11-05.csv). Ignored raw logs/JSON/manifests, original source snapshot and compiled artifacts are under `artifacts/codec-streaming/`. Both final source-manifest checks passed.
 

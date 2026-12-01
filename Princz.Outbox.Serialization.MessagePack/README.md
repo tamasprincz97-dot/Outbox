@@ -41,4 +41,4 @@ The MassTransit publisher deserializes the stored representation and sends its n
 
 For Zstandard with a trained dictionary over either resolver (or MemoryPack), see the [Zstd integration](../Princz.Outbox.Compression.Zstd/README.md).
 
-See [options and migration details](../../docs/performance/options.md). Compression is workload dependent; measure both real payloads and high-entropy data before selecting it.
+See [options and migration details](../docs/performance/options.md). Compression is workload dependent; measure both real payloads and high-entropy data before selecting it.

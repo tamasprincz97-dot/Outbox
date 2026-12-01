@@ -186,11 +186,9 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
                 $"{nameof(OutboxOptions.ConcurrentBatches)} must be between 1 and {OutboxOptions.MaxConcurrentBatches}.");
         }
 
-        if (options.MaxIdClockSkew < TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdClockSkew)} must be nonnegative.");
-
-        if (options.MaxIdAge <= TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.");
+        var writerIdValidation = ValidateWriterIdOptions(options);
+        if (writerIdValidation.Failed)
+            return writerIdValidation;
 
         if (options.PollInterval <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PollInterval)} must be positive.");
@@ -243,6 +241,17 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
                 $"{nameof(OutboxOptions.PollInterval)}, {nameof(OutboxOptions.CleanupInterval)}, {nameof(OutboxOptions.RetryPollInterval)}, " +
                 $"{nameof(OutboxOptions.BatchReadTimeout)} and {nameof(OutboxOptions.PublishBatchTimeout)} must each be at most {longestTimer.TotalDays:0.#} days.");
         }
+
+        return ValidateOptionsResult.Success;
+    }
+
+    internal static ValidateOptionsResult ValidateWriterIdOptions(OutboxOptions options)
+    {
+        if (options.MaxIdClockSkew < TimeSpan.Zero)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdClockSkew)} must be nonnegative.");
+
+        if (options.MaxIdAge <= TimeSpan.Zero)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.MaxIdAge)} must be positive when set.");
 
         return ValidateOptionsResult.Success;
     }

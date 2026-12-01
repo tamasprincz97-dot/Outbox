@@ -1,12 +1,10 @@
 # ADR-1: Who owns the AMQP 1.0 connection of `RabbitMqAmqp10OutboxPublisher`
 
 **Status:** Accepted (Option B, 2026-11-25). Implemented with finding 2 below; finding 1 is not needed, because replacing
-the connection discards what it would have cleared. The `IConnection` overload is removed. Plan:
-`docs/superpowers/plans/2026-11-25-amqp10-owned-connection.md`.
+the connection discards what it would have cleared. The `IConnection` overload is removed.
 **Date:** 2026-11-15
 **Deciders:** the owner
-**Related:** `docs/superpowers/plans/2026-11-14-rabbitmq-amqp10-publisher.md` (decision 2, "the caller owns the connection",
-and its implementation record), `docs/handover-2026-11-15.md` sections 3, 7 and 8 (item 22).
+**Related:** the AMQP 1.0 publisher's original decision 2, "the caller owns the connection".
 
 ## Context
 

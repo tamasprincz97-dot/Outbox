@@ -11,6 +11,8 @@
     <NuGetAuditMode>all</NuGetAuditMode>
     <!-- Report low, moderate, high and critical advisories -->
     <NuGetAuditLevel>low</NuGetAuditLevel>
+    <MassTransitFloor>8.3.6</MassTransitFloor>
+    <MassTransitTestVersion Condition="'$(MassTransitTestVersion)' == ''">8.5.12</MassTransitTestVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- Code analyzers for every project, one version each. .editorconfig sets the rules. -->
@@ -40,13 +42,15 @@
     <PackageVersion Include="DotNext" Version="6.12.1" />
     <PackageVersion Include="DotNext.Threading" Version="6.12.1" />
     <PackageVersion Include="DotNext.Unsafe" Version="6.12.1" />
-    <!-- MassTransit v9 needs a paid licence; the range keeps v8 (Apache-2.0) in the packed dependency. -->
-    <PackageVersion Include="MassTransit" Version="[8.5.12,9.0)" />
-    <PackageVersion Include="MassTransit.RabbitMQ" Version="[8.5.12,9.0)" />
+    <!-- MassTransit v9 needs a paid licence; the ranges keep v8 (Apache-2.0). The transport package declares
+         [MassTransitFloor, 9.0); the tests and samples run on MassTransitTestVersion through MassTransit.RabbitMQ, which
+         lifts the core to it. The floor uses RabbitMQ.Client 7, as does the direct RabbitMQ transport in the test host. -->
+    <PackageVersion Include="MassTransit" Version="[$(MassTransitFloor),9.0)" />
+    <PackageVersion Include="MassTransit.RabbitMQ" Version="[$(MassTransitTestVersion),9.0)" />
     <PackageVersion Include="WolverineFx" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.RabbitMQ" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.RuntimeCompilation" Version="6.59.1" />
-    <PackageVersion Include="MassTransit.Kafka" Version="[8.5.12,9.0)" />
+    <PackageVersion Include="MassTransit.Kafka" Version="[$(MassTransitTestVersion),9.0)" />
     <PackageVersion Include="WolverineFx.Kafka" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.Nats" Version="6.59.1" />
     <PackageVersion Include="RabbitMQ.Client" Version="7.3.0-beta.0" />
