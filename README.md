@@ -6,6 +6,28 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - **Storage:** PostgreSQL 14 or later, through EF Core or plain Npgsql.
 - **Dispatch:** row locks (`FOR NO KEY UPDATE SKIP LOCKED`), no leases, any number of workers.
 
+## Requirements and status
+
+| | |
+|---|---|
+| Status | Preview (`1.2.0-preview`). No package is on NuGet yet: reference the projects, or pack them into your own feed. |
+| Runtime | .NET 10 only (`net10.0`) |
+| Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
+| RabbitMQ | RabbitMQ.Client 7.3.0-beta.0, a prerelease. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
+| MassTransit | 8.5.12 up to, not including, 9.0 |
+| Wolverine | WolverineFx 6.59.1 |
+| Kafka | Confluent.Kafka 2.16.0, or Dekaf 1.29.0 (tested on Kafka 4.0 to 4.4) |
+| NATS | NATS.Client.JetStream 3.3.2 |
+
+### When not to use it
+
+- Your database is not PostgreSQL.
+- You need messages for one entity delivered in order. Batches run concurrently and retries take a separate lane.
+- You need scheduled delivery. The only delay is per type, on the AMQP 1.0 publisher with quorum queues on RabbitMQ 4.4.
+- You need custom message headers. The message id, type, correlation id and `traceparent` are what is sent.
+- You need Azure Service Bus, Amazon SQS or another broker not listed above.
+- You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`. There is no health-check endpoint either.
+
 | Read this | For |
 |---|---|
 | [User guide](docs/guide.md) | Every option, guarantee and transport limit |
@@ -17,11 +39,13 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 ## Contents
 
+- [Requirements and status](#requirements-and-status): [when not to use it](#when-not-to-use-it)
 - [How it works](#how-it-works): [one batch, one transaction](#one-batch-one-transaction), [message lifecycle](#message-lifecycle)
 - [Packages](#packages)
 - [Quick start](#quick-start)
 - [Guarantees at a glance](#guarantees-at-a-glance)
 - [Waking the dispatcher](#waking-the-dispatcher)
+- [Production checklist](#production-checklist)
 - [Choosing a transport](#choosing-a-transport): [publishers compared](#publishers-compared)
 - [Hooking up MassTransit and Wolverine](#hooking-up-masstransit-and-wolverine): [wire formats](#route-1-a-direct-publisher-with-wire-formats), [MassTransit bus](#route-2-publish-through-a-masstransit-bus), [Wolverine bus](#route-3-publish-through-a-wolverine-bus)
 - [Consuming with the inbox](#consuming-with-the-inbox)
@@ -111,7 +135,7 @@ stateDiagram-v2
 
 ## Packages
 
-Reference only what the host uses. All packages ship and version together.
+Reference only what the host uses. All packages share one version.
 
 ```mermaid
 %%{init: {"htmlLabels": false, "flowchart": {"htmlLabels": false}}}%%
@@ -181,7 +205,10 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new Rabbit
 builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher); // no default publisher; a factory lets the container dispose it
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
+builder.Services.AddOutboxCleanupService();                 // in one host: deletes published rows and expired dead letters
 ```
+
+Retention is opt-in. Without `AddOutboxCleanupService()` in some host, published rows and dead letters are never deleted and the table grows. `AddOutboxPartitioning` registers it for you.
 
 **4. Write messages with your business data.**
 
@@ -216,9 +243,20 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 |---|---|---|---|
 | Poll (default) | none | up to `PollInterval` (5 s) | nothing |
 | `AddOutboxListenNotify` | one NOTIFY per burst, after commit | ~0.7 ms | a held LISTEN connection; no PgBouncer transaction mode |
-| `AddOutboxWalWatcher` | none | ~0.1 ms | `wal_level = logical`, a `REPLICATION` role |
+| `AddOutboxWalWatcher` | none | ~0.1 ms | `wal_level = logical`, a `REPLICATION` role, a direct connection to the primary (no pooler) |
 
 A dispatcher in the same process as the producer is signalled at commit; the table is for a dispatcher in its own host. The poll always runs as the safety net. Measured in experiment E13; see [the guide](docs/guide.md#guarantees-ordering-tracing-and-correlation).
+
+## Production checklist
+
+- **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's), ideally on a separate `dispatchDataSource`.
+- **Timeouts.** Keep PostgreSQL's `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save. Otherwise the server ends the batch's transaction and its messages are published again.
+- **Vacuum.** A batch keeps its transaction open while it publishes, which holds back vacuum in every table. Alert on the `outbox.transaction_duration` histogram when it nears that limit.
+- **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start).
+- **PgBouncer in transaction mode.** LISTEN/NOTIFY does not work through it (the poll still delivers), and the WAL watcher needs a direct connection. Connection-string `Options` such as `synchronous_commit=off` may be dropped: set them with `ALTER ROLE <dispatch role> SET ...` instead.
+- **Type ids.** Register every type id in the dispatching host, and alert on `outbox.unknown_type` if it keeps rising.
+
+Details: [Durable processing](docs/guide.md#durable-processing), [Faster dispatch commits](docs/guide.md#faster-dispatch-commits) and [Monitoring](docs/monitoring.md).
 
 ## Choosing a transport
 
@@ -258,7 +296,7 @@ Green is the usual choice, amber a choice for a specific need.
 | `KafkaDekaf` | Same records as Confluent | Allocation only, 13% to 14% less at 512 B | A native library is not allowed | Opt-in and new. Tested on Kafka 4.0 to 4.4. Messages up to 1 MiB. |
 | `Nats` | JetStream consumers; Wolverine with `WireFormats` | See [the comparisons](docs/performance/options.md#kafka-and-nats-jetstream-publishers) | You use NATS JetStream | Waits for each PubAck. `Nats-Msg-Id` deduplicates inside the stream's window. A wildcard stream acknowledges a mistyped subject. |
 
-Throughput is from the publisher comparison: 512 B messages, batch 100, consumer included, one workstation. Every publisher reports one outcome per message, so the retry and dead-letter rules are the same for all of them.
+Throughput is from the publisher comparison ([results](benchmarks/Outbox.Comparisons/results/publishers-final)): 512 B messages, batch 100, consumer included, one workstation. Every publisher reports one outcome per message, so the retry and dead-letter rules are the same for all of them.
 
 See [Direct RabbitMQ publishing](docs/guide.md#direct-rabbitmq-publishing), [Publishing over AMQP 1.0](docs/guide.md#publishing-over-amqp-10) and [Direct Kafka and NATS JetStream publishing](docs/guide.md#direct-kafka-and-nats-jetstream-publishing).
 
@@ -385,6 +423,8 @@ builder.Services.AddMassTransitOutboxPublisher(); // each row: deserialize, then
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();
 ```
+
+`Princz.Outbox.Transport.MassTransit` supports MassTransit 8 only, because version 9 needs a paid licence. Route 1 references no MassTransit package, so it also reaches version 9 consumers.
 
 Consumers are ordinary MassTransit consumers; derive from `InboxConsumer<T>` as above to deduplicate. A consumer must be bound before the first publish, or MassTransit drops the message and the outbox still records `Published`.
 
