@@ -40,13 +40,13 @@ sequenceDiagram
     participant W as Dispatcher lane
     participant PG as PostgreSQL
     participant MQ as Broker
-    W->>PG: BEGIN; SELECT ... FOR NO KEY UPDATE SKIP LOCKED
+    W->>PG: BEGIN, SELECT FOR NO KEY UPDATE SKIP LOCKED
     PG-->>W: up to BatchSize rows (locked)
     par bounded by PublishParallelism
         W->>MQ: publish message
         MQ-->>W: confirm / nack / return
     end
-    W->>PG: save successes and failures; COMMIT
+    W->>PG: save successes and failures, COMMIT
     Note over W,PG: A crash before COMMIT rolls back.<br/>The rows are claimed again and republished.
 ```
 
@@ -214,7 +214,7 @@ sequenceDiagram
     participant PG as PostgreSQL
     MQ->>H: delivery (message id)
     H->>IP: ProcessAsync(id, consumerId, handler)
-    IP->>PG: BEGIN; INSERT inbox marker ON CONFLICT DO NOTHING
+    IP->>PG: BEGIN, INSERT inbox marker ON CONFLICT DO NOTHING
     alt new message
         IP->>H: run handler (writes on session.Transaction)
         IP->>PG: COMMIT marker + handler writes
