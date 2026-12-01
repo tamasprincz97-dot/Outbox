@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packs all library packages at one fixed release version (for nuget.org), into a clean output directory.
-# Usage: ci/pack-release.sh <version> [out]. ci/pack.sh is the per-commit preview counterpart for the GitLab feed.
+# Usage: ci/pack-release.sh <version> [out]. ci/pack.sh packs per-commit preview versions (the "Preview packages" workflow artifact).
 set -euo pipefail
 shopt -s nullglob
 version="${1:?Usage: ci/pack-release.sh <version> [out]}"
