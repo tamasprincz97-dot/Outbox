@@ -1,6 +1,6 @@
 # PR #10 against main: which items to keep (2026-11-12)
 
-PR #10 implements the items of [the 2026-11-11 plan](../superpowers/plans/2026-11-11-overtake-remaining-lanes.md). This
+PR #10 implements the items of the 2026-11-11 plan. This
 is the measurement of each item's gate on one quiet Linux host, and a verdict per item. The CI runs of the same gates
 are in [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md); the two agree on C1, C2, E1 and A1.
 

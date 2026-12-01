@@ -63,7 +63,8 @@ MessageTypeHelper.Add(2, typeof(ProductRemoved));
 ```
 
 The library never registers types itself: writing an unregistered type throws. Never reuse or change an id while rows
-of it may still exist.
+of it may still exist. EF writers can register them with `AddOutboxWriter(o => o.AddType<ProductAdded>(1))` (see
+[Durable processing](#durable-processing)), which calls `MessageTypeHelper.Add`.
 
 ## Guarantees, ordering, tracing and correlation
 
@@ -100,7 +101,49 @@ is required, and the tests run against 17. Bring-your-own contexts call `modelBu
 their own migration assembly, and run `OutboxSchema.PostCreateSql(layout)` once after it.
 `EFCoreOutboxUnitOfWorkProvider` doesn't work with a retrying execution strategy such as
 `EnableRetryOnFailure()`: EF rejects the commit because the transaction was opened outside
-the strategy. Register a context without one for producing, or use the Npgsql writer.
+the strategy. Register a context without one for producing, use the Npgsql writer, or use the interceptor as below.
+
+`services.AddOutboxWriter(o => { o.Serializer = ...; o.AddType<OrderPlaced>(1); })` registers the serializer, the type
+ids (through `MessageTypeHelper`, at once, so a conflicting id throws at startup) and one
+`OutboxSaveChangesInterceptor`, which takes the registered `TimeProvider`, `OutboxOptions` id checks and
+`IOutboxNotifier`. Leave `Serializer` unset to reuse a registered serializer. A different explicit serializer is a
+configuration error, and the interceptor validates the ID limits when first resolved. `options.UseOutbox(serviceProvider)`
+on a `DbContextOptionsBuilder` attaches the interceptor. A context built
+without the interceptor drops its pending messages silently, so give every factory of an outbox context the same call.
+
+**The interceptor under a retrying execution strategy.** `OutboxSaveChangesInterceptor` works with
+`EnableRetryOnFailure()` when each attempt creates a fresh context, adds its messages again and saves and commits
+inside the strategy:
+
+```csharp
+// orderId is assigned by the caller before entering the retry loop.
+var messageId = Guid.CreateVersion7();
+var placedAt = DateTimeOffset.UtcNow;
+await using var strategyContext = await factory.CreateDbContextAsync(ct);
+var strategy = strategyContext.Database.CreateExecutionStrategy();
+await strategy.ExecuteAsync(async ct =>
+{
+    await using var db = await factory.CreateDbContextAsync(ct);
+    await using var transaction = await db.Database.BeginTransactionAsync(ct);
+    db.Orders.Add(new Order { Id = orderId, Customer = customer, Total = total, PlacedAt = placedAt });
+    OutboxSaveChangesInterceptor.AddPendingMessage(db, new OrderPlaced
+    {
+        OutboxMessageId = messageId,
+        OrderId = orderId,
+        Customer = customer,
+        Total = total,
+    });
+    await db.SaveChangesAsync(ct);
+    await transaction.CommitAsync(ct);
+}, ct);
+```
+
+When a transaction rolls back, the next attempt creates a new entity and adds the message again on its own context.
+An ambient message (`AddPendingMessage(message)`) added outside the lambda is consumed by the first successful save,
+even if that transaction later rolls back. If the connection drops during commit, the execution strategy retries the
+operation even if the first commit succeeded. In this example the stable IDs make a repeated insert hit a duplicate key.
+For transparent recovery, make the write idempotent or verify the committed outcome before retrying. EF Core provides
+`ExecuteInTransactionAsync` with `verifySucceeded` for the verification pattern.
 With the Npgsql writer, enlist business commands on `INpgsqlOutboxUnitOfWork.Connection` and `.Transaction`; that ties
 the business code to Npgsql. The EF paths allocate one exact `byte[]` per message, so payloads near or above 85 KB (the
 large object heap) belong on the Npgsql writers, which serialize into a pooled buffer.
@@ -263,6 +306,41 @@ run the handler again within one delivery, with its database writes rolled back 
 external effects need the same idempotency that redelivery already requires. Use
 `InboxProcessor` rather than `BeginProcessingAsync`; code that calls `BeginProcessingAsync`
 directly must do so inside `ExecuteProcessingAsync`.
+
+### Claiming on your own transaction
+
+`InboxProcessor` opens the transaction and hands the handler a session. A handler that already runs in a unit of work of
+its own claims the marker on that transaction instead: `dbContext.TryClaimInboxAsync(messageId, consumerId, ct)`
+(`Princz.Outbox.Persistence.EFCore`, on the context's current transaction) or
+`NpgsqlInbox.TryClaimAsync(connection, transaction, messageId, consumerId, ct)` (`Princz.Outbox.Persistence.Npgsql`).
+True means the message is new: write the business changes in the same transaction and commit, and the marker commits
+with them. False means the marker already exists, including one inserted earlier in the current transaction. A rollback
+releases a new claim so redelivery can claim it again. Under PostgreSQL's default Read Committed isolation, a concurrent
+claim of the same key waits for the transaction that holds it. At higher isolation levels, handle serialization failures
+by retrying the entire transaction. The EF overload requires an active Npgsql transaction tracked by the context, started
+with `BeginTransaction` or enlisted with `UseTransaction` on the same connection. The Npgsql overload rejects a
+transaction from a different connection. Both reject `Guid.Empty`.
+
+```csharp
+await using var strategyContext = await factory.CreateDbContextAsync(ct);
+var strategy = strategyContext.Database.CreateExecutionStrategy();
+await strategy.ExecuteAsync(async ct =>
+{
+    await using var db = await factory.CreateDbContextAsync(ct);
+    await using var transaction = await db.Database.BeginTransactionAsync(ct);
+    if (!await db.TryClaimInboxAsync(message.OutboxMessageId, InboxConsumerId.Of(typeof(ShipOrderHandler)), ct))
+        return;                                                     // processed before
+    db.Shipments.Add(new Shipment(message.OrderId));
+    await db.SaveChangesAsync(ct);
+    await transaction.CommitAsync(ct);
+}, ct);
+```
+
+Under a retrying execution strategy, run the claim and the handler as one retried unit, as above: a retry rolls back the
+marker with the business writes and claims again. If the first commit succeeded before its acknowledgment was lost,
+the retried claim finds the committed marker and skips the handler. If the first transaction rolled back, the retry
+claims the message and runs the handler. Keep the same message and consumer IDs across attempts. The retention rules
+above apply.
 
 ### Consumers on other transports
 
@@ -492,6 +570,23 @@ message, where `RabbitMqOutboxPublisher` sends the stored bytes as they are: in 
 (`benchmarks/Outbox.Comparisons/results/publishers-final`). `MassTransitOutboxPublisher` does not override
 `PublishAloneAsync`, so a failure of the bus's shared channel is charged to every message in flight on it, not only
 to the one that caused it.
+
+A MassTransit bus that publishes events implementing `IOutboxEvent` (through `MassTransitOutboxPublisher` or its own
+`Publish`) must exclude the library's interfaces from its publish topology:
+
+```csharp
+bus.UsingRabbitMq((context, cfg) =>
+{
+    cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
+    cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true); // when events implement it
+    // ...
+});
+```
+
+MassTransit's publish topology is polymorphic: it declares an exchange for every interface a published type implements
+and binds the type's exchange to it. Without the exclusion the first publish creates `Princz.Outbox:IOutboxEvent` and
+binds every event's exchange to it, so all events of the host flow into one exchange that nothing should consume. The
+`Billing.Service` sample shows the lines.
 
 `RabbitMqOutboxPublisherOptions.ZeroCopyBody` (off by default, not measured) lets RabbitMQ.Client 7.3 send each payload
 from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish

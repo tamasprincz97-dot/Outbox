@@ -43,7 +43,7 @@ safe ownership/pinning integration; no such replacement is introduced here.
 The production decision remains the owned ArrayPool batch until an end-to-end
 alternative preserves variable-size ownership and improves the relevant workload.
 Reusable managed worker buffers are the first alternative to consider for bounded
-fixed-size slots. The [publisher comparison](../../docs/reviews/2026-10-31-library-comparison-results.md#publishers-final)
+fixed-size slots. The publisher comparison
 measures the larger transport/serialization boundary separately.
 
 ## Observed results, 2026-10-31

@@ -1,6 +1,6 @@
 # The "not measured" items, measured on a workstation (2026-11-27)
 
-The runs of [unmeasured-items-benchmark-guide.md](unmeasured-items-benchmark-guide.md) (R1 to R9), made on the owner's
+The runs of unmeasured-items-benchmark-guide.md (R1 to R9), made on the owner's
 Windows workstation on 2026-11-27, analysed on 2026-11-28. This file holds what each run measures, its numbers, how far
 each number can be trusted, and the decisions taken from them. Every cell and every arm is in two appendices:
 [appendix-lanes.md](data/unmeasured-items-2026-11-27/appendix-lanes.md) (comparison lanes, 418 cells) and
@@ -753,9 +753,6 @@ Two more things the analysis found:
 - The four items with no harness: `ChargeUnavailableAfter`, the 1 MiB slab fix, the Wolverine publisher's closure,
   R-4 nested saves with EF's `retry_count`.
 - Nothing here ran on Linux, with server GC, or with pinned cores.
-
-The follow-up work is in
-[docs/superpowers/plans/2026-11-28-unmeasured-items-follow-up.md](../superpowers/plans/2026-11-28-unmeasured-items-follow-up.md).
 
 ## 7. Files
 

@@ -72,6 +72,10 @@ builder.Services.AddMassTransit(bus =>
         // payment captured while shipping has never started waits in that queue. BindQueue binds the named exchange to the
         // queue and nothing to that exchange, so it names the type's own exchange. Shipping's endpoint adds a second route
         // to the same queue later; RabbitMQ still puts one copy of a message in a queue, however many routes reach it.
+        // MassTransit publishes to an exchange per implemented interface too. Exclude the library's marker interfaces, or the
+        // first publish creates Princz.Outbox:IOutboxEvent and :IOutboxCorrelated exchanges and binds every event's exchange to them.
+        cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
+        cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true);
         var paymentExchange = cfg.MessageTopology.GetMessageTopology<PaymentCaptured>().EntityName;
         cfg.Publish<PaymentCaptured>(publish => publish.BindQueue(paymentExchange, PaymentTopology.ShippingPaymentCapturedQueue));
         cfg.ReceiveEndpoint(OrderTopology.BillingOrderPlacedQueue, endpoint =>

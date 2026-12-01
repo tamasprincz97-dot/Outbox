@@ -12,7 +12,7 @@ benchmarks** (`.latchkey/workflows/micro.yml`) and writes the report to the job 
 
 - **One class is one item.** Its name starts with the item's id: `M02_UuidTimestamp` is rank 2 of the audit, `N01_…`
   is an idea found after it, `P01_…` to `P06_…` are the ProtoPromise evaluation
-  ([protopromise-benchmarks-guide.md](../../docs/performance/protopromise-benchmarks-guide.md)). `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
+  (protopromise-benchmarks-guide.md). `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
 - **`Control` is the code before the change. Every other method is a candidate**, so the control is in the same build
   and the same process image. Where the library already has the change, the candidate calls the library and the control
   is a copy of the old code; where it does not, the candidate is a prototype in the benchmark.

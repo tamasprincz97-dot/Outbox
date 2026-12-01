@@ -1,6 +1,6 @@
 # Decision gates: first runs on PR #10 (2026-11-12)
 
-What the "Decision gates" workflow measured for the items of plan `docs/superpowers/plans/2026-11-11-overtake-remaining-lanes.md`
+What the "Decision gates" workflow measured for the items B1, C1, C2, E1, A1 and A2
 that wait for a decision, what else the work turned up, and what is still open. How the workflow works is in
 `benchmarks/Outbox.Gates/README.md`.
 

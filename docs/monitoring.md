@@ -1,6 +1,6 @@
 # Monitoring and troubleshooting
 
-Everything here is optional. The library never calls an extension, and the queries in sections 1-3 work on every PostgreSQL provider without one. The tool choices behind this page are in [the tooling evaluation](reviews/2026-11-09-postgres-tooling.md).
+Everything here is optional. The library never calls an extension, and the queries in sections 1-3 work on every PostgreSQL provider without one. The tool choices behind this page are in the tooling evaluation.
 
 ## 0. What the library reports itself
 

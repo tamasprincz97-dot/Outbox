@@ -106,7 +106,7 @@ This separate diagnostic takes full-collection managed-heap snapshots before ini
 - `CAP` (DotNetCore.CAP 10.0.2) is a producer-lane row only: its storage call (`IDataStorage.StoreMessageAsync`) on the caller's transaction, with the headers its publisher writes. CAP is not started, because its publisher sends from memory right after the commit, which the other producer rows do not do; its delivery is not measured. Its only results are from 2026-11-11: [docs/performance/comparison-2026-11-11.md](../../docs/performance/comparison-2026-11-11.md).
 - MassTransit 8.5.12 matches this repository. Wolverine 6.59.1 is pinned for repeatability. Newer stable versions observed on 2026-10-31 were MassTransit 9.2.5 and Wolverine 6.60.0; those versions are not measured here.
 
-See [the comparison review](../../docs/reviews/2026-10-31-library-comparison.md) for source provenance, adopted contracts, results and the publication-readiness judgment.
+See the comparison review for source provenance, adopted contracts, results and the publication-readiness judgment.
 
 ## CI
 

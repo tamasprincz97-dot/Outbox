@@ -1,4 +1,4 @@
-﻿// E4: delete-on-complete vs UPDATE + cleanup (docs/reviews/2026-11-08-research-corpus-vs-code.md, section 3).
+﻿// E4: delete-on-complete vs UPDATE + cleanup.
 //
 //   dotnet run -c Release --project benchmarks/Experiments/e4-delete-on-complete [-- options]
 //
@@ -588,7 +588,7 @@ internal static class Program
 
         var md = new StringBuilder();
         md.AppendLine("# E4: delete-on-complete vs UPDATE + cleanup").AppendLine();
-        md.AppendLine("Spec: docs/reviews/2026-11-08-research-corpus-vs-code.md section 3. Both arms run the same harness store (ExperimentStore.cs) and differ only in the completion statement: `update` sets processed_on_utc and a cleanup loop deletes processed rows; `delete` deletes the row on completion (the cleanup loop still runs and finds nothing).").AppendLine();
+        md.AppendLine("Both arms run the same harness store (ExperimentStore.cs) and differ only in the completion statement: `update` sets processed_on_utc and a cleanup loop deletes processed rows; `delete` deletes the row on completion (the cleanup loop still runs and finds nothing).").AppendLine();
         md.AppendLine("Each cell is min / **median** / max over fresh processes; the per-process values (sorted) show the distribution. Ratio = delete median / update median.").AppendLine();
         md.AppendLine("## Environment").AppendLine().AppendLine("| Item | Value |").AppendLine("|---|---|");
         foreach (var (key, value) in environment) md.AppendLine($"| {key} | {(value ?? "n/a").Replace("|", "\\|").Replace("\n", " ")} |");

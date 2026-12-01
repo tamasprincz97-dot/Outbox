@@ -1,0 +1,17 @@
+name: Preview packages
+on:
+  workflow_dispatch:
+latchkey:
+  schema: 1
+jobs:
+  pack:
+    runs-on: small
+    timeout-minutes: 20
+    steps:
+      - name: Pack all packages
+        run: bash ci/pack.sh artifacts/packages
+      - uses: latchkey/artifact-upload@1.0.0
+        with:
+          name: packages
+          from: artifacts/packages
+          path: .

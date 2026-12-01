@@ -1,8 +1,8 @@
 ﻿# Princz.Outbox
 
-A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written in the same transaction as your business data, then published to RabbitMQ, MassTransit, Wolverine, Kafka or NATS JetStream. Consumers deduplicate with the inbox.
+A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written in the same transaction as your business data, then published to RabbitMQ, MassTransit, Wolverine, Kafka or NATS JetStream.
 
-- **Delivery:** at least once. Never exactly once, so consumers deduplicate.
+- **Delivery:** at least once. A crash between publish and commit sends a message again, so consumers deduplicate with the inbox.
 - **Storage:** PostgreSQL 14 or later, through EF Core or plain Npgsql.
 - **Dispatch:** row locks (`FOR NO KEY UPDATE SKIP LOCKED`), no leases, any number of workers.
 
@@ -10,11 +10,11 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 | | |
 |---|---|
-| Status | Preview (`1.2.0-preview`). No package is on NuGet yet: reference the projects, or pack them into your own feed. |
+| Status | Preview (`1.2.0-preview`). Reference the projects or [install from your organisation’s feed](#install). |
 | Runtime | .NET 10 only (`net10.0`) |
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
 | RabbitMQ | RabbitMQ.Client 7.3.0-beta.0, a prerelease. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
-| MassTransit | 8.5.12 up to, not including, 9.0 |
+| MassTransit | 8.3.6 up to, not including, 9.0 |
 | Wolverine | WolverineFx 6.59.1 |
 | Kafka | Confluent.Kafka 2.16.0, or Dekaf 1.29.0 (tested on Kafka 4.0 to 4.4) |
 | NATS | NATS.Client.JetStream 3.3.2 |
@@ -42,6 +42,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - [Requirements and status](#requirements-and-status): [when not to use it](#when-not-to-use-it)
 - [How it works](#how-it-works): [one batch, one transaction](#one-batch-one-transaction), [message lifecycle](#message-lifecycle)
 - [Packages](#packages)
+- [Install](#install)
 - [Quick start](#quick-start)
 - [Guarantees at a glance](#guarantees-at-a-glance)
 - [Waking the dispatcher](#waking-the-dispatcher)
@@ -175,6 +176,51 @@ An arrow means "references". Purple is the core, blue storage, amber transports,
 
 The namespace is the package name, except that `Abstractions` and the core share `Princz.Outbox`.
 
+## Install
+
+The packages are published to a NuGet feed of your organisation, not to nuget.org. Add the feed next to nuget.org in
+`nuget.config`. With package source mapping on, map the outbox packages to the feed **and** everything else to nuget.org:
+
+```xml
+<configuration>
+  <packageSources>
+    <clear />
+    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+    <add key="outbox" value="https://YOUR-FEED/v3/index.json" />
+  </packageSources>
+  <packageSourceMapping>
+    <packageSource key="nuget.org">
+      <package pattern="*" />
+    </packageSource>
+    <packageSource key="outbox">
+      <package pattern="Princz.Outbox" />
+      <package pattern="Princz.Outbox.*" />
+    </packageSource>
+  </packageSourceMapping>
+</configuration>
+```
+
+The more specific pattern wins, so `Princz.Outbox.*` comes from the feed and every other package from nuget.org. A
+mapping that lists only the outbox feed leaves every other package without a source: restore then fails with NU1100 on a
+clean CI or Docker build. It can still pass on a developer machine, because NuGet merges the mappings of the user-level
+`NuGet.Config` into the repository's. Use `dotnet restore --configfile nuget.config` to check the file alone. Set
+`NuGetPackageSourceCredentials_outbox` from CI secrets using NuGet's `Username=...;Password=...` format, or use your
+feed's credential provider.
+
+Set `OUTBOX_VERSION` to the exact version published by the package workflow. For a project that defines package
+versions in its project file, run:
+
+```bash
+dotnet add package Princz.Outbox.Persistence.EFCore --version "$OUTBOX_VERSION"
+```
+
+With Central Package Management, use the same exact version on the `PackageVersion` entry in
+`Directory.Packages.props` and reference the package without a version in the project file. Floating versions are
+disabled by default.
+
+For a quick trial, `dotnet add package Princz.Outbox.Persistence.EFCore --prerelease` resolves the latest preview
+from the configured sources. Pin that exact version for repeatable builds.
+
 ## Quick start
 
 PostgreSQL with the Npgsql writer and the RabbitMQ publisher.
@@ -189,7 +235,7 @@ public sealed record OrderPlaced(Guid OutboxMessageId, long OrderId) : IOutboxEv
 MessageTypeHelper.Add(1, typeof(OrderPlaced)); // once at startup, in every producer and dispatcher
 ```
 
-Use a new id per event (`Guid.CreateVersion7()`). That id is the row key, the broker message id and the inbox key. Never reuse a type id while rows of it exist.
+Give every event a new `OutboxMessageId` (`Guid.CreateVersion7()`). That id is the row key, the broker message id and the inbox key. Never reuse a type id while rows of it exist.
 
 **3. Register the outbox.**
 
@@ -223,7 +269,15 @@ unitOfWork.AddOutboxMessage(new OrderPlaced(Guid.CreateVersion7(), orderId));
 await unitOfWork.CommitAsync(ct); // both or neither
 ```
 
-With EF Core, register `AddOutboxServices<TContext>()` and call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`. The [samples](samples/README.md) show both paths end to end.
+With EF Core, register the writer and attach it to the context, then call `OutboxSaveChangesInterceptor.AddPendingMessage(db, message)` before `SaveChangesAsync`:
+
+```csharp
+builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new(JsonSerializerDefaults.Web)));
+builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options.UseNpgsql(connectionString).UseOutbox(sp));
+builder.Services.AddOutboxServices<OrdersDbContext>(); // the store, for the dispatcher and the admin calls
+```
+
+The [samples](samples/README.md) show both paths end to end.
 
 ## Guarantees at a glance
 
@@ -418,11 +472,18 @@ The same formats work on the AMQP 1.0 and Kafka publishers, and the Wolverine on
 ### Route 2: publish through a MassTransit bus
 
 ```csharp
-builder.Services.AddMassTransit(x => x.UsingRabbitMq((context, cfg) => cfg.Host(rabbitUri)));
+builder.Services.AddMassTransit(x => x.UsingRabbitMq((context, cfg) =>
+{
+    cfg.Host(rabbitUri);
+    cfg.Publish<IOutboxEvent>(p => p.Exclude = true);
+    cfg.Publish<IOutboxCorrelated>(p => p.Exclude = true);
+}));
 builder.Services.AddMassTransitOutboxPublisher(); // each row: deserialize, then IBus.Publish with the row id as MessageId
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();
 ```
+
+Exclude the Outbox marker interfaces to keep MassTransit from declaring shared exchanges for them and binding every event type to those exchanges.
 
 `Princz.Outbox.Transport.MassTransit` supports MassTransit 8 only, because version 9 needs a paid licence. Route 1 references no MassTransit package, so it also reaches version 9 consumers.
 

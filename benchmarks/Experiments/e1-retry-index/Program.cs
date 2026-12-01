@@ -922,7 +922,7 @@ internal static class Program
              $"(occurred 30 min ago, so ahead of the backlog), then a {o.Seconds / 2.0:F0} s drain as above. Fresh wait = processed_on_utc - drain start; due served shows how many retries got through meanwhile.");
         Line("- Per trial, `statements.csv` (pg_stat_statements, reset just before the steady drain, so it covers drain, retry write and storm) and `relations.csv` (pgstatindex/TOAST pgstattuple at trial end) are written; `run` = `arm:waiting:rep:trial`.");
         Line($"- Interleaving: per repetition, levels in shuffled order and arms shuffled within a level (seed 20261108). {o.Reps} processes per arm and level.");
-        Line("- Deviation from the spec (docs/reviews/2026-11-08-research-corpus-vs-code.md section 3): 3 processes per arm instead of 5, and a 20 s drain, to fit the ~15 minute budget. Raise with `--reps 5 --seconds 40` for a confirmatory run.");
+        Line("- Deviation from the original design: 3 processes per arm instead of 5, and a 20 s drain, to fit the ~15 minute budget. Raise with `--reps 5 --seconds 40` for a confirmatory run.");
         Line();
         Line("Cells are min / median / max across processes.");
         Line();

@@ -136,7 +136,7 @@ All 258 accepted fresh-process samples completed without skipped cells or failed
 
 ## Reproduction
 
-See the tracked [producer harness](../../benchmarks/Outbox.ProducerComparison/README.md), [dispatch harness](../../benchmarks/Outbox.DispatchComparison/README.md), [confirmed-delivery stage](../../benchmarks/Outbox.Tuning/README.md), and [fresh-process runner](../../benchmarks/Outbox.Tuning/run-database-comparison.py).
+See the tracked [producer harness](../../benchmarks/Outbox.ProducerComparison/README.md), dispatch harness, [confirmed-delivery stage](../../benchmarks/Outbox.Tuning/README.md), and [fresh-process runner](../../benchmarks/Outbox.Tuning/run-database-comparison.py).
 
 Raw data, executable/package/source/image hashes, schema evidence and logs are under ignored `artifacts/copy-commandpool/` and `artifacts/database-comparisons/`. These workspace artifacts are not published PR attachments; the tracked report and curated aggregate CSV summarize the measured values, and the tracked harnesses provide reproducible source. Original runner source is retained under `runner-source-v1/` for manifests captured before targeted-filter/runtime-control options were added; per-run source and executable hashes identify each version. The previous 232-test clean regression result belongs to unchanged production code; this benchmark round has the separate build/correctness gates above.
 
