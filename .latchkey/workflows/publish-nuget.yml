@@ -1,0 +1,57 @@
+name: Publish to nuget.org
+
+# Started by hand on main with the version to release. Runs the same tests as "Publish tested packages", then packs all
+# fourteen packages at exactly that version and pushes them to nuget.org. Versions on nuget.org are public and cannot be
+# deleted (only unlisted), so this never runs on a push. Needs the secret NUGET_ORG_API_KEY: a nuget.org API key with
+# the "Push new packages and package versions" scope for Princz.*.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, e.g. 1.2.0 or 1.3.0-preview.1 (no leading v)
+        required: true
+latchkey:
+  schema: 1
+jobs:
+  regressions:
+    if: env.LATCHKEY_CI_REF == 'refs/heads/main'
+    runs-on: small
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+    steps:
+      - name: Run regression tests
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --blame-hang-timeout 5m --blame-hang-dump-type none
+  masstransit-floor:
+    if: env.LATCHKEY_CI_REF == 'refs/heads/main'
+    runs-on: small
+    timeout-minutes: 30
+    steps:
+      - name: Run MassTransit floor tests
+        run: bash ci/test-masstransit-floor.sh
+  publish:
+    if: env.LATCHKEY_CI_REF == 'refs/heads/main'
+    needs: [regressions, masstransit-floor]
+    runs-on: small
+    timeout-minutes: 20
+    steps:
+      - name: Pack all packages
+        run: bash ci/pack-release.sh "${LATCHKEY_INPUT_VERSION:?Set the version input}" artifacts/release
+      - uses: latchkey/artifact-upload@1.0.0
+        with:
+          name: release-packages
+          from: artifacts/release
+          path: .
+      - name: Push to nuget.org
+        env:
+          NUGET_ORG_API_KEY: ${{ secrets.NUGET_ORG_API_KEY }}
+        run: |
+          : "${NUGET_ORG_API_KEY:?Set the NUGET_ORG_API_KEY secret}"
+          dotnet nuget push "artifacts/release/*.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "$NUGET_ORG_API_KEY" \
+            --skip-duplicate
