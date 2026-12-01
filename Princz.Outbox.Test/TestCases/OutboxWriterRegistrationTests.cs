@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Persistence.EFCore;
@@ -20,7 +21,7 @@ public class OutboxWriterRegistrationTests(TestDbInDockerFixture fixture) : Test
         var services = new ServiceCollection();
         services.AddOutboxWriter(o =>
         {
-            o.Serializer = TestDataFactory.JsonOutboxSerializer;
+            o.Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)); // the shared one knows only its source-generated types
             o.AddType<WriterEvent>(WriterEventTypeId);
         });
         await using var sp = services.BuildServiceProvider();
