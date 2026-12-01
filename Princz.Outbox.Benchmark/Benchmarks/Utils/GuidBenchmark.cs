@@ -55,9 +55,13 @@ public class GuidBenchmark
         return MassTransit.NewId.NextGuid();
     }
 
+    // Void with a field, because BenchmarkDotNet's generated project would have to name the NewId type, and there the
+    // NewId package's copy of it, which this project aliases away, clashes with MassTransit's (CS0433).
+    private MassTransit.NewId _newId;
+
     [Benchmark]
-    public NewId NewId()
+    public void NewId()
     {
-        return MassTransit.NewId.Next();
+        _newId = MassTransit.NewId.Next();
     }
 }
