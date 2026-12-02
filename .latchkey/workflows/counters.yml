@@ -1,0 +1,60 @@
+name: Hardware counters of the micro items
+
+# Instructions retired, cycles and branch misses of the ProtoPromise items (P01 to P06), every arm interleaved with
+# Control in one process (Benchmarks/Micro/CounterRunner.cs, report benchmarks/Outbox.Micro/counters.py). Instruction
+# counts do not depend on the host's noise the way time does, so they tell whether a candidate does less work or only
+# ran faster. Needs a runner that exposes a CPU PMU; the first step says whether this one does and stops if not. Runs on
+# a pull request whose commits carry the marker [benchmark-counters] or that change the runner, its report or this
+# workflow; or start it by hand.
+on:
+  pull_request:
+  workflow_dispatch:
+
+latchkey:
+  schema: 1
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  decide:
+    runs-on: small
+    timeout-minutes: 5
+    outputs: [run]
+    steps:
+      - name: Does this change reach the counter runner
+        run: bash ci/counters-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
+
+  counters:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    # The largest Latchkey size (16 vCPU, 64 GB; $0.02 a minute). Every size runs on AWS m6a-class hosts, and AWS exposes
+    # a vPMU only to instances that take a whole socket, so even this one probably has none; the probe step says so in
+    # about a minute and stops. If it has one, the counters also get more cores than the 2 the arms need.
+    runs-on: xlarge
+    # Estimated, not measured: about 15 cases of up to 7 arms, about 25 s each, so 6 to 7 minutes per process and six
+    # processes; plus the build.
+    timeout-minutes: 90
+    steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      - name: Probe the PMU, then count
+        run: bash ci/counters-measure.sh
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: hardware-counters
+          from: ci-artifacts
+          path: .

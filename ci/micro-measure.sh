@@ -6,6 +6,9 @@
 # OUTBOX_MICRO_ROUNDS, else 5. MICRO_AFFINITY is a processor mask for the measured processes (12 is cores 2 and 3); see
 # benchmarks/Outbox.Micro/dedicated-host.md. MICRO_WARMUP, MICRO_ITERATIONS and MICRO_ITERATION_TIME (milliseconds) set
 # the schedule within a process, so a shorter one can be compared with the default (methodology review, fix 11).
+# The schedule's defaults (8 warm-up and 16 measured iterations of 200 ms; 6 and 12 of 250 ms before 2026-12-02) narrow
+# each process's median; they cannot remove a process's speed mode, which only rounds and the interleaved pass
+# (ci/micro-interleaved.sh, a job of its own) address.
 # MICRO_FILTER narrows the cases (default every micro class), e.g. 'Princz.Outbox.Benchmark.Micro.P0*' for the ProtoPromise
 # items of docs/performance/protopromise-benchmarks-guide.md. MICRO_COUNTERS adds BenchmarkDotNet's hardware counters
 # (--counters, e.g. 'InstructionRetired+TotalCycles'); Windows with an administrator shell only; the counts are in the full JSON reports, micro.py does not read them.
@@ -15,9 +18,9 @@ workspace=$PWD
 export OUTBOX_MICRO_ROUNDS="${LATCHKEY_INPUT_ROUNDS:-${OUTBOX_MICRO_ROUNDS:-5}}"
 affinity=${MICRO_AFFINITY:+--affinity $MICRO_AFFINITY}
 counters=${MICRO_COUNTERS:+--counters $MICRO_COUNTERS}
-warmup=${MICRO_WARMUP:-6}
-iterations=${MICRO_ITERATIONS:-12}
-iteration_time=${MICRO_ITERATION_TIME:-250}
+warmup=${MICRO_WARMUP:-8}
+iterations=${MICRO_ITERATIONS:-16}
+iteration_time=${MICRO_ITERATION_TIME:-200}
 mkdir -p results/micro
 
 # One lock for everything that builds or measures. Git Bash on Windows has no flock; there the command runs unlocked.

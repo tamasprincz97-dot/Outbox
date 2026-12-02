@@ -11,8 +11,8 @@ on:
     inputs:
       rounds:
         description: Rounds of every case (at least 5; a verdict needs 5 that measured both arms, and keep or reconsider
-          needs 10). Ten rounds take about 2h40m on the hosted runner (estimated, not measured), which the job's fixed
-          timeout of 180 minutes fits; more than ten do not fit
+          needs 10). With the longer schedule a round takes about 23 minutes (estimated, not measured), so at most 6
+          rounds fit Latchkey's 180-minute limit on a job; ten rounds need a quiet host (dedicated-host.md)
         default: '5'
 
 latchkey:
@@ -40,14 +40,20 @@ jobs:
   micro:
     needs: decide
     if: needs.decide.outputs.run == 'true'
-    runs-on: small
-    # Fixed, because no Latchkey workflow here takes an expression in timeout-minutes. Estimated, not measured: about
-    # 15 minutes of setup and tests, 12.5 per round of about 109 cases (58 min for 5 rounds of 101), and about 18 for the
-    # dispatcher session at one launch per round, so 10 rounds take about 158 minutes and fit; 11 do not.
+    # 8 vCPU, 32 GB ($0.01 a minute). On small's 2 vCPU the benchmark shared its cores with the OS and the build server,
+    # and P04, which spins two threads beside the benchmark thread, could not be read at all. Every Latchkey size is a
+    # slice of an AWS m6a-class host, so a bigger size buys cores, not a quieter machine: the interleaved pass in
+    # ci/micro-interleaved.sh (the interleaved job below) is what cancels the host's speed modes.
+    runs-on: large
+    # Fixed, because no Latchkey workflow here takes an expression in timeout-minutes, and at most 180, Latchkey's limit
+    # on a job. Estimated, not measured: about 15 minutes of setup and tests; about 23 per round of 193 cases with 8
+    # warm-up and 16 measured iterations of 200 ms (about 7.2 s a case); about 18 for the dispatcher session at one
+    # launch per round. So 5 rounds take about 150 minutes and 6 about 175; 7 do not fit.
     timeout-minutes: 180
     steps:
       - name: Check the report script
-        run: python3 benchmarks/Outbox.Micro/test_micro.py
+        run: |
+          python3 benchmarks/Outbox.Micro/test_micro.py
 
       - uses: latchkey/cache-restore@1.1.0
         with:
@@ -88,5 +94,44 @@ jobs:
         if: always()
         with:
           name: micro-optimization-benchmarks
+          from: ci-artifacts
+          path: .
+
+  # Every arm of a case in one process, in shuffled blocks: a process's speed mode and the host's drift fall on every
+  # arm alike (benchmarks/Outbox.Micro/README.md, "The interleaved pass"). Its own runner, beside the rounds, so both fit
+  # Latchkey's 180-minute limit. Estimated, not measured: about 10 minutes of setup and about 15 per launch of 61 items.
+  interleaved:
+    needs: decide
+    if: needs.decide.outputs.run == 'true'
+    runs-on: large
+    timeout-minutes: 90
+    steps:
+      - name: Check the report script
+        run: python3 benchmarks/Outbox.Micro/test_counters.py
+
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
+      - name: Build, then run every micro class interleaved
+        run: bash ci/micro-interleaved.sh
+
+      - name: Report
+        run: |
+          python3 benchmarks/Outbox.Micro/counters.py report results/interleaved/*.csv results/interleaved-report.md
+          cat results/interleaved-report.md
+
+      - name: Collect the results
+        if: always()
+        run: bash ci/collect.sh ci-artifacts results
+
+      # Kept 7 days on the run page.
+      - uses: latchkey/artifact-upload@1.0.0
+        if: always()
+        with:
+          name: micro-interleaved
           from: ci-artifacts
           path: .
