@@ -243,6 +243,9 @@ ultra report --compact --offsets p01.json.gz
 ultra report --compact --focus 'P01_PublishStateMachine+<AsyncPromise>' p01.json.gz
 ```
 
+- On Windows, name the program as a path that ends in `.exe` (`"C:\Program Files\dotnet\dotnet.exe"`): with plain
+  `dotnet` Ultra 4.4.1 stops with "Executable path dotnet must end with .exe" (desktop run of 2026-12-02). Ultra writes
+  its own log as `<output>.log`, so do not redirect the runner's output to that name.
 - `--duration` is the longest the profile may take; its default of 120 seconds would cut a class short. The profile
   ends when the runner exits.
 - `--elevate` asks for administrator rights with a UAC prompt; the runner itself is not elevated. From an

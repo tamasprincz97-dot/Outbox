@@ -1,0 +1,413 @@
+<title>ProtoPromise Verdict</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@600&display=swap">
+<style>
+/* Layout: a single reading column of a lab report; charts break out to a wider measure. Decisions first, evidence after. */
+:root {
+  --bg: #f7f8f9; --surface: #ffffff; --ink: #14171a; --ink-2: #4a5058; --muted: #737a83; --rule: #dfe2e6; --grid: #eceef1;
+  --band: #e9edf2;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+  --good: #0ca30c; --warn: #b07800; --crit: #d03b3b; --neutral: #5b6470;
+  --good-bg: #e3f4e3; --warn-bg: #fbf0d6; --crit-bg: #fae3e3; --neutral-bg: #eceef1; --ask-bg: #e4eefb;
+  --f-text: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-head: "IBM Plex Sans Condensed", "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #121417; --surface: #1a1d21; --ink: #eef0f2; --ink-2: #bfc5cc; --muted: #8f97a1; --rule: #30353b; --grid: #25292e;
+  --band: #23282e; --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+  --good: #3fbf3f; --warn: #e3a52a; --crit: #ec6b6b; --neutral: #9aa3ad;
+  --good-bg: #183019; --warn-bg: #3a2e12; --crit-bg: #3d1d1d; --neutral-bg: #262a30; --ask-bg: #1a2a40; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #121417; --surface: #1a1d21; --ink: #eef0f2; --ink-2: #bfc5cc; --muted: #8f97a1; --rule: #30353b; --grid: #25292e;
+  --band: #23282e; --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+  --good: #3fbf3f; --warn: #e3a52a; --crit: #ec6b6b; --neutral: #9aa3ad;
+  --good-bg: #183019; --warn-bg: #3a2e12; --crit-bg: #3d1d1d; --neutral-bg: #262a30; --ask-bg: #1a2a40; color-scheme: dark }
+body { background: var(--bg); color: var(--ink); font: 15px/1.6 var(--f-text); }
+.wrap { max-width: 1040px; margin: 0 auto; padding-block: 40px 72px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 44px; }
+.prose { max-width: 68ch; }
+h1, h2, h3 { font-family: var(--f-head); font-weight: 600; text-wrap: balance; margin: 0; line-height: 1.2; }
+h1 { font-size: 2.25rem; letter-spacing: -0.01em; }
+h2 { font-size: 1.5rem; }
+h3 { font-size: 1.1rem; }
+p { margin: 0; }
+.eyebrow { font: 500 0.75rem/1.4 var(--f-mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.lede { font-size: 1.08rem; color: var(--ink-2); }
+section { display: grid; gap: 16px; min-width: 0; }
+.meta { display: flex; flex-wrap: wrap; gap: 8px 20px; font: 0.82rem/1.5 var(--f-mono); color: var(--muted); }
+.mono { font-family: var(--f-mono); font-size: 0.9em; }
+code { font-family: var(--f-mono); font-size: 0.88em; background: var(--neutral-bg); padding: 0 4px; border-radius: 3px; }
+a { color: var(--s1); }
+/* decision board */
+.board { display: grid; gap: 10px; }
+.dec { display: grid; grid-template-columns: 3.2rem 6.2rem 1fr; gap: 6px 14px; align-items: start;
+  padding: 14px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; }
+.dec .id { font: 500 0.95rem var(--f-mono); color: var(--muted); padding-top: 2px; }
+.dec .what { font-weight: 600; }
+.dec .why { grid-column: 3; color: var(--ink-2); font-size: 0.93rem; }
+.chip { display: inline-flex; align-items: center; gap: 6px; font: 600 0.74rem/1 var(--f-mono); letter-spacing: 0.06em;
+  text-transform: uppercase; padding: 5px 8px; border-radius: 999px; white-space: nowrap; justify-self: start; }
+.chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.adopt { color: var(--good); background: var(--good-bg); }
+.drop { color: var(--crit); background: var(--crit-bg); }
+.keep { color: var(--neutral); background: var(--neutral-bg); }
+.defer { color: var(--warn); background: var(--warn-bg); }
+.ask { color: var(--s1); background: var(--ask-bg); }
+@media (max-width: 620px) { .dec { grid-template-columns: 2.6rem 1fr; } .dec .chip { grid-column: 2; } .dec .what, .dec .why { grid-column: 1 / -1; } }
+/* figures */
+figure { margin: 0; display: grid; gap: 10px; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 18px 18px 14px; min-width: 0; }
+figcaption { font-size: 0.9rem; color: var(--ink-2); max-width: 75ch; }
+.scroll { overflow-x: auto; }
+svg.chart { display: block; width: 100%; height: auto; font-family: var(--f-mono); }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font: 0.8rem var(--f-mono); color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.tip { position: fixed; pointer-events: none; z-index: 20; background: var(--surface); color: var(--ink); border: 1px solid var(--rule);
+  box-shadow: 0 4px 14px rgba(0,0,0,0.15); border-radius: 5px; padding: 8px 10px; font: 0.78rem/1.45 var(--f-mono); max-width: 280px; }
+.hit { cursor: default; }
+.hit:focus { outline: none; }
+.hit:focus-visible > :first-child { stroke: var(--ink); stroke-width: 2; }
+/* tables */
+table { border-collapse: collapse; width: 100%; font-size: 0.86rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+th { font: 600 0.74rem var(--f-mono); letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+td.n { text-align: right; font-family: var(--f-mono); }
+details { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 12px 16px; }
+summary { cursor: pointer; font-weight: 600; }
+.opts { display: grid; gap: 12px; }
+.opt { padding: 14px 16px; background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; display: grid; gap: 6px; }
+.opt h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+ul { margin: 0; padding-left: 1.2rem; display: grid; gap: 4px; }
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.stat { background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 14px 16px; display: grid; gap: 4px; }
+.stat b { font: 500 1.6rem/1.1 var(--f-mono); }
+.stat span { color: var(--ink-2); font-size: 0.88rem; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+
+<div class="wrap">
+  <header style="display:grid;gap:14px">
+    <div class="eyebrow">Princz.Outbox · micro items P01 to P06 · 2026-12-02</div>
+    <h1>ProtoPromise: what the measurements decide</h1>
+    <p class="lede prose">Six micro benchmarks compared ProtoPromise with the library's <code>Task</code>, <code>ValueTask</code> and locks, on a Linux cloud VM and on the Windows desktop twice. One result holds everywhere and is worth adopting without ProtoPromise. Two are clear losses. The rest depend on which operating system the library runs on in production.</p>
+    <div class="meta">
+      <span>Windows 11 · Ryzen 9 9900X · .NET 10.0.15</span><span>Linux 6.8 · EPYC 4 vCPU · .NET 10.0.14</span><span>BenchmarkDotNet, 10 rounds per host</span><span>branch bench/protopromise-guide</span>
+    </div>
+  </header>
+
+  <section>
+    <h2>Decisions</h2>
+    <div class="board" id="board"></div>
+  </section>
+
+  <section>
+    <h2>Where each item sits</h2>
+    <figure>
+      <div class="scroll">
+      <svg class="chart" viewBox="0 0 960 300" role="img" aria-label="The outbox publish path from a claimed batch to the broker, with the item that measures each step and its decision; the inbox handler is a separate path." style="min-width:720px">
+        <defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker></defs>
+        <g fill="none" stroke="currentColor" stroke-width="1.3" style="color:var(--ink-2)">
+          <rect x="10" y="40" width="150" height="74" rx="5" fill="var(--surface)"/>
+          <rect x="210" y="40" width="170" height="74" rx="5" fill="var(--surface)"/>
+          <rect x="430" y="40" width="170" height="74" rx="5" fill="var(--surface)"/>
+          <rect x="650" y="40" width="150" height="74" rx="5" fill="var(--surface)" stroke="var(--good)" stroke-width="2"/>
+          <rect x="850" y="40" width="100" height="74" rx="5" fill="var(--band)"/>
+          <line x1="160" y1="77" x2="208" y2="77" marker-end="url(#ar)"/>
+          <line x1="380" y1="77" x2="428" y2="77" marker-end="url(#ar)"/>
+          <line x1="600" y1="77" x2="648" y2="77" marker-end="url(#ar)"/>
+          <line x1="800" y1="77" x2="848" y2="77" marker-end="url(#ar)"/>
+          <rect x="10" y="200" width="200" height="74" rx="5" fill="var(--surface)"/>
+          <rect x="260" y="200" width="230" height="74" rx="5" fill="var(--surface)"/>
+          <rect x="540" y="200" width="160" height="74" rx="5" fill="var(--band)"/>
+          <line x1="210" y1="237" x2="258" y2="237" marker-end="url(#ar)"/>
+          <line x1="490" y1="237" x2="538" y2="237" marker-end="url(#ar)"/>
+          <line x1="85" y1="114" x2="85" y2="150" stroke-dasharray="3 3"/>
+        </g>
+        <g font-size="12.5" fill="var(--ink)" text-anchor="middle">
+          <text x="85" y="66" font-weight="600">Claimed batch</text><text x="85" y="84" fill="var(--ink-2)">read · publish · save</text><text x="85" y="101" fill="var(--ink-2)">phases</text>
+          <text x="295" y="66" font-weight="600">Publish one row</text><text x="295" y="84" fill="var(--ink-2)">await confirm, classify,</text><text x="295" y="101" fill="var(--ink-2)">store outcome</text>
+          <text x="515" y="66" font-weight="600">RabbitMQ publisher</text><text x="515" y="84" fill="var(--ink-2)">two async layers</text><text x="515" y="101" fill="var(--ink-2)">per message</text>
+          <text x="725" y="66" font-weight="600">Channel send lock</text><text x="725" y="84" fill="var(--ink-2)">DotNext today</text><text x="725" y="101" fill="var(--ink-2)">16 sends compete</text>
+          <text x="900" y="72" font-weight="600">Broker</text><text x="900" y="90" fill="var(--ink-2)">confirm</text>
+          <text x="110" y="226" font-weight="600">Consumer receives</text><text x="110" y="244" fill="var(--ink-2)">one delivery</text>
+          <text x="375" y="226" font-weight="600">Inbox begin and commit</text><text x="375" y="244" fill="var(--ink-2)">INSERT … ON CONFLICT</text><text x="375" y="261" fill="var(--ink-2)">DO NOTHING</text>
+          <text x="620" y="232" font-weight="600">Handler's</text><text x="620" y="250" fill="var(--ink-2)">transaction</text>
+        </g>
+        <g font-size="11.5" font-weight="500" text-anchor="middle">
+          <text x="85" y="166" fill="var(--crit)">P02 deadline · drop</text>
+          <text x="295" y="30" fill="var(--warn)">P01, P04 · not now</text>
+          <text x="515" y="30" fill="var(--warn)">P03 · not now</text>
+          <text x="725" y="30" fill="var(--good)">P06 · adopt SemaphoreSlim</text>
+          <text x="375" y="190" fill="var(--crit)">P05 · drop</text>
+        </g>
+        <text x="10" y="140" font-size="11" fill="var(--muted)" text-anchor="start">every phase runs under a deadline</text>
+      </svg>
+      </div>
+      <figcaption>The outbox worker publishes each claimed row through the dispatcher's per-message method, the RabbitMQ publisher's two layers and the channel's send lock. Each item measures one step. Only the lock has a change worth making, and it needs no ProtoPromise.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>The hosts agree on two items and disagree on the rest</h2>
+    <p class="prose">Each dot is one arm's time against the library's current code in the same round, the median of ten rounds. Left of the line is faster. The two desktop runs, eleven days apart, land on top of each other, so the desktop result is reproducible. The Linux VM is faster on every promise arm; the desktop is faster only for the locks and slower for most promise arms.</p>
+    <figure>
+      <div class="legend" id="legA"></div>
+      <div class="scroll"><svg class="chart" id="chartA" role="img" aria-label="Dot plot of time ratios for 17 arms on three runs; locks are near 0.5 on all hosts, promise arms are 0.5 to 0.9 on Linux and 0.9 to 1.4 on the desktop."></svg></div>
+      <figcaption>Ratio of candidate time to <code>Control</code> time, log scale. The shaded band is ±5%, the threshold below which a shared host shows no difference. Not drawn: P02, 3.1 to 4.2 times slower without the token conversion and 7.8 to 8.9 times with it, on every host.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>Same work, different speed</h2>
+    <p class="prose">Retired instructions barely move with noise (the A/A arm reads 0.98 to 1.03), so they show how much work an arm does. The promise arms do 8 to 33% less work on both hosts. On Linux the time drops even further than the work. On the desktop it drops less, and at one message in flight it rises: 23% less work, 5% more time.</p>
+    <figure>
+      <div class="legend" id="legB"></div>
+      <div class="scroll"><svg class="chart" id="chartB" role="img" aria-label="Scatter of instruction ratio against time ratio; Linux points sit below the diagonal, desktop points sit above it."></svg></div>
+      <figcaption>Each point is one arm. On the diagonal, time follows the work exactly. Below it, time falls faster than the work; above it, the arm runs fewer instructions per cycle than <code>Control</code>. Desktop instructions come from the ETW run (3 rounds), Linux instructions from the interleaved counter runner (3 launches); times from the ten-round runs.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>A measurement trap in the interleaved run</h2>
+    <p class="prose">The interleaved runner puts every arm of a case in one process, which removes process-to-process speed modes. On the desktop it also made <code>Control</code> of P03, P04 and P05 two to three times slower than BenchmarkDotNet measures it. Its large wins for promise arms in those items are that slowdown, not a gain.</p>
+    <figure>
+      <div class="legend" id="legC"></div>
+      <div class="scroll"><svg class="chart" id="chartC" role="img" aria-label="Dumbbell chart of Control time per case in BenchmarkDotNet and in the interleaved runner; P03, P04 at 16 and P05 are inflated 1.7 to 3.3 times."></svg></div>
+      <figcaption><code>Control</code> time per operation, log scale, with the factor between the two at the right. Allocation is common to the inflated cases, but P01 at 16 pending allocates 133 B and is not inflated, so the cause is not settled.</figcaption>
+    </figure>
+  </section>
+
+  <section>
+    <h2>What a gain is worth end to end</h2>
+    <div class="cols">
+      <div class="stat"><b>≈ 92 µs</b><span>wall time per message, RabbitMQ 0.9.1 with 16 in flight (E3: 10,897 messages per second)</span></div>
+      <div class="stat"><b>10 to 13 ns</b><span>saved per send by a faster lock when no other send waits: 0.01% of a message</span></div>
+      <div class="stat"><b>≈ 550 ns</b><span>saved per send when 15 sends wait for the channel: 0.6% of a message</span></div>
+      <div class="stat"><b>133 to 147 B</b><span>saved per message by an internal promise, about 10% of a 0.9.1 publish's 1,064 to 1,431 B</span></div>
+    </div>
+    <p class="prose">None of these moves throughput by itself. The lock is still worth replacing, because it removes a package and halves the cost of the contended case at no risk. The promise's case rests on allocation, which the process-wide switch and the desktop's slower time outweigh.</p>
+  </section>
+
+  <section>
+    <h2>The decisions in detail</h2>
+    <div class="opts" id="details"></div>
+  </section>
+
+  <section>
+    <h2>Every figure</h2>
+    <details>
+      <summary>Table: time and instruction ratios per arm and host</summary>
+      <div class="scroll" style="margin-top:12px"><table id="tbl"></table></div>
+    </details>
+  </section>
+
+  <section>
+    <h2>Not run, not checked</h2>
+    <ul class="prose">
+      <li>No end-to-end run with ProtoPromise in a real publisher or the inbox.</li>
+      <li>The Ultra profiles failed in one second each: on Windows Ultra 4.4.1 wants the program as a path ending in <code>.exe</code>, and the runner's log name collided with Ultra's own. Fixed in the script, not rerun.</li>
+      <li>Why the promise code runs fewer instructions per cycle on the desktop: branch misses are mixed and do not explain it; cache and front-end counters were not collected.</li>
+      <li>The cause of the interleaved runner's inflated <code>Control</code> arms.</li>
+      <li>Whether awaiting ProtoPromise's <code>AsyncLock</code> from an ordinary <code>async</code> method needs the switch.</li>
+      <li>No host-load record on 2026-12-02. Times with the ETW counters on (run 2) are higher than run 3's and are used for instructions only.</li>
+    </ul>
+    <p class="prose mono" style="color:var(--muted);font-size:0.8rem">Source: docs/performance/protopromise-results-2026-12-02.md and data/protopromise/ on branch bench/protopromise-guide.</p>
+  </section>
+</div>
+<div class="tip" id="tip" hidden></div>
+
+<script>
+const HOSTS = [
+  { key: "lin", name: "Linux VM, 10 rounds (11-22)", color: "--s1", shape: "circle" },
+  { key: "w27", name: "Desktop, 10 rounds (11-27)", color: "--s2", shape: "square" },
+  { key: "w02", name: "Desktop, 10 rounds (12-02)", color: "--s3", shape: "diamond" },
+];
+// item, case, arm, linux, ws 11-27, desktop 12-02, instr desktop, instr linux, bytes
+const ROWS = [
+  ["P06","0 waiters","AsyncLock (ProtoPromise)",0.473,0.529,0.529,0.452,0.36,"1"],
+  ["P06","0 waiters","SemaphoreSlim",0.69,0.665,0.644,1.164,null,"1"],
+  ["P06","15 waiters","AsyncLock (ProtoPromise)",0.485,0.494,0.492,0.504,0.60,"1"],
+  ["P06","15 waiters","SemaphoreSlim",0.667,0.489,0.483,0.520,0.49,"1 to 1,321"],
+  ["P01","16 pending","AsyncPromise",0.577,0.888,0.897,0.675,0.70,"133 to 0"],
+  ["P01","64 pending","AsyncPromise",0.528,0.881,0.916,0.678,0.67,"147 to 0"],
+  ["P01","1 pending","AsyncPromise",0.718,1.025,1.046,0.771,0.76,"0"],
+  ["P01","16 pending","PromiseFlowingContext",0.623,0.916,0.936,0.814,0.82,"133 to 0"],
+  ["P01","1 pending","PromiseFlowingContext",0.874,1.131,1.164,0.924,0.875,"0"],
+  ["P01","16 pending","PromiseAsValueTask",0.683,1.146,1.142,0.895,0.93,"133 to 0"],
+  ["P01","1 pending","PromiseAsValueTask",0.933,1.369,1.386,1.017,1.00,"0"],
+  ["P03","lock free","PromiseLayers",0.637,1.089,1.129,0.769,null,"280 to 0"],
+  ["P03","lock held","PromiseLayers",0.637,1.050,1.004,0.749,null,"280 to 0"],
+  ["P03","lock free","PromiseFlowingContext",0.771,1.175,1.191,0.913,0.895,"280 to 0"],
+  ["P04","16 in flight","AsyncPromise",0.712,0.960,0.954,0.802,0.795,"133 to 0"],
+  ["P05","16 deliveries","PromiseAsValueTask",0.786,1.095,1.104,0.917,0.935,"410 to 144"],
+  ["P05","16 deliveries","PromiseFlowingContext",0.841,1.183,1.186,1.025,1.013,"410 to 144"],
+  ["P05","1 delivery","PromiseFlowingContext",1.058,1.253,1.281,1.085,1.06,"144"],
+];
+const INFL = [ // case, interleaved ns, BDN ns, control bytes
+  ["P01 · 1 pending",44.5,45.1,"0 B"],["P01 · 16 pending",50.5,54.3,"133 B"],["P04 · 1 in flight",300.4,305.9,"0 B"],
+  ["P06 · 15 waiters",1137.4,1061.2,"1 B"],["P05 · 1 delivery",253.1,147.1,"144 B"],["P04 · 16 in flight",204.7,87.2,"133 B"],
+  ["P05 · 16 deliveries",495.3,156.0,"410 B"],["P03 · lock free",309.4,94.2,"280 B"],
+];
+const DEC = [
+  { id:"D1", kind:"adopt", label:"Adopt", what:"Replace the RabbitMQ channel's send lock with SemaphoreSlim(1, 1)",
+    why:"Every host: half to two thirds of DotNext's time, uncontended and with 15 sends waiting. Drops the DotNext.Threading package from the transport. ProtoPromise's AsyncLock is faster still but adds a dependency.",
+    opts:[["A. SemaphoreSlim(1, 1)","adopt","0.64 to 0.67 of the time uncontended, 0.48 to 0.67 with 15 waiters; in the BCL; the transport's only DotNext use goes. Cost: 1,321 B per send when 15 wait. Evidence: P06 on three ten-round runs; N26 measures the same swap in the channel's own shape."],
+          ["B. ProtoPromise AsyncLock","keep","Fastest everywhere (0.47 to 0.53), 1 B. Adds ProtoPromise to the RabbitMQ package; whether awaiting it from an ordinary async method needs the process-wide switch is not checked."],
+          ["C. A lock of the library's own","defer","No dependency and no allocation, as the AMQP 1.0 send gate. Code to write; not measured. Take it if A's 1,321 B shows up in the publishers lane."],
+          ["D. Keep DotNext","drop","Twice the time of every alternative."]],
+    decide:"Run N26 (RabbitMqSendLockBenchmarks) and the RabbitMQ.Client-confirmed-raw-p16 row of the publishers lane with A. Owner's run: a performance change." },
+  { id:"D2", kind:"drop", label:"Drop", what:"ProtoPromise cancellation for the read, publish and save deadlines",
+    why:"3.1 to 4.2 times slower, 7.8 to 8.9 times with the token conversion every client call needs, on every host and every round. Keep OutboxPhaseDeadline." },
+  { id:"D3", kind:"keep", label:"Keep", what:"Task and ValueTask on the public API",
+    why:"A promise handed out as ValueTask is 14 to 39% slower on the desktop whenever a call waits, on both dates. It would put ProtoPromise into the Abstractions package and every third-party publisher, store and inbox." },
+  { id:"D4", kind:"defer", label:"Not now", what:"async Promise inside the dispatcher and the publishers",
+    why:"8 to 33% fewer instructions on both hosts and 0 B per message, but on the desktop the arm the library needs (with the execution-context switch) is 16 to 19% slower in P01 at 1 in flight and in P03. The switch is process-wide and one-way.",
+    opts:[["A. Do not adopt","adopt","No switch, no dependency, no regression on the desktop. Leaves 133 to 147 B per message where the BCL pool misses."],
+          ["B. Adopt with the switch","drop","0 B per message, 13 to 38% faster on Linux. The library would set a one-way switch for its host and every other ProtoPromise user; slower on the desktop; pools never shrink."],
+          ["C. Adopt without the switch","drop","Fastest arm, but Activity.Current and logger scopes are lost after an await."],
+          ["D. Vendor ProtoPromise as internal source","defer","The switch and pools become the library's own. 239 files to keep in step; not tried."]],
+    decide:"Reopen only if production runs on Linux (D6) and an end-to-end run of the publishers lane on a quiet Linux host shows the flowing arm ahead of Control beyond the A/A spread." },
+  { id:"D5", kind:"drop", label:"Drop", what:"Promises in the inbox's begin and commit",
+    why:"10 to 28% slower on the desktop in every arm and round on both dates. At one delivery at a time, the usual case for a consumer, the flowing arm is slower on Linux too (1.06)." },
+  { id:"D6", kind:"ask", label:"Question", what:"Which operating system does the library run on in production?",
+    why:"The hosts do the same work (instruction counts agree) at different speeds, and each reproduces itself. Linux in production makes D4 worth an end-to-end run; Windows or both keeps it closed." },
+  { id:"D7", kind:"keep", label:"Document", what:"Limit the interleaved runner to classes that do not allocate",
+    why:"It reads Control of P03, P04 at 16 and P05 1.7 to 3.3 times slower than BenchmarkDotNet. Record the limit; fix it only if D4 reopens." },
+  { id:"D8", kind:"defer", label:"Skip", what:"The Ultra profiles of P01, P03 and P05",
+    why:"They would explain why the desktop is slower, not change a decision. The script is fixed: ULTRA_ONLY=1 runs only them, about 30 minutes, administrator shell." },
+  { id:"D9", kind:"keep", label:"Tidy", what:"Merge PR #26 after PR #25; then remove the ProtoPromise package",
+    why:"Puts the guide and results on main so the links in ci/micro-measure.sh and the micro README resolve. Remove the package once D1 and D4 are settled; the figures stay in the docs." },
+];
+
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent) { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function txt(parent, x, y, s, attrs = {}) { const t = el("text", Object.assign({ x, y, fill: "var(--ink-2)", "font-size": 11.5 }, attrs), parent); t.textContent = s; return t; }
+function mark(parent, shape, x, y, r, color) {
+  if (shape === "circle") return el("circle", { cx: x, cy: y, r, fill: color, stroke: "var(--surface)", "stroke-width": 2 }, parent);
+  if (shape === "square") return el("rect", { x: x - r + 0.5, y: y - r + 0.5, width: 2 * r - 1, height: 2 * r - 1, rx: 1.5, fill: color, stroke: "var(--surface)", "stroke-width": 2 }, parent);
+  return el("path", { d: `M${x},${y - r - 1} L${x + r + 1},${y} L${x},${y + r + 1} L${x - r - 1},${y} Z`, fill: color, stroke: "var(--surface)", "stroke-width": 2 }, parent);
+}
+function legend(id, items) {
+  const L = document.getElementById(id); L.innerHTML = "";
+  for (const it of items) {
+    const s = document.createElement("span");
+    const sv = document.createElementNS(NS, "svg"); sv.setAttribute("width", 14); sv.setAttribute("height", 14);
+    mark(sv, it.shape, 7, 7, 5, `var(${it.color})`); s.appendChild(sv); s.append(it.name); L.appendChild(s);
+  }
+}
+const tip = document.getElementById("tip");
+function hover(g, html) {
+  g.setAttribute("tabindex", "0"); g.classList.add("hit");
+  const show = (x, y) => { tip.innerHTML = html; tip.hidden = false; const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.min(x + 14, innerWidth - w - 8) + "px"; tip.style.top = Math.max(8, y - h - 12) + "px"; };
+  g.addEventListener("pointermove", e => show(e.clientX, e.clientY));
+  g.addEventListener("pointerleave", () => tip.hidden = true);
+  g.addEventListener("focus", () => { const b = g.getBoundingClientRect(); show(b.right, b.top); });
+  g.addEventListener("blur", () => tip.hidden = true);
+}
+const f2 = v => v == null ? "–" : v.toFixed(2);
+
+function chartA() {
+  const svg = document.getElementById("chartA"); svg.innerHTML = "";
+  const W = 960, left = 330, right = 30, top = 28, rowH = 24, H = top + ROWS.length * rowH + 40;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.minWidth = "680px";
+  const lo = Math.log(0.4), hi = Math.log(1.5), X = v => left + (Math.log(v) - lo) / (hi - lo) * (W - left - right);
+  el("rect", { x: X(0.95), y: top - 8, width: X(1.05) - X(0.95), height: ROWS.length * rowH + 8, fill: "var(--band)" }, svg);
+  for (const t of [0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.2, 1.4]) {
+    el("line", { x1: X(t), x2: X(t), y1: top - 8, y2: top + ROWS.length * rowH, stroke: t === 1 ? "var(--ink-2)" : "var(--grid)", "stroke-width": t === 1 ? 1.3 : 1 }, svg);
+    txt(svg, X(t), top + ROWS.length * rowH + 18, t.toFixed(1), { "text-anchor": "middle", fill: "var(--muted)" });
+  }
+  txt(svg, X(0.45), top + ROWS.length * rowH + 34, "← faster than today's code", { "text-anchor": "start", fill: "var(--muted)" });
+  txt(svg, X(1.4), top + ROWS.length * rowH + 34, "slower →", { "text-anchor": "end", fill: "var(--muted)" });
+  txt(svg, X(1), 14, "Control = 1", { "text-anchor": "middle", fill: "var(--ink-2)" });
+  let prev = "";
+  ROWS.forEach((r, i) => {
+    const y = top + i * rowH + rowH / 2;
+    if (i % 2 === 0) el("rect", { x: 0, y: y - rowH / 2, width: left - 10, height: rowH, fill: "transparent" }, svg);
+    if (r[0] !== prev) { if (i) el("line", { x1: 0, x2: W - right, y1: y - rowH / 2, y2: y - rowH / 2, stroke: "var(--rule)" }, svg);
+      txt(svg, 0, y + 4, r[0], { fill: "var(--ink)", "font-weight": 600, "font-size": 12 }); prev = r[0]; }
+    txt(svg, 40, y + 4, `${r[1]} · ${r[2]}`, { fill: "var(--ink-2)", "font-size": 11.5 });
+    const vals = [r[3], r[4], r[5]].filter(v => v != null);
+    el("line", { x1: X(Math.min(...vals)), x2: X(Math.max(...vals)), y1: y, y2: y, stroke: "var(--rule)", "stroke-width": 2 }, svg);
+    HOSTS.forEach((h, k) => { const v = r[3 + k]; if (v == null) return;
+      const g = el("g", {}, svg); el("circle", { cx: X(v), cy: y, r: 11, fill: "transparent" }, g);
+      mark(g, h.shape, X(v), y, 5, `var(${h.color})`);
+      hover(g, `<b>${r[0]} · ${r[1]}</b><br>${r[2]}<br>${h.name}<br>time ratio <b>${v.toFixed(3)}</b> (${v < 1 ? ((1 - v) * 100).toFixed(1) + "% faster" : ((v - 1) * 100).toFixed(1) + "% slower"})<br>bytes per op ${r[8]}`);
+    });
+  });
+  legend("legA", HOSTS);
+}
+
+function chartB() {
+  const svg = document.getElementById("chartB"); svg.innerHTML = "";
+  const W = 960, H = 470, l = 60, r = 24, t = 20, b = 50;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.minWidth = "620px";
+  const x0 = 0.3, x1 = 1.25, y0 = 0.4, y1 = 1.45;
+  const X = v => l + (v - x0) / (x1 - x0) * (W - l - r), Y = v => H - b - (v - y0) / (y1 - y0) * (H - t - b);
+  for (let v = 0.4; v <= 1.21; v += 0.1) { el("line", { x1: X(v), x2: X(v), y1: t, y2: H - b, stroke: "var(--grid)" }, svg); txt(svg, X(v), H - b + 18, v.toFixed(1), { "text-anchor": "middle", fill: "var(--muted)" }); }
+  for (let v = 0.4; v <= 1.41; v += 0.1) { el("line", { x1: l, x2: W - r, y1: Y(v), y2: Y(v), stroke: "var(--grid)" }, svg); txt(svg, l - 8, Y(v) + 4, v.toFixed(1), { "text-anchor": "end", fill: "var(--muted)" }); }
+  el("line", { x1: X(0.4), y1: Y(0.4), x2: X(1.2), y2: Y(1.2), stroke: "var(--ink-2)", "stroke-dasharray": "5 4", "stroke-width": 1.3 }, svg);
+  el("line", { x1: l, x2: W - r, y1: Y(1), y2: Y(1), stroke: "var(--ink-2)", "stroke-width": 1 }, svg);
+  txt(svg, X(1.2) - 4, Y(1.2) - 8, "time follows work", { "text-anchor": "end", fill: "var(--ink-2)" });
+  txt(svg, X(0.34), Y(1.36), "less work, not faster", { fill: "var(--ink)", "font-weight": 600 });
+  txt(svg, X(1.0), Y(0.48), "time falls faster than work", { fill: "var(--ink)", "font-weight": 600 });
+  txt(svg, (l + W - r) / 2, H - 10, "instructions retired, ratio to Control", { "text-anchor": "middle", fill: "var(--muted)" });
+  txt(svg, 14, (t + H - b) / 2, "time, ratio to Control", { "text-anchor": "middle", fill: "var(--muted)", transform: `rotate(-90 14 ${(t + H - b) / 2})` });
+  const series = [ { name: "Desktop (12-02)", color: "--s2", shape: "square", xi: 6, yi: 5 }, { name: "Linux VM", color: "--s1", shape: "circle", xi: 7, yi: 3 } ];
+  for (const s of series) for (const r of ROWS) { const xv = r[s.xi], yv = r[s.yi]; if (xv == null || yv == null) continue;
+    const g = el("g", {}, svg); el("circle", { cx: X(xv), cy: Y(yv), r: 11, fill: "transparent" }, g); mark(g, s.shape, X(xv), Y(yv), 5, `var(${s.color})`);
+    hover(g, `<b>${r[0]} · ${r[1]}</b><br>${r[2]}<br>${s.name}<br>instructions ${xv.toFixed(2)} · time ${yv.toFixed(2)}`); }
+  const lab = (r, s, dx, dy, text) => txt(svg, X(r[s === "d" ? 6 : 7]) + dx, Y(r[s === "d" ? 5 : 3]) + dy, text, { fill: "var(--ink-2)", "font-size": 11 });
+  lab(ROWS[6], "d", 9, 4, "P01 1 pending, desktop");
+  lab(ROWS[4], "l", 9, 4, "P01 16 pending, Linux");
+  lab(ROWS[4], "d", 9, 12, "P01 16 pending, desktop");
+  lab(ROWS[1], "d", -8, -9, "SemaphoreSlim: more work, faster");
+  legend("legB", series);
+}
+
+function chartC() {
+  const svg = document.getElementById("chartC"); svg.innerHTML = "";
+  const W = 960, left = 170, right = 70, top = 16, rowH = 30, H = top + INFL.length * rowH + 34;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`); svg.style.minWidth = "600px";
+  const lo = Math.log(30), hi = Math.log(1500), X = v => left + (Math.log(v) - lo) / (hi - lo) * (W - left - right);
+  for (const v of [30, 50, 100, 200, 500, 1000]) { el("line", { x1: X(v), x2: X(v), y1: top - 4, y2: top + INFL.length * rowH, stroke: "var(--grid)" }, svg); txt(svg, X(v), top + INFL.length * rowH + 18, v + " ns", { "text-anchor": "middle", fill: "var(--muted)" }); }
+  const S = [ { name: "BenchmarkDotNet, run 3", color: "--s1", shape: "circle" }, { name: "Interleaved runner, run 1", color: "--s2", shape: "square" } ];
+  INFL.forEach((r, i) => { const y = top + i * rowH + rowH / 2, f = r[1] / r[2];
+    txt(svg, 0, y + 4, r[0], { fill: "var(--ink)" }); txt(svg, 118, y + 4, r[3], { fill: "var(--muted)", "font-size": 11 });
+    el("line", { x1: X(r[2]), x2: X(r[1]), y1: y, y2: y, stroke: f > 1.3 ? "var(--ink-2)" : "var(--rule)", "stroke-width": 2 }, svg);
+    [[r[2], S[0]], [r[1], S[1]]].forEach(([v, s]) => { const g = el("g", {}, svg); el("circle", { cx: X(v), cy: y, r: 11, fill: "transparent" }, g); mark(g, s.shape, X(v), y, 5, `var(${s.color})`);
+      hover(g, `<b>${r[0]}</b><br>${s.name}<br>Control ${v.toFixed(1)} ns per op<br>allocates ${r[3]}`); });
+    txt(svg, W - 4, y + 4, "×" + f.toFixed(2), { "text-anchor": "end", fill: f > 1.3 ? "var(--ink)" : "var(--muted)", "font-weight": f > 1.3 ? 600 : 400 });
+  });
+  legend("legC", S);
+}
+
+function board() {
+  const B = document.getElementById("board"), D = document.getElementById("details");
+  for (const d of DEC) {
+    const row = document.createElement("div"); row.className = "dec";
+    row.innerHTML = `<div class="id">${d.id}</div><span class="chip ${d.kind}">${d.label}</span><div class="what">${d.what}</div><div class="why">${d.why}</div>`;
+    B.appendChild(row);
+    if (d.opts) {
+      const o = document.createElement("div"); o.className = "opt";
+      o.innerHTML = `<h3><span class="mono" style="color:var(--muted)">${d.id}</span>${d.what}</h3>` +
+        `<ul>${d.opts.map(([n, k, t]) => `<li><b>${n}</b> <span class="chip ${k}" style="margin-left:6px;padding:3px 7px">${k === "adopt" ? "recommended" : k === "drop" ? "against" : k === "defer" ? "fallback" : "possible"}</span><br><span style="color:var(--ink-2)">${t}</span></li>`).join("")}</ul>` +
+        `<p style="color:var(--ink-2)"><b style="color:var(--ink)">What decides it:</b> ${d.decide}</p>`;
+      D.appendChild(o);
+    }
+  }
+}
+
+function table() {
+  const T = document.getElementById("tbl");
+  T.innerHTML = `<thead><tr><th>Item</th><th>Case</th><th>Arm</th><th>Linux VM</th><th>Desktop 11-27</th><th>Desktop 12-02</th><th>Instr. desktop</th><th>Instr. Linux</th><th>Bytes per op</th></tr></thead>` +
+    `<tbody>${ROWS.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td class="n">${f2(r[3])}</td><td class="n">${f2(r[4])}</td><td class="n">${f2(r[5])}</td><td class="n">${f2(r[6])}</td><td class="n">${f2(r[7])}</td><td>${r[8]}</td></tr>`).join("")}` +
+    `<tr><td>P02</td><td>one phase</td><td>ProtoTokenOnly</td><td class="n">3.10</td><td class="n">4.08</td><td class="n">4.16</td><td class="n">2.55</td><td class="n">2.67</td><td>0</td></tr>` +
+    `<tr><td>P02</td><td>one phase</td><td>CancelationSourceToBcl</td><td class="n">8.90</td><td class="n">8.15</td><td class="n">7.82</td><td class="n">5.26</td><td class="n">4.8 to 6.4</td><td>0 to 86</td></tr></tbody>`;
+}
+
+board(); table(); chartA(); chartB(); chartC();
+</script>

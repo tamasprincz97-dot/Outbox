@@ -5,6 +5,7 @@
 #   2. BenchmarkDotNet with ETW instruction counts, three rounds (about 45 minutes)
 #   3. ten timed rounds (about 2.5 hours; SKIP_ROUNDS=1 leaves it out)
 #   4. Ultra profiles of P01, P03 and P05, normal and flowing (about 30 minutes; SKIP_ULTRA=1 leaves it out)
+# ULTRA_ONLY=1 runs only run 4 (it failed on 2026-12-02: Ultra on Windows needs the program as an .exe path).
 #
 # Start it from an ADMINISTRATOR Git Bash that is not pinned (run 2 and Ultra's counters need the rights; the runs pin
 # their measured processes themselves), in the repository folder, with Docker Desktop quit and `wsl --shutdown` run:
@@ -50,7 +51,10 @@ dotnet build Princz.Outbox.Benchmark -c Release -p:RunAnalyzers=false -v minimal
 git log -1 --format='%H %s' > "$out/commit.txt"
 mark "start, output in $out"
 
+if [ -n "${ULTRA_ONLY:-}" ]; then SKIP_ROUNDS=1; fi
+
 # 1. The interleaved pass: every arm of a case in one process, so a process's speed mode falls on every arm alike.
+if [ -z "${ULTRA_ONLY:-}" ]; then
 mark "1 interleaved start"
 INTERLEAVED_FILTER=P0 INTERLEAVED_LAUNCHES=3 bash ci/micro-interleaved.sh || fail "1 interleaved (see launch-N.log)"
 "$py" benchmarks/Outbox.Micro/counters.py report results/interleaved/launch-*.csv results/interleaved-report.md \
@@ -66,6 +70,7 @@ MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=3 MICRO_AFF
 "$py" benchmarks/Outbox.Micro/micro.py report results/micro results/micro-report.md --host-class shared || true
 mv results "$out/2-etw"
 mark "2 etw end"
+fi
 
 # 3. Ten timed rounds.
 if [ -z "${SKIP_ROUNDS:-}" ]; then
@@ -79,13 +84,15 @@ fi
 if [ -z "${SKIP_ULTRA:-}" ]; then
   mark "4 ultra start"
   mkdir -p "$out/4-ultra"
-  dll=$(cd Princz.Outbox.Benchmark/bin/Release/net10.0 && pwd)/Princz.Outbox.Benchmark.dll
+  dll=$(cygpath -w "$(cd Princz.Outbox.Benchmark/bin/Release/net10.0 && pwd)/Princz.Outbox.Benchmark.dll")
   ultra profile --pmc list > "$out/4-ultra/pmc-list.txt" 2>&1
+  # Ultra on Windows wants the program as a path ending in .exe; its own log is <name>.log, so ours is .runner.log.
+  dotnet_exe=$(cygpath -w "$(command -v dotnet)")
   for item in P01 P03 P05; do
     for flow in "" --flowing; do
       name=$item${flow:+-flowing}
       (cd "$out/4-ultra" && ultra profile --duration 600 --pmc InstructionRetired,TotalCycles,BranchMispredictions -o "$name" \
-        -- dotnet "$dll" counters --filter "$item" --time-only $flow > "$name.runner.csv" 2> "$name.log") \
+        -- "$dotnet_exe" "$dll" counters --filter "$item" --time-only $flow > "$name.runner.csv" 2> "$name.runner.log") \
         || { fail "4 ultra $name"; continue; }
       (cd "$out/4-ultra" && ultra report --compact --offsets "$name.json.gz" > "$name-report.txt" 2>&1) || fail "4 ultra report $name"
     done

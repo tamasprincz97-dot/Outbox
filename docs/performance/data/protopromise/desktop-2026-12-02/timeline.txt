@@ -4,3 +4,13 @@
 2026-12-02 11:12:29 2 etw start
 2026-12-02 12:14:07 2 etw end
 2026-12-02 13:09:48 3 rounds start
+2026-12-02 14:51:29 3 rounds end
+2026-12-02 14:51:29 4 ultra start
+2026-12-02 14:51:30 FAILED: 4 ultra P01
+2026-12-02 14:51:30 FAILED: 4 ultra P01-flowing
+2026-12-02 14:51:30 FAILED: 4 ultra P03
+2026-12-02 14:51:31 FAILED: 4 ultra P03-flowing
+2026-12-02 14:51:31 FAILED: 4 ultra P05
+2026-12-02 14:51:31 FAILED: 4 ultra P05-flowing
+2026-12-02 14:51:31 4 ultra end
+2026-12-02 14:51:31 done, status 1

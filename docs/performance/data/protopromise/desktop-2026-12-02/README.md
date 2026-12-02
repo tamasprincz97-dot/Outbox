@@ -1,13 +1,19 @@
-# ProtoPromise P01 to P06 on the Windows desktop, 2026-12-02 (runs 1 and 2)
+# ProtoPromise P01 to P06 on the Windows desktop, 2026-12-02 (runs 1 to 4)
 
 Ryzen 9 9900X, Windows 11, commit `8c195a3` (`commit.txt`), started with `benchmarks/protopromise-desktop.sh` from an
 administrator Git Bash, Docker Desktop quit and `wsl --shutdown` run. `timeline.txt` has the start and end of each run.
-Runs 3 (ten timed rounds) and 4 (Ultra profiles) were still running when these files were committed.
+Run 3 (ten timed rounds) finished at 14:51. Run 4 (Ultra profiles) failed in one second per profile: Ultra 4.4.1 on
+Windows wants the program as a path ending in `.exe`, and the runner's log name collided with Ultra's own log
+(`4-ultra-failed/P01.runner.csv` has the message). Both are fixed in the script, not rerun. The results and the
+decisions they lead to are in [protopromise-results-2026-12-02.md](../../../protopromise-results-2026-12-02.md).
 
 - `1-interleaved/`: run 1, the interleaved pass in time-only mode, three launches, with `interleaved-report.md`.
 - `2-etw/`: run 2, BenchmarkDotNet with ETW counters (`InstructionRetired`, `TotalCycles`, `BranchMispredictions`),
   three rounds, affinity mask 81920. The counts are in `results/*-report-full.json`; `micro-report.md` reads time and
   allocation only. The `.etl` traces (14 GB) are left out.
+- `3-rounds/`: run 3, BenchmarkDotNet ten rounds (`remaining-runs.sh protopromise`), with `report.md`. The console
+  log is left out (5 MB).
+- `4-ultra-failed/`: the failure output of run 4 and the counters Ultra lists on this machine.
 
 Nothing was run with a host-load record (`windows-host.ps1 record`).
 
