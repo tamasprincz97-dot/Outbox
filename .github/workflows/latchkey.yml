@@ -1,0 +1,40 @@
+name: Start a Latchkey workflow
+
+# The measurement workflows (benchmarks, gates, micro, counters) and the samples run on Latchkey runners, which a GitHub
+# Pro account does not have. This starts one of them from GitHub, with the repository secret LATCHKEY_API_KEY.
+on:
+  workflow_dispatch:
+    inputs:
+      workflow:
+        description: Latchkey workflow file
+        type: choice
+        options: [benchmarks.yml, gates.yml, micro.yml, counters.yml, samples.yml, packages.yml]
+      inputs:
+        description: Workflow inputs as JSON, e.g. {"experiments":"true"}
+        default: '{}'
+  workflow_call:
+    inputs:
+      workflow:
+        type: string
+        required: true
+      inputs:
+        type: string
+        default: '{}'
+    secrets:
+      LATCHKEY_API_KEY:
+        required: true
+permissions:
+  contents: read
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start ${{ inputs.workflow }} on Latchkey
+        env:
+          LATCHKEY_API_KEY: ${{ secrets.LATCHKEY_API_KEY }}
+          WORKFLOW: ${{ inputs.workflow }}
+          INPUTS: ${{ inputs.inputs }}
+        # A pull request's head branch, else the branch the run started on.
+        run: bash ci/latchkey-dispatch.sh "$WORKFLOW" "${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}" "$INPUTS"

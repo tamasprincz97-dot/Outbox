@@ -4,6 +4,18 @@ First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 preview
 are published by the manual "Publish to nuget.org" workflow; the "Publish tested packages" workflow, its GitLab feed push
 and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 
+- CI: GitHub Actions runs again, beside Latchkey (the `.latchkey/workflows/` files stay). Standard `ubuntu-24.04`
+  runners only, since a GitHub Pro account has no larger runners:
+  - `tests.yml` builds, runs the suite on both layouts and on the MassTransit floor, and packs all fourteen `.nupkg`
+    (`ci/pack.sh`, preview version `…g<sha>.gh<run>.a<attempt>`, artifact `packages`, 7 days). `paths:` skips it on
+    pull requests that touch no code; a new push cancels the pull request's older run.
+  - `benchmarks-dry.yml` runs every benchmark once when the benchmarks, `Directory.Packages.props` or the workflow change.
+  - `publish-nuget.yml` (by hand, on `main`, with a version) tests, packs with `ci/pack-release.sh`, pushes to nuget.org
+    with trusted publishing (`NuGet/login`, no stored API key) and tags `v<version>`. It needs a nuget.org trusted
+    publishing policy for `publish-nuget.yml` with the environment `release`, and the `release` secret `NUGET_USER`.
+  - `latchkey.yml` starts a Latchkey workflow (benchmarks, gates, micro, counters, samples, packages) with the secret
+    `LATCHKEY_API_KEY`, through Latchkey's MCP `run_workflow` tool (`ci/latchkey-dispatch.sh`). Not run yet.
+
 - Changed (default): `OutboxCompletion.DeleteMessage` is the default completion. The dispatcher's save deletes each
   published message (both tables under Split) instead of setting `processed_on_utc`, in the same commit and with the same
   count check. This applies to `AddNpgsqlOutboxServices`, `AddOutboxServices<T>` and a store built by hand. The enum's

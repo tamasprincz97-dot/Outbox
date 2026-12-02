@@ -1,0 +1,96 @@
+name: Build, test and pack
+
+# GitHub Actions twin of .latchkey/workflows/tests.yml and packages.yml. Standard ubuntu-24.04 runners only (a GitHub Pro
+# account has no larger runners); the measurement workflows (benchmarks, gates, micro, counters) stay on Latchkey.
+# A run on a pull request costs about 35 runner minutes: two layouts, the MassTransit floor and the pack.
+on:
+  pull_request:
+    paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
+            'ci/pack.sh', 'ci/test-masstransit-floor.sh', '.github/workflows/tests.yml']
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  # A new push to a pull request cancels the old run, so superseded runs spend no minutes; main runs to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Tier 2: suites that are not parameterized over layouts run against OUTBOX_TEST_LAYOUT.
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Build solution
+        run: |
+          dotnet build Princz.Outbox.sln -c Release
+          dotnet build benchmarks/Outbox.Tuning -c Release
+          dotnet build benchmarks/Outbox.Gates -c Release
+      # Testcontainers starts PostgreSQL, RabbitMQ, Kafka and NATS on the runner's Docker.
+      - name: Test with disposable brokers and PostgreSQL
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: regression-results-${{ matrix.layout }}
+          path: artifacts/tests/${{ matrix.layout }}/
+          retention-days: 7
+  # The transport package declares MassTransit [MassTransitFloor, 9.0); the tests job runs on the newest 8.x. This job runs
+  # the whole suite on the floor itself, so the declared floor stays true.
+  masstransit-floor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Build and test on the MassTransit floor
+        run: bash ci/test-masstransit-floor.sh
+  # All fourteen .nupkg files at a per-commit preview version, kept 7 days on the run page. Publishing is publish-nuget.yml.
+  pack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # ci/pack.sh counts commits for the preview version
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      - name: Pack all packages
+        run: bash ci/pack.sh artifacts/packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: artifacts/packages/*.nupkg
+          retention-days: 7

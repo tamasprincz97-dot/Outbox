@@ -1,0 +1,45 @@
+name: Benchmarks dry run
+
+# Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged. Its own file so
+# that `paths:` runs it only when the benchmarks, the package versions or this workflow change (Latchkey's tests.yml
+# decides the same with ci/tests-decide.sh).
+on:
+  pull_request:
+    paths: ['Princz.Outbox.Benchmark/**', 'Directory.Packages.props', 'benchmarks/**', '.github/workflows/benchmarks-dry.yml']
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: benchmarks-dry-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+jobs:
+  benchmarks-dry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17.11-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Packages.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+      # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
+      - name: Run every benchmark once
+        run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600
