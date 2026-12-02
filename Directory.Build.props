@@ -2,5 +2,8 @@
   <PropertyGroup>
     <!-- IDE (code style) rules run in the build; .editorconfig sets which ones are warnings. -->
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <PackageProjectUrl>https://github.com/tamasprincz97-dot/Outbox</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/tamasprincz97-dot/Outbox</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
   </PropertyGroup>
 </Project>

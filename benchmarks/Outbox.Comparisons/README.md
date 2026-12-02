@@ -77,6 +77,12 @@ Each broker uses one node. Default Kafka and JetStream rows acknowledge without 
 
 Every completed run writes raw per-operation latencies, sample throughput, p95 and process-wide managed allocated bytes per transaction. Producer runs also write a median summary and environment/correctness metadata. Row count, rollback/no-commit and all stored payload checks are outside timed producer samples. Broker delivery identity, duplicate and payload assertions are outside measured operation timing; receiving and waiting for durable completion are part of the measurement. No GC mode changes or forced collections are used in the measured loops.
 
+## Select workloads for producer and inbox runs
+
+The producer lane accepts `OUTBOX_COMPARISON_PRODUCER_PAYLOADS` (exact application JSON bytes, comma-separated, default `512,8192`) and `OUTBOX_COMPARISON_PRODUCER_BATCH_SIZES` (events per transaction, comma-separated, default `1,100`). The inbox lane accepts `OUTBOX_COMPARISON_INBOX_PAYLOAD_BYTES` (one exact application JSON size per process). Leaving it unset keeps the original 468-byte message. A payload must be large enough for the JSON event fields. The optional sizes use the harness's seeded alphanumeric test payload.
+
+The [published benchmarks](../../docs/benchmarks.md) show one, three, and five events per producer transaction and separate first and duplicate inbox delivery results. Use the same library selection, sample count, and payloads to compare local runs.
+
 ## Optional user CommandPool candidate
 
 The separate `CommandPool` producer adapter compiles only when `CommandPoolFeed` is explicitly supplied. Current builds default to source `56d4cfdbc9554ef19c27e9a13d076186c349fd16`, packaged locally as `NpgsqlCommandPool.0.1.0-outbox.56d4cfd`, matching the optional storage integration. Historical results below used source `9979822ccca00f96dbf79918b2f375252cea71d7` and package `0.1.0-outbox.9979822`; reproduce that pin with `-p:CommandPoolVersion=0.1.0-outbox.9979822`. These local evaluation packages are not published on NuGet.org. The normal project has no dependency on them.

@@ -1,0 +1,314 @@
+{
+  "baseCommit": "7eca2850d6ca03a18da9105d8dcaf14b4d9a5699",
+  "benchmarkHarness": "Payload and transaction size configuration added in the same documentation change.",
+  "postgresSettings": [
+    "17.11",
+    "on",
+    "on"
+  ],
+  "producer": {
+    "completedAtUtc": "2026-12-02T14:44:20.283377+00:00",
+    "runtime": ".NET 10.0.15",
+    "os": "Microsoft Windows 10.0.26300",
+    "processorCount": 12,
+    "serverGC": false,
+    "postgres": "PostgreSQL 17.11 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "synchronousCommit": "on",
+    "fsync": "on",
+    "samples": 5,
+    "iterations": 40,
+    "allocationMethod": "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers, one row's adapter alive at a time",
+    "correctness": [
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 512,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 512,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 512,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 8192,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 8192,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 8192,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 65536,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 65536,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "PrinczArray",
+        "payloadBytes": 65536,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 512,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 512,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 512,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 8192,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 8192,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 8192,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 65536,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 65536,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "Wolverine",
+        "payloadBytes": 65536,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 512,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 512,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 512,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 8192,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 8192,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 8192,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 65536,
+        "batchSize": 1,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 65536,
+        "batchSize": 3,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      },
+      {
+        "Name": "MassTransit",
+        "payloadBytes": 65536,
+        "batchSize": 5,
+        "rollback": true,
+        "rowCount": true,
+        "payload": true
+      }
+    ],
+    "limitations": "Each row is initialized, measured over every cell and disposed before the next starts, in a fixed order after a correctness check and a timed warm-up per cell, so no other row's host runs during its samples. PrinczArray is the library's default writer (OutboxWriterMode.Array); the row named Princz is the Batch writer, and PrinczCopy the binary COPY writer. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one command of one insert statement per row through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state. *OneTrip: the same writer with OutboxOptions.CommitWithInsert, so COMMIT goes in the insert's round trip.",
+    "packages": {
+      "MassTransit": "8.5.12",
+      "WolverineFxPostgresql": "6.59.1",
+      "WolverineFxRabbitMQ": "6.59.1",
+      "SlimMessageBusHostOutboxPostgreSql": "3.5.0",
+      "EricksonLopezOutboxStoragePostgreSql": "3.0.0"
+    }
+  },
+  "inbox": [
+    {
+      "lane": "inbox-first",
+      "completedAtUtc": "2026-12-02T14:36:27.6964066+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 512,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-duplicate",
+      "completedAtUtc": "2026-12-02T14:36:27.722281+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 512,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-first",
+      "completedAtUtc": "2026-12-02T14:37:09.4749858+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 8192,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-duplicate",
+      "completedAtUtc": "2026-12-02T14:37:09.537285+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 8192,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-first",
+      "completedAtUtc": "2026-12-02T14:37:43.7836715+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 65536,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-duplicate",
+      "completedAtUtc": "2026-12-02T14:37:43.8216879+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 65536,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-first",
+      "completedAtUtc": "2026-12-02T14:38:14.17407+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 131072,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    },
+    {
+      "lane": "inbox-duplicate",
+      "completedAtUtc": "2026-12-02T14:38:14.2399338+00:00",
+      "samples": 5,
+      "iterations": 40,
+      "payloadBytes": 131072,
+      "limitations": "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox."
+    }
+  ]
+}
