@@ -97,6 +97,9 @@ latencies include queueing.
 - **DeleteMessage stays the cheapest** wherever history is not needed: L1-D writes 38-47% less than L1-U below 64 KiB.
 - **DeleteState is not recommended over MarkProcessed:** S-DS saves 10.6% at M against S-U, where 15% is required.
 - **fillfactor 50 is not worth documenting:** L1-UF saves 2-5% WAL (10% required) and roughly doubles the heap.
+  (Noted 2026-12-02: this holds at this run's 30-second checkpoints. With checkpoints 5 minutes apart, fillfactor 70
+  wrote 19.5% less WAL at 1 KiB for a heap 1.23x as large in one repetition, and is documented as an opt-in option for
+  rows of that size; see [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md).)
 - **L1-T is rejected:** at 4 KiB JSON it writes 59% more WAL than L1-U, drains at 0.54x and ends 2.7x larger.
 
 ## Caveats

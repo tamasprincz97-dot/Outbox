@@ -1,8 +1,6 @@
 # Remaining performance ideas
 
-Updated 2026-11-04 after implementation `85915fd` and the [subsequent PR-branch simplification and row-lock pilot](simplification-results-2026-11-04.md). This is a backlog of experiments and validation work; gains are hypotheses unless the reports measure them. Production defaults remain unchanged; the new row-lock design is benchmark-only.
-
-Corrected 2026-11-13: this file was written before the row-lock dispatcher became the only one (`b1c94aa`, 2026-11-05). That commit removed persisted leases and, with them, the committed-memory handoff. The handoff parts below are marked; the rest of the file was not re-checked against the current code, so check an item against [the release notes](release-notes.md) before you start on it.
+Updated 2026-11-04 after implementation `85915fd` and the [subsequent PR-branch simplification and row-lock pilot](simplification-results-2026-11-04.md). This is a backlog of experiments and validation work; gains are hypotheses unless the reports measure them. Since `b1c94aa` (2026-11-05) the row-lock dispatcher is the only one: that commit removed persisted leases and, with them, the committed-memory handoff, so the handoff parts below are marked (corrected 2026-11-13; merged 2026-12-02 with the sentence it corrected, which called the row-lock design benchmark-only). The rest of the file was not re-checked against the current code, so check an item against [the release notes](release-notes.md) before you start on it.
 
 ## What already exists
 

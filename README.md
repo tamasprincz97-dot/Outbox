@@ -366,6 +366,8 @@ flowchart LR
 
 Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that bus and you want its routing.
 
+[Choosing how to publish to MassTransit consumers](docs/guide.md#choosing-how-to-publish-to-masstransit-consumers) compares routes 1 and 2 with the allocation measured on 2026-11-27 and says when each fits.
+
 For every route, keep the consumed types as plain JSON: the outbox's default serializer, no string enum converter. The consumer reads the stored bytes as they are. The examples use these events:
 
 ```csharp
