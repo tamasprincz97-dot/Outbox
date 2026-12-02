@@ -4,6 +4,13 @@ First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 preview
 are published by the manual "Publish to nuget.org" workflow; the "Publish tested packages" workflow, its GitLab feed push
 and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 
+- Benchmarks only: the ProtoPromise run guide and evaluation are in the repository
+  (`docs/performance/protopromise-benchmarks-guide.md`, `protopromise-evaluation-2026-11-22.md`; until now only on the
+  branch `protopromise-quiet-run`, while `ci/micro-measure.sh` and the micro README pointed at the guide). The guide has
+  a short path for the Windows desktop: the interleaved pass in time-only mode, instruction counts through ETW, and the
+  Ultra profiler (4.4.1) on the interleaved runner for the functions and code versions behind a difference. `.mcp.json`
+  registers Ultra's MCP server (`ultra mcp`) for agent sessions on that desktop. No library or benchmark code changed.
+
 - CI: GitHub Actions runs again, beside Latchkey (the `.latchkey/workflows/` files stay). Standard `ubuntu-24.04`
   runners only, since a GitHub Pro account has no larger runners:
   - `tests.yml` builds, runs the suite on both layouts and on the MassTransit floor, and packs all fourteen `.nupkg`
