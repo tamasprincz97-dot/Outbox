@@ -4,7 +4,7 @@ using Npgsql;
 namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 
 /// <summary>Schedule 100 failed outbox messages for retry and end the transaction in one round trip.</summary>
-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
+[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
 public class ScheduleOutboxMessageRetriesBenchmark : OutboxProcessingStrategyBenchmark
 {
     [IterationSetup] public void Reset() => ResetRows();

@@ -13,6 +13,16 @@ set -uo pipefail
 
 workspace=$PWD
 export OUTBOX_MICRO_ROUNDS="${LATCHKEY_INPUT_ROUNDS:-${OUTBOX_MICRO_ROUNDS:-5}}"
+# The CI job's fixed timeout of 180 minutes fits at most 6 rounds (measured: 5 took 2 h 29 min, micro.yml), so more are
+# refused before anything builds. A host without that limit raises it with MICRO_MAX_ROUNDS (e.g. 10).
+max_rounds=${MICRO_MAX_ROUNDS:-6}
+[[ "$OUTBOX_MICRO_ROUNDS" =~ ^[1-9][0-9]*$ ]] ||
+  { echo "rounds must be a positive whole number, got '$OUTBOX_MICRO_ROUNDS'" >&2; exit 2; }
+(( OUTBOX_MICRO_ROUNDS <= max_rounds )) || {
+  echo "refusing $OUTBOX_MICRO_ROUNDS rounds: at most $max_rounds fit the CI job's 180 minutes (about 27 min per round" \
+    "with the fixed part); set MICRO_MAX_ROUNDS on a host without that limit" >&2
+  exit 2
+}
 affinity=${MICRO_AFFINITY:+--affinity $MICRO_AFFINITY}
 counters=${MICRO_COUNTERS:+--counters $MICRO_COUNTERS}
 warmup=${MICRO_WARMUP:-6}

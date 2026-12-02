@@ -11,8 +11,8 @@ on:
     inputs:
       rounds:
         description: Rounds of every case (at least 5; a verdict needs 5 that measured both arms, and keep or reconsider
-          needs 10). Ten rounds take about 2h40m on the hosted runner (estimated, not measured), which the job's fixed
-          timeout of 180 minutes fits; more than ten do not fit
+          needs 10). Measured on the hosted runner, 5 rounds took 2 h 29 min, about 27 min per round with the fixed part,
+          so at most 6 fit the job's fixed timeout of 180 minutes; ci/micro-measure.sh refuses more
         default: '5'
 
 latchkey:
@@ -41,9 +41,9 @@ jobs:
     needs: decide
     if: needs.decide.outputs.run == 'true'
     runs-on: small
-    # Fixed, because no Latchkey workflow here takes an expression in timeout-minutes. Estimated, not measured: about
-    # 15 minutes of setup and tests, 12.5 per round of about 109 cases (58 min for 5 rounds of 101), and about 18 for the
-    # dispatcher session at one launch per round, so 10 rounds take about 158 minutes and fit; 11 do not.
+    # Fixed, because no Latchkey workflow here takes an expression in timeout-minutes. Measured on CI: 5 rounds took
+    # 2 h 29 min, about 27 minutes per round with the fixed part (setup, tests, the dispatcher session), so 6 rounds fit
+    # and 7 do not; ci/micro-measure.sh refuses more than 6.
     timeout-minutes: 180
     steps:
       - name: Check the report script

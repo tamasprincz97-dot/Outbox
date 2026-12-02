@@ -11,8 +11,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 /// </summary>
 [MemoryDiagnoser]
 [GcServer(true)]
-[WarmupCount(3)]
-[IterationCount(15)]
+[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
 public class RentAndReturnPooledConnectionBenchmark
 {
     [Params(1, 4)]

@@ -168,8 +168,10 @@ internal static class StallArm
             await Write(new { Mode = "every", CapacityRate = capacity, SuggestedRate = suggested });
             return 0;
         }
-        // A stall stops new claims until its drain ends, so it costs the whole worker, not one lane: stalled more than half of
-        // the time, the run measures backlog growth, not dispatch.
+        // With ConcurrentBatches = 1 a stall stops new claims until its drain ends, so it costs the whole worker: stalled more
+        // than half of the time, the run measures backlog growth, not dispatch. Since E2 (9da333c), with more than one
+        // lane a stall holds only its own lane while the others keep claiming; the guard stays at 50% for both, which is
+        // conservative above one lane.
         var stallSeconds = Num("--stall-ms", 2000) / 1000;
         var stalledShare = every > 0 ? rate * stallSeconds / every : 0;
         if (stalledShare > 0.5)

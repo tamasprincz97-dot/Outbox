@@ -154,6 +154,28 @@ class CompareResultsTests(unittest.TestCase):
         with open(self.report, encoding="utf-8") as f:
             self.assertIn("| Princz | 512 | 100 | 1,000 |", f.read())
 
+    def test_accepted_allocation_regression_warns_and_passes(self):
+        code = self.compare(self.write("now", run_rows(allocated=13000.0)), self.write("base", run_rows()),
+                            "--allocation-accepted")
+        self.assertEqual(0, code)
+        self.assertNotIn("::error::", self.output)
+        self.assertIn("::warning::producer/Princz/512B/batch100: allocations 10,000 -> 13,000 B/op", self.output)
+        self.assertIn("accepted by [benchmark-allocation-accepted]", self.output)
+        with open(self.report, encoding="utf-8") as f:
+            report = f.read()
+        self.assertNotIn("Allocation regressions", report)
+        self.assertIn("accepted by [benchmark-allocation-accepted]", report)
+
+    def test_accepted_allocation_does_not_hide_an_invalid_run(self):
+        now = run_rows(allocated=13000.0)
+        del now["read"][0]["AllocatedBytesPerOperation"]
+        self.assertEqual(2, self.compare(self.write("now", now), self.write("base", run_rows()), "--allocation-accepted"))
+
+    def test_accepted_marker_changes_nothing_without_a_regression(self):
+        self.assertEqual(0, self.compare(self.write("now", run_rows()), self.write("base", run_rows()),
+                                         "--allocation-accepted"))
+        self.assertNotIn("::", self.output)
+
     def test_regression_that_does_not_reproduce_passes(self):
         now = self.write("now", run_rows(allocated=13000.0))
         self.assertEqual(1, self.compare(now, self.write("base", run_rows())))

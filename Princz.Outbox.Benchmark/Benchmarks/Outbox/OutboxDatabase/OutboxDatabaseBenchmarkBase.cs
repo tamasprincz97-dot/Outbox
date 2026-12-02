@@ -29,8 +29,7 @@ public enum ConnectionSource { PerUnit, PerUnitNoReset, Lane }
 /// </summary>
 [MemoryDiagnoser]
 [GcServer(true)]
-[WarmupCount(3)]
-[IterationCount(15)]
+[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
 public abstract class OutboxDatabaseBenchmarkBase
 {
     protected const int BatchSize = 100;

@@ -38,6 +38,16 @@ need() {
 
 mark() { echo "$(date '+%F %T') $block $1" | tee -a "$results/timeline.txt"; }
 
+# What the host is doing before a block measures. host.sh check reads /proc and /sys, which Git Bash on Windows does not
+# have, so there it only reminds: PowerShell is not called from here.
+host_check() {
+  case $(uname -s) in
+    MINGW*|MSYS*|CYGWIN*)
+      echo "Windows: run 'powershell -File benchmarks/Outbox.Micro/windows-host.ps1 check' now and 'windows-host.ps1 record $results/host-$block.csv' beside block $block" ;;
+    *) bash benchmarks/Outbox.Gates/host.sh check | tee "$results/host-$block.txt" ;;
+  esac
+}
+
 # Only the containers a block needs, fresh, and each with its port published: Windows can reserve the port range that
 # holds 55432 (WinNAT), and Docker then starts the container without the mapping and says nothing.
 services() {
@@ -61,6 +71,8 @@ if git worktree list --porcelain | sed -n 's/^worktree //p' | grep -v "^$(git re
 fi
 
 mark start
+# Every block starts with the host check (one block per invocation).
+host_check
 case $block in
   prepare)
     need unpinned
@@ -89,7 +101,7 @@ case $block in
     need unpinned; no_docker
     [ ! -e results ] || { echo "move ./results aside first: ci/micro-measure.sh writes there" >&2; exit 2; }
     [ -d "$HOME/outbox-micro-base" ] && git worktree remove --force "$HOME/outbox-micro-base"
-    MICRO_FILTER='Princz.Outbox.Benchmark.Micro.N24*' MICRO_BASE_COMMIT=$micro_base OUTBOX_MICRO_ROUNDS=10 MICRO_AFFINITY=$micro_mask \
+    MICRO_FILTER='Princz.Outbox.Benchmark.Micro.N24*' MICRO_BASE_COMMIT=$micro_base OUTBOX_MICRO_ROUNDS=10 MICRO_MAX_ROUNDS=10 MICRO_AFFINITY=$micro_mask \
       bash ci/micro-measure.sh
     git worktree remove --force "$HOME/outbox-micro-base"
     mv results "$results/micro-n24"
@@ -100,7 +112,7 @@ case $block in
     # D11, optional: P01 to P06 on the tuned desktop, ten rounds (about two hours).
     need unpinned; no_docker
     [ ! -e results ] || { echo "move ./results aside first: ci/micro-measure.sh writes there" >&2; exit 2; }
-    MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 MICRO_AFFINITY=$micro_mask bash ci/micro-measure.sh
+    MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 MICRO_MAX_ROUNDS=10 MICRO_AFFINITY=$micro_mask bash ci/micro-measure.sh
     mv results "$results/protopromise"
     "$py" benchmarks/Outbox.Micro/micro.py report "$results/protopromise/micro" "$results/protopromise/report.md" --host-class shared || true
     ;;
@@ -148,8 +160,10 @@ case $block in
     dotnet run -c Release --no-build --project benchmarks/Experiments/e17-kafka-clients -- --paths batch,window --lanes 1,4 --rounds 10 --slow-neighbour > "$results/e17-slow.txt"
     ;;
   stall)
-    # The stall arm's own noise at the README's settings: ten runs of one build. E2 and E3 have no change to compare
-    # yet, so this is the A/A they will be judged against.
+    # The stall arm's own noise at the README's settings: ten runs of one build, the A/A that changes to the stall
+    # behaviour are judged against. E2 is made (9da333c; measured against 88d7bf1 in
+    # docs/performance/session-handoff-2026-12-02.md section 4), so on a checkout that has it this is the noise of the
+    # E2 build; E3 has no change to compare yet.
     need pinned
     services pg
     mkdir -p "$results/stall"

@@ -100,6 +100,7 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> receive
 internal sealed class NatsEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected) : IComparisonEndpoint
 {
     internal static string Url => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_NATS") ?? "nats://127.0.0.1:44222";
+    internal static readonly TimeSpan AckTimeout = TimeSpan.FromSeconds(30);
     private readonly string _stream = $"OUTBOX_COMPARISON_{Guid.NewGuid():N}";
     private readonly CancellationTokenSource _stop = new();
     private NatsConnection? _connection;
@@ -128,7 +129,9 @@ internal sealed class NatsEndpoint(string name, ChannelWriter<Delivery> received
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception ex) { received.TryComplete(ex); }
         }, CancellationToken.None);
-        _publisher = new NatsOutboxPublisher(_connection, new NatsOutboxPublisherOptions { Subject = subject });
+        // The harness waits 30 s for a PubAck instead of the connection's 5 s RequestTimeout: two runs on 2026-11-27 failed
+        // on one acknowledgement slower than 5 s on the shared runner. The library's default (null) is unchanged.
+        _publisher = new NatsOutboxPublisher(_connection, new NatsOutboxPublisherOptions { Subject = subject, AckTimeout = AckTimeout });
     }
 
     public async ValueTask DisposeAsync()

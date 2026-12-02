@@ -289,7 +289,9 @@ public sealed class KafkaDekafOutboxPublisherTests(KafkaPublisherFixture fixture
         Assert.Contains(missing, first.Error);
         AssertStatus(OutboxPublishStatus.Unavailable, second);
         Assert.Equal(first.Error, second.Error);
-        Assert.True(secondTook < TimeSpan.FromSeconds(1), $"The second publish waited {secondTook}.");
+        // 2 s, not 1: waiting again would block the full 3 s maximum block (seconds: 3), so 2 s still tells the two apart
+        // and leaves a slow shared runner room.
+        Assert.True(secondTook < TimeSpan.FromSeconds(2), $"The second publish waited {secondTook}.");
         // The other topic is not held back by the missing one.
         AssertStatus(OutboxPublishStatus.Published, await publisher.PublishAsync(Message()));
     }

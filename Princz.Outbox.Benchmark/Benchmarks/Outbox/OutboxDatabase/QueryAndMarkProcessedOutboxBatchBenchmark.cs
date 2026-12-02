@@ -8,7 +8,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 /// the completion of every row it read, ending the transaction in the save's round trip. Two round trips per batch.
 /// Each committed batch leaves the pending set, so the next read takes the next oldest rows until the reset.
 /// </summary>
-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
+[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
 public class QueryAndMarkProcessedOutboxBatchBenchmark : OutboxProcessingStrategyBenchmark
 {
     [IterationSetup] public void Reset() => ResetRows();

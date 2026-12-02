@@ -113,15 +113,16 @@ Ten rounds, so one round in ten may fall behind without losing the verdict. Add 
 on a host with isolated cores:
 
 ```bash
-BENCHMARK_LOCK=/tmp/outbox-benchmarks.lock OUTBOX_MICRO_ROUNDS=10 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
+BENCHMARK_LOCK=/tmp/outbox-benchmarks.lock OUTBOX_MICRO_ROUNDS=10 MICRO_MAX_ROUNDS=10 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
 ```
 
 - It builds, prints the host check, writes the inherited `DOTNET_` and `COMPlus_` variables to
   `results/micro/environment.txt`, runs every case for every round into `results/micro`, then runs the dispatcher as it
   was before the audit and as it is now into `results/session`, in the same number of rounds, base and head next to each
   other in each round.
-- Five rounds of 101 cases took 58 minutes on the hosted runner (2026-11-16). A round now has about 109 cases, so plan
-  about 2h40m for ten there. Ten rounds are not timed yet.
+- Five rounds took 2 h 29 min on the hosted runner, about 27 minutes per round with the fixed part, so plan about
+  4.5 hours for ten on a similar host. `ci/micro-measure.sh` refuses more than 6 rounds (what CI's 180 minutes fit)
+  unless `MICRO_MAX_ROUNDS` allows them, hence `MICRO_MAX_ROUNDS=10` above.
 - Leave `MICRO_BASE_COMMIT` out to skip the dispatcher session.
 - The logs are `results/micro.log` and `results/session.log`.
 

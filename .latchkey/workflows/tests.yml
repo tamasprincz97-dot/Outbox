@@ -10,7 +10,7 @@ jobs:
   decide:
     runs-on: small
     timeout-minutes: 5
-    outputs: [run]
+    outputs: [run, benchmarks]
     steps:
       - name: Does this change reach the tests
         run: bash ci/tests-decide.sh | tee -a "$LATCHKEY_CI_OUTPUT"
@@ -27,11 +27,27 @@ jobs:
     env:
       OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
     steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
       - name: Build solution
         run: |
           dotnet build Princz.Outbox.sln -c Release
           dotnet build benchmarks/Outbox.Tuning -c Release
           dotnet build benchmarks/Outbox.Gates -c Release
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+
       # Testcontainers starts PostgreSQL and RabbitMQ on the runner's Docker.
       - name: Test with disposable PostgreSQL and RabbitMQ
         run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --no-build --blame-hang-timeout 5m --blame-hang-dump-type none --logger trx --results-directory artifacts/tests/${{ matrix.layout }}
@@ -53,12 +69,28 @@ jobs:
     runs-on: small
     timeout-minutes: 30
     steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
       - name: Build and test on the MassTransit floor
         run: bash ci/test-masstransit-floor.sh
-  # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged.
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages
+  # Every BenchmarkDotNet benchmark executes once, so a broken benchmark fails here. Times are not judged. Only when the
+  # benchmarks, the package versions or this workflow change, and on every push to main (ci/tests-decide.sh).
   benchmarks-dry:
     needs: decide
-    if: needs.decide.outputs.run == 'true'
+    if: needs.decide.outputs.benchmarks == 'true'
     runs-on: small
     timeout-minutes: 30
     services:
@@ -68,6 +100,21 @@ jobs:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
     steps:
+      - uses: latchkey/cache-restore@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          into: '~'
+
       # BenchmarkDotNet builds the solution again inside its two-minute default, which a slow runner does not make.
       - name: Run every benchmark once
         run: dotnet run -c Release --project Princz.Outbox.Benchmark -- --job Dry --filter '*' --stopOnFirstError --buildTimeout 600
+
+      - uses: latchkey/cache-save@1.1.0
+        with:
+          key: nuget-linux
+          version: '1'
+          hash-files: '**/*.csproj Directory.Packages.props'
+          from: '~'
+          path: .nuget/packages

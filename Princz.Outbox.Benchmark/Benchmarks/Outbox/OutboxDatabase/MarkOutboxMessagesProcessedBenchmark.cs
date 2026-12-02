@@ -4,7 +4,7 @@ using Npgsql;
 namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 
 /// <summary>Mark 100 published outbox messages processed and end the transaction in one round trip.</summary>
-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
+[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
 public class MarkOutboxMessagesProcessedBenchmark : OutboxProcessingStrategyBenchmark
 {
     [IterationSetup] public void Reset() => ResetRows();
