@@ -6,7 +6,7 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Transport.RabbitMq</PackageId>
-    <Version>1.2.0-preview.1</Version>
+    <Version>0.1.0</Version>
     <Authors>Tamás Princz</Authors>
     <Description>Direct RabbitMQ publisher for Princz.Outbox, with publisher confirms tracked per message.</Description>
     <PackageTags>outbox;transactional;messaging;rabbitmq;dotnet</PackageTags>

@@ -6,7 +6,7 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Transport.RabbitMqAmqp10</PackageId>
-    <Version>1.2.0-preview.1</Version>
+    <Version>0.1.0</Version>
     <Authors>Tamás Princz</Authors>
     <Description>Direct RabbitMQ publisher for Princz.Outbox over AMQP 1.0, with the broker's outcome and reason per message.</Description>
     <PackageTags>outbox;transactional;messaging;rabbitmq;amqp10;dotnet</PackageTags>

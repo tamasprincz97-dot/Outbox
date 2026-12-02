@@ -6,7 +6,7 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Transport.Wolverine</PackageId>
-    <Version>1.2.0-preview.1</Version>
+    <Version>0.1.0</Version>
     <Authors>Tamás Princz</Authors>
     <Description>Wolverine integration for Princz.Outbox: publishing stored JSON to configured RabbitMQ endpoints.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;wolverine;rabbitmq;dotnet</PackageTags>

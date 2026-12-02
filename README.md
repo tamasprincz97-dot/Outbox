@@ -10,7 +10,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 | | |
 |---|---|
-| Status | Preview (`1.2.0-preview`). Reference the projects or [install from your organisation’s feed](#install). |
+| Status | Preview (`0.1.0`). Reference the projects or [install from nuget.org](#install). |
 | Runtime | .NET 10 only (`net10.0`) |
 | Database | PostgreSQL 14 or later. The tests run on PostgreSQL 17. |
 | RabbitMQ | RabbitMQ.Client 7.3.0-beta.0, a prerelease. The AMQP 1.0 publisher needs RabbitMQ 4.0 or later (4.4 for delayed delivery). |
@@ -178,48 +178,15 @@ The namespace is the package name, except that `Abstractions` and the core share
 
 ## Install
 
-The packages are published to a NuGet feed of your organisation, not to nuget.org. Add the feed next to nuget.org in
-`nuget.config`. With package source mapping on, map the outbox packages to the feed **and** everything else to nuget.org:
-
-```xml
-<configuration>
-  <packageSources>
-    <clear />
-    <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
-    <add key="outbox" value="https://YOUR-FEED/v3/index.json" />
-  </packageSources>
-  <packageSourceMapping>
-    <packageSource key="nuget.org">
-      <package pattern="*" />
-    </packageSource>
-    <packageSource key="outbox">
-      <package pattern="Princz.Outbox" />
-      <package pattern="Princz.Outbox.*" />
-    </packageSource>
-  </packageSourceMapping>
-</configuration>
-```
-
-The more specific pattern wins, so `Princz.Outbox.*` comes from the feed and every other package from nuget.org. A
-mapping that lists only the outbox feed leaves every other package without a source: restore then fails with NU1100 on a
-clean CI or Docker build. It can still pass on a developer machine, because NuGet merges the mappings of the user-level
-`NuGet.Config` into the repository's. Use `dotnet restore --configfile nuget.config` to check the file alone. Set
-`NuGetPackageSourceCredentials_outbox` from CI secrets using NuGet's `Username=...;Password=...` format, or use your
-feed's credential provider.
-
-Set `OUTBOX_VERSION` to the exact version published by the package workflow. For a project that defines package
-versions in its project file, run:
+The packages are on [nuget.org](https://www.nuget.org/packages?q=Princz.Outbox). Add the ones you need:
 
 ```bash
-dotnet add package Princz.Outbox.Persistence.EFCore --version "$OUTBOX_VERSION"
+dotnet add package Princz.Outbox.Persistence.EFCore
 ```
 
-With Central Package Management, use the same exact version on the `PackageVersion` entry in
-`Directory.Packages.props` and reference the package without a version in the project file. Floating versions are
-disabled by default.
-
-For a quick trial, `dotnet add package Princz.Outbox.Persistence.EFCore --prerelease` resolves the latest preview
-from the configured sources. Pin that exact version for repeatable builds.
+With Central Package Management, put the version on the `PackageVersion` entry in `Directory.Packages.props` and
+reference the package without a version in the project file. Pin an exact version for repeatable builds; floating
+versions are disabled by default. Preview versions need `--prerelease` (or an explicit `--version`).
 
 ## Quick start
 

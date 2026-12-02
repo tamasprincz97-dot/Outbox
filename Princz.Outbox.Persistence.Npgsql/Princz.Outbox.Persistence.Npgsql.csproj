@@ -7,7 +7,7 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Persistence.Npgsql</PackageId>
-    <Version>1.2.0-preview.1</Version>
+    <Version>0.1.0</Version>
     <Authors>Tamás Princz</Authors>
     <Description>PostgreSQL storage for Princz.Outbox over Npgsql: the dispatch stores, the transaction-bound writers, retention, partitioning, the notifiers and the inbox repository.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;postgresql;npgsql;dotnet</PackageTags>

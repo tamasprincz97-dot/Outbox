@@ -6,7 +6,7 @@
     <RootNamespace>Princz.Outbox</RootNamespace>
 
     <PackageId>Princz.Outbox.Persistence.EFCore</PackageId>
-    <Version>1.2.0-preview.1</Version>
+    <Version>0.1.0</Version>
     <Authors>Tamás Princz</Authors>
     <Description>EF Core integration for Princz.Outbox on PostgreSQL: OutboxDbContext, the entity mappings and migrations, the SaveChanges interceptor, the EF unit of work and the EF inbox repository.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;postgresql;efcore;dotnet</PackageTags>
