@@ -75,7 +75,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         internal Guid[] ReadIds { get; } = new Guid[BatchSize];
         internal NpgsqlConnection Connection { get; set; } = null!;
         internal NpgsqlOutboxReadCommand Read { get; } = new();
-        internal NpgsqlOutboxSaveCommand Save { get; } = new(OutboxLayoutSql.Single);
+        internal NpgsqlOutboxSaveCommand Save { get; } = new(OutboxLayoutSql.Single, OutboxCompletion.MarkProcessed);
         internal NpgsqlArrayWriteBuffer Insert { get; } = new(OutboxLayoutSql.Single);
     }
 
