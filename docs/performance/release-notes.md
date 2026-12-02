@@ -13,8 +13,8 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
   - `publish-nuget.yml` (by hand, on `main`, with a version) tests, packs with `ci/pack-release.sh`, pushes to nuget.org
     with trusted publishing (`NuGet/login`, no stored API key) and tags `v<version>`. It needs a nuget.org trusted
     publishing policy for `publish-nuget.yml` with the environment `release`, and the `release` secret `NUGET_USER`.
-  - `latchkey.yml` starts a Latchkey workflow (benchmarks, gates, micro, counters, samples, packages) with the secret
-    `LATCHKEY_API_KEY`, through Latchkey's MCP `run_workflow` tool (`ci/latchkey-dispatch.sh`). Not run yet.
+  - GitHub Actions is the CI for pull requests. The measurement workflows under `.latchkey/workflows/` (benchmarks,
+    gates, micro, counters, samples) do not run while the Latchkey workspace cannot run jobs.
 
 - Changed (default): `OutboxCompletion.DeleteMessage` is the default completion. The dispatcher's save deletes each
   published message (both tables under Split) instead of setting `processed_on_utc`, in the same commit and with the same
