@@ -397,8 +397,8 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
     }
 
     /// <summary>
-    /// The lock and the send are one method: each way out of it after the lock was taken (an open that failed, a delay
-    /// that throws, a send that throws, the deadline, an outcome) releases the shared lock, so a publish alone still gets in.
+    /// The gate and the send are one method: each way out of it after the send counted itself in (an open that failed, a
+    /// delay that throws, a send that throws, the deadline, an outcome) leaves the gate, so a publish alone still gets in.
     /// </summary>
     [Fact]
     public async Task EveryExitAfterTheLock_ReleasesIt_SoAPublishAloneStillGetsIn()

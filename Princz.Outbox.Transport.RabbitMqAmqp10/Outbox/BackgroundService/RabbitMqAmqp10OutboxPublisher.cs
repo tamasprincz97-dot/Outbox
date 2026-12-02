@@ -4,7 +4,6 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
-using DotNext.Threading;
 using RabbitMQ.AMQP.Client;
 using RabbitMQ.AMQP.Client.Impl;
 
@@ -146,9 +145,20 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     private readonly ConcurrentDictionary<string, Link> _links = new(StringComparer.Ordinal);
     // Resolved once per type id.
     private readonly ConcurrentDictionary<int, Link> _linksByType = new();
-    // Ordinary sends hold it shared.
-    private readonly AsyncReaderWriterLock _isolation = new();
     private readonly System.Threading.Lock _gate = new();
+    private readonly TaskCompletionSource _drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    // Sends in flight, counted with interlocked operations, as in the AMQP 0.9.1 publisher: a send counts itself in, then
+    // reads _gated; whoever sets _gated (under _gate) then reads _active. Both steps are full fences, so at least one side
+    // sees the other: either the send backs out, or the isolation or disposal counts it and its Leave completes _quiet or
+    // _drained.
+    private int _active;
+    // 1 while a message is published alone or once the publisher is disposed; written under _gate.
+    private int _gated;
+    // The rest under _gate. A message is published alone: no other one may begin to.
+    private bool _isolating;
+    // Made only when somebody waits, so a message alone that waits for nobody allocates nothing here.
+    private TaskCompletionSource? _isolationEnded;
+    private TaskCompletionSource? _quiet;
     private volatile bool _disposed;
     private Task? _disposeTask;
 
@@ -296,7 +306,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     public ValueTask<OutboxPublishResult> PublishAloneAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
         PublishCoreAsync(message, alone: true, ct);
 
-    /// <summary>Both publish paths: they differ only in the lock they take, shared or alone.</summary>
+    /// <summary>Both publish paths: they differ only in how they pass the gate, counted in or alone.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<OutboxPublishResult> PublishCoreAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
     {
@@ -307,15 +317,23 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         if (_wires is not null && !_wires.TryGet(message, out wire, out var rejection)) return rejection;
         var length = wire?.Envelope?.GetLength(message) ?? message.Content.Length;
         if (length > _maxMessageBytes) return TooLarge(length);
-        // Alone, callers are served in arrival order: a publish that arrives while this one waits is held back behind it.
-        try { await (alone ? _isolation.EnterWriteLockAsync(ct) : _isolation.EnterReadLockAsync(ct)); }
-        // Held back until the deadline and never sent.
-        catch (OperationCanceledException) { return OutboxPublishResult.NotSent; }
-        catch (ObjectDisposedException) { return Disposed; }
-        // One state machine for the lock and the send: the release in this finally covers every exit below.
+        if (alone)
+        {
+            if (await IsolateAsync(ct) is { } refused) return refused;
+        }
+        else
+        {
+            while (!TryEnter(out var isolation))
+            {
+                if (isolation is null) return Disposed;
+                // Held back until the deadline and never sent.
+                if (!await WaitHeldBackAsync(isolation, ct)) return OutboxPublishResult.NotSent;
+            }
+        }
+        // One state machine for the gate and the send: the leave in this finally covers every exit below.
         try
         {
-            // Disposal began while this send waited for the lock, and may have closed the links already.
+            // Disposal began after this send counted itself in: it waits for this send, and nothing is sent once it began.
             if (_disposed) return Disposed;
             // First, so a delay that is a configuration error throws before anything is opened or sent.
             var deliverAt = DeliverAt(message.TypeId);
@@ -374,7 +392,127 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             if (linkDead) Drop(link, sender);
             return outcome;
         }
-        finally { _isolation.Release(); }
+        finally
+        {
+            Leave();
+            if (alone) EndIsolation();
+        }
+    }
+
+    /// <summary>
+    /// Counts one send as in flight. False while a message is published alone (<paramref name="isolation"/> is what to
+    /// wait for) and once the publisher is disposed (<paramref name="isolation"/> is null).
+    /// </summary>
+    private bool TryEnter(out Task? isolation)
+    {
+        while (true)
+        {
+            Interlocked.Increment(ref _active);
+            if (Volatile.Read(ref _gated) == 0)
+            {
+                isolation = null;
+                return true;
+            }
+            // Gated: back out, which may complete what the gate waits for.
+            Leave();
+            lock (_gate)
+            {
+                isolation = _disposed ? null : _isolating ? (_isolationEnded ??= NewSignal()).Task : null;
+                if (_disposed || isolation is not null) return false;
+            }
+            // The isolation ended in between: try again.
+        }
+    }
+
+    /// <summary>Ends what <see cref="TryEnter"/> or <see cref="IsolateAsync"/> counted.</summary>
+    private void Leave()
+    {
+        // Nobody waits for the count while the gate is open, so the last send takes the lock only when it is closed.
+        if (Interlocked.Decrement(ref _active) != 0 || Volatile.Read(ref _gated) == 0) return;
+        lock (_gate)
+        {
+            // A send may have counted itself in meanwhile; it backs out or leaves through here too.
+            if (Volatile.Read(ref _active) != 0) return;
+            if (_disposed) _drained.TrySetResult();
+            _quiet?.TrySetResult();
+        }
+    }
+
+    /// <summary>
+    /// Closes the gate for one message alone: waits for a message alone before it, then for every send in flight, and
+    /// counts this one in. Null once it may send; otherwise what it reports, with the gate opened again.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<OutboxPublishResult?> IsolateAsync(CancellationToken ct)
+    {
+        Task? quiet;
+        while (true)
+        {
+            Task other;
+            lock (_gate)
+            {
+                if (_disposed) return Disposed;
+                if (!_isolating)
+                {
+                    _isolating = true;
+                    Interlocked.Exchange(ref _gated, 1);
+                    quiet = Volatile.Read(ref _active) == 0 ? null : (_quiet = NewSignal()).Task;
+                    break;
+                }
+                other = (_isolationEnded ??= NewSignal()).Task;
+            }
+            if (!await WaitHeldBackAsync(other, ct)) return OutboxPublishResult.NotSent;
+        }
+        var entered = false;
+        try
+        {
+            if (quiet is not null && !await WaitHeldBackAsync(quiet, ct)) return OutboxPublishResult.NotSent;
+            lock (_gate)
+            {
+                // Disposal may have started while nothing was in flight, and may be closing the links.
+                if (_disposed) return Disposed;
+                // The gate is closed, so no other send counts itself in for good.
+                Interlocked.Increment(ref _active);
+            }
+            entered = true;
+            return null;
+        }
+        finally
+        {
+            if (!entered) EndIsolation();
+        }
+    }
+
+    /// <summary>Opens the gate that <see cref="IsolateAsync"/> closed, unless the publisher is disposed, and wakes who waits.</summary>
+    private void EndIsolation()
+    {
+        TaskCompletionSource? ended;
+        lock (_gate)
+        {
+            _isolating = false;
+            _quiet = null;
+            ended = _isolationEnded;
+            _isolationEnded = null;
+            Volatile.Write(ref _gated, _disposed ? 1 : 0);
+        }
+        ended?.TrySetResult();
+    }
+
+    private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>
+    /// Waits while a message is published alone, or for the sends in flight. False at the deadline: this message was never
+    /// sent, so it is neither charged nor an outage.
+    /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> WaitHeldBackAsync(Task other, CancellationToken ct)
+    {
+        try
+        {
+            await other.WaitAsync(ct);
+            return true;
+        }
+        catch (OperationCanceledException) { return false; }
     }
 
     private Task<PublishResult> Send(IPublisher publisher, in OutboxStoredMessage message, Amqp10WireFormat? wire,
@@ -580,10 +718,13 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
 
     private async Task DisposeCoreAsync()
     {
+        // Under _gate (DisposeAsync holds it up to the first await): new sends are refused at once, and the links are closed
+        // only once every send that counted itself in has ended. Sends held back behind a message alone report disposed
+        // when it ends, and send nothing.
         _disposed = true;
-        // Graceful: the lock refuses new callers at once and completes when every send that holds it or waits for it has
-        // ended, so no send is in flight when the links are closed.
-        await _isolation.DisposeAsync();
+        Interlocked.Exchange(ref _gated, 1);
+        if (Volatile.Read(ref _active) == 0) _drained.TrySetResult();
+        await _drained.Task;
         List<Exception>? errors = null;
         var links = _links.Values.Concat(_formatLinks.Values);
         foreach (var link in links)

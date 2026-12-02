@@ -18,7 +18,6 @@
 
   <ItemGroup>
     <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
-    <PackageReference Include="DotNext.Threading" />
     <PackageReference Include="RabbitMQ.AMQP.Client" />
   </ItemGroup>
 </Project>

@@ -4,6 +4,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Princz.Outbox</RootNamespace>
+    <!-- For [SkipLocalsInit] on OutboxMessageIds.GetUnixMilliseconds; the project has no unsafe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
     <PackageId>Princz.Outbox.Abstractions</PackageId>
     <Version>0.1.0</Version>

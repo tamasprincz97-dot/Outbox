@@ -50,9 +50,11 @@ public static class OutboxMessageIds
     public static DateTimeOffset GetTimestamp(Guid id) => DateTimeOffset.FromUnixTimeMilliseconds(GetUnixMilliseconds(id));
 
     /// <summary>The Unix time in milliseconds in <paramref name="id"/>'s first 48 bits. Allocation-free; never throws.</summary>
+    [SkipLocalsInit]
     public static long GetUnixMilliseconds(Guid id)
     {
-        // TryWriteBytes writes all 16 bytes before anything reads them, so zeroing the buffer first is wasted.
+        // TryWriteBytes writes all 16 bytes before anything reads them, so zeroing the buffer first is wasted. SkipInit only
+        // satisfies the compiler; the attribute is what stops the method's prologue from zeroing its locals.
         Unsafe.SkipInit(out GuidBytes buffer);
         Span<byte> bytes = buffer;
         id.TryWriteBytes(bytes);

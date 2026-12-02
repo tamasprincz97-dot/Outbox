@@ -501,6 +501,39 @@ public sealed class NatsOutboxPublisherTests(NatsPublisherFixture fixture) : ICl
         Assert.Contains($"err_code {errCode}", result.Error, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// A stored message's PubAck, also a duplicate, reads as the shared instance; every other reply is read in full, so
+    /// <see cref="NatsOutboxPublisher.Classify(in NatsMsg{PubAckResponse})"/> sees what it saw before.
+    /// </summary>
+    [Theory]
+    [InlineData("""{"stream":"ORDERS","seq":7}""", true)]
+    [InlineData("""{"stream":"ORDERS","domain":"hub","seq":7,"duplicate":true,"val":"x"}""", true)]
+    [InlineData("""{"seq":7,"stream":"ORDERS"}""", true)]
+    [InlineData("""{"stream":"ORDERS","seq":0}""", false)]
+    [InlineData("""{"stream":"","seq":7}""", false)]
+    [InlineData("""{"stream":" ","seq":7}""", false)]
+    [InlineData("{\"stream\":\"\\u004F\",\"seq\":7}", false)]
+    [InlineData("""{"seq":7}""", false)]
+    [InlineData("""{"stream":"ORDERS"}""", false)]
+    [InlineData("""{"error":{"code":503,"err_code":10077,"description":"refused"},"stream":"ORDERS","seq":7}""", false)]
+    [InlineData("""{"stream":"ORDERS","seq":7,"error":{"code":400,"err_code":10054,"description":"too big"}}""", false)]
+    [InlineData("""{"stream":null,"seq":7}""", false)]
+    [InlineData("""[1]""", false)]
+    [InlineData("""not json""", false)]
+    [InlineData("", false)]
+    public void PubAckReader_SharesOnlyAStoredAck(string json, bool shared)
+    {
+        var bytes = new System.Buffers.ReadOnlySequence<byte>(System.Text.Encoding.UTF8.GetBytes(json));
+
+        Assert.Equal(shared, NatsPubAckReader.IsStored(bytes));
+        PubAckResponse? read;
+        try { read = NatsPubAckReader.Default.Deserialize(bytes); }
+        catch (Exception) { Assert.False(shared); return; }
+        Assert.Equal(shared, ReferenceEquals(read, NatsPubAckReader.Stored));
+        if (shared) Assert.Equal(OutboxPublishStatus.Published, NatsOutboxPublisher.Classify(new NatsMsg<PubAckResponse>("s", null, 0, null, read, null)).Status);
+        else if (read?.Error is { } error) Assert.Equal(NatsJSJsonSerializer<PubAckResponse>.Default.Deserialize(bytes)!.Error!.ErrCode, error.ErrCode);
+    }
+
     /// <summary>The type header is made once per type id and does not follow the thread's culture.</summary>
     [Fact]
     public void TypeName_IsOneInvariantStringPerTypeId()
