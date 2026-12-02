@@ -43,7 +43,7 @@ public abstract class OutboxChainedReadTests(LayoutDatabases databases, OutboxSt
     }
 
     private NpgsqlOutboxStore Store(NpgsqlDataSource source, bool lanes) =>
-        lanes ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Layout = Layout } : PooledStore(source);
+        lanes ? new NpgsqlLaneOutboxStore(source, lanes: 2) { Layout = Layout, Completion = OutboxCompletion.MarkProcessed } : PooledStore(source);
 
     private static Guid[] IdsOf(IOutboxReadBatch batch) => batch.Messages.Select(m => m.Id).ToArray();
 

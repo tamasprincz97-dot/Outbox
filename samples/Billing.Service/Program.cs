@@ -37,7 +37,7 @@ await using var dispatchDataSource = dispatch.Build();
 var writerMode = Enum.Parse<OutboxWriterMode>(billing["WriterMode"] ?? nameof(OutboxWriterMode.Array)); // Array, Batch or Copy
 builder.Services.AddOutboxStorageLayout(OutboxStorageLayout.Split);   // must match the database (outbox-split.sql)
 builder.Services.AddOutboxPartitioning();                             // must match OutboxPartitioning.EnableSql; runs maintenance
-builder.Services.AddOutboxCompletion(OutboxCompletion.DeleteMessage); // no history: read published counts from the metrics
+// Completion: the default, DeleteMessage. No history: read published counts from the metrics.
 builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode, dispatchDataSource, OutboxDispatchConnections.Lanes);
 builder.Services.AddNpgsqlInboxServices(dataSource);
 builder.Services.Configure<OutboxOptions>(options =>

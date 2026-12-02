@@ -4,6 +4,50 @@ First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 preview
 are published by the manual "Publish to nuget.org" workflow; the "Publish tested packages" workflow, its GitLab feed push
 and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 
+- Changed (default): `OutboxCompletion.DeleteMessage` is the default completion. The dispatcher's save deletes each
+  published message (both tables under Split) instead of setting `processed_on_utc`, in the same commit and with the same
+  count check. This applies to `AddNpgsqlOutboxServices`, `AddOutboxServices<T>` and a store built by hand. The enum's
+  numbers are unchanged (`MarkProcessed` 0, `DeleteMessage` 1, `DeleteInline` 2). To keep the old behaviour:
+  `services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);` (or `Completion = OutboxCompletion.MarkProcessed` on a
+  store you build).
+
+  Evidence: complete at 512 B x 100 on one quiet Linux host, median of 10 rounds: delete 1.067 ms, Wolverine 1.222 ms,
+  MarkProcessed 1.823 ms (experiments-2026-11-12-pr10.md, A1; delete was ahead of Wolverine in 7 of 10 rounds, which that
+  write-up calls level). E12 under SingleTable: 38% to 47% less WAL per message at 256 B to 4 KiB and the mixed profile,
+  about 7% more at 64 KiB (experiments-2026-11-10-e12.md). On the Windows workstation run of 2026-11-27 (complete,
+  512 B x 100, six runs) mark-processed reached 0.82 to 0.95 of Wolverine's throughput in 6 of 6 runs and delete 0.96 to
+  1.13, ahead in 5 of 6: a lead on that host, not a verdict.
+
+  Cost: no history of published messages (read published counts from the `outbox.messages_*` counters), and
+  `OutboxOptions.ProcessedRetentionDuration` deletes nothing; with partitioning it still sets when a partition may be
+  dropped. At 8 KB payloads the delete was 1.5x slower than MarkProcessed (2.635 against 1.765 ms, pr10), because it also
+  removes the TOAST chunks. `DeleteInline` is meant to address that and has no numbers. Retries, dead letters, replay,
+  retention of dead letters and inbox rows, and inbox deduplication are unchanged.
+
+  Still owed (measurement-plan-2026-12-02.md, A1): the quiet-host run of gate O1 in `benchmarks/Outbox.Gates/gates.py` and
+  numbers for `DeleteInline`. Comparison rows, gates, experiments and `Princz.Outbox.Benchmark` classes that measured
+  the old default under a name that implies it (`Princz`, `PrinczDispatcher-*` without `delete`,
+  `QueryAndMarkProcessedOutboxBatchBenchmark`, the experiment arms) pin `MarkProcessed`, so their cells and
+  base-against-head comparisons keep their meaning. `samples/Orders.Worker` pins it too (it shows processed history and
+  retention); `samples/Billing.Service` takes the default. Tests: the registration tests check the default through both
+  registrations, on a store built by hand, and with `AddOutboxCompletion(MarkProcessed)` and `DeleteInline`; new
+  `RetentionTests.DefaultCompletion_LeavesNothingProcessed_AndRetentionStillPurgesDeadLetters`. Tests that run the
+  default end to end (inbox end to end, bring-your-own context, two dispatchers, overlapping batches, the dispatch data
+  source) assert the rows are gone; tests that read each row's outcome back (publisher dispatch, worker, chained reads,
+  FIFO order, processed retention) ask for `MarkProcessed`.
+- Changed (AMQP 1.0, N25), measured as a micro benchmark only, on a Windows workstation on 2026-11-27 ([results of
+  2026-11-27](unmeasured-items-results-2026-11-27.md), section 4.4; times only, a lead on that host): the publisher no
+  longer takes a DotNext `AsyncReaderWriterLock` around every send. A send counts itself in with an interlocked increment
+  and reads a gate flag, as the AMQP 0.9.1 publisher does (`TryEnter`, `Leave`); only `PublishAloneAsync` closes the gate
+  and waits for the sends in flight to end. The package no longer depends on DotNext.Threading. `N25_Amqp10SendGate`, gate alone and no send: 0.262 times the lock's time at
+  1 thread, 0.177 at 2, 0.093 at 4 and 0.091 at 8, in 10 of 10 rounds, 0 B allocated in both arms. The end-to-end effect
+  has not been measured: a send waits for a broker round trip, against tens of nanoseconds for the gate. The guarantees are
+  kept: a message alone overlaps no other send and no other message alone, sends that arrive meanwhile wait for it and
+  report `NotSent` at their deadline, disposal refuses new sends, waits for every send counted in and then closes the
+  links, and sends held back at disposal report the disposed outage. One difference: messages alone and the sends held
+  back behind them are no longer served in arrival order once it ends; whoever gets the gate first goes next. The send path
+  allocates as before (a test with a send that completes at once, in a cloud container: 720 B per message before and
+  after, on both paths; a message alone that has to wait allocates its wake-up signals). New tests without a broker: `RabbitMqAmqp10SendGateTests`.
 - Docs: the guide's "Choosing how to publish to MassTransit consumers" compares `MassTransitOutboxPublisher` with the direct
   RabbitMQ publisher and its MassTransit envelope, with the publishers-lane numbers of 2026-11-27 (allocation per message 26x
   to 457x, throughput a lead), a decision table and two charts drawn by `charts/make_choice_charts.py`.

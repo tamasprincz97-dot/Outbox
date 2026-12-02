@@ -276,6 +276,7 @@ internal static class Program
         services.AddSingleton(serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(producerSource, dispatchDataSource: dispatchSource, writerMode: OutboxWriterMode.Array);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {

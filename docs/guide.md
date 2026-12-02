@@ -180,16 +180,28 @@ dispatcher alone applies this rule: it hands the store each failure's delay
 `OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
 versions must be recreated (see the release notes).
 
-By default (`OutboxCompletion.MarkProcessed`) a published message keeps its row, with
-`processed_on_utc` set, until the cleanup service deletes it after `ProcessedRetentionDuration`.
-`services.AddOutboxCompletion(OutboxCompletion.DeleteMessage)` deletes the message in the batch's
-save instead, with the same count check and in the same commit. In experiment E4 that wrote
-35-47% less WAL at 512 B payloads, halved dead tuples and made cleanup almost free, because the
-payload is never rewritten. The cost is history: published messages leave no row to audit or
-query, and `ProcessedRetentionDuration` has no effect. Retries, dead letters and replay are the
-same in both modes, and inbox deduplication does not use outbox rows. It works with
+By default (`OutboxCompletion.DeleteMessage`) the batch's save deletes each published message,
+with a count check, in the same commit. The payload is never rewritten and cleanup has nothing
+to delete for it. In experiment E12 that wrote 38% to 47% less WAL than marking the row below
+64 KiB payloads, and on a quiet host a complete of 100 messages of 512 B took 1.067 ms, against
+1.222 ms for Wolverine and 1.823 ms for `MarkProcessed`. At 8 KB payloads the delete was 1.5x
+slower than `MarkProcessed`, because it also removes the payload's TOAST chunks. The cost is
+history: published messages leave no row to audit or query, so read published counts from the
+`outbox.messages_*` counters, and `ProcessedRetentionDuration` deletes nothing.
+
+To keep published rows, with `processed_on_utc` set, until the cleanup service deletes them
+after `ProcessedRetentionDuration` (the default before 0.1.0):
+
+```csharp
+services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
+```
+
+`DeleteInline` deletes rows stored inline and marks larger ones; it has not been measured yet.
+Retries, dead letters and replay are the same in every mode, dead letters still go after
+`FailedRetentionDuration`, and inbox deduplication does not use outbox rows. The mode works with
 `AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection modes; a store you build
-yourself takes `Completion = ...`.
+yourself takes `Completion = ...`. See [Completion mode](performance/options.md#completion-mode)
+for the measurements and their limits.
 
 The `outbox.oldest_pending_age` gauge reports the age of the oldest message that could be
 dispatched now: the oldest fresh one, or the retry due longest. Retries still waiting for their time do

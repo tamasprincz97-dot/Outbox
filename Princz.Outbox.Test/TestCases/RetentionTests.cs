@@ -30,8 +30,8 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
     [InlineData(true)]
     public async Task CleanupService_DeletesProcessedRowsPastRetention_LeavesRecentRows(bool npgsqlPath)
     {
-        // Arrange
-        await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+        // Arrange: processed retention needs processed rows, so this dispatches with MarkProcessed (not the default).
+        await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory, completion: OutboxCompletion.MarkProcessed);
         var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
 
         using var setupContext = dbFactory.CreateDbContext();
@@ -89,6 +89,57 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         // Under Split no orphan record or state row is left behind either.
         foreach (var table in new[] { Tables.FirstInsert, Tables.State })
             Assert.Equal(5L, await assertContext.Database.SqlQueryRaw<long>($"SELECT count(*) AS \"Value\" FROM {table}").SingleAsync());
+    }
+
+    // Under the default completion nothing is marked processed: published rows are gone at once, the processed purge finds
+    // nothing, and dead letters still wait for FailedRetentionDuration and then go from every table.
+    [Fact]
+    public async Task DefaultCompletion_LeavesNothingProcessed_AndRetentionStillPurgesDeadLetters()
+    {
+        await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
+        var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
+        using (var setupContext = dbFactory.CreateDbContext())
+        {
+            await setupContext.Database.ExecuteSqlRawAsync(Tables.Truncate);
+            await setupContext.Database.ExecuteSqlRawAsync("TRUNCATE data.products CASCADE");
+        }
+        await TestDataFactory.CreateTestData(dbFactory, count: 5);
+
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var npgsql = NpgsqlPath(source, Layout);
+        var store = (NpgsqlOutboxStore)npgsql.GetRequiredService<IOutboxStore>();
+        Assert.Equal(OutboxCompletion.DeleteMessage, store.Completion);
+        await using (var batch = await store.ReadBatchAsync(10))
+        {
+            var ids = batch.Messages.Select(m => m.Id).ToArray();
+            Assert.Equal(5, ids.Length);
+            // Three published, two dead-lettered (a null delay).
+            Assert.Equal(new OutboxSavedOutcomes(3, 2, 0), await batch.SaveAsync(ids[..3],
+                ids[3..].Select(id => new OutboxRetry(id, 0, "terminal", null)).ToArray()));
+        }
+        Assert.Equal(2L, await CountAsync(source, Tables.State));
+        Assert.Equal(2L, await CountAsync(source, Tables.FirstInsert));
+        var backlog = await store.GetBacklogAsync();
+        Assert.Null(backlog.OldestPending);
+        Assert.Equal(2L, backlog.DeadLetters);
+
+        var retention = npgsql.GetRequiredService<IOutboxRetention>();
+        var later = DateTime.UtcNow.AddMinutes(1);
+        // Dead letters inside their retention stay; there is nothing processed to purge.
+        var kept = await retention.PurgeAsync(later, DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(-1), 100);
+        Assert.Equal((0, 0), (kept.Processed, kept.Failed));
+        Assert.Equal(2L, await CountAsync(source, Tables.State));
+
+        var purged = await retention.PurgeAsync(later, later, DateTime.UtcNow.AddDays(-1), 100);
+        Assert.Equal((0, 2), (purged.Processed, purged.Failed));
+        Assert.Equal(0L, await CountAsync(source, Tables.State));
+        Assert.Equal(0L, await CountAsync(source, Tables.FirstInsert));
+    }
+
+    private static async Task<long> CountAsync(NpgsqlDataSource source, string table)
+    {
+        await using var command = source.CreateCommand($"SELECT count(*) FROM {table}");
+        return (long)(await command.ExecuteScalarAsync())!;
     }
 
     private sealed class LaterClock(TimeSpan ahead) : TimeProvider

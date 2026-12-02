@@ -90,7 +90,7 @@ internal static class SerializationComparison
         consumer.ReceivedAsync += async (_, _) => await received.Writer.WriteAsync(true);
         await reader.BasicConsumeAsync(Queue, autoAck: true, consumer);
         await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = Queue, ChannelCount = 4 });
-        var store = new NpgsqlPooledOutboxStore(db);
+        var store = new NpgsqlPooledOutboxStore(db) { Completion = OutboxCompletion.MarkProcessed }; // the old default, pinned
         var raw = new List<Sample>(); var footprints = new List<Footprint>();
         try
         {

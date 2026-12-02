@@ -119,6 +119,7 @@ internal static class Program
         services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         await using var notifySource = Source(cs, "e13-notify", 4);
         if (arm == "notify") services.AddOutboxListenNotify(notifySource, Channel);
         await InTransactionNotify(admin, arm == "intx");
@@ -225,6 +226,7 @@ internal static class Program
             services.AddLogging(l => l.SetMinimumLevel(LogLevel.Warning));
             services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
             services.AddNpgsqlOutboxServices(source);
+            services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
             if (arm == "notify") services.AddOutboxListenNotify(source, Channel);
             await InTransactionNotify(source, arm == "intx");
             await using var provider = services.BuildServiceProvider();

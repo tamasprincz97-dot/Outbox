@@ -54,7 +54,7 @@ internal static class CrashComparison
             await uow.CommitAsync(); saved.CommitPending();
         }
 
-        await using var store = new NpgsqlPooledOutboxStore(dispatch);
+        await using var store = new NpgsqlPooledOutboxStore(dispatch) { Completion = OutboxCompletion.MarkProcessed }; // the old default, pinned
         var handed = new ConcurrentQueue<Guid>(); var acknowledged = new RecordingStore(store);
         var dispatcher = new OutboxDispatcher(acknowledged, new RecordingPublisher(handed), Options.Create(new OutboxOptions { PublishParallelism = 64 }), NullLogger<OutboxDispatcher>.Instance);
         var killed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

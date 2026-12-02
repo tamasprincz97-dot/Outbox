@@ -716,7 +716,7 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
                 await unitOfWork.CommitAsync();
             }
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
             var result = await Dispatcher(store, publisher, batchPublish: true).DispatchAsync();
 
@@ -749,7 +749,7 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
             var (_, subject) = await NatsTestServer.CreateStreamAsync(connection);
             await using var publisher = new NatsOutboxPublisher(connection, new NatsOutboxPublisherOptions { Subject = subject });
             await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+            using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
             await SeedAsync(1);
             Assert.Equal(1, (await Dispatcher(store, publisher, batchPublish: false).DispatchAsync()).Acknowledged);
 
@@ -789,7 +789,7 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
             w.ToSubject($"missing_{Guid.NewGuid():N}").RetryMissingDestinationAfter(TimeSpan.FromMinutes(2)));
         await using var publisher = new NatsOutboxPublisher(connection, new() { Subject = subject, WireFormats = formats });
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await SeedAsync(1);
 
         var result = await Dispatcher(store, publisher, batchPublish: true).DispatchAsync();

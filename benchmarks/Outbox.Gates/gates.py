@@ -52,6 +52,8 @@ DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
 # Decision O-3: each default Princz row against each Wolverine target of its lane, all on this build, one row per process.
+# The storage step's "Princz" row pins OutboxCompletion.MarkProcessed (the default when O-3 was decided), so O3-complete
+# still measures MarkProcessed; DeleteMessage, the default from 0.1.0, is the harness's "Princz-delete" row.
 # The by-design rows (*-asynccommit, Wolverine-native-store-batch, end to end at batch 1 against Wolverine-native,
 # -native-asynccommit and -native-confirmed) are not targets, so they are not measured here.
 STEPS = [

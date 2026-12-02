@@ -16,9 +16,10 @@ public enum OutboxStorageLayout
 /// <summary>What the dispatcher does with a published message. Registration: <c>AddOutboxCompletion</c>.</summary>
 public enum OutboxCompletion
 {
-    /// <summary>Set processed_on_utc; rows stay until retention. Both layouts. Default.</summary>
+    /// <summary>Set processed_on_utc; rows stay until retention (<c>OutboxOptions.ProcessedRetentionDuration</c>), so published
+    /// messages keep a history. Both layouts. Choose it with <c>AddOutboxCompletion(OutboxCompletion.MarkProcessed)</c>.</summary>
     MarkProcessed = 0,
-    /// <summary>Delete the whole message (both tables under Split). No processed history.</summary>
+    /// <summary>Delete the whole message (both tables under Split). No processed history. Default.</summary>
     DeleteMessage = 1,
     /// <summary>
     /// Delete published rows with a PostgreSQL stored payload size of at most 2,000 bytes. Mark larger rows as processed and

@@ -324,6 +324,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(new NullPublisher());
         services.AddNpgsqlOutboxServices(producerSource, dispatchDataSource: dispatchSource, writerMode: OutboxWriterMode.Array);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         services.Configure<OutboxOptions>(o => o.BatchSize = s.Batch);
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();

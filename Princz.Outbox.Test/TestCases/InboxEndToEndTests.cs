@@ -71,14 +71,11 @@ public class InboxEndToEndTests(TestDbInDockerFixture fixture) : InboxDurableTes
             }
             Assert.Equal(3, receivedCount);
 
-            // All 3 outbox messages must have ProcessedOnUtc set
+            // The default completion (DeleteMessage) deleted the 3 outbox rows ...
             using var assertContext = dbFactory.CreateDbContext();
-            var outboxMessages = await assertContext.OutboxMessages.ToListAsync();
-            Assert.Equal(3, outboxMessages.Count);
-            Assert.True(outboxMessages.All(m => m.ProcessedOnUtc != null),
-                "All outbox messages should have ProcessedOnUtc set after processing.");
+            Assert.Empty(await assertContext.OutboxMessages.ToListAsync());
 
-            // inbox_messages table must have 3 dedup rows
+            // ... and the inbox keeps its 3 dedup rows: deduplication does not depend on outbox rows
             var inboxRows = await assertContext.InboxMessages.ToListAsync();
             Assert.Equal(3, inboxRows.Count);
         }

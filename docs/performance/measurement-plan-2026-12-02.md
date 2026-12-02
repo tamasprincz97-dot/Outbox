@@ -126,8 +126,12 @@ quiet host (gate O1)? And what do `DeleteInline`, `DeleteMessage` and `MarkProce
 64 KiB in complete time, WAL bytes per message and dead tuples? `DeleteInline` has never been measured.
 
 Known: complete at 512 B x 100 on a quiet host: delete 1.067 ms, Wolverine 1.222 ms, MarkProcessed 1.823 ms. Delete
-writes 38% to 47% less WAL (E4). Delete is 1.5x slower than MarkProcessed at 8 KB. On the workstation mark-processed ran
-at 0.82 to 0.95 of Wolverine in 6 of 6 runs and delete at 1.03 to 1.13.
+writes 38% to 47% less WAL (E12). Delete is 1.5x slower than MarkProcessed at 8 KB. On the workstation mark-processed ran
+at 0.82 to 0.95 of Wolverine in 6 of 6 runs and delete at 0.96 to 1.13, ahead in 5 of 6 (corrected 2026-12-02 from
+`lanes-cells.csv`: run r2-base had 0.96).
+
+Decided 2026-12-02, before this run: `DeleteMessage` is the default from 0.1.0 (release notes, "Changed (default)"). The
+run below is still owed; the `Princz` rows pin `MarkProcessed`, so the commands measure what they did before.
 
 **Commands.**
 
@@ -186,8 +190,9 @@ minutes once it exists.
 rounds and by a median of at least 3% (`dedicated`) in all four cells. `DeleteInline` becomes the default when O1 is
 met, its WAL per message at 512 B and 2 KiB is at least 25% below `MarkProcessed`'s, and at 8 KiB and 64 KiB (rows it
 marks processed, as `MarkProcessed` does) its complete time is not behind `MarkProcessed` by more than 3% in the
-step 2 samples and its WAL not above by more than 5%. O1 not met at 512 B: the default stays `MarkProcessed` and
-`DeleteInline` stays opt-in. `DeleteMessage` stays opt-in either way (it loses at 8 KB).
+step 2 samples and its WAL not above by more than 5%. O1 not met at 512 B: `DeleteInline` stays opt-in. (Written before
+the 2026-12-02 decision; the default is now `DeleteMessage`, so the rule decides between `DeleteInline` and `DeleteMessage`,
+and `MarkProcessed` stays the opt-in for history.)
 
 **Decides.** The completion default (decision O-1). options.md "Completion mode" and the gates README get the numbers;
 O1 leaves `CHECKS` when decided.

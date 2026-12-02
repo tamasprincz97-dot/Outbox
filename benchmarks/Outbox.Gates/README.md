@@ -22,8 +22,9 @@ each check is `faster` with the Wolverine row as A, the Princz row as B and nine
 
 The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-store-batch`, and end to end at batch 1 against
 `Wolverine-native`, `-native-asynccommit` and `-native-confirmed`) are by design, not targets, so no arm measures them.
-Use ten quiet-host rounds for O-1. The default remains `MarkProcessed` until the owner evaluates the 512 B paired results
-and confirms that the 8 KiB lead holds.
+Use ten quiet-host rounds for O-1. `DeleteMessage` became the default in 0.1.0 without this run; the run is still owed
+(measurement plan A1) and decides whether `DeleteInline` should replace it. The `Princz` arm pins `MarkProcessed`, so
+`O3-complete` keeps measuring the mode it measured before the change.
 
 The items B1, C1, C2, E1, A1 and A2 were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in

@@ -65,7 +65,9 @@ internal static class BrokerComparison
         await rawReader.BasicConsumeAsync(RawQueue, autoAck: true, rawConsumer);
         await using var rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(rawConnection, new RabbitMqOutboxPublisherOptions { RoutingKey = RawQueue, ChannelCount = 4 });
         OutboxDispatcher Dispatcher(IOutboxStore store, int batchSize, int parallelism, bool batch = false, IOutboxPublisher? publisher = null) => new(store, publisher ?? rawPublisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism, BatchPublish = batch }), NullLogger<OutboxDispatcher>.Instance);
-        NpgsqlPooledOutboxStore DispatchStore() => new(dispatchDb);
+        // MarkProcessed, the library default when these rows were named; pinned now that DeleteMessage is the default, so only
+        // the rows with delete in their name delete.
+        NpgsqlPooledOutboxStore DispatchStore() => new(dispatchDb) { Completion = OutboxCompletion.MarkProcessed };
         // Started in Initialize and disposed after their row; each dispatcher is made at the row's first operation, after the start.
         var kafka = new KafkaEndpoint("PrinczDispatcher-kafka-p16", received.Writer, expected);
         var kafkaBatch = new KafkaEndpoint("PrinczDispatcher-kafka-p16-batch", received.Writer, expected);
@@ -85,7 +87,7 @@ internal static class BrokerComparison
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p16-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p64", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-p64-batch", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64, batch: true)),
-            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDispatchDb), name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
+            new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDispatchDb) { Completion = OutboxCompletion.MarkProcessed }, name: "PrinczDispatcher-p64-asynccommit", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
             new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(dispatchDb) { Completion = OutboxCompletion.DeleteMessage }, name: "PrinczDispatcher-p64-delete", dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 64)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafka-p16", endpoint: kafka, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, publisher: kafka.Publisher)),
             new PrinczAdapter(db, customStore: DispatchStore(), name: "PrinczDispatcher-kafka-p16-batch", endpoint: kafkaBatch, brokerBoundary: KafkaBoundary, dispatcher: (store, batchSize) => Dispatcher(store, batchSize, 16, batch: true, publisher: kafkaBatch.Publisher)),

@@ -89,7 +89,7 @@ internal sealed class NpgsqlOutboxSaveCommand : IPooledResettable
 
     internal const string CustomPlansSql = "SET LOCAL plan_cache_mode = force_custom_plan";
 
-    internal NpgsqlOutboxSaveCommand(OutboxLayoutSql sql, OutboxCompletion completion = OutboxCompletion.MarkProcessed, bool customPlans = false, bool keepConnection = false)
+    internal NpgsqlOutboxSaveCommand(OutboxLayoutSql sql, OutboxCompletion completion = OutboxCompletion.DeleteMessage, bool customPlans = false, bool keepConnection = false)
     {
         _completeSql = sql.CompleteSql(completion);
         _markSql = completion == OutboxCompletion.DeleteInline ? sql.Complete : null;
