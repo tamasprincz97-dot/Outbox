@@ -71,15 +71,15 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     /// <summary>
-    /// Pins today's end-of-drain barrier: the worker awaits the whole drain before it reads the notifier again, so a row
-    /// committed after the other lanes went idle waits for the hung batch, at most <see cref="OutboxOptions.PublishBatchTimeout"/>.
+    /// E2: a hung batch holds only its own lane. A row committed after the other lanes went idle is claimed by an idle lane
+    /// on the signal, not after the hang (which <see cref="OutboxOptions.PublishBatchTimeout"/> bounds).
     /// </summary>
     [Fact]
-    public async Task ARowCommittedWhileOneLaneHangs_IsNotClaimedUntilTheHangEnds()
+    public async Task ARowCommittedWhileOneLaneHangs_IsClaimedByAnIdleLane()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // The first read takes rows 1-2 (full, so two lanes start). Whichever lane claims while 3 rows remain gets a full batch
-        // whose first row hangs; the other gets the last row, a partial batch, and exits.
+        // The first read takes rows 1-2 (full, so two lanes run). Whichever lane claims while 3 rows remain gets a full batch
+        // whose first row hangs; the other gets the last row, a partial batch, and goes idle.
         var store = new Store(5) { MarkFirstRowWhenRemaining = 3 };
         var publisher = new Publisher { HoldMarked = release.Task };
         await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; });
@@ -87,22 +87,160 @@ public sealed class OutboxDrainAndMetricsTests
         await worker.StartAsync(default);
         try
         {
-            // Rows 1-2 and the partial lane's row are saved: the second lane has exited, the hung lane holds the drain.
+            // Rows 1-2 and the partial lane's row are saved; the hung batch's two rows are not.
             await store.WaitForCompletedAsync(3);
             Assert.Equal(3, store.Reads);
 
             store.Add(1);
             provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
-            await Task.Delay(500);
 
-            // Task E2 flips this: a lane that waits on the notifier during the hang claims and publishes the late row.
-            Assert.Equal(3, store.Reads);
-            Assert.Equal(1, store.Remaining);
+            // The late row is published and saved while the hang still holds the other lane.
+            await store.WaitForCompletedAsync(4);
+            Assert.Equal(0, store.Remaining);
+            Assert.False(release.Task.IsCompleted);
         }
         finally { release.TrySetResult(); }
 
-        // The hung batch saves; its lane reads again and claims the late row, then the drain ends.
         await store.WaitForCompletedAsync(6);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>The R9 "first" case: the batch an idle worker claims first hangs, and rows committed meanwhile still go out.</summary>
+    [Fact]
+    public async Task AWakeDuringAHungFirstRead_StartsAnotherLane()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(1);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 4; o.BatchSize = 2; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // The startup wake's only read claims row 1, a partial batch whose publish hangs.
+            await store.WaitForReadsAsync(1);
+            store.Add(1);
+            provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+
+            await store.WaitForCompletedAsync(1);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(2);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// The R9 "first" case as the harness runs it: a backlog committed with one signal, and the full batch claimed first hangs.
+    /// A full read already says rows may be left, so the other lanes start before its publish, not after its save.
+    /// </summary>
+    [Fact]
+    public async Task AFullFirstBatchThatHangs_DoesNotHoldBackTheRestOfTheBacklog()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(6);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; o.PublishParallelism = 1; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // Rows 3-6: two more batches through the other lane while the first batch hangs on row 1.
+            await store.WaitForCompletedAsync(4);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(6);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// Full batches of rows this process cannot publish make no progress, and a drain stops on them instead of reading them in
+    /// a tight loop. A full read fills the free slots before its publish, so after one wave of reads that made no progress the
+    /// drain stops fanning out on full reads until a batch makes progress again.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task FullBatchesOfUnknownTypes_AreNotReadInALoop(int concurrentBatches)
+    {
+        var store = new Store(100_000);
+        await using var provider = Worker(store, new Publisher { UnknownTypeId = 1 }, o => { o.ConcurrentBatches = concurrentBatches; o.BatchSize = 10; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForReadsAsync(1);
+        await Task.Delay(500);
+        await worker.StopAsync(default);
+
+        // The startup wake reads one wave at most: the first read, and the lanes its full read started.
+        Assert.InRange(store.Reads, 1, concurrentBatches);
+    }
+
+    /// <summary>
+    /// Wakes that arrive while a lane runs wait a short grace for a lane to free before a free slot serves them, so commits
+    /// that come close together still share a read instead of costing one read each.
+    /// </summary>
+    [Fact]
+    public async Task WakesCloseTogetherDuringAHang_ShareARead()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(1);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 10; });
+        var notifier = provider.GetRequiredService<IOutboxNotifier>();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            await store.WaitForReadsAsync(1);
+            for (var i = 0; i < 4; i++)
+            {
+                store.Add(1);
+                notifier.SignalNewMessages();
+                await Task.Delay(20);
+            }
+            await store.WaitForCompletedAsync(4);
+            // Commits 20 ms apart fall within the grace: they share at most two reads after the first, not one read each.
+            Assert.InRange(store.Reads, 2, 3);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(5);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// A wake that finds every lane busy is not lost: the first lane to come back partial reads once more instead of going
+    /// idle, so the row committed with it goes out without another signal.
+    /// </summary>
+    [Fact]
+    public async Task AWakeWhileEveryLaneIsBusy_IsServedWhenALaneFrees()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publisher = new Publisher { Hold = _ => release.Task };
+        var store = new Store(1);
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; });
+        var notifier = provider.GetRequiredService<IOutboxNotifier>();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // Lane one holds row 1 (partial). A wake starts lane two, which holds row 2 (partial). Both lanes are busy.
+            await store.WaitForReadsAsync(1);
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await store.WaitForReadsAsync(2);
+
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await Task.Delay(200);
+            Assert.Equal(2, store.Reads);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(3);
         await worker.StopAsync(default);
         Assert.Equal(0, store.Remaining);
     }

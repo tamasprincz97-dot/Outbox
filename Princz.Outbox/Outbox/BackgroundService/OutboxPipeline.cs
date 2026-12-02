@@ -1,6 +1,8 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
+using System.Threading.Tasks.Sources;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -81,8 +83,15 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     /// lane also claims the lane's next batch (<see cref="IOutboxReadBatch.SaveAndReadNextAsync"/>), so a draining lane pays
     /// one database round trip per batch.
     /// </summary>
-    internal ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct) =>
-        (Interlocked.Exchange(ref _idleDrain, null) ?? new Drain(this)).RunAsync(ct);
+    internal ValueTask<OutboxDrainResult> DrainAsync(CancellationToken ct) => DrainAsync(null, ct);
+
+    /// <summary>
+    /// The background worker's drain: with a <paramref name="relay"/> and more than one lane, each lane holds a slot only
+    /// until it ends, a full read fills the free slots before its batch publishes, and a wake that arrives during the drain
+    /// is served by a free slot, so a hung batch delays only its own lane instead of every row committed during the hang.
+    /// </summary>
+    internal ValueTask<OutboxDrainResult> DrainAsync(OutboxWakeRelay? relay, CancellationToken ct) =>
+        (Interlocked.Exchange(ref _idleDrain, null) ?? new Drain(this)).RunAsync(relay, ct);
 
     /// <summary>
     /// A partial batch means no other row of its lane was eligible and unlocked, so another read would come back empty. New
@@ -104,12 +113,18 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 
     /// <summary>
     /// One drain's shared state: its lanes add their outcomes and report errors under its lock. It keeps its lane and chain
-    /// arrays for the next drain, so a warm drain allocates nothing of its own. A lane loops inside one method rather than
-    /// calling an async helper per batch: a pooled box is returned on whichever thread the batch finished on, so every extra
-    /// box per batch is another chance to miss the pool's per-thread cache.
+    /// arrays, its wait and its timer for the next drain, so a warm drain allocates nothing of its own. A lane loops inside
+    /// one method rather than calling an async helper per batch: a pooled box is returned on whichever thread the batch
+    /// finished on, so every extra box per batch is another chance to miss the pool's per-thread cache.
     /// </summary>
-    private sealed class Drain(OutboxPipeline pipeline)
+    private sealed class Drain(OutboxPipeline pipeline) : IOutboxFullReadObserver, IOutboxWakeSink, IValueTaskSource
     {
+        // How long a wake that arrives while lanes run waits for one of them to free before a free slot serves it: long
+        // enough that commits close together share a read (as they did when the worker waited for the whole drain), far
+        // shorter than a hang. Without it, every wake under steady load cost a read of its own (R9 every: 4.5 times the
+        // reads, 7% less capacity).
+        private static readonly TimeSpan WakeGrace = TimeSpan.FromMilliseconds(50);
+
         private readonly Lock _lock = new();
         // ! RunAsync sets it before anything reads it.
         private OutboxOptions _settings = null!;
@@ -118,12 +133,61 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         private Exception? _error;
         private ValueTask[] _lanes = [];
         private OutboxChainedRead?[] _chains = [];
+        // The relayed drain's state, under the lock. A slot is active from its lane's start until the coordinator has awaited
+        // the lane, and ended once the lane has returned.
+        private bool[] _active = [];
+        private bool[] _ended = [];
+        private int _running;
+        private bool _fanOut;
+        private bool _wakeWaiting;
+        private long _wakeSince;
+        // The coordinator's wait: set by a lane that ends, a full read, a wake or the grace timer.
+        private ManualResetValueTaskSourceCore<bool> _changed = new() { RunContinuationsAsynchronously = true };
+        private bool _armed;
+        private Timer? _grace;
+        // A full batch made no progress, and none has since: full reads stop fanning out. Kept from drain to drain, so a wake
+        // does not start a wave over the same rows each time.
+        private bool _fullWithoutProgress;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        internal async ValueTask<OutboxDrainResult> RunAsync(CancellationToken ct)
+        internal async ValueTask<OutboxDrainResult> RunAsync(OutboxWakeRelay? relay, CancellationToken ct)
         {
             _settings = pipeline._options.Value;
             _ct = ct;
+            var count = _settings.ConcurrentBatches;
+            if (_lanes.Length != count)
+            {
+                _lanes = new ValueTask[count];
+                _chains = new OutboxChainedRead?[count];
+                _active = new bool[count];
+                _ended = new bool[count];
+            }
+            if (relay is not null && count > 1)
+            {
+                relay.Attach(this);
+                try { await RunRelayedAsync(count); }
+                finally { relay.Detach(); }
+            }
+            else await RunWaveAsync(count);
+
+            // All lanes have finished, so the state is no longer shared. An outage is the worker's to handle. A wake the
+            // drain took but did not serve (it stopped on an outage or an error) asks the worker for another drain.
+            var result = new OutboxDrainResult(_total, _total.Released > 0 || _wakeWaiting, _error);
+            _total = default;
+            _error = null;
+            _ct = default;
+            _wakeWaiting = false;
+            Volatile.Write(ref pipeline._idleDrain, this);
+            return result;
+        }
+
+        /// <summary>
+        /// Without a relay (<see cref="OutboxPipeline.DrainAsync(CancellationToken)"/>, or one lane): one read, then every
+        /// lane while batches come back full, and the drain ends when the last lane does.
+        /// </summary>
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask RunWaveAsync(int count)
+        {
             // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
             // start but stop at the gate before reading.
             bool mayHaveMore;
@@ -133,51 +197,152 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                 RecordError(ex);
                 mayHaveMore = false;
             }
-            if (mayHaveMore)
-            {
-                var count = _settings.ConcurrentBatches;
-                if (_lanes.Length != count)
-                {
-                    _lanes = new ValueTask[count];
-                    _chains = new OutboxChainedRead?[count];
-                }
+            if (!mayHaveMore) return;
 #pragma warning disable CA2012 // Each lane is kept in the drain's array and awaited exactly once, below.
-                for (var i = 0; i < count; i++)
-                    _lanes[i] = RunLaneAsync(_settings.ClaimWithSave ? _chains[i] ??= new OutboxChainedRead() : null);
+            for (var i = 0; i < count; i++)
+                _lanes[i] = RunLaneAsync(i, relayed: false);
 #pragma warning restore CA2012
-                // Awaiting each lane once, in turn, waits for all of them; lanes report failures through _error.
-                for (var i = 0; i < count; i++)
-                {
-                    try { await _lanes[i]; }
-                    catch (Exception ex) { RecordError(ex); }
-                    _lanes[i] = default;
-                }
+            // Awaiting each lane once, in turn, waits for all of them; lanes report failures through _error.
+            for (var i = 0; i < count; i++)
+            {
+                try { await _lanes[i]; }
+                catch (Exception ex) { RecordError(ex); }
+                _lanes[i] = default;
             }
+        }
 
-            // All lanes have finished, so the state is no longer shared. An outage is the worker's to handle.
-            var result = new OutboxDrainResult(_total, _total.Released > 0, _error);
-            _total = default;
-            _error = null;
-            _ct = default;
-            Volatile.Write(ref pipeline._idleDrain, this);
-            return result;
+        /// <summary>
+        /// The worker's drain: up to <see cref="OutboxOptions.ConcurrentBatches"/> lanes, each in a slot of its own until it
+        /// ends, so a hung batch holds one slot and not the drain. One lane starts. A full read starts a lane in every free
+        /// slot as soon as it comes back, before its batch publishes. A wake relayed while the drain runs goes to the next
+        /// lane that comes back partial, which reads once more; if none does within <see cref="WakeGrace"/>, a free slot
+        /// serves it. The drain ends when no lane runs; a wake still waiting then goes back to the worker.
+        /// </summary>
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask RunRelayedAsync(int count)
+        {
+            var start = 1;
+            while (true)
+            {
+                if (start > 0) StartLanes(start);
+                await CollectEndedLanesAsync(count);
+
+                ValueTask changed;
+                lock (_lock)
+                {
+                    start = LanesToStartLocked(count, out var graceLeft);
+                    if (start > 0 || AnyEndedLocked(count)) continue;
+                    if (_running == 0) break;
+                    if (graceLeft > TimeSpan.Zero) (_grace ??= CreateGraceTimer()).Change(graceLeft, Timeout.InfiniteTimeSpan);
+                    _changed.Reset();
+                    _armed = true;
+                    changed = new ValueTask(this, _changed.Version);
+                }
+                await changed;
+            }
+        }
+
+        // Free slots to fill while a lane runs: all of them after a full read, one for a waiting wake once its grace is over.
+        // None once an outage or an error stops reads, and none once no lane runs: the drain then ends, and a waiting wake
+        // goes back to the worker through MayHaveMore, so the worker counts and logs drains as before and a drain's totals
+        // stay bounded under steady traffic. graceLeft is how long a waiting wake still gives the running lanes.
+        private int LanesToStartLocked(int count, out TimeSpan graceLeft)
+        {
+            graceLeft = TimeSpan.Zero;
+            if (!MayReadLocked() || _running == 0)
+            {
+                _fanOut = false;
+                return 0;
+            }
+            var free = 0;
+            for (var i = 0; i < count; i++)
+                if (!_active[i]) free++;
+            if (free == 0)
+            {
+                // Every lane runs: they read on while their batches come back full, so the fan-out has nothing to add. With
+                // a lane that has ended but is not collected yet, its slot frees in a moment: keep the fan-out for it.
+                if (_running == count) _fanOut = false;
+                return 0;
+            }
+            if (_fanOut)
+            {
+                _fanOut = false;
+                return free;
+            }
+            if (!_wakeWaiting) return 0;
+            graceLeft = WakeGrace - Stopwatch.GetElapsedTime(_wakeSince);
+            if (graceLeft > TimeSpan.Zero) return 0;
+            graceLeft = TimeSpan.Zero;
+            _wakeWaiting = false;
+            return 1;
+        }
+
+        private bool AnyEndedLocked(int count)
+        {
+            for (var i = 0; i < count; i++)
+                if (_ended[i]) return true;
+            return false;
+        }
+
+        private void StartLanes(int start)
+        {
+            for (var i = 0; i < _active.Length && start > 0; i++)
+            {
+                lock (_lock)
+                {
+                    if (_active[i]) continue;
+                    _active[i] = true;
+                    _running++;
+                }
+                start--;
+#pragma warning disable CA2012 // Kept in the drain's array and awaited exactly once, in CollectEndedLanesAsync.
+                _lanes[i] = RunLaneAsync(i, relayed: true);
+#pragma warning restore CA2012
+            }
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-        private async ValueTask RunLaneAsync(OutboxChainedRead? chain)
+        private async ValueTask CollectEndedLanesAsync(int count)
         {
+            for (var i = 0; i < count; i++)
+            {
+                lock (_lock)
+                {
+                    if (!_ended[i]) continue;
+                }
+                try { await _lanes[i]; }
+                catch (Exception ex) { RecordError(ex); }
+                _lanes[i] = default;
+                lock (_lock)
+                {
+                    _ended[i] = false;
+                    _active[i] = false;
+                }
+            }
+        }
+
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        private async ValueTask RunLaneAsync(int slot, bool relayed)
+        {
+            var chain = _settings.ClaimWithSave ? _chains[slot] ??= new OutboxChainedRead() : null;
             try
             {
                 while (MayRead())
                 {
                     OutboxDispatchResult result;
-                    try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, _ct); }
+                    try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, relayed ? this : null, _ct); }
                     catch (Exception ex)
                     {
                         RecordError(ex);
                         break;
                     }
-                    if (!AddOutcomes(result)) break;
+                    if (AddOutcomes(result))
+                    {
+                        // Released rows also leave work behind; a full read has already asked for the free slots.
+                        if (relayed) RequestFanOut();
+                        continue;
+                    }
+                    if (!relayed || !TakeWaitingWake()) break;
                 }
             }
             finally
@@ -192,19 +357,101 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                         lock (_lock) _error ??= ex;
                     }
                 }
+                if (relayed)
+                {
+                    lock (_lock)
+                    {
+                        _running--;
+                        _ended[slot] = true;
+                        SignalLocked();
+                    }
+                }
             }
+        }
+
+        // Lives as long as the drain object, so it must not keep the first drain's execution context (its async locals and
+        // logging scopes). A tick after the drain ended finds nothing armed and does nothing.
+        private Timer CreateGraceTimer()
+        {
+            using (ExecutionContext.SuppressFlow())
+                return new Timer(static state => ((Drain)state!).Signal(), this, Timeout.Infinite, Timeout.Infinite);
+        }
+
+        // A full read, before its publish: a hung publish must not keep the other slots empty while rows are left. Not after
+        // full batches that made no progress (rows of types this process cannot publish): fanning out on those would read
+        // them again and again, which MayHaveMore exists to prevent.
+        void IOutboxFullReadObserver.OnFullRead()
+        {
+            lock (_lock)
+            {
+                if (_fullWithoutProgress) return;
+            }
+            RequestFanOut();
+        }
+
+        // Called under the relay's lock; takes only the drain's, which never calls the relay while held.
+        void IOutboxWakeSink.OnWake()
+        {
+            lock (_lock)
+            {
+                if (!_wakeWaiting) _wakeSince = Stopwatch.GetTimestamp();
+                _wakeWaiting = true;
+                SignalLocked();
+            }
+        }
+
+        private void RequestFanOut()
+        {
+            lock (_lock)
+            {
+                if (_fanOut || _running == _active.Length) return;
+                _fanOut = true;
+                SignalLocked();
+            }
+        }
+
+        // A partial batch: the lane reads once more for a wake still waiting to be served.
+        private bool TakeWaitingWake()
+        {
+            lock (_lock)
+            {
+                // After an outage or an error the wake stays, for MayHaveMore to hand back to the worker.
+                if (!_wakeWaiting || !MayReadLocked()) return false;
+                _wakeWaiting = false;
+                return true;
+            }
+        }
+
+        private void Signal()
+        {
+            lock (_lock) SignalLocked();
+        }
+
+        private void SignalLocked()
+        {
+            if (!_armed) return;
+            _armed = false;
+            _changed.SetResult(true);
         }
 
         // The only stop for an outage or an error: a lane asks here before every read, so it never reads past one.
         private bool MayRead()
         {
-            lock (_lock) return _error is null && !_total.PublisherUnavailable;
+            lock (_lock) return MayReadLocked();
         }
+
+        private bool MayReadLocked() => _error is null && !_total.PublisherUnavailable;
 
         /// <summary>Adds a batch's outcomes to the drain's total and says whether its lane should read again.</summary>
         private bool AddOutcomes(in OutboxDispatchResult result)
         {
-            lock (_lock) _total = Add(_total, result);
+            var progress = result.Acknowledged + result.Retried > 0;
+            lock (_lock)
+            {
+                _total = Add(_total, result);
+                if (progress) _fullWithoutProgress = false;
+                else if (result.Acquired >= _settings.BatchSize) _fullWithoutProgress = true;
+            }
             return MayHaveMore(result, _settings.BatchSize);
         }
 
@@ -217,5 +464,12 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                     _error = ex;
             }
         }
+
+        void IValueTaskSource.GetResult(short token) => _changed.GetResult(token);
+
+        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token) => _changed.GetStatus(token);
+
+        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags) =>
+            _changed.OnCompleted(continuation, state, token, flags);
     }
 }
