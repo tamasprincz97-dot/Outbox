@@ -170,14 +170,16 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         private bool _handBack;
         private int _running;
         private bool _fanOut;
+        // The last batch number when the fan-out was asked for: a partial read that started after it drops the request.
+        private long _fanOutAt;
         private bool _wakeWaiting;
         private long _wakeSince;
         // The coordinator's wait: set by a lane that ends, a full read, a wake or the grace timer.
         private ManualResetValueTaskSourceCore<bool> _changed = new() { RunContinuationsAsynchronously = true };
         private bool _armed;
         private ITimer? _grace;
-        // A full batch made no progress, and none has since: full reads stop fanning out. Kept from drain to drain, so a wake
-        // does not start a wave over the same rows each time.
+        // A full batch made no progress in this drain, and none has since: full reads stop fanning out. Reset with each drain:
+        // another process may have taken those rows since, and a stale flag would leave free slots idle behind a hung batch.
         private bool _fullWithoutProgress;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -185,6 +187,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         {
             _settings = pipeline._options.Value;
             _ct = ct;
+            _fullWithoutProgress = false;
             var count = _settings.ConcurrentBatches;
             if (_lanes.Length != count)
             {
@@ -296,13 +299,9 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             var free = 0;
             for (var i = 0; i < count; i++)
                 if (!_active[i]) free++;
-            if (free == 0)
-            {
-                // Every lane runs: they read on while their batches come back full, so the fan-out has nothing to add. With
-                // a lane that has ended but is not collected yet, its slot frees in a moment: keep the fan-out for it.
-                if (_running == count) _fanOut = false;
-                return 0;
-            }
+            // Every slot is taken: a full read's fan-out waits for the first slot to free. The lane that read full may hang
+            // in its publish, so its own next read is no substitute.
+            if (free == 0) return 0;
             if (_fanOut)
             {
                 _fanOut = false;
@@ -368,6 +367,8 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             {
                 while (MayStartBatch(slot))
                 {
+                    // A batch the last save claimed was read before its number, so it says nothing about later reads.
+                    var claimedEarlier = chain?.Next is not null;
                     OutboxDispatchResult result;
                     try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, relayed ? this : null, _ct); }
                     catch (Exception ex)
@@ -381,7 +382,9 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                         if (relayed) RequestFanOut();
                         continue;
                     }
-                    if (!relayed || !TakeWaitingWake(slot)) break;
+                    if (!relayed) break;
+                    if (!claimedEarlier) DropFanOutReadBefore(slot);
+                    if (!TakeWaitingWake(slot)) break;
                 }
             }
             finally
@@ -455,9 +458,21 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 
         private void RequestFanOutLocked()
         {
-            if (_fanOut || _running == _active.Length) return;
+            // Kept while every slot is taken, for the first one to free (LanesToStartLocked).
+            _fanOutAt = _batchSequence;
+            if (_fanOut) return;
             _fanOut = true;
             SignalLocked();
+        }
+
+        // A partial batch read after the fan-out was asked for found every row before it taken: the fan-out has nothing left to
+        // read. One read before it (a lane that was already running) proves nothing, so the request stays for a free slot.
+        private void DropFanOutReadBefore(int slot)
+        {
+            lock (_lock)
+            {
+                if (_batchStarted[slot] > _fanOutAt) _fanOut = false;
+            }
         }
 
         // A partial batch: the lane reads once more for a wake still waiting to be served. While an older batch runs (a hung

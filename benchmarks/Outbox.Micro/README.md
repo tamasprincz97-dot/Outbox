@@ -91,7 +91,9 @@ of the per-block ratios to `Control` with the 10th to 90th percentile, and a tim
 ahead (behind) in at least 90% of the blocks, by a median of at least 5% or twice the `ControlAgain` arm's median
 distance from 1, whichever is larger; else **no difference shown**. On a host that exposes a CPU PMU the pass also
 counts user-mode instructions, cycles and branch misses of the benchmark thread; Latchkey's runners expose none, so there
-it times alone. The pass measures; `micro.py`'s verdicts and recommendations still come from the rounds. Where the two
+it times alone. The script first lets the runner open its counters on no class and times alone if that fails, since
+a visible PMU can still refuse `perf_event_open`. A failed case or launch fails the job (logs and report are still
+kept), and the report fails on CSVs with no row. The pass measures; `micro.py`'s verdicts and recommendations still come from the rounds. Where the two
 disagree, the interleaved pass is the one a process's speed mode cannot move.
 
 ## The dispatcher session

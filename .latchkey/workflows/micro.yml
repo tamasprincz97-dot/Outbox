@@ -121,10 +121,14 @@ jobs:
       - name: Build, then run every micro class interleaved
         run: bash ci/micro-interleaved.sh
 
+      # Also after a failed pass, to show what it measured; it fails on CSVs with no row.
       - name: Report
+        if: always()
         run: |
-          python3 benchmarks/Outbox.Micro/counters.py report results/interleaved/*.csv results/interleaved-report.md
+          status=0
+          python3 benchmarks/Outbox.Micro/counters.py report results/interleaved/*.csv results/interleaved-report.md || status=$?
           cat results/interleaved-report.md
+          exit "$status"
 
       - name: Collect the results
         if: always()

@@ -83,6 +83,14 @@ class Report(unittest.TestCase):
         text = self.run_report({"Control": 100.0, "Fast": 70.0})
         self.assertIn("Instructions ratio", text)
 
+    def test_csvs_without_rows_fail_the_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            empty, header_only, out = Path(d, "empty.csv"), Path(d, "header.csv"), Path(d, "out.md")
+            empty.write_text("")
+            header_only.write_text(",".join(HEADER) + "\n")
+            self.assertEqual(1, counters.main(["report", str(empty), str(header_only), str(out)]))
+            self.assertIn("No measurements", out.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

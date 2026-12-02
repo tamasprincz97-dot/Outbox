@@ -80,6 +80,19 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
     the poll and the relay now end with the worker, which then fails with the notifier's exception.
   - Smaller: the full-read check and its fan-out request share one lock; no lane starts a batch after a host stop; a grace
     wait below 1 ms is rounded up; `OutboxPipeline` is `IDisposable` and releases its idle drain's timer.
+  - A full read while every slot was taken lost its fan-out. With two lanes and a batch size of two, a lane holding a
+    partial batch, three rows committed with one wake, and the other lane's full batch hanging, the last row waited for
+    the next wake, the poll or the hang. The request now waits for the first slot to free. It is dropped once a partial
+    read that started after it comes back, since that read found nothing left (a batch the last save claimed does not
+    count: it was read earlier).
+  - Full batches of unknown types stop the fan-out only for the drain that read them. The flag used to outlive the
+    drain, so after another process took those rows (a rolling deploy), the next drain's hung batch left free slots idle.
+    Within a drain the bound on repeated reads of such rows is unchanged.
+  - Tests: `AFullReadWhileEveryLaneIsBusy_FillsTheFirstSlotToFree` and
+    `UnknownTypesInOneDrain_DoNotStopTheNextDrainsFanOut`. Both time out on the previous code.
+    `ARowCommittedWhileOneLaneHangs_IsClaimedByAnIdleLane` still sees 3 reads, not 4. Not measured: a kept request
+    still costs one read that comes back empty when the full batch took exactly the last rows and no partial read
+    started after it (stall arm, measurement plan B9 and B10).
 
   Not measured for time: the stall arm has not been rerun on this change (see the measurement plan, B9 and B10). Tests
   (`OutboxDrainAndMetricsTests`): `SteadyCommits_EndTheDrainRegularly`, `ABacklogBeyondTheRowLimit_IsDrainedInSeveralDrains`,
@@ -110,6 +123,8 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
   `counters.yml` workflow probes the `xlarge` runner for a PMU and counts instructions of P01 to P06 if it has one.
   Checked in a 4-vCPU cloud container: the time-only pass runs all 61 items; on P06 its A/A arm read 1.002 and 1.003 and
   `ProtoPromiseAsyncLock` 0.57 to 0.58, ahead in every block.
+  Since then (not run on Latchkey yet): the pass opens the runner's counters once before using them and times alone when that fails (a visible PMU can still refuse `perf_event_open`); a failed case or launch now fails the job after the CSVs, logs and report are kept, and `counters.py report` exits 1 on CSVs with no row.
+  `docs/performance/data/protopromise/build.py` labels an EPYC row faster or slower only when nine of ten rounds agree (P04 `InFlight=16` `AsyncPromise`, 8 of 10, is no longer "faster", as the source says), and writes `protopromise-runs.csv` beside its output, refusing an output of that name.
 - Changed (worker, E2): a hung publish no longer holds back the rest of the outbox. With `ConcurrentBatches` above 1:
   - each lane holds a slot only until it ends, not until the whole drain ends;
   - a read that comes back full fills the free slots at once, before its batch publishes (before: after its save), except

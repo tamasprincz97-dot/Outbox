@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # Usage, from the repository root: python3 docs/performance/data/protopromise/build.py docs/performance/data/protopromise/protopromise-all-runs.csv
-# Also writes protopromise-runs.csv beside it.
+# Also writes the run metadata, protopromise-runs.csv, into the output file's directory.
 # Collects every ProtoPromise (P01-P06) measurement into one CSV. Hand-transcribed runs come from
 # docs/performance/protopromise-evaluation-2026-11-22.md at 23d66ab; the 2026-11-27 run is read from micro-items.csv.
-import csv, statistics, sys
-out = sys.argv[1]
+import csv, os, statistics, sys
 rows = []
 def add(run, item, case, arm, ratio=None, lo=None, hi=None, ahead=None, rounds=None, verdict="", ctrl_ns=None, arm_ns=None,
         ctrl_b=None, arm_b=None, instr_lo=None, instr_hi=None, ctime_lo=None, ctime_hi=None, note=""):
@@ -123,14 +122,21 @@ ep = [  # item, case, arm, BDN median gain %, ahead, instr lo/hi, counter-time l
     ("P06", "Waiters=15", "ProtoPromiseAsyncLock", 51.5, 10, .60, .60, .63, .67, 1, 1),
     ("P06", "Waiters=15", "Semaphore", 33.3, 10, .49, .49, .58, .58, 1, 1321),
 ]
+def epyc_verdict(r, ahead, rounds=10):
+    """The 20.2% threshold plus the round rule of micro.py: ahead (behind) in nine of ten rounds."""
+    if r < 1 - 0.202:
+        return "faster" if ahead >= rounds - 1 else f"no difference (ahead in {ahead} of {rounds} rounds)"
+    if r > 1 + 0.202:
+        return "slower" if rounds - ahead >= rounds - 1 else f"no difference (behind in {rounds - ahead} of {rounds} rounds)"
+    return "within noise (20.2%)"
 p02_ratio = {"ProtoTokenOnly": 3.1, "CancelationSourceToBcl": 8.9}
 for item, case, arm, gain, ahead, il, ih, tl, th, cb, ab in ep:
     r = p02_ratio[arm] if gain is None else round(1 - gain / 100, 3)
-    v = "faster" if r < 1 - 0.202 else "slower" if r > 1 + 0.202 else "within noise (20.2%)"
+    v = epyc_verdict(r, ahead)
     add(E, item, case, arm, r, ahead=ahead, rounds=10, verdict=v, ctrl_b=cb, arm_b=ab, instr_lo=il, instr_hi=ih, ctime_lo=tl, ctime_hi=th)
 
 # 6. Workstation, ten rounds (2026-11-27), threshold 5%; every arm including the A/A arm.
-for r in csv.DictReader(open("docs/performance/data/unmeasured-items-2026-11-27/micro-items.csv")):
+for r in csv.DictReader(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "unmeasured-items-2026-11-27", "micro-items.csv"))):
     if not r["item"].startswith("P0"):
         continue
     v = {"faster shown": "faster", "slower shown": "slower"}.get(r["label"], "no difference shown")
@@ -139,12 +145,6 @@ for r in csv.DictReader(open("docs/performance/data/unmeasured-items-2026-11-27/
     add("ws10", r["item"], r["case"], r["arm"], float(r["ratio_median"]), float(r["ratio_min"]), float(r["ratio_max"]),
         int(r["rounds_ahead"]), int(r["rounds"]), v, float(r["control_median_ns"]), float(r["arm_median_ns"]),
         int(float(r["control_bytes"])), int(float(r["arm_bytes"])))
-
-with open(out, "w", newline="") as f:
-    w = csv.DictWriter(f, fieldnames=list(rows[0]))
-    w.writeheader()
-    w.writerows(rows)
-print(len(rows), "rows")
 
 ids=[r["id"] for r in rows]; assert len(ids)==len(set(ids)), "duplicate ids"
 runs=[
@@ -155,5 +155,26 @@ runs=[
  dict(run="epyc10",order=5,label="Reserved cores, 10 rounds + counters",date="2026-11-22",host="AMD EPYC (KVM, PMU exposed), 2 reserved cores",os="Linux 6.8",rounds=10,threshold_pct=20.2,timing="lead",note="only run with hardware counters; P03 gains are the midpoint of two lock cases"),
  dict(run="ws10",order=6,label="Workstation, 10 rounds",date="2026-11-27",host="Ryzen 9 9900X workstation",os="Windows 11",rounds=10,threshold_pct=5,timing="lead; P01 unresolvable",note="every arm including the A/A arm; P01 A/A 0.57 to 1.44"),
 ]
-with open(out.replace("protopromise-all-runs.csv","protopromise-runs.csv"),"w",newline="") as f:
-    w=csv.DictWriter(f,fieldnames=list(runs[0])); w.writeheader(); w.writerows(runs)
+
+
+def runs_path(out):
+    """The metadata file sits beside the measurement file; refuses a measurement file that would be overwritten by it."""
+    path = os.path.join(os.path.dirname(os.path.abspath(out)), "protopromise-runs.csv")
+    if os.path.normcase(path) == os.path.normcase(os.path.abspath(out)):
+        sys.exit(f"build.py: {out} is the run metadata file's name; give the measurements another file name.")
+    return path
+
+
+def main(out):
+    meta = runs_path(out)
+    with open(out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(len(rows), "rows")
+    with open(meta, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(runs[0])); w.writeheader(); w.writerows(runs)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

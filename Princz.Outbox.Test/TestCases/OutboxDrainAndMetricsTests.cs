@@ -219,6 +219,101 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     /// <summary>
+    /// Review of 2026-12-02: a full read while every slot is taken keeps its fan-out for the first slot to free. Lane A holds
+    /// a partial batch; three rows come with one wake; lane B takes two and hangs. When A ends, its slot takes the last row,
+    /// without another wake, the poll, or B.
+    /// </summary>
+    [Fact]
+    public async Task AFullReadWhileEveryLaneIsBusy_FillsTheFirstSlotToFree()
+    {
+        var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bHangs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new GraceClock();
+        var notifier = new CountingNotifier();
+        var store = new Store(1);
+        var publisher = new Publisher
+        {
+            Hold = position => position switch
+            {
+                1 => releaseA.Task,
+                2 => Hang(bHangs, releaseB.Task),
+                _ => Task.CompletedTask
+            }
+        };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; }, clock, notifier);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            await store.WaitForReadsAsync(1);
+            var delivered = notifier.Waits;
+            store.Add(3);
+            notifier.SignalNewMessages();
+            await notifier.WaitForWaitsAsync(delivered + 1);
+            await clock.WaitForTimerWithinAsync(WakeGrace);
+            clock.Advance(WakeGrace);
+            // Lane B's read came back full (its fan-out found no free slot) and its publish hangs.
+            await bHangs.Task.WaitAsync(Patience);
+
+            releaseA.SetResult();
+            await store.WaitForCompletedAsync(2);
+            Assert.Equal(3, store.Reads);
+            Assert.False(releaseB.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseA.TrySetResult();
+            releaseB.TrySetResult();
+        }
+
+        await store.WaitForCompletedAsync(4);
+        await worker.StopAsync(default);
+
+        static Task Hang(TaskCompletionSource started, Task release)
+        {
+            started.TrySetResult();
+            return release;
+        }
+    }
+
+    /// <summary>
+    /// Review of 2026-12-02: rows of unknown types stop a drain's fan-out only within that drain. Another process may take
+    /// them meanwhile (a rolling deploy), and the next drain's full read must fill the free slots before its publish hangs.
+    /// </summary>
+    [Fact]
+    public async Task UnknownTypesInOneDrain_DoNotStopTheNextDrainsFanOut()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drains = new DrainCounter();
+        // The first drain's full batch is of unknown types; the store forgets its rows, as if another process took them.
+        var store = new Store(2);
+        var publisher = new Publisher
+        {
+            UnknownAt = position => position <= 2,
+            Hold = position => position == 3 ? release.Task : Task.CompletedTask
+        };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; }, logging: drains);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            using (var patience = new CancellationTokenSource(Patience))
+                while (drains.Count < 1) await Task.Delay(5, patience.Token);
+
+            store.Add(4);
+            provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+            // The new drain's first batch hangs on its first row; the other lane takes the other two rows.
+            await store.WaitForCompletedAsync(2);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(4);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
     /// Under commits that never pause, a drain with more than one lane still ends: a lane serves a limited number of waiting
     /// wakes in place, then hands back, so the worker counts and logs drains and a drain's totals stay small.
     /// </summary>
@@ -793,6 +888,8 @@ public sealed class OutboxDrainAndMetricsTests
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
         public int? UnknownTypeId { get; init; }
+        /// <summary>Publications at these positions (from 1) report an unknown type.</summary>
+        public Func<int, bool>? UnknownAt { get; init; }
         /// <summary>Holds each row the store marked until this task completes.</summary>
         public Task? HoldMarked { get; init; }
         public int Published => Volatile.Read(ref _published);
@@ -804,7 +901,7 @@ public sealed class OutboxDrainAndMetricsTests
         {
             var position = Interlocked.Increment(ref _position);
             if (Fail) throw new InvalidOperationException("rejected");
-            if (UnknownTypeId is not null) return OutboxPublishResult.UnknownType;
+            if (UnknownTypeId is not null || UnknownAt?.Invoke(position) == true) return OutboxPublishResult.UnknownType;
             if (Hold is not null) await Hold(position);
             if (HoldMarked is not null && message.Content.Span[0] == 1)
             {

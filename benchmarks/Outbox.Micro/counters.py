@@ -7,7 +7,7 @@ apart on this host; a candidate whose range lies wholly outside 1 +/- that sprea
 
 Usage: python counters.py report <csv> [<csv> ...] <out.md> [--threshold 0.05]
 The CSVs may come from a host without CPU counters (`counters --time-only`): their counter columns are 0, and the report
-then shows time alone. Each candidate gets a time verdict against the threshold and the A/A arm (see verdict()).
+then shows time alone. Exits 1 when the CSVs hold no row. Each candidate gets a time verdict against the threshold and the A/A arm (see verdict()).
 Several CSVs (e.g. the normal and the --flowing process) are read together; rows keep the file they came from, so the
 flowing process's Control is paired only with its own arms.
 """
@@ -75,7 +75,12 @@ def verdict(ratios, aa_median, threshold):
 
 
 def report(paths, out, threshold=0.05):
+    """Writes the report; False when the CSVs hold no row (a runner that could not start or count)."""
     cases = load(paths)
+    if not cases:
+        with open(out, "w") as f:
+            f.write("# Micro items: arms interleaved in one process\n\nNo measurements: the CSVs hold no rows.\n")
+        return False
     counted = any(float(row["instructions"]) > 0
                   for arms in cases.values() for rows in arms.values() for row in rows.values())
     metrics = METRICS if counted else [m for m in METRICS if m[0] == "ns"]
@@ -124,6 +129,7 @@ def report(paths, out, threshold=0.05):
         lines.append("")
     with open(out, "w") as f:
         f.write("\n".join(lines) + "\n")
+    return True
 
 
 def main(argv):
@@ -135,7 +141,9 @@ def main(argv):
     if len(argv) < 3 or argv[0] != "report":
         print(__doc__)
         return 64
-    report(argv[1:-1], argv[-1], threshold)
+    if not report(argv[1:-1], argv[-1], threshold):
+        print("counters.py: no measurements in " + " ".join(argv[1:-1]), file=sys.stderr)
+        return 1
     return 0
 
 
