@@ -83,9 +83,11 @@ public sealed class OutboxWorkerAllocationTests
     /// <summary>Wakes the worker and waits, without allocating, until every batch of the drain is disposed.</summary>
     private static int Wake(OutboxNotifier notifier, WakeStore store, int expected, int lanes, bool busy)
     {
-        // A busy drain reads a full batch, then each lane reads a full and a partial one.
+        // A busy drain reads 1 + lanes full batches. With one lane (a wave): a first read, then each lane a full and a partial
+        // one. With more (the worker's relayed drain): this store and publisher complete at once, so the first lane runs to
+        // its end before the drain looks at its slots, reading every full batch and then one partial one, and the drain ends.
         store.SetFullReads(busy ? 1 + lanes : 0);
-        expected += busy ? 1 + 2 * lanes : 1;
+        expected += !busy ? 1 : lanes == 1 ? 1 + 2 * lanes : 2 + lanes;
         notifier.SignalNewMessages();
         store.WaitForDisposes(expected);
         return expected;

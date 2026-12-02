@@ -4,6 +4,33 @@ First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 preview
 are published by the manual "Publish to nuget.org" workflow; the "Publish tested packages" workflow, its GitLab feed push
 and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 
+- Changed (worker, E2): a hung publish no longer holds back the rest of the outbox. With `ConcurrentBatches` above 1:
+  - each lane holds a slot only until it ends, not until the whole drain ends;
+  - a read that comes back full fills the free slots at once, before its batch publishes (before: after its save), except
+    after full batches that made no progress (rows of types this process cannot publish), until a batch makes progress
+    again, so such rows are not read in a loop;
+  - wakes that arrive during a drain reach it through one relay loop that reads the notifier. The next lane that comes
+    back partial reads once more for it; if none does within 50 ms, a free slot serves it. The grace keeps commits close
+    together in one read, as when the worker waited for the whole drain. A drain still ends when no lane runs, and a wake
+    it has not served goes back to the worker, so drains are counted and logged as before.
+
+  Before, the worker read the notifier again only after the whole drain had ended, and a drain started its other lanes
+  only after its first batch had saved, so one hung batch held back every other row for up to `PublishBatchTimeout`.
+  Measured with `Outbox.Gates stall` (2 s stall, `ConcurrentBatches` 4, batch 100) in a 2-vCPU cloud container, against
+  `88d7bf1`: `--stall first`, wake to the first other batch confirmed, median of 5: 2,012 ms before, 6.2 ms after.
+  `--stall every --rate 2500 --every 10000`, batches without a stall, two runs each: p50 121 to 124 ms before, 10 ms after;
+  p99 1,973 to 1,974 ms before, 64 ms after; fresh reads per second 205 to 210 before, 298 to 300 after. Capacity without a
+  stall, three alternating pairs: ratios 0.95, 1.07 and 1.04, no consistent difference on that host (a version without the
+  grace read 4.5 times as often and lost about 7%). The lane limit is unchanged: a hung batch keeps its slot.
+  `ConcurrentBatches` 1, `OutboxPipeline.DrainAsync` without a relay and the public `OutboxPipeline.DispatchAsync` keep
+  their behaviour. A warm wake stays within `OutboxWorkerAllocationTests`' budget: the relay and the drain wait on reused
+  value-task sources and the grace on one reused timer. A busy wake with more than one lane makes fewer reads in that test
+  (its lanes no longer each read an empty batch after the backlog is gone), so its expected count changes.
+  `OutboxDrainAndMetricsTests.ARowCommittedWhileOneLaneHangs_IsNotClaimedUntilTheHangEnds` becomes `..._IsClaimedByAnIdleLane`;
+  new: `AWakeDuringAHungFirstRead_StartsAnotherLane`, `AFullFirstBatchThatHangs_DoesNotHoldBackTheRestOfTheBacklog`,
+  `FullBatchesOfUnknownTypes_AreNotReadInALoop`, `WakesCloseTogetherDuringAHang_ShareARead`,
+  `AWakeWhileEveryLaneIsBusy_IsServedWhenALaneFrees`.
+
 Changes for integrating the library into an existing service. Not measured: none of these is on a hot path.
 
 - New (EF writers): `services.AddOutboxWriter(o => { o.Serializer = ...; o.AddType<T>(id); })` registers the serializer, the
