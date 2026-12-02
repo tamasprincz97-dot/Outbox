@@ -15,8 +15,10 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Run: <c>dotnet Princz.Outbox.Benchmark.dll counters --filter P0 [--blocks 40] [--block-ms 40] [--flowing]</c>, one
-/// CSV row per arm and block on stdout. <c>benchmarks/Outbox.Micro/counters.py</c> pairs each arm with <c>Control</c>
+/// Run: <c>dotnet Princz.Outbox.Benchmark.dll counters --filter P0 [--blocks 40] [--block-ms 40] [--flowing] [--time-only]</c>,
+/// one CSV row per arm and block on stdout. <c>--time-only</c> runs without <c>perf_event_open</c> (a VM that exposes no
+/// PMU, or another OS) and writes 0 for the counters: the interleaving alone still cancels the process's speed mode and
+/// the host's drift, which is what makes time readable on a shared VM (ci/micro-measure.sh runs every micro class so). <c>benchmarks/Outbox.Micro/counters.py</c> pairs each arm with <c>Control</c>
 /// block by block and reports the median ratio and its spread.
 /// </para>
 /// <para>
@@ -44,8 +46,9 @@ internal static class CounterRunner
         var blockMs = double.Parse(Option(args, "--block-ms") ?? "40", CultureInfo.InvariantCulture);
         var warmupMs = double.Parse(Option(args, "--warmup-ms") ?? "1500", CultureInfo.InvariantCulture);
         var flowing = args.Contains("--flowing");
+        var timeOnly = args.Contains("--time-only");
 
-        using var counters = PerfCounters.Open();
+        using var counters = timeOnly ? null : PerfCounters.Open();
         Console.Out.WriteLine(Header);
         var types = typeof(MicroBenchmark).Assembly.GetTypes()
             .Where(t => t.IsSubclassOf(typeof(MicroBenchmark)) && !t.IsAbstract && t.Name.StartsWith(filter, StringComparison.Ordinal))
@@ -67,7 +70,7 @@ internal static class CounterRunner
     }
 
     private static void RunCase(Type type, IReadOnlyList<(PropertyInfo Property, object Value)> parameters,
-        PerfCounters counters, int blocks, double blockMs, double warmupMs, bool flowing)
+        PerfCounters? counters, int blocks, double blockMs, double warmupMs, bool flowing)
     {
         var methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .Where(m => m.GetCustomAttribute<BenchmarkAttribute>() is not null)
@@ -211,7 +214,36 @@ internal static class CounterRunner
                 var f = method.CreateDelegate<Func<bool>>(instance);
                 return () => f() ? 1 : 0;
             }
-            throw new NotSupportedException($"{method.DeclaringType!.Name}.{method.Name} returns {returns.Name}.");
+            if (returns == typeof(Task))
+            {
+                var f = method.CreateDelegate<Func<Task>>(instance);
+                return () => { f().GetAwaiter().GetResult(); return 1; };
+            }
+            if (returns == typeof(void))
+                throw new NotSupportedException($"{method.DeclaringType!.Name}.{method.Name} returns nothing.");
+            // Any other result is stored in a static field of its own type, so the call cannot be dropped as dead and a
+            // struct is not boxed. The same cost lands on every arm that returns that type.
+            var generic = returns.IsGenericType && returns.GetGenericTypeDefinition() == typeof(Task<>)
+                ? typeof(Arm).GetMethod(nameof(KeepTask), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(returns.GetGenericArguments()[0])
+                : typeof(Arm).GetMethod(nameof(Keep), BindingFlags.NonPublic | BindingFlags.Static)!.MakeGenericMethod(returns);
+            return (Func<long>)generic.Invoke(null, [instance, method])!;
+        }
+
+        private static Func<long> Keep<T>(object instance, MethodInfo method)
+        {
+            var f = method.CreateDelegate<Func<T>>(instance);
+            return () => { Last<T>.Value = f(); return 1; };
+        }
+
+        private static Func<long> KeepTask<T>(object instance, MethodInfo method)
+        {
+            var f = method.CreateDelegate<Func<Task<T>>>(instance);
+            return () => { Last<T>.Value = f().GetAwaiter().GetResult(); return 1; };
+        }
+
+        private static class Last<T>
+        {
+            internal static T? Value;
         }
 
         internal void RunFor(double ms)
@@ -233,15 +265,15 @@ internal static class CounterRunner
             Invocations = Math.Max(1, (long)(blockMs / perCall));
         }
 
-        internal Reading Measure(PerfCounters counters)
+        internal Reading Measure(PerfCounters? counters)
         {
             Begin();
             var bytes = GC.GetTotalAllocatedBytes(precise: true);
-            counters.Start();
+            counters?.Start();
             var start = Stopwatch.GetTimestamp();
             for (var i = 0L; i < Invocations; i++) _sink += _invoke();
             var elapsed = Stopwatch.GetElapsedTime(start);
-            var (instructions, cycles, branchMisses, multiplexed) = counters.Stop();
+            var (instructions, cycles, branchMisses, multiplexed) = counters?.Stop() ?? default;
             bytes = GC.GetTotalAllocatedBytes(precise: true) - bytes;
             End();
             return new Reading(elapsed.TotalNanoseconds, instructions, cycles, branchMisses, bytes, multiplexed);
