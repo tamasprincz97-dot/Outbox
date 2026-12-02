@@ -17,6 +17,11 @@ namespace Princz.Outbox;
 public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider = null)
     : IDisposable
 {
+    /// <summary>The constructor of earlier versions, kept so callers compiled against it still bind.</summary>
+    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options) : this(scopeFactory, options, null)
+    {
+    }
+
     private readonly IOptions<OutboxOptions> _options = options;
     // Times only the wake grace of a drain with more than one lane, so a test can drive it.
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;

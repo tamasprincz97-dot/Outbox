@@ -27,7 +27,10 @@ internal sealed class NatsPubAckReader : INatsDeserialize<PubAckResponse>
 
     public PubAckResponse? Deserialize(in ReadOnlySequence<byte> buffer) => IsStored(buffer) ? Stored : Full.Deserialize(buffer);
 
-    /// <summary>True for a JSON object with a non-blank ASCII "stream", a "seq" above zero and no "error".</summary>
+    /// <summary>
+    /// True for a JSON object alone with a non-blank ASCII "stream", a "seq" above zero, no "error", and a "duplicate"
+    /// and "domain" of the types the client's serializer accepts.
+    /// </summary>
     internal static bool IsStored(in ReadOnlySequence<byte> buffer)
     {
         if (buffer.IsEmpty) return false;
@@ -53,12 +56,22 @@ internal sealed class NatsPubAckReader : INatsDeserialize<PubAckResponse>
                     seq = value != 0;
                     if (!seq) return false;
                 }
+                // The other fields the client's serializer reads: a type it would reject must reach it, not read as stored.
+                else if (reader.ValueTextEquals("duplicate"u8))
+                {
+                    if (!reader.Read() || reader.TokenType is not (JsonTokenType.True or JsonTokenType.False)) return false;
+                }
+                else if (reader.ValueTextEquals("domain"u8))
+                {
+                    if (!reader.Read() || reader.TokenType is not (JsonTokenType.String or JsonTokenType.Null)) return false;
+                }
                 else
                 {
                     reader.Skip();
                 }
             }
-            return stream && seq;
+            // Anything after the object makes the reply unreadable to the client's serializer too (Read throws, caught below).
+            return stream && seq && !reader.Read();
         }
         catch (JsonException)
         {

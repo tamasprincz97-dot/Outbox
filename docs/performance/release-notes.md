@@ -61,7 +61,8 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
     kept one drain running on `main` as well (`OutboxPipeline.DrainRowLimit`, internal).
   - A wake that finds one already waiting no longer wakes the drain's coordinator.
   - The wake grace runs on the `TimeProvider` the pipeline now takes as an optional constructor argument (the registered
-    one, else the system's). `WakesCloseTogetherDuringAHang_ShareARead` drives that clock: with 20 ms delays it failed
+    one, else the system's). The two-argument constructor stays as an overload, so callers compiled against it still
+    bind. `WakesCloseTogetherDuringAHang_ShareARead` drives that clock: with 20 ms delays it failed
     10 of 10 times once the gap was 31 ms, which is what a 20 ms delay becomes at Windows' 15.6 ms timer tick.
   - A notifier whose wait failed left the worker waiting on its poll until the host stopped, with any number of lanes;
     the poll and the relay now end with the worker, which then fails with the notifier's exception.
@@ -77,7 +78,10 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
   1,000,000 messages: 1,894 to 1,717 B per message at 512 B, 2,131-2,169 to 1,982-1,988 B at 8 KiB. Of the 4.7 KB per
   message that the comparison rows of 2026-11-27 showed, about 2.4 to 2.7 KB and the payload copy are the harness's
   consumer; of the publisher's rest, about 1.3 KB is the client's `RequestAsync` machinery and 95 B the row id header
-  string (AllocationSampled events with stacks, 18,471 samples).
+  string (AllocationSampled events with stacks, 18,471 samples). A reply reads as stored only when the client's serializer
+  would accept it too: a `duplicate` that is not true or false, a `domain` that is not a string or null, or anything after
+  the object sends it to that serializer, which rejects it (before, `"duplicate":"yes"` read as stored, so the row counted
+  as published). Not measured again: the checks run only on fields a stored reply carries.
 - Changed (ids, M18): `OutboxMessageIds.GetUnixMilliseconds` now carries `[SkipLocalsInit]`. `Unsafe.SkipInit` alone did not
   stop the prologue from zeroing the buffer (JIT output before: `vxorps` and a 32-byte `vmovdqu`; after: only the span's
   reference is cleared), so the micro runs before 2026-12-02 did not measure the library's code for M18. No time is

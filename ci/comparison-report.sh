@@ -10,8 +10,9 @@ set -euo pipefail
 
 reset() { bash benchmarks/Outbox.Comparisons/reset-ci.sh outbox-postgres outbox-rabbitmq; }
 accepted=()
+# grep reads to the end (no -q): an early exit makes git log die of SIGPIPE, which pipefail turns into "no marker".
 if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = pr_update ] &&
-   git log --format=%B "$(bash ci/base-commit.sh)..HEAD" | grep -qF '[benchmark-allocation-accepted]'; then
+   git log --format=%B "$(bash ci/base-commit.sh)..HEAD" | grep -F '[benchmark-allocation-accepted]' >/dev/null; then
   accepted=(--allocation-accepted)
   echo "notice: [benchmark-allocation-accepted] is in a commit message, so allocation regressions are warnings."
 fi
