@@ -1,0 +1,1 @@
+interleaved pass: --time-only (perf_event_paranoid: missing)

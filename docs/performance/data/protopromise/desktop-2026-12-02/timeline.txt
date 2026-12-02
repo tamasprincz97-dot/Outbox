@@ -1,0 +1,6 @@
+2026-12-02 10:54:52 start, output in /c/Users/tamas/results/protopromise-desktop-20261202-1054
+2026-12-02 10:54:52 1 interleaved start
+2026-12-02 11:12:29 1 interleaved end
+2026-12-02 11:12:29 2 etw start
+2026-12-02 12:14:07 2 etw end
+2026-12-02 13:09:48 3 rounds start
