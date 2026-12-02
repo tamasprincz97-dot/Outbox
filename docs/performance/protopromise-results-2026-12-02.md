@@ -11,6 +11,21 @@ itself, with the hazards and the earlier leads in full, is
 Everything here is a micro benchmark. Nothing was changed in the library and no end-to-end run used ProtoPromise, so
 every gain below is a gain of nanoseconds per message inside one method, not a throughput figure.
 
+## 0. Owner's answer to D6 (2026-12-02)
+
+**Production runs mostly on Linux.** So the Linux VM is the host that decides questions of time, and the desktop is
+a second opinion. What that changes below:
+
+- **D4 reopens** as a measured candidate: on Linux the arm the library needs (`PromiseFlowingContext`) is 13 to 38%
+  faster in P01 and 23% faster in P03, with 0 B per message. It is not adopted yet: the next step is an end-to-end run
+  on a quiet Linux host, and the process-wide switch (evaluation, points 1 and 2) still stands against it.
+- **D1** still recommends `SemaphoreSlim`, but on Linux the gap to ProtoPromise's `AsyncLock` is wider (0.67 to 0.69
+  against 0.47 to 0.49), so option C (a lock of the library's own) is worth measuring beside it on Linux.
+- **D7 and D8** matter again: the interleaved runner and Ultra are the tools that explain a Linux result (both run on
+  Linux with hardware counters, where Ultra samples through perf).
+- D2, D3 and D5 do not change: P02 is slower on Linux too; the public API keeps `Task` and `ValueTask` for the
+  dependency reason; the inbox's usual case (one delivery at a time) shows no gain on Linux (1.06).
+
 ## 1. The decisions in short
 
 | # | What it concerns | Result | Recommended decision |
@@ -18,11 +33,11 @@ every gain below is a gain of nanoseconds per message inside one method, not a t
 | D1 | RabbitMQ 0.9.1 publisher: the lock each send takes on its channel (DotNext `AsyncExclusiveLock`) | Faster alternatives on every host: ProtoPromise `AsyncLock` 0.47 to 0.53 of the time, `SemaphoreSlim` 0.48 to 0.67 | **Adopt a replacement: `SemaphoreSlim(1, 1)`**, and drop the DotNext.Threading package. Not ProtoPromise |
 | D2 | Phase deadlines (read, publish, save) as ProtoPromise `CancelationSource` | 3.1 to 4.2 times slower, 7.8 to 8.9 times with the token conversion, on every host | **Drop.** Keep `OutboxPhaseDeadline` |
 | D3 | `Promise` on the public API (`AsValueTask()` for callers) | 14 to 39% slower on the desktop whenever a call waits; faster on the Linux VM | **Keep `Task` and `ValueTask` on the public API** |
-| D4 | `async Promise` inside the library on the per-message paths (dispatcher, publisher layers) | Fewer instructions on every host (0.67 to 0.92). Time: 28 to 47% faster on Linux; on the desktop at most 10% faster, and 13 to 28% slower in the arm the library would need | **Do not adopt now.** Reopen only if production runs on Linux and an end-to-end run shows the gain |
+| D4 | `async Promise` inside the library on the per-message paths (dispatcher, publisher layers) | Fewer instructions on every host (0.67 to 0.92). Time: 28 to 47% faster on Linux; on the desktop at most 10% faster, and 13 to 28% slower in the arm the library would need | **Reopened (production is Linux): run end to end on Linux before deciding.** Not adopted yet |
 | D5 | Inbox: a handler's begin and commit as promises | 10 to 28% slower on the desktop in every arm; on Linux faster at 16 deliveries, not at 1 | **Drop** |
-| D6 | Which host decides questions of time | The Linux VM and the desktop disagree in direction on P01, P03, P05; each agrees with itself | **Owner's question:** where does the library run in production? |
-| D7 | The interleaved runner (`counters` mode) | Reads the allocating `Control` arms 1.7 to 3.3 times slower than BenchmarkDotNet does | **Document the limit; fix only if D4 reopens** |
-| D8 | Ultra profiles of P01, P03, P05 | Failed on a script bug (fixed, not rerun) | **Skip unless D4 reopens** (`ULTRA_ONLY=1`, about 30 minutes) |
+| D6 | Which host decides questions of time | The Linux VM and the desktop disagree in direction on P01, P03, P05; each agrees with itself | **Answered: mostly Linux.** The Linux host decides time |
+| D7 | The interleaved runner (`counters` mode) | Reads the allocating `Control` arms 1.7 to 3.3 times slower than BenchmarkDotNet does | **Document the limit; fix it before the next Linux counter run** (D4 reopened) |
+| D8 | Ultra profiles of P01, P03, P05 | Failed on a script bug (fixed, not rerun) | **D4 reopened: profile on Linux** with the end-to-end run; the desktop rerun (`ULTRA_ONLY=1`) is optional |
 | D9 | Housekeeping | The evaluation and guide are not on `main`; the micro README and `ci/micro-measure.sh` link to the guide | **Merge PR #26 after PR #25**; remove the ProtoPromise package once D1 and D4 are settled |
 
 Sections 5 and 6 give each decision with its business operation, its options, the reasons for each and the

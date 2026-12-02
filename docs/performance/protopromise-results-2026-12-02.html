@@ -91,7 +91,7 @@ ul { margin: 0; padding-left: 1.2rem; display: grid; gap: 4px; }
   <header style="display:grid;gap:14px">
     <div class="eyebrow">Princz.Outbox · micro items P01 to P06 · 2026-12-02</div>
     <h1>ProtoPromise: what the measurements decide</h1>
-    <p class="lede prose">Six micro benchmarks compared ProtoPromise with the library's <code>Task</code>, <code>ValueTask</code> and locks, on a Linux cloud VM and on the Windows desktop twice. One result holds everywhere and is worth adopting without ProtoPromise. Two are clear losses. The rest depend on which operating system the library runs on in production.</p>
+    <p class="lede prose">Six micro benchmarks compared ProtoPromise with the library's <code>Task</code>, <code>ValueTask</code> and locks, on a Linux cloud VM and on the Windows desktop twice. One result holds everywhere and is worth adopting without ProtoPromise. Two are clear losses. Production runs mostly on Linux, where the internal promise is faster, so that one goes to an end-to-end Linux run.</p>
     <div class="meta">
       <span>Windows 11 · Ryzen 9 9900X · .NET 10.0.15</span><span>Linux 6.8 · EPYC 4 vCPU · .NET 10.0.14</span><span>BenchmarkDotNet, 10 rounds per host</span><span>branch bench/protopromise-guide</span>
     </div>
@@ -262,21 +262,21 @@ const DEC = [
     why:"3.1 to 4.2 times slower, 7.8 to 8.9 times with the token conversion every client call needs, on every host and every round. Keep OutboxPhaseDeadline." },
   { id:"D3", kind:"keep", label:"Keep", what:"Task and ValueTask on the public API",
     why:"A promise handed out as ValueTask is 14 to 39% slower on the desktop whenever a call waits, on both dates. It would put ProtoPromise into the Abstractions package and every third-party publisher, store and inbox." },
-  { id:"D4", kind:"defer", label:"Not now", what:"async Promise inside the dispatcher and the publishers",
-    why:"8 to 33% fewer instructions on both hosts and 0 B per message, but on the desktop the arm the library needs (with the execution-context switch) is 16 to 19% slower in P01 at 1 in flight and in P03. The switch is process-wide and one-way.",
+  { id:"D4", kind:"ask", label:"Reopened", what:"async Promise inside the dispatcher and the publishers: run end to end on Linux",
+    why:"Production is mostly Linux, where the arm the library needs (with the execution-context switch) is 13 to 38% faster in P01 and 23% in P03, with 0 B per message. On the desktop it is 16 to 19% slower. The switch is process-wide and one-way, so it is not adopted until an end-to-end Linux run shows the gain.",
     opts:[["A. Do not adopt","adopt","No switch, no dependency, no regression on the desktop. Leaves 133 to 147 B per message where the BCL pool misses."],
           ["B. Adopt with the switch","drop","0 B per message, 13 to 38% faster on Linux. The library would set a one-way switch for its host and every other ProtoPromise user; slower on the desktop; pools never shrink."],
           ["C. Adopt without the switch","drop","Fastest arm, but Activity.Current and logger scopes are lost after an await."],
           ["D. Vendor ProtoPromise as internal source","defer","The switch and pools become the library's own. 239 files to keep in step; not tried."]],
-    decide:"Reopen only if production runs on Linux (D6) and an end-to-end run of the publishers lane on a quiet Linux host shows the flowing arm ahead of Control beyond the A/A spread." },
+    decide:"Production is Linux (D6). Next: an end-to-end run of the publishers lane on a quiet Linux host with a promise-based RabbitMQ publisher; adopt option B only if the flowing arm beats Control in messages per second or bytes per message beyond the A/A spread." },
   { id:"D5", kind:"drop", label:"Drop", what:"Promises in the inbox's begin and commit",
     why:"10 to 28% slower on the desktop in every arm and round on both dates. At one delivery at a time, the usual case for a consumer, the flowing arm is slower on Linux too (1.06)." },
-  { id:"D6", kind:"ask", label:"Question", what:"Which operating system does the library run on in production?",
-    why:"The hosts do the same work (instruction counts agree) at different speeds, and each reproduces itself. Linux in production makes D4 worth an end-to-end run; Windows or both keeps it closed." },
-  { id:"D7", kind:"keep", label:"Document", what:"Limit the interleaved runner to classes that do not allocate",
-    why:"It reads Control of P03, P04 at 16 and P05 1.7 to 3.3 times slower than BenchmarkDotNet. Record the limit; fix it only if D4 reopens." },
-  { id:"D8", kind:"defer", label:"Skip", what:"The Ultra profiles of P01, P03 and P05",
-    why:"They would explain why the desktop is slower, not change a decision. The script is fixed: ULTRA_ONLY=1 runs only them, about 30 minutes, administrator shell." },
+  { id:"D6", kind:"keep", label:"Answered", what:"Production runs mostly on Linux",
+    why:"The hosts do the same work (instruction counts agree) at different speeds, and each reproduces itself. The Linux host now decides questions of time; the desktop is a second opinion." },
+  { id:"D7", kind:"defer", label:"Fix next", what:"The interleaved runner's inflated Control arms",
+    why:"It reads Control of P03, P04 at 16 and P05 1.7 to 3.3 times slower than BenchmarkDotNet on the desktop. With D4 reopened, fix or rule it out before the next Linux counter run." },
+  { id:"D8", kind:"defer", label:"On Linux", what:"Profile P01, P03 and P05 with Ultra on Linux",
+    why:"Ultra samples through perf on Linux and shows where the promise arms save their cycles. Run it with the end-to-end run. The desktop rerun (ULTRA_ONLY=1) is optional." },
   { id:"D9", kind:"keep", label:"Tidy", what:"Merge PR #26 after PR #25; then remove the ProtoPromise package",
     why:"Puts the guide and results on main so the links in ci/micro-measure.sh and the micro README resolve. Remove the package once D1 and D4 are settled; the figures stay in the docs." },
 ];
