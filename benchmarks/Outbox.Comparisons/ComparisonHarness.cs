@@ -250,7 +250,8 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         }
         await using var cmd = Db.CreateCommand("insert into outbox.outbox_message_types(id,assembly_qualified_type_name) values(1,$1) on conflict do nothing"); cmd.Parameters.Add(new NpgsqlParameter<string> { TypedValue = typeof(ComparisonMessage).AssemblyQualifiedName! }); await cmd.ExecuteNonQueryAsync();
         MessageTypeHelper.Add(1, typeof(ComparisonMessage)); _provider = new(Db, _serializer, TimeProvider.System, null, copy ? OutboxWriterMode.Copy : array ? OutboxWriterMode.Array : OutboxWriterMode.Batch, commitWithInsert: commitWithInsert, layout: layout);
-        _store = customStore ?? new NpgsqlPooledOutboxStore(Db) { Layout = layout };
+        // MarkProcessed, the library default when the rows were named; pinned now that DeleteMessage is the default.
+        _store = customStore ?? new NpgsqlPooledOutboxStore(Db) { Layout = layout, Completion = OutboxCompletion.MarkProcessed };
         if (endpoint is not null) await endpoint.StartAsync();
     }
     public override async Task Reset() { await base.Reset(); if (Split) { await using var cmd = Db.CreateCommand("truncate table outbox.outbox_message_state"); await cmd.ExecuteNonQueryAsync(); } }

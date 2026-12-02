@@ -95,12 +95,15 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     internal static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;
 
     /// <summary>
-    /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed).
-    /// DeleteMessage deletes the whole message: measured 35-47% less WAL at 512 B payloads under SingleTable and no payload
-    /// rewrite, but no history of published messages, so <see cref="OutboxOptions.ProcessedRetentionDuration"/> has no
-    /// effect. DeleteInline deletes a message stored in its row and marks one whose content is stored out of line (TOAST, above
-    /// about 2 KB once compressed), so large messages keep their history until retention; not measured yet. Retries, dead
-    /// letters and replay are the same in every mode, and inbox deduplication does not depend on outbox rows. Applies to the
+    /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default DeleteMessage).
+    /// DeleteMessage deletes the whole message: E12 measured 38-47% less WAL than MarkProcessed under SingleTable below
+    /// 64 KiB and no payload rewrite, but it keeps no history of published messages, so
+    /// <see cref="OutboxOptions.ProcessedRetentionDuration"/> does not delete anything, and at 8 KB payloads its complete was
+    /// 1.5x slower than MarkProcessed's. <c>AddOutboxCompletion(OutboxCompletion.MarkProcessed)</c> keeps published rows,
+    /// with processed_on_utc set, until retention, as before 0.1.0. DeleteInline deletes a message stored in its row and marks
+    /// one whose content is stored out of line (TOAST, above about 2 KB once compressed), so large messages keep their history
+    /// until retention; not measured yet. Retries, dead letters and replay are the same in every mode, and inbox deduplication
+    /// does not depend on outbox rows. The first call wins. Applies to the
     /// store that <c>AddOutboxServices</c> or <c>AddNpgsqlOutboxServices</c> builds, in either
     /// connection mode; call it before or after them. A store you build yourself takes
     /// <see cref="NpgsqlOutboxStore.Completion"/> instead.
@@ -115,7 +118,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     private sealed record CompletionMarker(OutboxCompletion Completion);
 
     private static OutboxCompletion Completion(IServiceProvider sp) =>
-        sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.MarkProcessed;
+        sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.DeleteMessage;
 
     /// <summary>
     /// Selects the table layout for the store, writer and retention that the outbox registrations build. Call before or

@@ -211,6 +211,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(dispatch);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {

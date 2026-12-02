@@ -41,42 +41,63 @@ public class OutboxRegistrationCompatibilityTests
         Assert.Equal(100, provider.GetRequiredService<IOptions<OutboxOptions>>().Value.BatchSize);
     }
 
+    // null: no AddOutboxCompletion call, so the default (DeleteMessage). MarkProcessed is the opt-in back to the old default.
+    public static TheoryData<OutboxDispatchConnections, Type, OutboxCompletion?> ConnectionsAndCompletion() => new()
+    {
+        { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), null },
+        { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), null },
+        { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.MarkProcessed },
+        { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.MarkProcessed },
+        { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.DeleteInline },
+        { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.DeleteInline },
+    };
+
     [Theory]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), false)]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
-    public async Task DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
+    [MemberData(nameof(ConnectionsAndCompletion))]
+    public async Task DispatchConnections_SelectTheStore(OutboxDispatchConnections connections, Type expected, OutboxCompletion? completion)
     {
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
         var services = new ServiceCollection();
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
         services.AddNpgsqlOutboxServices(source, connections: connections);
         // After the store registration: the opt-in is read when the store is built.
-        if (deleteOnComplete) services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
+        if (completion is { } chosen) services.AddOutboxCompletion(chosen);
         await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
-        Assert.Equal(deleteOnComplete ? OutboxCompletion.DeleteMessage : OutboxCompletion.MarkProcessed, store.Completion);
+        Assert.Equal(completion ?? OutboxCompletion.DeleteMessage, store.Completion);
     }
 
     [Theory]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), false)]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), false)]
-    [InlineData(OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), true)]
-    [InlineData(OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), true)]
-    public async Task DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected, bool deleteOnComplete)
+    [MemberData(nameof(ConnectionsAndCompletion))]
+    public async Task DispatchConnections_SelectTheStore_ForADbContext(OutboxDispatchConnections connections, Type expected, OutboxCompletion? completion)
     {
         var services = new ServiceCollection();
         services.AddLogging();
-        if (deleteOnComplete) services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
+        if (completion is { } chosen) services.AddOutboxCompletion(chosen);
         services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(
             new TestDbContextFactory<FirstMicroserviceDbContext>("Host=localhost;Database=unused;Username=unused"));
         services.AddOutboxServices<FirstMicroserviceDbContext>(connections);
         await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
-        Assert.Equal(deleteOnComplete ? OutboxCompletion.DeleteMessage : OutboxCompletion.MarkProcessed, store.Completion);
+        Assert.Equal(completion ?? OutboxCompletion.DeleteMessage, store.Completion);
+    }
+
+    [Fact]
+    public void Completion_DefaultsToDeleteMessage_OnAStoreBuiltDirectly()
+    {
+        using var source = NpgsqlDataSource.Create(Unused);
+        using var pooled = new NpgsqlPooledOutboxStore(source);
+        using var lanes = new NpgsqlLaneOutboxStore(source, lanes: 2);
+        using var marking = new NpgsqlPooledOutboxStore(source) { Completion = OutboxCompletion.MarkProcessed };
+        Assert.Equal(OutboxCompletion.DeleteMessage, pooled.Completion);
+        Assert.Equal(OutboxCompletion.DeleteMessage, lanes.Completion);
+        Assert.Equal(OutboxCompletion.MarkProcessed, marking.Completion);
+        // The enum's numbers stay as they were: configuration may store them.
+        Assert.Equal(0, (int)OutboxCompletion.MarkProcessed);
+        Assert.Equal(1, (int)OutboxCompletion.DeleteMessage);
+        Assert.Equal(2, (int)OutboxCompletion.DeleteInline);
     }
 
     // §6 test 9 ----------------------------------------------------------------------------------------------------------

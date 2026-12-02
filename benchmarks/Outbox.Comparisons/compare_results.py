@@ -2,8 +2,13 @@
 """Reports one CI comparison run and checks it against the same run of the base commit.
 
 Usage: compare_results.py CURRENT_DIR OUTPUT_MD [--baseline BASELINE_DIR] [--recheck RECHECK_DIR] [--baseline-recheck DIR]
+                          [--allocation-accepted]
 
 Exit codes: 0 clean, 1 this repository's allocations regressed, 2 the current run is incomplete or invalid.
+
+--allocation-accepted (ci/comparison-report.sh passes it when a commit message of the pull request carries the marker
+[benchmark-allocation-accepted]) reports allocation regressions as warnings and exits 0 for them: a known, intended
+increase. An incomplete or invalid run still exits 2.
 
 A lane counts as complete only once the harness has written its environment.json, its last step. Allocation is the
 only gate, on each cell's lowest sample: a one-off buffer allocation only ever pushes a sample up. One cell still rose
@@ -199,6 +204,8 @@ def main():
     parser.add_argument("--baseline")
     parser.add_argument("--recheck")
     parser.add_argument("--baseline-recheck")
+    parser.add_argument("--allocation-accepted", action="store_true",
+                        help="report allocation regressions as warnings ([benchmark-allocation-accepted])")
     args = parser.parse_args()
 
     current, problems = load(args.current)
@@ -209,6 +216,9 @@ def main():
     keep_lower(baseline, args.baseline_recheck)
     lanes = {key[0] for key in current}
     rows, regressions, warnings, retired = compare(current, {k: v for k, v in baseline.items() if k[0] in lanes})
+    if args.allocation_accepted:
+        warnings = [f"{r} (accepted by [benchmark-allocation-accepted])" for r in regressions] + warnings
+        regressions = []
     with open(args.output, "w", encoding="utf-8") as f:
         f.write(render(rows, regressions, warnings, retired, problems, bool(baseline), read_complete(current)))
     for problem in problems:

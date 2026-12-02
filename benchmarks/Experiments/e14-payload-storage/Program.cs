@@ -4,7 +4,7 @@
 // Cells: payload size x kind. Kind "json" is an order with line items (text the server can compress); kind "random" is
 // base64 of random bytes, standing for a payload the application already compressed.
 // Each run: set the column, TRUNCATE, CHECKPOINT, producers write for a window (3 messages per commit), then the
-// library's dispatcher drains with a publisher that does nothing (MarkProcessed, the default) for a bounded time.
+// library's dispatcher drains with a publisher that does nothing (MarkProcessed, pinned: it was the default) for a bounded time.
 // One PostgreSQL container for the whole run with fsync=on and synchronous_commit=on. Rounds rotate the arm order.
 // Writes results/<stamp>/summary.md + raw.csv.
 using CommunityToolkit.Diagnostics;
@@ -164,6 +164,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(Json));
         services.AddSingleton<IOutboxPublisher>(new NoopPublisher());
         services.AddNpgsqlOutboxServices(source);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
 

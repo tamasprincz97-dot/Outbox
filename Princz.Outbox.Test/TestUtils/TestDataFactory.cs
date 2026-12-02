@@ -8,6 +8,7 @@ using Microsoft.Extensions.DependencyInjection;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Serialization.MemoryPack;
 using Princz.Outbox.Transport.MassTransit;
 
@@ -122,9 +123,11 @@ public static class TestDataFactory
 
 
     public static ServiceProvider BuildServiceProvider(TestDbContextFactory<FirstMicroserviceDbContext> TestDbContextFactory,
-        Action<OutboxOptions>? configure = null)
+        Action<OutboxOptions>? configure = null, OutboxCompletion? completion = null)
     {
         var serviceCollection = new ServiceCollection();
+        // Null takes the registration's default (DeleteMessage).
+        if (completion is { } chosen) serviceCollection.AddOutboxCompletion(chosen);
 
         // First microservice config
         serviceCollection.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(TestDbContextFactory);

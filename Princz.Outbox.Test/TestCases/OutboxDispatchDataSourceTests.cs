@@ -34,7 +34,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
             DROP TRIGGER IF EXISTS audit_update ON {{Tables.State}};
             CREATE TRIGGER audit_insert AFTER INSERT ON {{Tables.FirstInsert}}
                 FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
-            CREATE TRIGGER audit_update AFTER UPDATE ON {{Tables.State}}
+            CREATE TRIGGER audit_update AFTER UPDATE OR DELETE ON {{Tables.State}}
                 FOR EACH ROW EXECUTE FUNCTION outbox.audit_write();
             {{Tables.Truncate}}, outbox.write_audit;
             """);
@@ -111,8 +111,9 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
                 new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
         }
 
-        // Reading writes nothing and a released row is never touched, so only the two outcomes write.
-        Assert.Equal([.. Times(3, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Dispatch} off")], await WritesAsync());
+        // Reading writes nothing and a released row is never touched, so only the two outcomes write: the default
+        // completion deletes, the retry updates.
+        Assert.Equal([.. Times(3, $"INSERT {Main} on"), $"DELETE {Dispatch} off", $"UPDATE {Dispatch} off"], await WritesAsync());
     }
 
     [Fact]
@@ -126,7 +127,7 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         await using (var batch = await store.ReadBatchAsync(2))
             Assert.Equal(2, (await batch.SaveAsync(batch.Messages.Select(m => m.Id).ToArray(), default)).Completed);
 
-        Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(2, $"UPDATE {Main} on")], await WritesAsync());
+        Assert.Equal([.. Times(2, $"INSERT {Main} on"), .. Times(2, $"DELETE {Main} on")], await WritesAsync());
     }
 
     [Fact]
@@ -144,12 +145,10 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         Assert.Equal(new OutboxDispatchResult(5, 5, 0, 0), result);
         Assert.Equal(default, await dispatcher.DispatchAsync());
 
-        Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(5, $"UPDATE {Dispatch} off")], await WritesAsync());
+        Assert.Equal([.. Times(5, $"INSERT {Main} on"), .. Times(5, $"DELETE {Dispatch} off")], await WritesAsync());
         await using var db = TestDbContextFactory.CreateDbContext();
-        var rows = await db.OutboxMessages.ToListAsync();
-        Assert.Equal(5, rows.Count);
-        Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
-        Assert.Equal(rows.Select(m => m.Id).Order(), publisher.Ids.Order());
+        Assert.Empty(await db.OutboxMessages.ToListAsync());
+        Assert.Equal(5, publisher.Ids.Distinct().Count());
     }
 
     [Fact]

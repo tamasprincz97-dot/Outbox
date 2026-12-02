@@ -74,6 +74,28 @@ decides them; below ten the column says "keep pending 10 rounds" or "reconsider 
 
 An arm of an applied item that the library does not have (`REFINEMENTS`) is judged as a follow-up.
 
+## The interleaved pass
+
+Rounds pair a candidate with its control, but each arm still runs in a process of its own, and on a shared VM a process
+can land in a speed mode of its own: the noise investigation of 2026-11-22 found launch medians of the same code 13 to 48%
+apart, and that pinning, more launches and `DOTNET_TieredPGO=0` did not reduce it. So beside the rounds, a
+second job of the workflow (`ci/micro-interleaved.sh`, on its own `large` runner) runs every class through the counter
+runner (`Benchmarks/Micro/CounterRunner.cs`): every arm
+of a case in one process, in 40 blocks of about 40 ms whose order is shuffled per block, so a process's speed mode and the
+host's drift fall on every arm alike. Arms whose name contains `FlowingContext` set ProtoPromise's process-wide switch and
+run in a process of their own with `Control`. Two launches (`INTERLEAVED_LAUNCHES`) show whether a result holds across
+code layouts.
+
+`counters.py` reports it (`results/interleaved-report.md`, in that job's log and its `micro-interleaved` artifact): per arm the median
+of the per-block ratios to `Control` with the 10th to 90th percentile, and a time verdict. **faster** (or **slower**):
+ahead (behind) in at least 90% of the blocks, by a median of at least 5% or twice the `ControlAgain` arm's median
+distance from 1, whichever is larger; else **no difference shown**. On a host that exposes a CPU PMU the pass also
+counts user-mode instructions, cycles and branch misses of the benchmark thread; Latchkey's runners expose none, so there
+it times alone. The script first lets the runner open its counters on no class and times alone if that fails, since
+a visible PMU can still refuse `perf_event_open`. A failed case or launch fails the job (logs and report are still
+kept), and the report fails on CSVs with no row. The pass measures; `micro.py`'s verdicts and recommendations still come from the rounds. Where the two
+disagree, the interleaved pass is the one a process's speed mode cannot move.
+
 ## The dispatcher session
 
 After the rounds the workflow builds `benchmarks/Outbox.Gates` against the commit before the audit
@@ -91,10 +113,12 @@ are judged, and a difference is shown when they are apart by at least the thresh
 - By hand with **Run workflow** on the Latchkey **Runs** page, or `latchkey workflows run micro.yml --ref <branch>`
   (input `rounds`, default 5).
 
-Five rounds of 101 cases took 58 minutes on the hosted runner and the dispatcher session 9 more (first run, 2026-11-16).
-A round now has about 109 cases and the session one launch per round, so ten rounds, which keep and reconsider need, are
-estimated (not measured) at about 2h40m. The job has a fixed timeout of 180 minutes: ten rounds fit, more than ten do
-not. The tests workflow's
+Five rounds of 101 cases took 58 minutes on the `small` runner and the dispatcher session 9 more (first run,
+2026-11-16). Since 2026-12-02 the job runs on `large` (8 vCPU) with 8 warm-up and 16 measured iterations of 200 ms
+instead of 6 and 12 of 250 ms, so a round of today's 193 cases is estimated (not measured) at about 23 minutes and five
+rounds with the session at about 2h30m. Latchkey limits a job to 180 minutes: six rounds fit, seven do not. Ten rounds,
+which keep and reconsider need, need a quiet host (below). The interleaved pass runs beside them as a job of its own,
+about 40 minutes for two launches. The tests workflow's
 `benchmarks-dry` job also executes every case once, so a broken benchmark fails there.
 
 ## Run it on a quiet host
@@ -121,8 +145,16 @@ dotnet run -c Release --project Princz.Outbox.Benchmark -- --filter '*N01_*'
 The rounds and the report, as CI runs them:
 
 ```bash
-OUTBOX_MICRO_ROUNDS=5 dotnet run -c Release --project Princz.Outbox.Benchmark -- --filter 'Princz.Outbox.Benchmark.Micro.*' --launchCount 1 --warmupCount 6 --iterationCount 12 --iterationTime 250 --noOverheadEvaluation --artifacts artifacts/micro
+OUTBOX_MICRO_ROUNDS=5 dotnet run -c Release --project Princz.Outbox.Benchmark -- --filter 'Princz.Outbox.Benchmark.Micro.*' --launchCount 1 --warmupCount 8 --iterationCount 16 --iterationTime 200 --noOverheadEvaluation --artifacts artifacts/micro
 python benchmarks/Outbox.Micro/micro.py report artifacts/micro artifacts/micro/report.md --host-class shared
+```
+
+The interleaved pass, as CI runs it: `bash ci/micro-interleaved.sh` (`INTERLEAVED_FILTER=P06` narrows it). For one class
+by hand (add `--flowing` for its FlowingContext arms; drop `--time-only` on a host with a PMU):
+
+```bash
+dotnet run -c Release --project Princz.Outbox.Benchmark -- counters --filter P06 --time-only > p06.csv
+python benchmarks/Outbox.Micro/counters.py report p06.csv p06.md
 ```
 
 ## Adding an item
@@ -141,6 +173,8 @@ describes code someone might return to; delete it with its `ITEMS` line otherwis
 
 - `micro.py`: `report`. `ITEMS` at its top names every benchmark class.
 - `test_micro.py`: `python benchmarks/Outbox.Micro/test_micro.py`.
+- `counters.py`: `report` for the interleaved pass and the hardware counters, with a time verdict per arm.
+- `test_counters.py`: `python benchmarks/Outbox.Micro/test_counters.py`.
 - `dedicated-host.md`: the run on a machine with dedicated cores.
 - `windows-host.md` and `windows-host.ps1`: the run on a Windows workstation, and its host check, tuning and load
   recording.

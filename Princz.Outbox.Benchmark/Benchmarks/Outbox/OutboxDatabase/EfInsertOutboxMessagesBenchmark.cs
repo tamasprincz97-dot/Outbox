@@ -16,9 +16,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 /// save commits new ids; the reset before each iteration deletes them.
 /// </summary>
 [MemoryDiagnoser]
-[WarmupCount(3)]
-[IterationCount(15)]
-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
+[MeasuredRun(WarmupCount = 3, IterationCount = 15, InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
 public class EfInsertOutboxMessagesBenchmark
 {
     private const int TypeId = 2;

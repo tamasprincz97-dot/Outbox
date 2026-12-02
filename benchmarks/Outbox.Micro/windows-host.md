@@ -119,7 +119,7 @@ powershell -File benchmarks/Outbox.Micro/windows-host.ps1 record results-host.cs
 Then, in Git Bash:
 
 ```bash
-OUTBOX_MICRO_ROUNDS=10 MICRO_AFFINITY=81920 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
+OUTBOX_MICRO_ROUNDS=10 MICRO_MAX_ROUNDS=10 MICRO_AFFINITY=81920 MICRO_BASE_COMMIT=6c89de58addd0efd2371798043db7cecc3b31193 bash ci/micro-measure.sh
 ```
 
 - Leave `MICRO_AFFINITY` out if you skipped steps 3 and 4.

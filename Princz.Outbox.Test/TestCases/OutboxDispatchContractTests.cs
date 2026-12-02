@@ -127,12 +127,9 @@ public abstract class OutboxDispatchContractTests(LayoutDatabases databases, Out
             var publishedCount = harness.Published.Count();
             Assert.Equal(20, publishedCount);
 
-            // Verify all rows have been marked processed
+            // The default completion (DeleteMessage) deleted every published row, under both dispatchers.
             using var verifyContext = dbFactory.CreateDbContext();
-            var messages = await verifyContext.OutboxMessages.ToListAsync(ct);
-            Assert.Equal(20, messages.Count);
-            Assert.True(messages.All(m => m.ProcessedOnUtc != null),
-                "Every outbox message must have ProcessedOnUtc set after successful publish.");
+            Assert.Empty(await verifyContext.OutboxMessages.ToListAsync(ct));
         }
         finally
         {
@@ -252,7 +249,7 @@ public abstract class OutboxDispatchContractTests(LayoutDatabases databases, Out
 
     private NpgsqlPooledOutboxStore CreateStore()
     {
-        return new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext)) { Layout = Layout };
+        return new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(TestDbContextFactory.CreateDbContext)) { Layout = Layout, Completion = OutboxCompletion.MarkProcessed };
     }
 
     private sealed class RecordingPublisher : IOutboxPublisher

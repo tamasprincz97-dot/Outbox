@@ -14,6 +14,9 @@ if [[ -n "${LATCHKEY_CI_RUN_ID:-}" ]]; then
   attempt=${LATCHKEY_CI_ATTEMPT:?Latchkey must supply the attempt number}
   [[ "$attempt" =~ ^[0-9]+$ ]] || { echo "Invalid Latchkey attempt number." >&2; exit 1; }
   build_id="r$run_id.a$attempt"
+elif [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+  # GitHub's run id and attempt are plain numbers, valid SemVer identifiers as they are.
+  build_id="gh$GITHUB_RUN_ID.a${GITHUB_RUN_ATTEMPT:?GitHub must supply the attempt number}"
 else
   build_id="local.$(date -u +%Y%m%d%H%M%S).p$$.n$RANDOM$RANDOM"
 fi

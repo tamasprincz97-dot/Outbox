@@ -119,7 +119,7 @@ stateDiagram-v2
     WaitingRetry --> DeadLetter: last attempt failed
     Pending --> DeadLetter: Rejected
     DeadLetter --> Pending: ReplayAsync
-    Published --> [*]: deleted after retention, or at once with DeleteMessage
+    Published --> [*]: deleted at once (DeleteMessage, the default), or after retention with MarkProcessed
     DeadLetter --> [*]: deleted after FailedRetentionDuration
 
     classDef pending fill:#dbeafe,stroke:#2563eb,color:#0b1f44
@@ -218,10 +218,12 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new Rabbit
 builder.Services.AddSingleton<IOutboxPublisher>(_ => publisher); // no default publisher; a factory lets the container dispose it
 builder.Services.AddNpgsqlOutboxServices(dataSource);
 builder.Services.AddOutboxProcessorBackgroundService();     // only in the dispatching host
-builder.Services.AddOutboxCleanupService();                 // in one host: deletes published rows and expired dead letters
+builder.Services.AddOutboxCleanupService();                 // in one host: deletes expired dead letters and inbox rows
 ```
 
-Retention is opt-in. Without `AddOutboxCleanupService()` in some host, published rows and dead letters are never deleted and the table grows. `AddOutboxPartitioning` registers it for you.
+Retention is opt-in. Without `AddOutboxCleanupService()` in some host, dead letters (and, with `AddOutboxCompletion(OutboxCompletion.MarkProcessed)`, published rows) are never deleted and the table grows. `AddOutboxPartitioning` registers it for you.
+
+A published message is deleted in the same commit that records its publish (`OutboxCompletion.DeleteMessage`, the default from 0.1.0), so there is no history of published messages. To keep them, with `processed_on_utc` set, until `ProcessedRetentionDuration`: `builder.Services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);`. See [Completion mode](docs/performance/options.md#completion-mode).
 
 **4. Write messages with your business data.**
 
@@ -365,6 +367,8 @@ flowchart LR
 | One dispatcher, both frameworks | Yes | No | No |
 
 Route 1 is the default. Take route 2 or 3 when the dispatcher already runs that bus and you want its routing.
+
+[Choosing how to publish to MassTransit consumers](docs/guide.md#choosing-how-to-publish-to-masstransit-consumers) compares routes 1 and 2 with the allocation measured on 2026-11-27 and says when each fits.
 
 For every route, keep the consumed types as plain JSON: the outbox's default serializer, no string enum converter. The consumer reads the stored bytes as they are. The examples use these events:
 

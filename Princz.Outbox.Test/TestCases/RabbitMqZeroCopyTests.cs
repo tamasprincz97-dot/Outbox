@@ -258,7 +258,7 @@ public sealed class RabbitMqZeroCopyDispatchTests(TestDbInDockerFixture fixture,
         // Stated here because the suites differ in them: ids a millisecond apart, 30 seconds to publish a batch.
         var ids = await SeedAsync(TimeSpan.FromMilliseconds(1), contents);
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         var dispatcher = Dispatcher(store, publisher, TimeSpan.FromSeconds(30), options => options.BatchPublish = batchPublish);
 
         var acknowledged = 0;

@@ -26,15 +26,23 @@ internal sealed class OutboxBackgroundService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
-        var poll = PollAsync(stoppingToken); // ends only when the host stops; awaited in the finally
+        // The poll and the relay end with the worker: on a host stop, and also when the notifier's wait fails. Bound to
+        // the host's token alone, the poll would keep a failed worker waiting in the finally until the host stops.
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var poll = PollAsync(ending.Token); // awaited in the finally
         notifier.Wake(); // drain any backlog left from before startup
+        // With more than one lane, a drain takes the wakes that arrive while it runs, so an idle lane serves them during a
+        // hung batch. One lane has nothing to serve them with, so it waits on the notifier directly.
+        var relay = _options.ConcurrentBatches > 1 ? new OutboxWakeRelay(notifier) : null;
+        var relaying = relay?.RunAsync(ending.Token) ?? Task.CompletedTask; // ends with the notifier's wait; awaited in the finally
 
         var consecutiveErrors = 0;
         try
         {
             while (true)
             {
-                await notifier.WaitAsync(stoppingToken);
+                if (relay is null) await notifier.WaitAsync(stoppingToken);
+                else await relay.WaitAsync();
                 try
                 {
                     // Drains until idle here, not in helper methods: this method's box lives as long as the worker, while a
@@ -42,7 +50,7 @@ internal sealed class OutboxBackgroundService(
                     bool mayHaveMore;
                     do
                     {
-                        mayHaveMore = Record(await pipeline.DrainAsync(stoppingToken));
+                        mayHaveMore = Record(await pipeline.DrainAsync(relay, stoppingToken));
                         // A drain stops at an outage without spending retries; wait before reading the same rows again.
                         if (_consecutiveOutages > 0)
                             await Task.Delay(GetPublisherOutageDelay(_consecutiveOutages), _timeProvider, stoppingToken);
@@ -61,9 +69,11 @@ internal sealed class OutboxBackgroundService(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
-            // The loop above ends only on a stop, which also ends the poll; awaiting it keeps it from outliving the worker.
+            // Awaiting the poll keeps it from outliving the worker.
+            await ending.CancelAsync();
             try { await poll; }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (ending.IsCancellationRequested) { }
+            await relaying; // the relay keeps a notifier failure for the worker's wait and does not throw itself
             OutboxLogger.LogFinished(logger, _totalIterations, _totalProcessedMessages);
         }
     }

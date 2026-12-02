@@ -13,6 +13,7 @@ internal static class Program
         // Linux only: hardware counters with the arms interleaved in one process (Benchmarks/Micro/CounterRunner.cs).
         if (args.Length > 0 && args[0] == "counters") return Micro.CounterRunner.Run(args[1..]);
 
+        BenchmarkRun.Read(args);
         var debug = args.Contains("--debug-in-process");
         IConfig baseConfig = debug ? new DebugInProcessConfig() : DefaultConfig.Instance;
         var config = baseConfig.AddExporter(AsciiDocExporter.Default);

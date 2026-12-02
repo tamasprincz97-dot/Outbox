@@ -22,8 +22,9 @@ each check is `faster` with the Wolverine row as A, the Princz row as B and nine
 
 The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-store-batch`, and end to end at batch 1 against
 `Wolverine-native`, `-native-asynccommit` and `-native-confirmed`) are by design, not targets, so no arm measures them.
-Use ten quiet-host rounds for O-1. The default remains `MarkProcessed` until the owner evaluates the 512 B paired results
-and confirms that the 8 KiB lead holds.
+Use ten quiet-host rounds for O-1. `DeleteMessage` became the default in 0.1.0 without this run; the run is still owed
+(measurement plan A1) and decides whether `DeleteInline` should replace it. The `Princz` arm pins `MarkProcessed`, so
+`O3-complete` keeps measuring the mode it measured before the change.
 
 The items B1, C1, C2, E1, A1 and A2 were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
@@ -94,7 +95,7 @@ The report lists every run's count and in how many runs retries were charged, so
 | --- | --- | --- |
 | Hardware | Runs on a Latchkey `small` runner (2 vCPU VM, host class `shared`). Builds finish before the first measurement, and every build and measurement holds `flock /tmp/outbox-benchmarks.lock` | A larger or custom Latchkey runner in `runs-on:` and `HOST_CLASS` = `dedicated` or `bare-metal` in `.latchkey/workflows/gates.yml`. Latchkey CI has no repository variables |
 | Measure the host | `host.sh check` before measuring (steal from `vmstat`, `mpstat` when installed, `/proc/pressure/cpu`); `gates.py` records steal and CPU pressure around every harness process and the report tabulates them | Read the "Host noise" section before trusting a verdict |
-| Bare-metal tuning | `gates.py` pins the harness with `taskset` when `BENCHMARK_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
+| Bare-metal tuning | `gates.py` pins the harness with `taskset` when `GATES_HARNESS_CPUS` is set | `sudo benchmarks/Outbox.Gates/host.sh tune` (performance governor, turbo off, SMT off); `isolcpus=... nohz_full=...` on the kernel command line; `docker update --cpuset-cpus` for the containers |
 | Method | Old and new library in one BenchmarkDotNet session (`base` and `head` jobs), Ratio column, interleaved rounds (`OUTBOX_GATES_ROUNDS`, one launch per case) or launches (`OUTBOX_GATES_LAUNCHES`), `MemoryDiagnoser`, Mann-Whitney column at 3% | Nothing |
 | CI gate | Base and pull request measured in turns on one machine; `gates.py report` compares their per-round ratios at the threshold of the host class | Nothing. `gates.py` does here what ResultsComparer does for BenchmarkDotNet files: the lane harnesses do not write that format |
 | Instruction counts | Every harness process runs under `perf stat -e instructions:u` when the host exposes the counter, and the report lists the counts | Bare metal or a VM with a virtual PMU; `perf` installed |
@@ -158,7 +159,9 @@ spawns no child processes, so it sets no `DOTNET_TC_CallCountingDelayMs`; keep `
 
 - `--stall every`: every N-th publish (`--every 1000`) waits `--stall-ms 2000` (the run refuses settings that keep the
   worker stalled more than half of the time, `--rate` x stall seconds / `--every` > 0.5, because a stall stops new claims
-  until its drain ends; an overloaded run is invalid), with an open-loop producer at `--rate`
+  until its drain ends; an overloaded run is invalid; noted 2026-12-02: since `9da333c` one hung
+  publish holds only its own lane when `ConcurrentBatches` is above 1, so a stall no longer stops new claims for the
+  whole worker and this rationale is out of date, see `docs/performance/session-handoff-2026-12-02.md` section 4), with an open-loop producer at `--rate`
   msg/s for `--warmup 5` plus `--duration 30` seconds. Without `--rate` it only measures capacity (closed loop of 64
   single-message producers, nothing stalled, `--capacity-seconds 10`) and prints it with `--load 0.5` of it as a
   suggested rate (`capacityRate` and `suggestedRate` in the JSON), and measures nothing else: a rate calibrated per

@@ -134,8 +134,11 @@ public sealed class OutboxOptions
     public int MaxAttempts => RetryIntervals.Length;
 
     /// <summary>
-    /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Has no effect with
-    /// <c>AddOutboxCompletion(OutboxCompletion.DeleteMessage)</c>, which deletes a message as soon as it is published.
+    /// How long published outbox rows are kept before cleanup deletes them. Default: 7 days. Under the default completion,
+    /// <c>OutboxCompletion.DeleteMessage</c>, a message is deleted as soon as it is published, so no row waits for this
+    /// cutoff; it applies to rows marked processed by <c>AddOutboxCompletion(OutboxCompletion.MarkProcessed)</c> or
+    /// <c>DeleteInline</c>. With partitioning it still sets when a partition may be dropped and is checked against
+    /// <c>MaxIdAge</c> and the partition count.
     /// </summary>
     public TimeSpan ProcessedRetentionDuration { get; set; } = TimeSpan.FromDays(7);
 

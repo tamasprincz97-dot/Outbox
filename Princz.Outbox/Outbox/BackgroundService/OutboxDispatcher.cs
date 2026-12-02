@@ -66,8 +66,17 @@ public sealed class OutboxDispatcher(
     /// Dispatches one batch of a draining lane. With a <paramref name="chain"/>, the batch its previous save already claimed is
     /// dispatched without a read, and a full batch that made progress claims the next one in its save's round trip.
     /// </summary>
+    internal ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain, CancellationToken ct) =>
+        DispatchAsync(lane, chain, null, ct);
+
+    /// <summary>
+    /// As <see cref="DispatchAsync(OutboxReadLane, OutboxChainedRead?, CancellationToken)"/>, and tells
+    /// <paramref name="fullRead"/> when the batch came back full, before publishing it: rows may be left, and a drain can
+    /// start other lanes on them while this batch publishes.
+    /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain, CancellationToken ct)
+    internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain,
+        IOutboxFullReadObserver? fullRead, CancellationToken ct)
     {
         var transactionStarted = Stopwatch.GetTimestamp();
         // One limit for reading, then publishing, then saving: the phases follow each other, so a batch takes one source.
@@ -117,6 +126,8 @@ public sealed class OutboxDispatcher(
             // allocates nothing for it, not even a larger state machine.
             if (OutboxInstrumentation.ActivitySource.HasListeners()) StartBatchActivity(batch, lane);
             OutboxInstrumentation.MessagesAcquired.Add(count);
+            // Inside the try, so the batch is still disposed if the observer throws.
+            if (count >= _options.BatchSize) fullRead?.OnFullRead();
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
             if (count == 1 || _options.PublishParallelism == 1)
@@ -727,4 +738,10 @@ public sealed class OutboxDispatcher(
         if (s_unknownTypes.TryAdd(typeId, tag)) OutboxLogger.LogUnknownMessageType(logger, typeId);
         return tag;
     }
+}
+
+/// <summary>Told by <see cref="OutboxDispatcher"/> that a read came back full, before the batch is published.</summary>
+internal interface IOutboxFullReadObserver
+{
+    void OnFullRead();
 }

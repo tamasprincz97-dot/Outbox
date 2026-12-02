@@ -88,6 +88,7 @@ internal static class Program
         if (publisher is not null) services.AddSingleton(publisher);
         services.Configure<OutboxOptions>(o => o.BatchSize = batch);
         services.AddNpgsqlOutboxServices(source, mode);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         services.AddNpgsqlInboxServices(source);
         return services.BuildServiceProvider();
     }

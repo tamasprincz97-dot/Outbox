@@ -26,6 +26,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         services.AddSingleton(Serializer);
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(source, writerMode: mode);
+        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // these tests read each row's outcome back
         services.AddOutboxStorageLayout(TestLayout.Current);
         services.Configure<OutboxOptions>(o => { o.BatchSize = 2; o.PublishParallelism = 2; configure?.Invoke(o); });
         return services.BuildServiceProvider();
@@ -137,7 +138,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(bytes, Assert.Single(batch.Messages).Content.ToArray());
     }
@@ -163,7 +164,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             await db.SaveChangesAsync();
         }
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
 
         var first = await store.ReadBatchAsync(3);
         var stale = first.Messages;
@@ -221,7 +222,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
         }
         Assert.Equal(0, await db.OutboxMessages.CountAsync());
         var id = await SaveAsync(provider);
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(id, Assert.Single(batch.Messages).Id);
     }
@@ -237,7 +238,7 @@ public class OutboxPerformanceOptionsTests(TestDbInDockerFixture fixture) : Test
             for (var i = 0; i < 3; i++) unit.AddOutboxMessage(Message());
             await unit.CommitAsync();
         }
-        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current };
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
         await using var batch = await store.ReadBatchAsync(10);
         Assert.Equal(3, batch.Messages.Count);
     }

@@ -64,11 +64,11 @@ Measured (E12): Split pays off at 1-4 KiB with MarkProcessed or retries, where S
 
 | `OutboxCompletion` | Layouts | Save | Retention of processed messages |
 |---|---|---|---|
-| `MarkProcessed` (default) | both | sets `processed_on_utc` | rows with `processed_on_utc < cutoff` |
-| `DeleteMessage` | both | deletes the message (both tables under Split) | nothing left to purge |
+| `MarkProcessed` | both | sets `processed_on_utc` | rows with `processed_on_utc < cutoff` |
+| `DeleteMessage` (default) | both | deletes the message (both tables under Split) | nothing left to purge |
 | `DeleteInline` | both | deletes rows up to 2,000 stored payload bytes, marks larger rows | marked rows older than the cutoff |
 
-Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). `MarkProcessed` is the default because it keeps processed rows for auditing until retention removes them; `DeleteMessage` writes the least WAL (E12) and leaves no history, so read processed counts from the `outbox.messages_*` counters. Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter, and rows are purged one by one only inside partitions older than `ProcessedRetentionDuration`: with a shorter `FailedRetentionDuration`, a dead letter stays until its partition passes the processed cutoff.
+Select with `AddOutboxCompletion(...)` (or `NpgsqlOutboxStore.Completion`). `DeleteMessage` is the default from 0.1.0: it writes the least WAL below 64 KiB (E12) and completes fastest at 512 B, but it leaves no history, so read processed counts from the `outbox.messages_*` counters, and at 8 KB it was 1.5x slower than `MarkProcessed` ([options](performance/options.md#completion-mode) has the numbers and their limits). `AddOutboxCompletion(OutboxCompletion.MarkProcessed)` keeps processed rows for auditing until retention removes them, the default before 0.1.0. Dead letters keep their state rows in every mode and go after `FailedRetentionDuration`. In partitioned mode a partition pair is dropped when its state partition holds no pending row and no unexpired dead letter, and rows are purged one by one only inside partitions older than `ProcessedRetentionDuration`: with a shorter `FailedRetentionDuration`, a dead letter stays until its partition passes the processed cutoff.
 
 ## Partitioning by id
 
@@ -123,7 +123,7 @@ The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 parti
 - The application role must own the outbox tables (or be a member of the owner role) and have CREATE on schema `outbox`.
 - There are no foreign keys between the partitioned outbox tables or to `outbox_message_types`, and never a DEFAULT partition.
 - Every new partition gets its table's storage parameters (above) and a fillfactor-100 primary key; tune them per partition with `ALTER TABLE outbox.<partition> SET (...)`. A partitioned parent takes no storage parameters.
-- `partition_guard` has no processed index to use: for each expired candidate partition under `MarkProcessed` it reads the partition's heap once per cleanup cycle until the partition goes.
+- `partition_guard` has no processed index to use: for each expired candidate partition under `MarkProcessed` it reads the partition's heap once per cleanup cycle until the partition goes. Under `DeleteMessage` an expired partition holds only dead letters and rows still to be published, so that read is short.
 - Later migrations: ADD/DROP/ALTER COLUMN on a parent recurses. `CREATE INDEX` on a parent recurses but cannot be CONCURRENTLY; use `CREATE INDEX ON ONLY parent`, then CONCURRENTLY per partition, then `ALTER INDEX ... ATTACH PARTITION`. Anything touching the (absent) foreign keys needs `IF EXISTS`.
 - CDC needs `publish_via_partition_root = true`. Sum sizes and statistics over `pg_partition_tree` (see [monitoring](monitoring.md)).
 - There is no way back (no DisableSql): recreate the database to leave partitioned mode.

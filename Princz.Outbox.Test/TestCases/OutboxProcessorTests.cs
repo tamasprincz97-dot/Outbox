@@ -126,15 +126,13 @@ public class OutboxProcessorTests(TestDbInDockerFixture testDbInDockerFixture) :
         var harness = services.GetRequiredService<ITestHarness>();
         await harness.Start();
 
-        // Act â€” Execute drives acquire â†’ publish â†’ mark-processed in one call
+        // Act â€” Execute drives acquire â†’ publish â†’ complete in one call
         using var scope = services.CreateScope();
         var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-        // Assert â€” all messages must have ProcessedOnUtc set
+        // Assert â€” the default completion (DeleteMessage) deleted every published message
         using var testDbContext = dbFactory.CreateDbContext();
-        var messagesInDb = await testDbContext.OutboxMessages.ToListAsync();
-        Assert.Equal(eventCount, messagesInDb.Count);
-        Assert.True(messagesInDb.All(x => x.ProcessedOnUtc != null));
+        Assert.Empty(await testDbContext.OutboxMessages.ToListAsync());
     }
 }

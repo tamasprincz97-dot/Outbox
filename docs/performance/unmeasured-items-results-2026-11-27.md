@@ -11,13 +11,16 @@ The guide asked for a quiet Linux host. This was a Windows 11 desktop with Docke
 gate is decided here on time alone. Where a decision below rests on time, it says which two independent measurements
 agree.
 
-`docs/performance/release-notes.md` and `options.md` carry these results since 2026-11-28: each entry this run
-measured says so and points here, and each entry it did not reach still says "not measured".
+`docs/performance/release-notes.md` and `options.md` carry these results since 2026-11-30 (corrected 2026-12-02: this
+said 2026-11-28; the commit that added them, `fd66521`, is dated 2026-11-30): each entry this run measured says so and
+points here, and each entry it did not reach still says "not measured".
 
 ## 1. Summary
 
-10.5 hours of runs, 2,530 micro processes, 9,215 lane samples. Five failures, none of them a library defect that the
-data shows: two Kafka broker stalls, two slow NATS acknowledgements, and one wrong command in the guide.
+10.5 hours of runs, 2,530 micro processes, 9,215 lane samples. Five failures (the five rows of section 5), none of them
+a library defect that the data shows: the Kafka broker stopped answering three times (once in R3, row c, and in both
+runs of R7, row d), two slow NATS acknowledgements, and one wrong command in the guide (corrected 2026-12-02: this said
+"two Kafka broker stalls", but row d covers two runs).
 
 ![The runs in the order they ran](data/unmeasured-items-2026-11-27/charts/timeline.png)
 
@@ -30,10 +33,10 @@ data shows: two Kafka broker stalls, two slow NATS acknowledgements, and one wro
 | U5 | AMQP 1.0 publisher owns its connection | R3 | measured (allocation) | 12 cells, no difference shown; allocation moved by -1.3% to +3.0% | **Accept**: no cost shown |
 | U6 | AMQP 1.0 shared header and annotations | R3, R5 | absolute numbers only | `Build` allocates 920 B (text id) or 792 B (uuid id) per message; no base build to compare | Accept. A before value needs a base run of R5 |
 | U7 | `ZeroCopyBody` | R3, R6 | measured, gate not met here | Client level: 1.167x msg/s at 1 MiB, nothing at 512 B and 8 KiB; processor time per message is not lower at any size. Library rows up to 51,200 B: no difference shown | **Stays off by default.** Its gate (processor time) is not met on this host; E16 on the quiet host decides keep or delete |
-| U8 | AMQP 1.0, Dekaf, Kafka, NATS rows | R2, R3 | measured (allocation) | All rows ran in head and base. Dekaf allocates 13% to 23% less than Confluent at 512 B; throughput not separable | Accept the rows as measured for allocation |
+| U8 | AMQP 1.0, Dekaf, Kafka, NATS rows | R2, R3 | measured (allocation) | All rows ran in head and base. Dekaf allocates 10% to 23% less than Confluent at 512 B (corrected 2026-12-02: was 13% to 23%; p16 512 B x 100 is -9.7% in section 4.3); throughput not separable | Accept the rows as measured for allocation |
 | U9 | Dekaf batch-path flush | R7 | **failed** | The Kafka broker stopped answering within 20 s in both runs; no sample | Not measured. Fix E17's topic clean-up, rerun |
-| U10 | Micro items N02 to N25 | R4 | measured | 26 of 30 arms faster in 10 of 10 rounds; N09 and N22 not resolvable; N21 costs 4.4% (120 ns) for a unit of one message | **Keep.** N09 stays a lead |
-| U11 | Interop wire formats I01 to I06 | R4 | measured | A format costs 1.17x to 1.45x of the plain path; the MassTransit envelope write 3.02x at 256 B | Accept as the price of an opt-in feature. I01 is the one worth a look |
+| U10 | Micro items N02 to N25 | R4 | measured | 26 of 30 arms faster in 10 of 10 rounds; N09 and N22 not resolvable; N21 at one message per unit 4.4% behind in 10 of 10 rounds, below 5%: no difference shown (119 ns per operation of 128 messages, about 0.93 ns per message; corrected 2026-12-02: was "costs 4.4% (120 ns) for a unit of one message") | **Keep.** N09 stays a lead. N25 was not in the library at the time of the run (corrected 2026-12-02, D5) |
+| U11 | Interop wire formats I01 to I06 | R4 | measured | A format costs 1.17x to 1.45x of the plain path; the MassTransit envelope write 3.02x at 256 B | Accept as the price of an opt-in feature. I01 (largest ratio) and I06 (largest cost per message) are the ones worth a look (corrected 2026-12-02, D7) |
 | U12 | Phase deadline reuse | R2 | **not covered** | Its commit (`f7613c2`, 2026-11-12) is older than the base `6c89de5` (2026-11-16), so base and head both have it | Needs its own base: `f7613c2~1` |
 | U13 | AMQP `type` string per type id | R5 | measured | Type id 9102: 32 B to 0 B per message. Type id 1: 0 B both. Times are below 3 ns and not interpretable | **Keep** |
 | U14 | Inbox processor and `InboxConsumer<T>` | R8, R2 | measured | 26,750 B per first delivery through the consumer, 2,260 B through the repository; base against head differs by at most 280 B (0.64%) | **Keep** |
@@ -114,6 +117,11 @@ allocates less per unit of work.
   0.107x, M20 0.944x, M21 0.711x, N01 in batch order 0.040x, N24 alternating 0.297x. All ahead in 10 of 10 rounds.
 - No difference shown: M06 (0.983x), M07 (0.980x), M09 (0.987x), M10 (0.871x, launch modes), M18 (0.996x). None is
   behind. Each is one line of code that changes no behaviour, so no reason to take it out.
+  (corrected 2026-12-02: the run did not measure the library code for M18. The benchmark's `SkipInit` arm carries
+  `[SkipLocalsInit]`, but `OutboxMessageIds.GetUnixMilliseconds` did not, and `Princz.Outbox.Abstractions` did not
+  allow unsafe blocks, which the attribute needs, so the library method probably still zeroed its 16-byte buffer: M19's
+  control, which is the library method, against M18's `SkipInit` arm is 1.003x. The attribute is being added to the
+  library on 2026-12-02.)
 - N01 shuffled (the fallback path) 0.982x: the guard costs nothing measurable when the order is not the batch order.
 - End to end, two harnesses that share no code agree:
   - The dispatcher session (BenchmarkDotNet, in-memory store and publisher): one batch of 100 through
@@ -150,7 +158,11 @@ suggests; the session is the stronger of the two witnesses.
   | Rotating (three lengths) | 1,246,696 | 1,246,696 | 1.015x, 2 of 10: no difference shown |
 
   The earlier single-run lead said jitter and rotating streams cost about 4% with the option on. Ten rounds do not
-  show that cost. With the option off the publisher allocates exactly what the control does in every stream.
+  show that cost against the control. Against the option switched off (`AlternateOff`, the same publisher in the same
+  round) they do: the rotating stream is 4.3% behind with the option on (1.043x, 1.011x to 1.064x, behind in 10 of 10
+  rounds) and the jitter stream 1.9% (behind in 9 of 10), both below the 5% threshold (corrected 2026-12-02: this
+  compared with the control only). With the option off the publisher allocates exactly what the control does in every
+  stream.
 - The fix of U4 itself is not measured. It is about a small alternate array that survives a message over 16 KiB, and
   the longest message of any N24 stream is 2,048 B. The guide mapped U4 to N24 and that mapping was too generous: N24
   measures the option, and `KafkaMessageScratchTests.A_small_alternate_survives_a_large_array_when_on` pins the fix.
@@ -162,7 +174,10 @@ suggests; the session is the stronger of the two witnesses.
 Twelve cells (`RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64`, three payloads, two batch sizes), base `df3522e`
 against head, five samples per run, two runs per side. Throughput at batch 1: 1.00x to 1.07x. Allocation: -1.3% to
 +3.0%; the largest in bytes is -9,890 B per batch of 100 at 8,192 B (-0.86%, ranges apart). No cell is labelled as a
-difference. The breaking change bought ownership and link recovery at no measurable cost.
+difference. (Noted 2026-12-02: the -9,890 B cell meets the allocation rule of section 2.2, ranges apart, and by that
+rule alone would count as a difference; the analysis does not label it because it also requires the publishers lane's
+A/A spread of section 2.3. The decision does not change.) The breaking change bought ownership and link recovery at no
+measurable cost.
 
 U6 has no before value: `Amqp10MessageBenchmark` ran on head only (section 4.5).
 
@@ -176,8 +191,13 @@ that copy is a real share of the publish.
 - E16, the client alone, ten interleaved rounds: at 1,048,576 B the zero-copy publish reaches 197 msg/s against 169,
   **1.167x** (1.071x to 1.236x), ahead in 10 of 10 rounds, ranges apart. At 65,536 B 1.078x, ahead in 10 of 10, but
   the ranges overlap and CPU time per message is 8.3% higher. At 512 B and 8,192 B nothing (1.033x and 0.997x).
+  (Noted 2026-12-02: as section 4.6 says, the 1.167x rests on a run of 1 min 42 s in all, its size depends on which arm
+  ran first in the round, 1.108x against 1.215x, and the CPU time comes from a process clock that steps in 15.6 ms.)
 - The library's `-zerocopy` rows against their controls in the same run (12 cells up to 51,200 B): no throughput
   difference shown in any cell; allocation within 4.3%, except `zerocopy-batch-p16` 8,192 B x 1 at +224 B (+19.8%).
+  (Noted 2026-12-02: the analysis labels that cell "shown: first row higher" in `r3-publishers.csv`; it is higher in
+  both head runs, +186 and +254 B, and in both base runs, although the pooled ranges overlap. The decision does not
+  change.)
 
 ![E16 ratio per round](data/unmeasured-items-2026-11-27/charts/r6-e16-ratio.png)
 
@@ -201,14 +221,22 @@ first measurement of the 1 MiB slab fix, which has no harness today.
 26 of 30 arms are ahead in 10 of 10 rounds, most by a wide margin (N13 0.021x, N19 0.013x, N21 at 128 messages
 0.031x, N25 at 4 threads 0.093x, N14 0.229x with 272,384 B less per 1,024 sends). The full list is in section 4.4.
 
+(Corrected 2026-12-02: not all of N02 to N25 were in the library. N25, the AMQP 1.0 send gate, was not applied at the
+time of the run: the publisher still took a reader lock per send (`EnterReadLockAsync` in
+`RabbitMqAmqp10OutboxPublisher`), so N25's numbers are of the benchmark's model only. It is being applied on 2026-12-02
+in a separate change.)
+
 - **N09** (JSON writer per thread): 0.964x (0.871x to 1.144x), ahead in 9 of 10 rounds, launch modes in both arms. The
   release notes call it a lead that showed on Zen 5 only. This host is Zen 5 and it does not clear 5% here either. It
   stays, as a lead: it was never behind on any host, and the cost it can have (a thread that alternates between
   serializer instances creates a writer at each switch) has no probe yet. That probe is the measurement to make
   before calling N09 a gain, because per-type serializers now make alternating instances a normal case.
-- **N21** (one clock reading per unit of work): 0.031x at 128 messages, and 1.044x (1.041x to 1.047x) at one message,
-  behind in 10 of 10 rounds. The range is tight, so the cost is real: about 120 ns on a unit of one message. Accepted:
-  a unit of one message is dominated by its transaction (about 1.4 ms in the producer lane).
+- **N21** (one clock reading per unit of work): 0.031x at 128 messages per unit, and 1.044x (1.041x to 1.047x) at one
+  message per unit, behind in 10 of 10 rounds. The range is tight, but 4.4% is below the 5% threshold, so by the rule
+  of section 2.3 it is "no difference shown", as the table in section 4.4 labels it. If the cost is real, it is 119 ns
+  per operation, and one operation is 128 units of one message, so about 0.93 ns per message (corrected 2026-12-02:
+  this said "the cost is real: about 120 ns on a unit of one message"). Accepted: a unit of one message is dominated by
+  its transaction (about 1.4 ms in the producer lane).
 - **N22** (what a per-type serializer selector costs the Array writer): 0.980x (0.864x to 1.144x), launch modes. No
   cost shown.
 
@@ -238,8 +266,10 @@ the feature.
 | I05 | Dekaf headers, MassTransit format | 1.29x | same |
 | I06 | NATS headers, Wolverine format | 1.45x | same |
 
-Accepted. The numbers belong in `options.md` beside `WireFormats`. I01 is the only one large enough to be worth an
-optimisation pass: the envelope triples the serialisation work of a small message.
+Accepted. The numbers belong in `options.md` beside `WireFormats`. I01 has the largest ratio: the envelope triples the
+serialisation work of a small message. Per message it is not the largest in absolute time: I01 adds 16.0 ns at 256 B
+(18.0 ns at 4,096 B) and I06 adds 25.4 ns. An optimisation pass would look at I01 and I06 first (corrected 2026-12-02:
+this called I01 the only one worth an optimisation pass).
 
 ### D8. U13 and U14 are measured and stay
 
@@ -265,6 +295,10 @@ Decision: the guard compares the share of time the worker is stalled, `rate x st
 instead of with half of the lanes, and the README's example becomes `--rate 2500 --every 10000` (stalled half of the
 time, which leaves 6,400 msg/s of this build's capacity for 2,500 msg/s of traffic). Until the guard is changed, use
 that rate.
+
+(Noted 2026-12-02: since the change of 2026-12-02, commit `9da333c`, one hung publish holds only its own
+lane when `ConcurrentBatches` is above 1, so a stall no longer stops new claims for the whole worker, and the guard's
+rationale above is out of date. See [session-handoff-2026-12-02.md](session-handoff-2026-12-02.md) section 4.)
 
 ### D10. The lanes' throughput is not usable on this host (U1)
 
@@ -400,15 +434,24 @@ nothing is missing on that side.
 The chart is head only and shows two things that are not U-items:
 
 - **The AMQP 1.0 publisher allocates about one copy of the payload per message more than the AMQP 0.9.1 publisher**:
-  3.5 KB against 0.8 KB per message at 512 B, 11.1 against 0.8 KB at 8,192 B, 53.6 against 0.9 KB at 51,200 B. The
-  Kafka and NATS rows are in the same range as AMQP 1.0. The counter is process-wide, so a row's bytes include its
-  consumer. RabbitMQ.Client hands bodies out of pooled memory, which is why the 0.9.1 row carries almost nothing per
-  payload byte. Whether the extra copy of the AMQP 1.0 row is made by the publisher or by the AMQP 1.0 client's
-  consumer is not known from this run, so this is a question to look into, not a defect yet. `options.md` already
+  3,566 B against 782 B per message at 512 B, 11,414 against 838 B at 8,192 B, 54,855 against 948 B at 51,200 B
+  (`-p16` rows; corrected 2026-12-02: this gave 3.5, 11.1 and 53.6 KB, which are KiB as the chart draws them). The NATS
+  rows allocate as much as the AMQP 1.0 row or more (4,492 to 4,803 B per message at 512 B). The Kafka rows allocate
+  about half of it at 512 B (1,462 to 1,953 B, about 1.9 KB for Confluent against 3.6 KB) and about 2 KB less per
+  message at the larger sizes (corrected 2026-12-02: this said the Kafka and NATS rows are in the same range as AMQP
+  1.0). The counter is process-wide, so a row's bytes include its consumer. RabbitMQ.Client hands bodies out of pooled
+  memory, which is why the 0.9.1 row carries almost nothing per payload byte. Both rows are read by the same
+  RabbitMQ.Client consumer on the same queue (`benchmarks/Outbox.Comparisons/PublisherComparison.cs`), so the extra
+  copy of the AMQP 1.0 row is made on the publish side, by the publisher or the AMQP 1.0 client (corrected 2026-12-02:
+  this said it could also be made by the AMQP 1.0 client's consumer). It is a question to look into, not a defect
+  yet. `options.md` already
   had it as a lead ("about 4 KB plus the payload size per message"); the five-sample rows confirm it: 4,347 B at
   512 B, 12,045 B at 8,192 B and 55,076 B at 51,200 B per message at batch 1, which is about 3.8 KB plus the payload.
-- **Dekaf's median at 8,192 and 51,200 B is half of Confluent's** (3,342 against 6,857 msg/s; 868 against 1,870). The
-  two head runs disagree (1.14x and 0.25x at 8,192 B), so this is a lead about variance as much as about speed.
+- **Dekaf's median at 8,192 and 51,200 B is a third to a half of Confluent's**: 3,509 against 10,053 msg/s and 908
+  against 1,684, the medians of all ten head samples, as in the U8 table below (corrected 2026-12-02: this gave 3,342
+  against 6,857 and 868 against 1,870, the chart's figures, which are the median of the two head runs' medians in
+  `lanes-cells.csv`, with two runs their mean). The two head runs disagree (1.14x and 0.25x at 8,192 B), so this is a
+  lead about variance as much as about speed.
 
 **U5 and U6**, `RabbitMQ.AMQP.Client-confirmed-raw-p16`, head against base:
 
@@ -715,6 +758,10 @@ time behind, and the median message is 4 s old when it is confirmed.
 
 This is documented behaviour, bounded by `PublishBatchTimeout`. It is also the number behind the plan's open item E2
 (several workers): today one slow route sets the latency of all routes.
+
+(Noted 2026-12-02: since the change of 2026-12-02, commit `9da333c`, one hung publish holds only its own
+lane when `ConcurrentBatches` is above 1, so a stall no longer stops new claims for the whole worker; this section
+describes the build it measured. See [session-handoff-2026-12-02.md](session-handoff-2026-12-02.md) section 4.)
 
 **Reliability.** A smoke check on a workstation: one run of each arm. The 2,008 ms is steady to 3 ms over five reps
 because it is set by the stall length, not by the host. The capacity and the confirmed rate are leads.

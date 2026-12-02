@@ -207,7 +207,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
                 FillHeaders(headers, message, ContentTypeOf(message), wire);
                 // The client copies payload and headers before this completes, also when it first waits for a reconnect.
                 var reply = await _connection.RequestAsync(wire?.Subject ?? SubjectFor(message.TypeId), message.Content, headers,
-                    NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsJSJsonSerializer<PubAckResponse>.Default, requestOpts: null,
+                    NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsPubAckReader.Default, requestOpts: null,
                     _replyOpts, ct);
                 return Classify(reply);
             }

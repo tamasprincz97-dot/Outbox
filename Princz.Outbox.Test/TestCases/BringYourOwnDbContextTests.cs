@@ -109,9 +109,8 @@ public class BringYourOwnDbContextTests(TestDbInDockerFixture testDbInDockerFixt
         }
 
         using var verify = dbFactory.CreateDbContext();
-        var row = await verify.OutboxMessages.SingleAsync(m => m.Id == written.Id);
-        Assert.NotNull(row.ProcessedOnUtc);
-        Assert.Equal(0, row.RetryCount);
+        // The default completion (DeleteMessage) deleted the published row.
+        Assert.False(await verify.OutboxMessages.AnyAsync(m => m.Id == written.Id));
     }
 
     [Fact]

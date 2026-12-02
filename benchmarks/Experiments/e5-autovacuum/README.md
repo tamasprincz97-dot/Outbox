@@ -1,6 +1,8 @@
 # E5: sustained churn and autovacuum settings
 
 Spec: `docs/reviews/2026-11-08-research-corpus-vs-code.md` section 3 (E3 R1 vs R2). Docker must be running.
+(Corrected 2026-12-02: `docs/reviews` was removed in `c685dd8` on 2026-11-17; the spec is in history, `git show
+c685dd8^:docs/reviews/2026-11-08-research-corpus-vs-code.md`.)
 
 ```
 dotnet run -c Release --project benchmarks/Experiments/e5-autovacuum
@@ -53,7 +55,9 @@ gets "not enough vacuum cycles" in place of its numbers, and the other arms stil
 `--duration` or `--naptime` for shipped, the same or a lower `--threshold` for threshold, and `--duration` or a smaller
 `--seed-rows` for pgdefault (both its triggers grow with the seed).
 
-Two diagnostic options for the claim-bound idea (`docs/performance/ideas-review-2026-11-22-second-pass.md`, section 1):
+Two diagnostic options for the claim-bound idea (section 1 of the second-pass ideas review of 2026-11-22; corrected
+2026-12-02: this linked `docs/performance/ideas-review-2026-11-22-second-pass.md`, which was never committed to the
+repository):
 - `--pin-seconds N` (default 0): a separate session runs `BEGIN; SELECT txid_current();` at one third of the run, holds the
   xmin horizon for N seconds, then rolls back. raw.csv marks the windows inside the pin (`pinned`); runs/*.json has its start and end.
 - `--claim after-last`: each window also explains the claim with `AND id > <highest id whose row is processed>`. This is the

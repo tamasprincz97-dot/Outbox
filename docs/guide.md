@@ -180,16 +180,28 @@ dispatcher alone applies this rule: it hands the store each failure's delay
 `OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
 versions must be recreated (see the release notes).
 
-By default (`OutboxCompletion.MarkProcessed`) a published message keeps its row, with
-`processed_on_utc` set, until the cleanup service deletes it after `ProcessedRetentionDuration`.
-`services.AddOutboxCompletion(OutboxCompletion.DeleteMessage)` deletes the message in the batch's
-save instead, with the same count check and in the same commit. In experiment E4 that wrote
-35-47% less WAL at 512 B payloads, halved dead tuples and made cleanup almost free, because the
-payload is never rewritten. The cost is history: published messages leave no row to audit or
-query, and `ProcessedRetentionDuration` has no effect. Retries, dead letters and replay are the
-same in both modes, and inbox deduplication does not use outbox rows. It works with
+By default (`OutboxCompletion.DeleteMessage`) the batch's save deletes each published message,
+with a count check, in the same commit. The payload is never rewritten and cleanup has nothing
+to delete for it. In experiment E12 that wrote 38% to 47% less WAL than marking the row below
+64 KiB payloads, and on a quiet host a complete of 100 messages of 512 B took 1.067 ms, against
+1.222 ms for Wolverine and 1.823 ms for `MarkProcessed`. At 8 KB payloads the delete was 1.5x
+slower than `MarkProcessed`, because it also removes the payload's TOAST chunks. The cost is
+history: published messages leave no row to audit or query, so read published counts from the
+`outbox.messages_*` counters, and `ProcessedRetentionDuration` deletes nothing.
+
+To keep published rows, with `processed_on_utc` set, until the cleanup service deletes them
+after `ProcessedRetentionDuration` (the default before 0.1.0):
+
+```csharp
+services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
+```
+
+`DeleteInline` deletes rows stored inline and marks larger ones; it has not been measured yet.
+Retries, dead letters and replay are the same in every mode, dead letters still go after
+`FailedRetentionDuration`, and inbox deduplication does not use outbox rows. The mode works with
 `AddOutboxServices<T>` and `AddNpgsqlOutboxServices` in both connection modes; a store you build
-yourself takes `Completion = ...`.
+yourself takes `Completion = ...`. See [Completion mode](performance/options.md#completion-mode)
+for the measurements and their limits.
 
 The `outbox.oldest_pending_age` gauge reports the age of the oldest message that could be
 dispatched now: the oldest fresh one, or the retry due longest. Retries still waiting for their time do
@@ -669,6 +681,46 @@ var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new() { Wi
   `RetryMissingDestinationAfter(delay)` replaces the intervals for a missing destination, so the window is
   (attempts - 1) × delay, for example 40 minutes with 5 attempts and 10 minutes; a consumer later than that leaves dead
   letters to replay.
+
+### Choosing how to publish to MassTransit consumers
+
+There are two ways to reach MassTransit consumers. `MassTransitOutboxPublisher` deserializes each row with the outbox's
+`IOutboxSerializer` (by the row's stored format and encoding) and hands the object to MassTransit's `Publish`, so the bus serializes it again with its
+own serializer and its publish topology, filters and conventions apply. The direct publisher with a MassTransit wire format
+(`RabbitMqOutboxPublisher`) never builds the object: it writes the envelope around the stored JSON, sends it to the queue or
+exchange you name, declares nothing, and rejects rows not stored as plain JSON. Both send the row id as the message id,
+the stored correlation id, and the stored traceparent as `MT-Activity-Id`; with a listener on MassTransit's activity
+source the bus replaces that header with its own send activity, which continues the stored trace. The consumer of the
+direct path reads an envelope with only `messageId`, `correlationId`, `messageType`, `message` and `sentTime`, and a
+body that is the stored JSON byte for byte.
+
+| Your situation | Use |
+|---|---|
+| The send side needs MassTransit itself: its publish or send filters, its publish topology, a serializer other than JSON, or rows stored in a non-JSON format | `MassTransitOutboxPublisher` |
+| The consumers are MassTransit consumers, and the send side needs none of the above | `RabbitMqOutboxPublisher` with `.MassTransit<T>(...)` wire formats |
+| No MassTransit on either side | `RabbitMqOutboxPublisher` without wire formats (raw bytes) |
+
+![Allocation per message, MassTransit bus publisher against the direct RabbitMQ publisher](performance/data/unmeasured-items-2026-11-27/charts/choice-allocation.svg)
+
+*Allocation per message at one message per batch: 27,490, 88,493 and 432,674 B for the bus publisher at 512 B, 8 KiB
+and 50 KiB, against 1,044 to 1,354 B for the direct publisher sending raw bytes (26x to 320x; 31x to 457x at batch 100).
+Median of 12 samples, line from the lowest to the highest sample. Windows 11 workstation, 2026-11-27.*
+
+![Throughput at 512 B, a lead](performance/data/unmeasured-items-2026-11-27/charts/choice-throughput.svg)
+
+*Throughput at 512 B, a lead and not a result: the bus publisher reached 0.35x to 0.42x of the direct publisher's
+messages per second at batch 1 and 0.34x to 0.38x at batch 100, in each of the 4 runs. Windows 11 workstation,
+2026-11-27.*
+
+Read these numbers with their limits. On that host allocation numbers are results and throughput numbers are leads.
+Allocation is counted for the whole process, and the bus row's MassTransit consumer runs in the same process and builds
+each message again (its type has a string `Data` property), so the bus row is an upper bound for the publisher alone.
+The direct row is the raw path read by a plain RabbitMQ consumer: the lane has no row for the direct path with the
+MassTransit envelope and a MassTransit consumer. A micro benchmark (I01) puts writing the envelope at about 16 ns more per
+message than copying the raw bytes at 256 B, and 18 ns more at 4 KiB, with no extra allocation. The runs and the host
+are described in [the results of 2026-11-27, section 4.3](performance/unmeasured-items-results-2026-11-27.md#43-r3-the-publishers-lane-focused-rows-u5-to-u8);
+these two rows come from its R2 runs ([section 4.2](performance/unmeasured-items-results-2026-11-27.md#42-r2-head-against-the-base-before-the-audit-u2-u3-u8-u12)),
+and `charts/make_choice_charts.py` beside the charts redraws them from `lanes-samples.csv`.
 
 ### Wire formats on Kafka and NATS
 

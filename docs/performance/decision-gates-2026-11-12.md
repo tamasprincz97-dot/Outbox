@@ -27,7 +27,9 @@ path is `-p16-batch` and `-p64-batch`.
 Further decisions of the same day:
 
 - The checks of these items left `gates.py`: its `STEPS`, `ITEMS` and `CHECKS` are empty, and the gates job is skipped
-  until an undecided change adds to them. The E12 sweep left the experiments job with A2.
+  until an undecided change adds to them. The E12 sweep left the experiments job with A2. (Noted 2026-12-02: this is
+  no longer the state of `gates.py`. Commit `9408659` of 2026-11-14 added the items O3, O1 and R3 with their steps
+  and checks, and they are there today.)
 - The stall test stays, judged against the base commit in the same job (see "Run #6").
 - Two allocations found by the scan were removed after these runs, at the owner's request (see "Other measurements"); neither removal is measured in a lane.
 - What stayed unmeasured is in [not-measured-2026-11-12.md](not-measured-2026-11-12.md).

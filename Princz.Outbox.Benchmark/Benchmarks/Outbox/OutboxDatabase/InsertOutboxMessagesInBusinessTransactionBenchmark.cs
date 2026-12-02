@@ -10,7 +10,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
 /// transaction's connection. Pooled is the Array writer before this change (pooled, never prepared); PooledPrepared is now.
 /// Every unit commits fresh ids; the reset before each iteration deletes them, so the table stays at the seeded size.
 /// </summary>
-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
+[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
 public class InsertOutboxMessagesInBusinessTransactionBenchmark : OutboxDatabaseBenchmarkBase
 {
     [IterationSetup] public void Reset() => ResetRows();

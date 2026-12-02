@@ -29,8 +29,7 @@ public enum ConnectionSource { PerUnit, PerUnitNoReset, Lane }
 /// </summary>
 [MemoryDiagnoser]
 [GcServer(true)]
-[WarmupCount(3)]
-[IterationCount(15)]
+[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
 public abstract class OutboxDatabaseBenchmarkBase
 {
     protected const int BatchSize = 100;
@@ -59,7 +58,7 @@ public abstract class OutboxDatabaseBenchmarkBase
     private int _invocation;
     private protected Lane[] Lanes { get; private set; } = null!;
     private protected ObjectPool<NpgsqlOutboxReadCommand> Reads { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxReadCommand());
-    private protected ObjectPool<NpgsqlOutboxSaveCommand> Saves { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single));
+    private protected ObjectPool<NpgsqlOutboxSaveCommand> Saves { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single, OutboxCompletion.MarkProcessed));
     private protected ObjectPool<NpgsqlArrayWriteBuffer> Inserts { get; } = NpgsqlCommandPool.Create(static () => new NpgsqlArrayWriteBuffer(OutboxLayoutSql.Single));
 
     /// <summary>Where this invocation's slice of each lane's <see cref="Lane.Ids"/> and <see cref="Lane.Failures"/> starts.</summary>
@@ -76,7 +75,7 @@ public abstract class OutboxDatabaseBenchmarkBase
         internal Guid[] ReadIds { get; } = new Guid[BatchSize];
         internal NpgsqlConnection Connection { get; set; } = null!;
         internal NpgsqlOutboxReadCommand Read { get; } = new();
-        internal NpgsqlOutboxSaveCommand Save { get; } = new(OutboxLayoutSql.Single);
+        internal NpgsqlOutboxSaveCommand Save { get; } = new(OutboxLayoutSql.Single, OutboxCompletion.MarkProcessed);
         internal NpgsqlArrayWriteBuffer Insert { get; } = new(OutboxLayoutSql.Single);
     }
 
@@ -247,7 +246,7 @@ public abstract class OutboxDatabaseBenchmarkBase
     private protected async Task SaveAsync(Lane lane, NpgsqlConnection connection, NpgsqlTransaction transaction, CommandSource commands, bool prepare,
         ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures)
     {
-        var save = Rent(commands, Saves, static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single), lane.Save);
+        var save = Rent(commands, Saves, static () => new NpgsqlOutboxSaveCommand(OutboxLayoutSql.Single, OutboxCompletion.MarkProcessed), lane.Save);
         try
         {
             var command = save.Bind(connection, transaction, confirmed.Span, failures.Span);

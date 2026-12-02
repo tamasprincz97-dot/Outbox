@@ -209,7 +209,8 @@ internal static class Child
         dispatchBuilder.ConnectionStringBuilder.ApplicationName = "e8-dispatch";
         dispatchBuilder.UseOutboxDispatchSettings(concurrentBatches: 1, OutboxDispatchConnections.Pooled);
         await using var dispatchSource = dispatchBuilder.Build();
-        await using var store = new NpgsqlPooledOutboxStore(dispatchSource);
+        // ResetAsync makes processed rows pending again, so this needs MarkProcessed, which is no longer the default.
+        await using var store = new NpgsqlPooledOutboxStore(dispatchSource) { Completion = OutboxCompletion.MarkProcessed };
 
         IConnection? broker = null;
         IChannel? topology = null;

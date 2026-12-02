@@ -1,0 +1,212 @@
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/MeasuredRunAttribute.cs b/Princz.Outbox.Benchmark/Benchmarks/MeasuredRunAttribute.cs
+new file mode 100644
+index 0000000..937e6a9
+--- /dev/null
++++ b/Princz.Outbox.Benchmark/Benchmarks/MeasuredRunAttribute.cs
+@@ -0,0 +1,51 @@
++using BenchmarkDotNet.Configs;
++using BenchmarkDotNet.Jobs;
++
++namespace Princz.Outbox.Benchmark;
++
++/// <summary>
++/// Warm-up, iteration and invocation counts for a measured run, which <c>--job Dry</c> leaves out. BenchmarkDotNet applies
++/// <c>[WarmupCount]</c>, <c>[IterationCount]</c> and <c>[InvocationCount]</c> to every job, the Dry job too, so CI's dry run
++/// (tests.yml) used to measure each database benchmark 3 + 15 times with 100 invocations instead of executing it once.
++/// Several may stand on one class, or on a class and its base: each sets only the counts it names.
++/// </summary>
++[AttributeUsage(AttributeTargets.Class, AllowMultiple = true, Inherited = true)]
++public sealed class MeasuredRunAttribute : Attribute, IConfigSource
++{
++    public int WarmupCount { get; init; }
++
++    public int IterationCount { get; init; }
++
++    /// <summary>Invocations per iteration, with an unroll factor of 1, as <c>[InvocationCount]</c> sets it.</summary>
++    public int InvocationCount { get; init; }
++
++    // Read when BenchmarkDotNet collects the attributes, after Program has looked at the command line.
++    public IConfig Config => BenchmarkRun.IsDry ? ManualConfig.CreateEmpty() : ManualConfig.CreateEmpty().AddJob(Job().AsMutator());
++
++    private Job Job()
++    {
++        var job = new Job();
++        if (WarmupCount > 0) job = job.WithWarmupCount(WarmupCount);
++        if (IterationCount > 0) job = job.WithIterationCount(IterationCount);
++        if (InvocationCount > 0) job = job.WithInvocationCount(InvocationCount).WithUnrollFactor(1);
++        return job;
++    }
++}
++
++/// <summary>What the command line asked of this run.</summary>
++internal static class BenchmarkRun
++{
++    /// <summary>True when the run's job is Dry (<c>--job Dry</c>, <c>-j dry</c> or <c>--job=Dry</c>).</summary>
++    internal static bool IsDry { get; private set; }
++
++    internal static void Read(IReadOnlyList<string> args)
++    {
++        for (var i = 0; i < args.Count; i++)
++        {
++            var value = args[i] is "--job" or "-j" && i + 1 < args.Count ? args[i + 1]
++                : args[i].StartsWith("--job=", StringComparison.Ordinal) ? args[i]["--job=".Length..]
++                : null;
++            if (string.Equals(value, "Dry", StringComparison.OrdinalIgnoreCase)) IsDry = true;
++        }
++    }
++}
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/EfInsertOutboxMessagesBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/EfInsertOutboxMessagesBenchmark.cs
+index b272bc2..3603ac3 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/EfInsertOutboxMessagesBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/EfInsertOutboxMessagesBenchmark.cs
+@@ -16,9 +16,8 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ /// save commits new ids; the reset before each iteration deletes them.
+ /// </summary>
+ [MemoryDiagnoser]
+-[WarmupCount(3)]
+-[IterationCount(15)]
+-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
++[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
++[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
+ public class EfInsertOutboxMessagesBenchmark
+ {
+     private const int TypeId = 2;
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/InsertOutboxMessagesInBusinessTransactionBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/InsertOutboxMessagesInBusinessTransactionBenchmark.cs
+index 1c7683f..b686651 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/InsertOutboxMessagesInBusinessTransactionBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/InsertOutboxMessagesInBusinessTransactionBenchmark.cs
+@@ -10,7 +10,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ /// transaction's connection. Pooled is the Array writer before this change (pooled, never prepared); PooledPrepared is now.
+ /// Every unit commits fresh ids; the reset before each iteration deletes them, so the table stays at the seeded size.
+ /// </summary>
+-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
++[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
+ public class InsertOutboxMessagesInBusinessTransactionBenchmark : OutboxDatabaseBenchmarkBase
+ {
+     [IterationSetup] public void Reset() => ResetRows();
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/MarkOutboxMessagesProcessedBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/MarkOutboxMessagesProcessedBenchmark.cs
+index 5128243..926fa76 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/MarkOutboxMessagesProcessedBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/MarkOutboxMessagesProcessedBenchmark.cs
+@@ -4,7 +4,7 @@ using Npgsql;
+ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ 
+ /// <summary>Mark 100 published outbox messages processed and end the transaction in one round trip.</summary>
+-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
++[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
+ public class MarkOutboxMessagesProcessedBenchmark : OutboxProcessingStrategyBenchmark
+ {
+     [IterationSetup] public void Reset() => ResetRows();
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/OutboxDatabaseBenchmarkBase.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/OutboxDatabaseBenchmarkBase.cs
+index 8e9ff1c..7a1a285 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/OutboxDatabaseBenchmarkBase.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/OutboxDatabaseBenchmarkBase.cs
+@@ -29,8 +29,7 @@ public enum ConnectionSource { PerUnit, PerUnitNoReset, Lane }
+ /// </summary>
+ [MemoryDiagnoser]
+ [GcServer(true)]
+-[WarmupCount(3)]
+-[IterationCount(15)]
++[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
+ public abstract class OutboxDatabaseBenchmarkBase
+ {
+     protected const int BatchSize = 100;
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/QueryAndMarkProcessedOutboxBatchBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/QueryAndMarkProcessedOutboxBatchBenchmark.cs
+index 824a80d..0df1a92 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/QueryAndMarkProcessedOutboxBatchBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/QueryAndMarkProcessedOutboxBatchBenchmark.cs
+@@ -8,7 +8,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ /// the completion of every row it read, ending the transaction in the save's round trip. Two round trips per batch.
+ /// Each committed batch leaves the pending set, so the next read takes the next oldest rows until the reset.
+ /// </summary>
+-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
++[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
+ public class QueryAndMarkProcessedOutboxBatchBenchmark : OutboxProcessingStrategyBenchmark
+ {
+     [IterationSetup] public void Reset() => ResetRows();
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/RentAndReturnPooledConnectionBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/RentAndReturnPooledConnectionBenchmark.cs
+index 8bedd30..a2ea6ad 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/RentAndReturnPooledConnectionBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/RentAndReturnPooledConnectionBenchmark.cs
+@@ -11,8 +11,7 @@ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ /// </summary>
+ [MemoryDiagnoser]
+ [GcServer(true)]
+-[WarmupCount(3)]
+-[IterationCount(15)]
++[MeasuredRun(WarmupCount = 3, IterationCount = 15)]
+ public class RentAndReturnPooledConnectionBenchmark
+ {
+     [Params(1, 4)]
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/ScheduleOutboxMessageRetriesBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/ScheduleOutboxMessageRetriesBenchmark.cs
+index ecb43b2..9bb3ef8 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/ScheduleOutboxMessageRetriesBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Outbox/OutboxDatabase/ScheduleOutboxMessageRetriesBenchmark.cs
+@@ -4,7 +4,7 @@ using Npgsql;
+ namespace Princz.Outbox.Benchmark.Outbox.OutboxDatabase;
+ 
+ /// <summary>Schedule 100 failed outbox messages for retry and end the transaction in one round trip.</summary>
+-[InvocationCount(OutboxDatabaseBenchmarkBase.Invocations)]
++[MeasuredRun(InvocationCount = OutboxDatabaseBenchmarkBase.Invocations)]
+ public class ScheduleOutboxMessageRetriesBenchmark : OutboxProcessingStrategyBenchmark
+ {
+     [IterationSetup] public void Reset() => ResetRows();
+diff --git a/Princz.Outbox.Benchmark/Benchmarks/Utils/GuidBenchmark.cs b/Princz.Outbox.Benchmark/Benchmarks/Utils/GuidBenchmark.cs
+index 4407a44..e25640b 100644
+--- a/Princz.Outbox.Benchmark/Benchmarks/Utils/GuidBenchmark.cs
++++ b/Princz.Outbox.Benchmark/Benchmarks/Utils/GuidBenchmark.cs
+@@ -55,8 +55,8 @@ public class GuidBenchmark
+         return MassTransit.NewId.NextGuid();
+     }
+ 
+-    // Void with a field, because BenchmarkDotNet's generated project would have to name the NewId type, and there the
+-    // NewId package's copy of it, which this project aliases away, clashes with MassTransit's (CS0433).
++    // Void with a field, so BenchmarkDotNet's generated project never names the NewId type: a project that also gets the
++    // NewId package (WolverineFx brings it) has two copies of it (CS0433).
+     private MassTransit.NewId _newId;
+ 
+     [Benchmark]
+diff --git a/Princz.Outbox.Benchmark/Princz.Outbox.Benchmark.csproj b/Princz.Outbox.Benchmark/Princz.Outbox.Benchmark.csproj
+index d5313e4..a8649c9 100644
+--- a/Princz.Outbox.Benchmark/Princz.Outbox.Benchmark.csproj
++++ b/Princz.Outbox.Benchmark/Princz.Outbox.Benchmark.csproj
+@@ -32,18 +32,16 @@
+ 	</ItemGroup>
+ 
+ 	<ItemGroup>
+-		<ProjectReference Include="..\Princz.Outbox.Test\Princz.Outbox.Test.csproj" />
++		<!-- The libraries themselves, not the test project: that would bring xunit, Testcontainers, Wolverine and the
++		     brokers' test clients into every build BenchmarkDotNet generates, and Wolverine's NewId package clashes with
++		     MassTransit's NewId type (CS0433). -->
+ 		<ProjectReference Include="..\Princz.Outbox.Persistence.EFCore\Princz.Outbox.Persistence.EFCore.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.Kafka\Princz.Outbox.Transport.Kafka.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.KafkaDekaf\Princz.Outbox.Transport.KafkaDekaf.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.MassTransit\Princz.Outbox.Transport.MassTransit.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.Nats\Princz.Outbox.Transport.Nats.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.RabbitMq\Princz.Outbox.Transport.RabbitMq.csproj" />
++		<ProjectReference Include="..\Princz.Outbox.Transport.RabbitMqAmqp10\Princz.Outbox.Transport.RabbitMqAmqp10.csproj" />
+ 	</ItemGroup>
+ 
+-	<!-- WolverineFx (through the test project) brings the NewId package, whose MassTransit.NewId type MassTransit.Abstractions
+-	     also contains (CS0433). The alias hides the package's copy, so GuidBenchmark keeps MassTransit's. -->
+-	<Target Name="AliasNewIdPackage" BeforeTargets="FindReferenceAssembliesForReferences;ResolveReferences">
+-		<ItemGroup>
+-			<ReferencePath Condition="'%(FileName)' == 'NewId'">
+-				<Aliases>NewIdPackage</Aliases>
+-			</ReferencePath>
+-		</ItemGroup>
+-	</Target>
+-
+ </Project>
+diff --git a/Princz.Outbox.Benchmark/Program.cs b/Princz.Outbox.Benchmark/Program.cs
+index 3946b1c..001479a 100644
+--- a/Princz.Outbox.Benchmark/Program.cs
++++ b/Princz.Outbox.Benchmark/Program.cs
+@@ -13,6 +13,7 @@ internal static class Program
+         // Linux only: hardware counters with the arms interleaved in one process (Benchmarks/Micro/CounterRunner.cs).
+         if (args.Length > 0 && args[0] == "counters") return Micro.CounterRunner.Run(args[1..]);
+ 
++        BenchmarkRun.Read(args);
+         var debug = args.Contains("--debug-in-process");
+         IConfig baseConfig = debug ? new DebugInProcessConfig() : DefaultConfig.Instance;
+         var config = baseConfig.AddExporter(AsciiDocExporter.Default);

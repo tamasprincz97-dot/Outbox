@@ -69,6 +69,9 @@ builder.Services.AddSingleton<IOutboxPublisher>(sp => faultInjection
 // Lanes: one open connection per lane (ConcurrentBatches + 1 for the retry lane), statements prepared once.
 builder.Services.AddDbContextFactory<OutboxDbContext>(options => options.UseNpgsql(connectionString));
 builder.Services.AddOutboxServices<OutboxDbContext>(OutboxDispatchConnections.Lanes);
+// MarkProcessed, not the default DeleteMessage: this sample shows processed history and its retention (below), smoke.sh
+// waits for processed_on_utc and replays a row by clearing it, and the sample-apps benchmark reads it as the publish time.
+builder.Services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
 
 // Wake on the API's NOTIFY. One held LISTEN connection, reconnected with backoff; the poll carries on as the safety net.
 await using var listenDataSource = NpgsqlDataSource.Create(connectionString);

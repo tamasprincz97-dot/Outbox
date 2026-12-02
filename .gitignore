@@ -82,3 +82,5 @@ CLAUDE.local.md
 # Stryker.NET mutation runs (mutation/README.md)
 StrykerOutput/
 mutation/*.log
+
+.claude/worktrees/

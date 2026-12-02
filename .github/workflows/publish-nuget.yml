@@ -1,0 +1,96 @@
+name: Publish to nuget.org
+
+# Started by hand on main with the version to release. Runs the regression and MassTransit floor tests, packs all
+# fourteen packages at exactly that version, pushes them to nuget.org and tags the commit v<version>. Versions on
+# nuget.org are public and cannot be deleted (only unlisted), so this never runs on a push.
+#
+# Authentication is nuget.org trusted publishing (OIDC): no API key is stored. It needs a policy on
+# nuget.org/account/trustedpublishing for this repository with the workflow file `publish-nuget.yml` and the environment
+# `release`, and the `release` environment secret NUGET_USER (the nuget.org profile name, not the e-mail).
+# On a GitHub Pro account a private repository cannot require reviewers on an environment, so the main-only check below
+# is the gate.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, e.g. 0.1.0 or 0.2.0-preview.1 (no leading v)
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: publish-nuget
+  cancel-in-progress: false
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+jobs:
+  regressions:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [SingleTable, Split]
+    env:
+      OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run regression tests
+        run: dotnet test Princz.Outbox.Test/Princz.Outbox.Test.csproj -c Release --blame-hang-timeout 5m --blame-hang-dump-type none
+  masstransit-floor:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run MassTransit floor tests
+        run: bash ci/test-masstransit-floor.sh
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [regressions, masstransit-floor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write # the v<version> tag
+      id-token: write # NuGet/login exchanges the GitHub OIDC token for a short-lived nuget.org key
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Pack all packages
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash ci/pack-release.sh "$VERSION" artifacts/release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages
+          path: artifacts/release/*.nupkg
+      # Right before the push: the key it returns lives one hour.
+      - name: NuGet login (OIDC)
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+      - name: Push to nuget.org
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push "artifacts/release/*.nupkg" \
+            --source https://api.nuget.org/v3/index.json \
+            --api-key "$NUGET_API_KEY" \
+            --skip-duplicate
+      - name: Tag the release
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git tag "v$VERSION"
+          git push origin "v$VERSION"

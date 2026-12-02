@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -71,15 +72,15 @@ public sealed class OutboxDrainAndMetricsTests
     }
 
     /// <summary>
-    /// Pins today's end-of-drain barrier: the worker awaits the whole drain before it reads the notifier again, so a row
-    /// committed after the other lanes went idle waits for the hung batch, at most <see cref="OutboxOptions.PublishBatchTimeout"/>.
+    /// E2: a hung batch holds only its own lane. A row committed after the other lanes went idle is claimed by an idle lane
+    /// on the signal, not after the hang (which <see cref="OutboxOptions.PublishBatchTimeout"/> bounds).
     /// </summary>
     [Fact]
-    public async Task ARowCommittedWhileOneLaneHangs_IsNotClaimedUntilTheHangEnds()
+    public async Task ARowCommittedWhileOneLaneHangs_IsClaimedByAnIdleLane()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        // The first read takes rows 1-2 (full, so two lanes start). Whichever lane claims while 3 rows remain gets a full batch
-        // whose first row hangs; the other gets the last row, a partial batch, and exits.
+        // The first read takes rows 1-2 (full, so two lanes run). Whichever lane claims while 3 rows remain gets a full batch
+        // whose first row hangs; the other gets the last row, a partial batch, and goes idle.
         var store = new Store(5) { MarkFirstRowWhenRemaining = 3 };
         var publisher = new Publisher { HoldMarked = release.Task };
         await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; });
@@ -87,22 +88,409 @@ public sealed class OutboxDrainAndMetricsTests
         await worker.StartAsync(default);
         try
         {
-            // Rows 1-2 and the partial lane's row are saved: the second lane has exited, the hung lane holds the drain.
+            // Rows 1-2 and the partial lane's row are saved; the hung batch's two rows are not.
             await store.WaitForCompletedAsync(3);
             Assert.Equal(3, store.Reads);
 
             store.Add(1);
             provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
-            await Task.Delay(500);
 
-            // Task E2 flips this: a lane that waits on the notifier during the hang claims and publishes the late row.
-            Assert.Equal(3, store.Reads);
-            Assert.Equal(1, store.Remaining);
+            // The late row is published and saved while the hang still holds the other lane.
+            await store.WaitForCompletedAsync(4);
+            Assert.Equal(0, store.Remaining);
+            Assert.False(release.Task.IsCompleted);
         }
         finally { release.TrySetResult(); }
 
-        // The hung batch saves; its lane reads again and claims the late row, then the drain ends.
         await store.WaitForCompletedAsync(6);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>The R9 "first" case: the batch an idle worker claims first hangs, and rows committed meanwhile still go out.</summary>
+    [Fact]
+    public async Task AWakeDuringAHungFirstRead_StartsAnotherLane()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(1);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 4; o.BatchSize = 2; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // The startup wake's only read claims row 1, a partial batch whose publish hangs.
+            await store.WaitForReadsAsync(1);
+            store.Add(1);
+            provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+
+            await store.WaitForCompletedAsync(1);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(2);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// The R9 "first" case as the harness runs it: a backlog committed with one signal, and the full batch claimed first hangs.
+    /// A full read already says rows may be left, so the other lanes start before its publish, not after its save.
+    /// </summary>
+    [Fact]
+    public async Task AFullFirstBatchThatHangs_DoesNotHoldBackTheRestOfTheBacklog()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(6);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; o.PublishParallelism = 1; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // Rows 3-6: two more batches through the other lane while the first batch hangs on row 1.
+            await store.WaitForCompletedAsync(4);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(6);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// Full batches of rows this process cannot publish make no progress, and a drain stops on them instead of reading them in
+    /// a tight loop. A full read fills the free slots before its publish, so after one wave of reads that made no progress the
+    /// drain stops fanning out on full reads until a batch makes progress again.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task FullBatchesOfUnknownTypes_AreNotReadInALoop(int concurrentBatches)
+    {
+        var store = new Store(100_000);
+        await using var provider = Worker(store, new Publisher { UnknownTypeId = 1 }, o => { o.ConcurrentBatches = concurrentBatches; o.BatchSize = 10; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForReadsAsync(1);
+        await Task.Delay(500);
+        await worker.StopAsync(default);
+
+        // The startup wake reads one wave at most: the first read, and the lanes its full read started.
+        Assert.InRange(store.Reads, 1, concurrentBatches);
+    }
+
+    /// <summary>
+    /// Commits close together during a hang share a read: the wakes wait out the grace, then one free lane takes every row.
+    /// The clock is the test's, so nothing here depends on how long a delay or a timer really takes.
+    /// </summary>
+    [Fact]
+    public async Task WakesCloseTogetherDuringAHang_ShareARead()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new GraceClock();
+        var notifier = new CountingNotifier();
+        var store = new Store(1);
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 10; }, clock, notifier);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            await store.WaitForReadsAsync(1);
+            for (var i = 0; i < 4; i++)
+            {
+                var delivered = notifier.Waits;
+                store.Add(1);
+                notifier.SignalNewMessages();
+                // The relay waits again only after it has handed the wake to the drain.
+                await notifier.WaitForWaitsAsync(delivered + 1);
+            }
+            await clock.WaitForTimerWithinAsync(WakeGrace);
+            Assert.Equal(1, store.Reads);
+
+            clock.Advance(WakeGrace);
+            await store.WaitForCompletedAsync(4);
+            Assert.Equal(2, store.Reads);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(5);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// Review of 2026-12-02: a full read while every slot is taken keeps its fan-out for the first slot to free. Lane A holds
+    /// a partial batch; three rows come with one wake; lane B takes two and hangs. When A ends, its slot takes the last row,
+    /// without another wake, the poll, or B.
+    /// </summary>
+    [Fact]
+    public async Task AFullReadWhileEveryLaneIsBusy_FillsTheFirstSlotToFree()
+    {
+        var releaseA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bHangs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new GraceClock();
+        var notifier = new CountingNotifier();
+        var store = new Store(1);
+        var publisher = new Publisher
+        {
+            Hold = position => position switch
+            {
+                1 => releaseA.Task,
+                2 => Hang(bHangs, releaseB.Task),
+                _ => Task.CompletedTask
+            }
+        };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; }, clock, notifier);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            await store.WaitForReadsAsync(1);
+            var delivered = notifier.Waits;
+            store.Add(3);
+            notifier.SignalNewMessages();
+            await notifier.WaitForWaitsAsync(delivered + 1);
+            await clock.WaitForTimerWithinAsync(WakeGrace);
+            clock.Advance(WakeGrace);
+            // Lane B's read came back full (its fan-out found no free slot) and its publish hangs.
+            await bHangs.Task.WaitAsync(Patience);
+
+            releaseA.SetResult();
+            await store.WaitForCompletedAsync(2);
+            Assert.Equal(3, store.Reads);
+            Assert.False(releaseB.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseA.TrySetResult();
+            releaseB.TrySetResult();
+        }
+
+        await store.WaitForCompletedAsync(4);
+        await worker.StopAsync(default);
+
+        static Task Hang(TaskCompletionSource started, Task release)
+        {
+            started.TrySetResult();
+            return release;
+        }
+    }
+
+    /// <summary>
+    /// Review of 2026-12-02: rows of unknown types stop a drain's fan-out only within that drain. Another process may take
+    /// them meanwhile (a rolling deploy), and the next drain's full read must fill the free slots before its publish hangs.
+    /// </summary>
+    [Fact]
+    public async Task UnknownTypesInOneDrain_DoNotStopTheNextDrainsFanOut()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drains = new DrainCounter();
+        // The first drain's full batch is of unknown types; the store forgets its rows, as if another process took them.
+        var store = new Store(2);
+        var publisher = new Publisher
+        {
+            UnknownAt = position => position <= 2,
+            Hold = position => position == 3 ? release.Task : Task.CompletedTask
+        };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; }, logging: drains);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            using (var patience = new CancellationTokenSource(Patience))
+                while (drains.Count < 1) await Task.Delay(5, patience.Token);
+
+            store.Add(4);
+            provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
+            // The new drain's first batch hangs on its first row; the other lane takes the other two rows.
+            await store.WaitForCompletedAsync(2);
+            Assert.False(release.Task.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(4);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// Under commits that never pause, a drain with more than one lane still ends: a lane serves a limited number of waiting
+    /// wakes in place, then hands back, so the worker counts and logs drains and a drain's totals stay small.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    public async Task SteadyCommits_EndTheDrainRegularly(int lanes)
+    {
+        const int Rows = 300;
+        var drains = new DrainCounter();
+        var store = new Store(1);
+        IOutboxNotifier? notifier = null;
+        var added = 1;
+        // Every publish commits one more row and signals, then takes long enough for the wake to reach the drain.
+        var publisher = new Publisher
+        {
+            Hold = async _ =>
+            {
+                if (Interlocked.Increment(ref added) <= Rows)
+                {
+                    store.Add(1);
+                    notifier!.SignalNewMessages();
+                }
+                await Task.Delay(2);
+            },
+        };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = lanes; o.BatchSize = 10; }, logging: drains);
+        notifier = provider.GetRequiredService<IOutboxNotifier>();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForCompletedAsync(Rows);
+        await worker.StopAsync(default);
+
+        // 32 wakes taken in place per drain at most, so 300 rows need at least nine drains; before the limit it was one.
+        Assert.InRange(drains.Count, 5, Rows + 5);
+    }
+
+    /// <summary>
+    /// A backlog that never empties does not keep one drain running for good: after its row limit the drain hands back and
+    /// the worker starts the next one, so the 32-bit totals of a drain cannot overflow.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ABacklogBeyondTheRowLimit_IsDrainedInSeveralDrains(int lanes)
+    {
+        const int Rows = 500;
+        var drains = new DrainCounter();
+        var store = new Store(Rows);
+        await using var provider = Worker(store, new Publisher(), o => { o.ConcurrentBatches = lanes; o.BatchSize = 10; }, logging: drains);
+        provider.GetRequiredService<OutboxPipeline>().DrainRowLimit = 50;
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForCompletedAsync(Rows);
+        await worker.StopAsync(default);
+
+        // A drain reads at most the limit plus one batch per lane: 50 + 4 x 10 rows.
+        Assert.InRange(drains.Count, Rows / 90, Rows);
+    }
+
+    /// <summary>A stop interrupts the batch in flight, which releases its rows; no lane may read for them after the stop.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task AfterAStop_NoLaneReadsAgain(int lanes)
+    {
+        var never = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var store = new Store(1) { MarkFirstRowWhenRemaining = 1 };
+        var publisher = new Publisher { HoldMarked = never.Task };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = lanes; o.BatchSize = 2; });
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForReadsAsync(1);
+        await publisher.WaitForHeldAsync();
+
+        await worker.StopAsync(default);
+
+        Assert.Equal(1, store.Reads);
+    }
+
+    /// <summary>
+    /// A notifier whose wait fails ends the worker with that failure, with one lane and through the relay. The poll must not
+    /// keep the failed worker alive until the host stops.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public async Task ANotifierFailure_EndsTheWorker(int lanes)
+    {
+        var notifier = new CountingNotifier();
+        var store = new Store(1);
+        await using var provider = Worker(store, new Publisher(), o => o.ConcurrentBatches = lanes, notifier: notifier);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        await store.WaitForCompletedAsync(1);
+
+        notifier.Fail(new InvalidOperationException("notifier failed"));
+
+        // ! StartAsync has set it.
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => worker.ExecuteTask!.WaitAsync(Patience));
+        Assert.Equal("notifier failed", failure.Message);
+    }
+
+    /// <summary>
+    /// An error in one lane stops every read of the drain while another lane still hangs, also for a wake that arrives
+    /// meanwhile; the wake is not lost, and the worker serves it after its error delay.
+    /// </summary>
+    [Fact]
+    public async Task AnErrorWhileAnotherLaneHangs_StopsReads_AndTheWaitingWakeIsServedAfterwards()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clock = new GraceClock();
+        var notifier = new CountingNotifier();
+        // The first save is the second lane's: the first lane's batch hangs in its publish.
+        var store = new Store(1) { FailSaveAt = 1 };
+        var publisher = new Publisher { Hold = position => position == 1 ? release.Task : Task.CompletedTask };
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 10; }, clock, notifier);
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            await store.WaitForReadsAsync(1);
+            var delivered = notifier.Waits;
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await notifier.WaitForWaitsAsync(delivered + 1);
+            await clock.WaitForTimerWithinAsync(WakeGrace);
+            clock.Advance(WakeGrace);
+            await store.WaitForSavesAsync(1);
+
+            delivered = notifier.Waits;
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await notifier.WaitForWaitsAsync(delivered + 1);
+            clock.Advance(WakeGrace);
+            await Task.Delay(100);
+            Assert.Equal(2, store.Reads);
+        }
+        finally { release.TrySetResult(); }
+
+        // The drain ends with the save's error once the hung batch returns; the worker waits out its error delay, then drains.
+        await clock.WaitForTimerWithinAsync(OutboxBackgroundService.GetErrorDelay(1));
+        clock.Advance(OutboxBackgroundService.GetErrorDelay(1));
+        await store.WaitForCompletedAsync(2);
+        await worker.StopAsync(default);
+    }
+
+    /// <summary>
+    /// A wake that finds every lane busy is not lost: the first lane to come back partial reads once more instead of going
+    /// idle, so the row committed with it goes out without another signal.
+    /// </summary>
+    [Fact]
+    public async Task AWakeWhileEveryLaneIsBusy_IsServedWhenALaneFrees()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publisher = new Publisher { Hold = _ => release.Task };
+        var store = new Store(1);
+        await using var provider = Worker(store, publisher, o => { o.ConcurrentBatches = 2; o.BatchSize = 2; });
+        var notifier = provider.GetRequiredService<IOutboxNotifier>();
+        var worker = provider.GetServices<IHostedService>().OfType<OutboxBackgroundService>().Single();
+        await worker.StartAsync(default);
+        try
+        {
+            // Lane one holds row 1 (partial). A wake starts lane two, which holds row 2 (partial). Both lanes are busy.
+            await store.WaitForReadsAsync(1);
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await store.WaitForReadsAsync(2);
+
+            store.Add(1);
+            notifier.SignalNewMessages();
+            await Task.Delay(200);
+            Assert.Equal(2, store.Reads);
+        }
+        finally { release.TrySetResult(); }
+
+        await store.WaitForCompletedAsync(3);
         await worker.StopAsync(default);
         Assert.Equal(0, store.Remaining);
     }
@@ -331,16 +719,144 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.True(Assert.Single(store.Batches).Disposed);
     }
 
-    private static ServiceProvider Worker(Store store, Publisher publisher, Action<OutboxOptions>? configure = null)
+    private static readonly TimeSpan WakeGrace = TimeSpan.FromMilliseconds(50);
+
+    private static ServiceProvider Worker(Store store, Publisher publisher, Action<OutboxOptions>? configure = null,
+        TimeProvider? clock = null, IOutboxNotifier? notifier = null, ILoggerProvider? logging = null)
     {
         var services = new ServiceCollection();
-        services.AddLogging();
+        services.AddLogging(builder =>
+        {
+            if (logging is null) return;
+            builder.SetMinimumLevel(LogLevel.Debug);
+            builder.AddProvider(logging);
+        });
         services.AddSingleton<IOutboxStore>(store);
         services.AddSingleton<IOutboxPublisher>(publisher);
+        if (clock is not null) services.AddSingleton(clock);
+        if (notifier is not null) services.AddSingleton(notifier);
         services.AddOutboxDispatcher();
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o => { o.PollInterval = TimeSpan.FromHours(1); o.PublishBatchTimeout = TimeSpan.FromMinutes(1); configure?.Invoke(o); });
         return services.BuildServiceProvider();
+    }
+
+    /// <summary>Counts the worker's "drain completed" lines, one per drain.</summary>
+    private sealed class DrainCounter : ILoggerProvider, ILogger
+    {
+        private int _count;
+        public int Count => Volatile.Read(ref _count);
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (eventId.Name == "LogIterationCompleted") Interlocked.Increment(ref _count);
+        }
+    }
+
+    /// <summary>The default notifier, counting the waits the worker or its relay starts, and able to fail them.</summary>
+    private sealed class CountingNotifier : IOutboxNotifier
+    {
+        private readonly OutboxNotifier _inner = new();
+        private readonly TaskCompletionSource _failed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _waits;
+        public int Waits => Volatile.Read(ref _waits);
+
+        public void SignalNewMessages() => _inner.SignalNewMessages();
+        public void Fail(Exception failure) => _failed.TrySetException(failure);
+
+        public async ValueTask WaitAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref _waits);
+            var wait = _inner.WaitAsync(ct).AsTask();
+            await (await Task.WhenAny(_failed.Task, wait));
+        }
+
+        public async Task WaitForWaitsAsync(int count)
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            while (Waits < count) await Task.Delay(5, patience.Token);
+        }
+    }
+
+    /// <summary>A clock the test moves: timestamps and timers only, which is all the drain's wake grace and the worker's delays use.</summary>
+    private sealed class GraceClock : TimeProvider
+    {
+        private readonly Lock _lock = new();
+        private readonly List<ClockTimer> _timers = [];
+        private long _ticks;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp()
+        {
+            lock (_lock) return _ticks;
+        }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ClockTimer(this, callback, state);
+            lock (_lock) _timers.Add(timer);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        public void Advance(TimeSpan by)
+        {
+            ClockTimer[] due;
+            lock (_lock)
+            {
+                _ticks += by.Ticks;
+                due = [.. _timers.Where(timer => timer.Due <= _ticks)];
+                foreach (var timer in due) timer.Due = null;
+            }
+            foreach (var timer in due) timer.Fire();
+        }
+
+        /// <summary>Waits until some timer is set to fire within <paramref name="within"/> of the clock's time.</summary>
+        public async Task WaitForTimerWithinAsync(TimeSpan within)
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            while (true)
+            {
+                lock (_lock)
+                {
+                    if (_timers.Exists(timer => timer.Due <= _ticks + within.Ticks)) return;
+                }
+                await Task.Delay(5, patience.Token);
+            }
+        }
+
+        private sealed class ClockTimer(GraceClock clock, TimerCallback callback, object? state) : ITimer
+        {
+            public long? Due { get; set; }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (clock._lock) Due = dueTime == Timeout.InfiniteTimeSpan ? null : clock._ticks + dueTime.Ticks;
+                return true;
+            }
+
+            public void Fire() => callback(state);
+
+            public void Dispose()
+            {
+                lock (clock._lock)
+                {
+                    Due = null;
+                    clock._timers.Remove(this);
+                }
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private sealed class Measured : IDisposable
@@ -372,17 +888,26 @@ public sealed class OutboxDrainAndMetricsTests
         public Func<int, Task>? Hold { get; init; }
         public bool Fail { get; init; }
         public int? UnknownTypeId { get; init; }
+        /// <summary>Publications at these positions (from 1) report an unknown type.</summary>
+        public Func<int, bool>? UnknownAt { get; init; }
         /// <summary>Holds each row the store marked until this task completes.</summary>
         public Task? HoldMarked { get; init; }
         public int Published => Volatile.Read(ref _published);
+        private readonly TaskCompletionSource _held = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        /// <summary>Completes when a publish waits on <see cref="HoldMarked"/>.</summary>
+        public Task WaitForHeldAsync() => _held.Task.WaitAsync(Patience);
 
         public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var position = Interlocked.Increment(ref _position);
             if (Fail) throw new InvalidOperationException("rejected");
-            if (UnknownTypeId is not null) return OutboxPublishResult.UnknownType;
+            if (UnknownTypeId is not null || UnknownAt?.Invoke(position) == true) return OutboxPublishResult.UnknownType;
             if (Hold is not null) await Hold(position);
-            if (HoldMarked is not null && message.Content.Span[0] == 1) await HoldMarked.WaitAsync(ct);
+            if (HoldMarked is not null && message.Content.Span[0] == 1)
+            {
+                _held.TrySetResult();
+                await HoldMarked.WaitAsync(ct);
+            }
             await Task.Yield();
             Interlocked.Increment(ref _published);
             return OutboxPublishResult.Published;
@@ -413,6 +938,12 @@ public sealed class OutboxDrainAndMetricsTests
         {
             using var patience = new CancellationTokenSource(Patience);
             while (Reads < count) await Task.Delay(5, patience.Token);
+        }
+
+        public async Task WaitForSavesAsync(int count)
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            while (Volatile.Read(ref _saves) < count) await Task.Delay(5, patience.Token);
         }
 
         public async Task WaitForCompletedAsync(int count)

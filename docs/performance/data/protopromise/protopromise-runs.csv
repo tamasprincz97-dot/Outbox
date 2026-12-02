@@ -1,0 +1,7 @@
+run,order,label,date,host,os,rounds,threshold_pct,timing,note
+smoke,1,Smoke (in-process),2026-11-22,Ryzen 9 9900X workstation,Windows 11,1,,unusable,"ShortRun, 3 iterations, in-process: the flowing switch leaked into later cases"
+oop1,2,"Out-of-process, 1 round",2026-11-22,Ryzen 9 9900X workstation,Windows 11,1,,unusable,one launch per case; launch modes dominate
+vm3,3,"Cloud VM, 3 rounds",2026-11-22,"Intel Xeon 2.10 GHz, 4 vCPU",Linux 6.18,3,61.6,cannot decide time,A/A ratios 0.63 to 1.45; below the 5 rounds a verdict needs
+ws5,4,"Workstation, 5 rounds",2026-11-22,"Ryzen 9 9900X, pinned to 2 logical CPUs",Windows 11,5,13.1,lead,"boost on, desktop busy; selected rows only"
+epyc10,5,"Reserved cores, 10 rounds + counters",2026-11-22,"AMD EPYC (KVM, PMU exposed), 2 reserved cores",Linux 6.8,10,20.2,lead,only run with hardware counters; P03 gains are the midpoint of two lock cases
+ws10,6,"Workstation, 10 rounds",2026-11-27,Ryzen 9 9900X workstation,Windows 11,10,5,lead; P01 unresolvable,every arm including the A/A arm; P01 A/A 0.57 to 1.44

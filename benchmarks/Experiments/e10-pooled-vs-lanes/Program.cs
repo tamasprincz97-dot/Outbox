@@ -409,8 +409,8 @@ internal static class Program
         // The library's own store for this mode (same constructor, data source and lane count as AddNpgsqlOutboxServices builds),
         // wrapped so every read, save and dispose is timed. Replaces the registration above; both arms pay the same wrapper.
         services.Replace(ServiceDescriptor.Singleton<IOutboxStore>(sp => new TimedStore(connections == OutboxDispatchConnections.Lanes
-            ? new NpgsqlLaneOutboxStore(dispatch, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1)
-            : new NpgsqlPooledOutboxStore(dispatch))));
+            ? new NpgsqlLaneOutboxStore(dispatch, sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1) { Completion = OutboxCompletion.MarkProcessed }
+            : new NpgsqlPooledOutboxStore(dispatch) { Completion = OutboxCompletion.MarkProcessed }))); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {
