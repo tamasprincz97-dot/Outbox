@@ -6,6 +6,7 @@ using MassTransit;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using NATS.Client.JetStream.Models;
 using Princz.Outbox.Test.RabbitWireContracts;
 using Princz.Outbox.Transport.Kafka;
 using Princz.Outbox.Transport.Nats;
@@ -131,12 +132,18 @@ public sealed class NatsWireFormatConsumerTests(NatsPublisherFixture fixture) : 
     public async Task WolverineNatsListener_ConsumesStoredJsonAndMetadata()
     {
         await using var connection = await NatsTestServer.ConnectAsync(fixture.Url);
-        var (_, subject) = await NatsTestServer.CreateStreamAsync(connection);
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(connection);
         var received = new TaskCompletionSource<WolverineTests.Received>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var host = WireConsumerTest.WolverineHost(received, options =>
         {
             options.UseNats(fixture.Url);
-            options.ListenToNatsSubject(subject).ProcessInline();
+            // A core NATS subscription misses a message published before the server registers it, so the
+            // test sometimes waited out its patience. A JetStream consumer reading from the start of the
+            // stream receives the stored message whenever it starts.
+            options.ListenToNatsSubject(subject)
+                .UseJetStream(stream.Info.Config.Name)
+                .DeliverFrom(ConsumerConfigDeliverPolicy.All)
+                .ProcessInline();
         });
         using var timeout = new CancellationTokenSource(WireConsumerTest.Patience);
         await host.StartAsync(timeout.Token);
