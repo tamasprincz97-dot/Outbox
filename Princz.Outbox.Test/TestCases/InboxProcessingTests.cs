@@ -664,6 +664,34 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         Assert.Equal(1, await verification.InboxMessages.CountAsync(x => x.MessageId == id));
     }
 
+    // A shutdown that cancels the delivery just after the handler returned must not roll back finished work, or the
+    // redelivery would run the handler a second time.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_CanceledRightAfterTheHandlerSucceeded_Commits_AndTheRedeliveryIsADuplicate(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-canceled-after-{id}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        using var cancellation = new CancellationTokenSource();
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 27, static async (state, session, ct) =>
+        {
+            await InsertProductAsync(session, state.Name, ct);
+            await state.Cancellation.CancelAsync();
+        }, (Name: name, Cancellation: cancellation), NullLogger.Instance, cancellation.Token);
+
+        var calls = new CallCount();
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 27,
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, NullLogger.Instance);
+
+        Assert.Equal(0, calls.Value);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await verification.InboxMessages.CountAsync(x => x.MessageId == id));
+    }
+
     /// <summary>
     /// Collects <c>inbox.handler_duration</c> measurements recorded inside <see cref="RecordAsync"/> only: the histogram is
     /// recorded on the attempt's own async flow, so an AsyncLocal set here keeps out what other tests or hosts record.

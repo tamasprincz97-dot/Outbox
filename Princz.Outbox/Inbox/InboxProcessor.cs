@@ -70,7 +70,10 @@ public static class InboxProcessor
     /// <param name="handler">The business work; runs only in an attempt that claimed the marker. Pass a static lambda.</param>
     /// <param name="state">Passed to <paramref name="handler"/> unchanged, so the handler needs no closure.</param>
     /// <param name="logger">Receives the message-id scope and the duplicate entry, under its own category.</param>
-    /// <param name="ct">Cancels the claim, the handler and the commit; the delivery then fails.</param>
+    /// <param name="ct">
+    /// Cancels the claim and the handler; the delivery then fails. Once the handler has returned, the commit runs to completion
+    /// regardless, so a cancellation at that point does not discard finished work.
+    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="repository"/>, <paramref name="handler"/> or <paramref name="logger"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="messageId"/> is <see cref="Guid.Empty"/>.</exception>
     public static ValueTask ProcessAsync<TState>(IInboxRepository repository, Guid messageId, int consumerId,
@@ -112,7 +115,9 @@ public static class InboxProcessor
             {
                 // Session disposal rolls back the marker and enlisted writes after a failed handler or commit.
                 await attempt.Handler(attempt.State, session, ct);
-                await session.CommitAsync(ct);
+                // The handler finished its work: a cancellation from here on would roll it back and run it again on
+                // redelivery, so the commit is not cancelable.
+                await session.CommitAsync(CancellationToken.None);
             }
             finally
             {
