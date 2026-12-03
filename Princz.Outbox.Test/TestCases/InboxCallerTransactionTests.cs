@@ -211,6 +211,51 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
     }
 
     [Fact]
+    public async Task Npgsql_ClaimMany_ReturnsOnlyNewIds_CommitsThemTogether_AndRollbackReleases()
+    {
+        var known = Guid.CreateVersion7();
+        var first = Guid.CreateVersion7();
+        var second = Guid.CreateVersion7();
+        var rolledBack = Guid.CreateVersion7();
+        await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        {
+            await using var transaction = await connection.BeginTransactionAsync();
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, known, ConsumerId));
+            await transaction.CommitAsync();
+        }
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        {
+            await using var transaction = await connection.BeginTransactionAsync();
+            // Out of id order, with a committed duplicate and an id repeated in the group.
+            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [second, known, first, second], ConsumerId);
+            Assert.True(claimed.SetEquals([first, second]));
+            Assert.Empty(await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [], ConsumerId));
+            var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
+                await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [rolledBack, Guid.Empty], ConsumerId));
+            Assert.Equal("messageIds", error.ParamName);
+            await transaction.CommitAsync();
+        }
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        {
+            await using var transaction = await connection.BeginTransactionAsync();
+            var claimed = await NpgsqlInbox.TryClaimManyAsync(connection, transaction, [first, second, rolledBack], ConsumerId);
+            Assert.True(claimed.SetEquals([rolledBack]));
+            await transaction.RollbackAsync();
+        }
+
+        await using (var connection = await dataSource.OpenConnectionAsync())
+        {
+            await using var transaction = await connection.BeginTransactionAsync();
+            Assert.True(await NpgsqlInbox.TryClaimAsync(connection, transaction, rolledBack, ConsumerId));
+            Assert.False(await NpgsqlInbox.TryClaimAsync(connection, transaction, first, ConsumerId));
+        }
+    }
+
+    [Fact]
     public async Task Npgsql_RejectsATransactionFromAnotherConnectionWithoutClaiming()
     {
         var messageId = Guid.CreateVersion7();

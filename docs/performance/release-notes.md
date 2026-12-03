@@ -2,6 +2,17 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
+  transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
+  commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations
+  throw `NotSupportedException` until they add it) returns an `IInboxBatchProcessingSession` whose `NewMessageIds` are
+  the deliveries to process. `InboxBatchConsumer<T>` is the MassTransit wrapper (`IConsumer<Batch<T>>`), and
+  `NpgsqlInbox.TryClaimManyAsync` claims a group on a transaction the caller owns. The group is atomic: a failing
+  handler rolls back every marker of it. Measured end to end on one Windows workstation with local Docker services
+  (2026-12-04, two runs per row, durable commits; a lead): RabbitMQ at 8 KiB went from about 470 msg/s with one serial
+  consumer to about 3,300 with 16 concurrent consumers and to about 5,750 with 8 consumers processing groups of up to
+  16, both with `ConcurrentBatches = 4`; Kafka at 4 KiB went from about 390 to about 5,500. See the
+  [guide](../guide.md#processing-deliveries-in-groups).
 - Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
   classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
 - Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from

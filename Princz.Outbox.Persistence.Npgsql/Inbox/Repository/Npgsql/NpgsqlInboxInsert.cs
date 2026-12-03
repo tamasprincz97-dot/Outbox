@@ -54,7 +54,9 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
     internal static ValueTask<bool> TryInsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid messageId, int consumerId, int? lockWaitMilliseconds, CancellationToken ct) =>
         lockWaitMilliseconds is { } limit
-            ? TryInsertWithLockWaitAsync(connection, transaction, messageId, consumerId, limit, ct)
+            ? WithLockWaitAsync(connection, transaction, limit,
+                static (connection, transaction, key, ct) => TryInsertAsync(connection, transaction, key.MessageId, key.ConsumerId, ct),
+                (MessageId: messageId, ConsumerId: consumerId), ct)
             : TryInsertAsync(connection, transaction, messageId, consumerId, ct);
 
     internal static int? ValidateLockWaitTimeout(TimeSpan? lockWaitTimeout)
@@ -66,18 +68,19 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<bool> TryInsertWithLockWaitAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid messageId, int consumerId, int lockWaitMilliseconds, CancellationToken ct)
+    internal static async ValueTask<TResult> WithLockWaitAsync<TState, TResult>(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        int lockWaitMilliseconds, Func<NpgsqlConnection, NpgsqlTransaction, TState, CancellationToken, ValueTask<TResult>> insert,
+        TState state, CancellationToken ct)
     {
         await using var read = new NpgsqlCommand("SELECT setting::integer FROM pg_settings WHERE name = 'lock_timeout'", connection, transaction);
         var previous = (int)(await read.ExecuteScalarAsync(ct) ?? throw new InvalidOperationException("PostgreSQL did not report lock_timeout."));
         var changed = previous == 0 || previous > lockWaitMilliseconds;
         if (changed) await SetLockWaitAsync(connection, transaction, lockWaitMilliseconds, ct);
 
-        bool inserted;
+        TResult inserted;
         try
         {
-            inserted = await TryInsertAsync(connection, transaction, messageId, consumerId, ct);
+            inserted = await insert(connection, transaction, state, ct);
         }
         catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.LockNotAvailable)
         {
@@ -94,6 +97,73 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
         await using var command = new NpgsqlCommand("SELECT set_config('lock_timeout', $1::text, true)", connection, transaction);
         command.Parameters.Add(new NpgsqlParameter<int> { TypedValue = milliseconds, NpgsqlDbType = NpgsqlDbType.Integer });
         await command.ExecuteNonQueryAsync(ct);
+    }
+
+    public bool TryReset()
+    {
+        _command.Unbind();
+        return true;
+    }
+
+    public void Dispose() => _command.Dispose();
+}
+
+/// <summary>
+/// The dedup-marker insert for a group of deliveries: one statement instead of one per message. The rows go in id order, so
+/// two transactions that claim overlapping groups wait for each other instead of deadlocking.
+/// </summary>
+internal sealed class NpgsqlInboxInsertMany : IPooledResettable
+{
+    private const string Sql = """
+        INSERT INTO outbox.inbox_messages (message_id, consumer_id)
+        SELECT id, $2 FROM unnest($1) AS claimed(id) ORDER BY id
+        ON CONFLICT (message_id, consumer_id) DO NOTHING
+        RETURNING message_id
+        """;
+
+    private static readonly ObjectPool<NpgsqlInboxInsertMany> Pool = NpgsqlCommandPool.Create(static () => new NpgsqlInboxInsertMany());
+
+    private readonly NpgsqlCommand _command = new(Sql);
+    private readonly NpgsqlParameter<Guid[]> _messageIds = new() { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid };
+    private readonly NpgsqlParameter<int> _consumerId = new() { NpgsqlDbType = NpgsqlDbType.Integer };
+
+    private NpgsqlInboxInsertMany()
+    {
+        _command.Parameters.Add(_messageIds);
+        _command.Parameters.Add(_consumerId);
+    }
+
+    internal static ValueTask<IReadOnlySet<Guid>> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid[] messageIds, int consumerId, int? lockWaitMilliseconds, CancellationToken ct) =>
+        lockWaitMilliseconds is { } limit
+            ? NpgsqlInboxInsert.WithLockWaitAsync(connection, transaction, limit,
+                static (connection, transaction, group, ct) => InsertAsync(connection, transaction, group.MessageIds, group.ConsumerId, ct),
+                (MessageIds: messageIds, ConsumerId: consumerId), ct)
+            : InsertAsync(connection, transaction, messageIds, consumerId, ct);
+
+    /// <summary>The ids whose marker this call inserted. An id with a committed marker, or repeated in the group, is left out once.</summary>
+    internal static async ValueTask<IReadOnlySet<Guid>> InsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid[] messageIds, int consumerId, CancellationToken ct)
+    {
+        var insert = Pool.Get();
+        try
+        {
+            insert._messageIds.TypedValue = messageIds;
+            insert._consumerId.TypedValue = consumerId;
+            var command = insert._command.Bind(connection, transaction);
+            await command.EnsurePreparedAsync(ct);
+            var claimed = new HashSet<Guid>(messageIds.Length);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                claimed.Add(reader.GetGuid(0));
+            return claimed;
+        }
+        finally
+        {
+            // The caller's array is not kept while the command waits in the pool.
+            insert._messageIds.TypedValue = null;
+            Pool.Return(insert);
+        }
     }
 
     public bool TryReset()

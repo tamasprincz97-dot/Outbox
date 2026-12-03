@@ -366,6 +366,45 @@ the retried claim finds the committed marker and skips the handler. If the first
 claims the message and runs the handler. Keep the same message and consumer IDs across attempts. The retention rules
 above apply.
 
+### Processing deliveries in groups
+
+One delivery per transaction costs three round trips and one durable commit per message. A consumer that receives
+several deliveries at once can process them as a group instead: one statement claims every marker, the handler runs once
+for the group, and one commit covers the markers and the business writes.
+
+```csharp
+// deliveries: what the consumer received in one go, for example up to 16 RabbitMQ deliveries or one Kafka poll.
+Guid[] ids = [.. deliveries.Select(static delivery => delivery.MessageId)];
+await InboxProcessor.ProcessBatchAsync(inbox, ids, InboxConsumerId.Of(typeof(ShipOrderHandler)),
+    static async (deliveries, session, ct) =>
+    {
+        foreach (var delivery in deliveries)
+        {
+            if (!session.NewMessageIds.Contains(delivery.MessageId))
+                continue; // a duplicate: its marker is already committed
+            await ShipAsync(delivery, (NpgsqlTransaction)session.Transaction, ct);
+        }
+    }, deliveries, ct);
+// Acknowledge every delivery of the group here (ack each, or store the last offset), after the commit.
+```
+
+`session.NewMessageIds` holds the ids the group claimed. The handler does not run when none is new. The group is atomic:
+when the handler or the commit throws, every marker and write rolls back, so acknowledge nothing and either let the
+broker redeliver the group or process its deliveries one at a time with `ProcessAsync` to get past the failing one.
+Markers are claimed in id order, so overlapping groups wait for each other and do not deadlock. A group holds its
+markers until it commits: keep it small enough to commit quickly, 8 to 32 deliveries is a good start.
+
+With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`) and override `ConsumeMessages`; it
+receives only the new messages. On a transaction of your own, `NpgsqlInbox.TryClaimManyAsync(connection, transaction, ids,
+consumerId, ct)` returns the new ids.
+
+Groups and concurrent consumers add up. On one Windows workstation with local Docker services and durable commits
+(2026-12-04, two runs per row, a lead, not a Linux number), 8 KiB JSON through RabbitMQ reached about 470 messages per
+second from the producer's commit to the consumer's business commit with one serial consumer, about 3,300 with 16
+concurrent consumers and `ConcurrentBatches = 4`, and about 5,750 with 8 consumers that each process groups of up to 16.
+4 KiB MessagePack through Kafka went from about 390 to about 5,500. Commands:
+[the end-to-end benchmark](../benchmarks/Outbox.EndToEnd/README.md).
+
 ### Limiting inbox claim lock waits
 
 Concurrent deliveries of the same key can each occupy a connection while they wait for the first transaction.
