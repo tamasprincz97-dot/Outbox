@@ -405,7 +405,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         RabbitMqWireFormat? sendingWire = null;
         try
         {
-            await channel.SendLock.AcquireAsync(ct);
+            await channel.SendLock.WaitAsync(ct);
             try
             {
                 // The lock keeps every other send off the channel, so the run's sequence numbers follow this one.

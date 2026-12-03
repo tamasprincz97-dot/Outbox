@@ -4,6 +4,8 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Princz.Outbox;
 
@@ -12,8 +14,10 @@ public static class OutboxWireFormatsServiceCollectionExtensions
     /// <summary>
     /// Registers <paramref name="formats"/> and a start-up check. Call it in every host that declares the types: the hosts
     /// that write their rows as well as the dispatcher. The check fails the start when a registered type's serializer is not
-    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON with no encoding), and logs each type's
-    /// format once at Information level. A host with no <see cref="IOutboxSerializer"/> writes no rows, so it is only logged.
+    /// <see cref="SystemTextJsonOutboxSerializer"/> (every built-in format needs JSON with no encoding) or has no id registered
+    /// with <see cref="MessageTypeHelper.Add"/>, logs a warning when a type's JSON options hold a <c>JsonStringEnumConverter</c>
+    /// (its consumers must then read enums as strings), and logs each type's format once at Information level. A host with no <see cref="IOutboxSerializer"/> writes no rows, so the serializer
+    /// check and the string-enum warning are skipped there; the type-id check, the publisher check below and the log still run.
     /// It also fails the start when the registered publisher is a built-in RabbitMQ, Kafka or NATS publisher whose options
     /// do not carry these same <paramref name="formats"/> (its <c>WireFormats</c>), since it would send plain messages.
     /// </summary>
@@ -46,12 +50,21 @@ internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, 
                 ", so it would not send them. Set its options' WireFormats to the instance passed to AddOutboxWireFormats.");
         foreach (var type in formats.Types)
         {
+            // Rows carry the type id, so without one the type is never written or resolved and its format never applies.
+            if (!MessageTypeHelper.IsRegistered(type))
+                ThrowHelper.ThrowInvalidOperationException(
+                    $"{type.FullName} has a wire format but no message type id in this process, so its rows can be neither " +
+                    $"written nor matched to the format. Call MessageTypeHelper.Add(id, typeof({type.Name})) before the host starts.");
+            var writer = serializer?.For(type);
             // Exactly this serializer: a zstd wrapper reports its inner format, and a custom one cannot be read.
-            if (serializer?.For(type) is { } writer and not SystemTextJsonOutboxSerializer)
+            if (writer is not null and not SystemTextJsonOutboxSerializer)
                 ThrowHelper.ThrowInvalidOperationException(
                     $"{type} has a wire format, which needs its rows stored as JSON with no encoding, but its serializer is " +
                     $"{writer.GetType().Name} ({writer.Format}). Register it with services.AddOutboxSerializers(defaultSerializer, " +
                     $"s => s.For<{type.Name}>(new SystemTextJsonOutboxSerializer(options))).");
+            // The stored JSON goes to the consumer as it is, so it reads the enums as strings only if its own settings do.
+            if (writer is SystemTextJsonOutboxSerializer json && HasStringEnumConverter(json.Options) && _logger.IsEnabled(LogLevel.Warning))
+                LogStringEnums(_logger, type);
             if (_logger.IsEnabled(LogLevel.Information))
             {
                 var description = formats.Describe(type);
@@ -62,6 +75,24 @@ internal sealed partial class OutboxWireFormatsCheck(OutboxWireFormats formats, 
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+
+    private static bool HasStringEnumConverter(JsonSerializerOptions options)
+    {
+        foreach (var converter in options.Converters)
+        {
+            for (var t = converter.GetType(); t is not null; t = t.BaseType)
+            {
+                if (t == typeof(JsonStringEnumConverter) || (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(JsonStringEnumConverter<>)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    [LoggerMessage(EventId = 1, Level = LogLevel.Warning, SkipEnabledCheck = true, Message =
+        "Outbox wire format: {Type} is stored with a JsonStringEnumConverter, so its enums are sent as strings. Its MassTransit " +
+        "or Wolverine consumers must read enums as strings too, or they fail to deserialize the message.")]
+    private static partial void LogStringEnums(ILogger logger, Type type);
 
     [LoggerMessage(EventId = 0, Level = LogLevel.Information, Message = "Outbox wire format: {WireFormat}", SkipEnabledCheck = true)]
     private static partial void LogWireFormat(ILogger logger, string wireFormat);

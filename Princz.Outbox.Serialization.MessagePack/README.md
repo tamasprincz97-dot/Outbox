@@ -1,6 +1,6 @@
 # Optional MessagePack serializer
 
-Reference this project explicitly; the package ID is `Princz.Outbox.Serialization.MessagePack`. This change does not publish a NuGet package.
+Reference this package explicitly; the package ID is `Princz.Outbox.Serialization.MessagePack`. It is published with the other Princz.Outbox packages, at the same version, and requires the Princz.Outbox packages it depends on at exactly that version.
 
 For direct RabbitMQ publishing, use `AddRabbitMqOutboxSerializer()`. It writes plain MessagePack by default (LZ4 is opt-in), supports public POCOs without attributes, and reads existing JSON using `JsonSerializerDefaults.Web`. Decoding uses MessagePack's untrusted-data security settings. Pass your original serializer as `legacySerializer` if existing rows use custom JSON options or another representation.
 

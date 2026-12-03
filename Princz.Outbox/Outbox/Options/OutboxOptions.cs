@@ -20,8 +20,11 @@ public sealed class OutboxOptions
     /// <summary>
     /// Maximum number of messages one batch publishes concurrently. Default: 16.
     /// Measured in experiment E3 (docs/performance/experiments-2026-11-08.md): 16 published 2.0x the messages per second of 4,
-    /// with confirm p99 at 1.2 ms against 0.85 ms. Duplicates after a broker stall grow with this value
-    /// (median 16 at 16, 8 at 4), and above 32 the throughput gain is small while the p99.9 tail grows.
+    /// with confirm p99 at 1.2 ms against 0.85 ms. Duplicates after a broker stall grow with this value: up to this value per
+    /// stall, or twice it when the batch had a confirmed publish and charged a retry to each message still in flight. E3's
+    /// medians were 16 at 16 and 8 at 4 (2026-11-08, one Windows workstation, local broker). On the default per-message path,
+    /// leads from a shared 4-vCPU VM at 16 (two repetitions per build, docs/performance/decision-gates-2026-11-12.md) gave
+    /// 16 and 32 on one build and 32 twice on the other. Above 32 the throughput gain is small while the p99.9 tail grows.
     /// Overlapping batches do not share this limit; see <see cref="ConcurrentBatches"/>.
     /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
     /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
@@ -38,7 +41,11 @@ public sealed class OutboxOptions
     /// <see cref="PublishParallelism"/> 16 and 28% less at 64, about 1.1x the per-message rate at 64, and level with it at 16.
     /// The cost: a batch's in-flight messages share one channel, so a message that closes it interrupts up to
     /// <see cref="PublishParallelism"/> messages of its batch, where per-message publishing interrupts those on one of the
-    /// publisher's channels. Interrupted messages are sent again. Duplicates after a broker stall were not measured on this path.
+    /// publisher's channels. Interrupted messages are sent again. Duplicates after a broker stall were measured on this path once,
+    /// before this option existed: run #6 of 2026-11-12 on 6e237ce (GitHub-hosted runner, 2 vCPU, Intel Xeon 6975P-C), five
+    /// repetitions, gave 32, 32, 32, 32 and 16 at parallelism 16 and 100 to 128 at 64, so up to twice
+    /// <see cref="PublishParallelism"/> (docs/performance/decision-gates-2026-11-12.md). The comparison with the per-message path
+    /// and the base commit is still owed (measurement plan A3).
     /// </summary>
     public bool BatchPublish { get; set; }
 

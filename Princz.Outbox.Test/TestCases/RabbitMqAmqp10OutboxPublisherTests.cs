@@ -133,6 +133,44 @@ public sealed class RabbitMqAmqp10OutboxPublisherTests(RabbitMqPublisherFixture 
         Assert.Equal(Amqp10.State.Closed, opened?.State);
     }
 
+    // RabbitMQ refuses the link with an attach that has no target and then a detach. RabbitMQ.AMQP.Client 1.4.1 reports the
+    // open as done on the attach and checks the link once; when the detach has not been read by then, the open succeeds.
+    // Through this proxy every open meets that (20 of 20 before the fix, on Linux); on a direct loopback connection none does.
+    // Without the field the check above is skipped silently: a client upgrade that renames it must fail here.
+    [Fact]
+    public void TheClientStillKeepsItsNativeSenderLinkWhereTheCreateCheckReadsIt() =>
+        Assert.Equal(typeof(Amqp.SenderLink), RabbitMqAmqp10OutboxPublisher.NativeSenderLink?.FieldType);
+
+    [Fact]
+    public async Task Create_ForAMissingExchange_Throws_WhenTheBrokersDetachArrivesAfterItsAttach()
+    {
+        await using var broker = await OpenAsync();
+        var uri = new Uri(fixture.ConnectionString);
+        await using var proxy = SlowTcpProxy.To(uri);
+        var settings = RabbitMqPublisherFixture.Amqp10Settings(proxy.Through(uri));
+        Amqp10.IConnection? opened = null;
+
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var exchange = Amqp10TestBroker.NewName();
+            var error = await Assert.ThrowsAsync<Amqp10.PublisherException>(async () => await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+                async ct => opened = await RabbitMQ.AMQP.Client.Impl.AmqpConnection.CreateAsync(settings, null, ct),
+                new RabbitMqAmqp10OutboxPublisherOptions { Exchange = exchange, RoutingKey = "orders" }));
+
+            Assert.Contains("amqp:not-found", error.Message, StringComparison.Ordinal);
+            Assert.Contains(exchange, error.Message, StringComparison.Ordinal);
+            Assert.Equal(Amqp10.State.Closed, opened?.State);
+        }
+
+        // The check does not refuse a link the broker kept.
+        var existing = await broker.DeclareExchangeAsync();
+        var queue = await broker.DeclareQueueAsync(existing, "orders");
+        await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(settings,
+            new RabbitMqAmqp10OutboxPublisherOptions { Exchange = existing, RoutingKey = "orders" });
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(Message())).Status);
+        Assert.NotNull(await broker.GetAsync(queue));
+    }
+
     [Fact]
     public async Task Create_FromSettings_OwnsItsConnection_AndDisposeClosesIt()
     {

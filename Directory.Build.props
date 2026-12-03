@@ -3,4 +3,14 @@
     <!-- IDE (code style) rules run in the build; .editorconfig sets which ones are warnings. -->
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
   </PropertyGroup>
+
+  <!-- NuGet metadata shared by the fourteen Princz.Outbox.* packages. Each csproj keeps its own PackageId, Version,
+       Description and PackageTags. License and repository URL are the owner's decision and are not set here.
+       Directory.Build.targets packs the README and turns sibling project references into exact dependencies. -->
+  <PropertyGroup Condition="$(MSBuildProjectName.StartsWith('Princz.Outbox')) and '$(MSBuildProjectName)' != 'Princz.Outbox.Test' and '$(MSBuildProjectName)' != 'Princz.Outbox.Benchmark'">
+    <Authors>Tamás Princz</Authors>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
 </Project>

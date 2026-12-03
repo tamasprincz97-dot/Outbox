@@ -1,6 +1,6 @@
 # Optional Zstandard dictionary encoding
 
-Reference this project explicitly; the package ID is `Princz.Outbox.Compression.Zstd` (depends on `ZstdSharp.Port`). Applications that do not reference it do not get the dependency. This change does not publish a NuGet package.
+Reference this package explicitly; the package ID is `Princz.Outbox.Compression.Zstd` (depends on `ZstdSharp.Port`). Applications that do not reference it do not get the dependency. It is published with the other Princz.Outbox packages, at the same version, and requires the Princz.Outbox packages it depends on at exactly that version.
 
 `ZstdDictionaryOutboxSerializer` wraps a serializer that writes plain content and compresses every payload with Zstandard level 3 and a trained dictionary. It supports three payload formats:
 

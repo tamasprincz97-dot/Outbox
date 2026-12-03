@@ -7,7 +7,6 @@
 
     <PackageId>Princz.Outbox.Transport.Kafka</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Direct Kafka publisher for Princz.Outbox over Confluent.Kafka: idempotent, acks=all, an outcome per delivery report.</Description>
     <PackageTags>outbox;transactional;messaging;kafka;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

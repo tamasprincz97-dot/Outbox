@@ -7,7 +7,6 @@
     <!-- NuGet packaging -->
     <PackageId>Princz.Outbox</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Transactional outbox/inbox pattern library for .NET: the dispatcher, the hosted services, the transport-neutral inbox processor and the storage, publisher and serializer contracts. Storage and brokers come from Princz.Outbox.Persistence.Npgsql, Princz.Outbox.Persistence.EFCore, Princz.Outbox.Transport.RabbitMq, Princz.Outbox.Transport.Kafka, Princz.Outbox.Transport.Nats and Princz.Outbox.Transport.MassTransit.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

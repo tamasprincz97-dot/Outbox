@@ -76,7 +76,8 @@ public static class KafkaOutboxHeaders
 /// The publisher owns a Confluent producer built from a copy of the caller's <see cref="ProducerConfig"/>. It sets
 /// <c>acks=all</c> and <c>enable.idempotence=true</c> when the caller left them unset, so a published message is on every
 /// in-sync replica and internal retries neither duplicate nor reorder it. It sets <c>message.timeout.ms</c> to 20 seconds
-/// when the caller set neither it nor <c>delivery.timeout.ms</c>. It always sets the client's delivery reports on,
+/// when the caller set neither it nor <c>delivery.timeout.ms</c>, and <c>linger.ms</c> to 0 when the caller set neither it nor
+/// <c>queue.buffering.max.ms</c> (librdkafka's default is 5 ms; the dispatcher already sends whole batches). It always sets the client's delivery reports on,
 /// its background poll on and <c>dotnet.producer.delivery.report.fields=none</c>, because it reads only the report's error.
 /// <para>
 /// Each message goes to its topic with a null key, unless <see cref="KafkaOutboxPublisherOptions.KeyByCorrelationId"/> is
@@ -198,6 +199,8 @@ public sealed class KafkaOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposab
         settings.TryAdd("enable.idempotence", "true");
         if (options.WireFormats is not null) settings.TryAdd("allow.auto.create.topics", "false");
         if (!settings.ContainsKey("delivery.timeout.ms")) settings.TryAdd("message.timeout.ms", DefaultMessageTimeoutMs);
+        // librdkafka's 5 ms default holds every send for 5 ms; the dispatcher already hands over whole batches.
+        if (!settings.ContainsKey("queue.buffering.max.ms")) settings.TryAdd("linger.ms", "0");
         // "none" still carries the error, which is all the publisher reads, and copies no key, value or headers back.
         settings[ConfigPropertyNames.Producer.DeliveryReportFields] = "none";
         // Without reports, or without the poll thread that serves them, no publish would ever complete.

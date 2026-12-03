@@ -36,4 +36,25 @@ if (( ${#packages[@]} != expected )); then
   echo "Packed ${#packages[@]} packages, expected $expected." >&2
   exit 1
 fi
+
+# The packages use each other's internals, so every Princz.Outbox.* dependency must be exactly this version
+# ([version], set by Directory.Build.targets). A minimum range (>= version) lets NuGet mix versions.
+bad=0
+for package in "${packages[@]}"; do
+  nuspec=$(unzip -p "$package" '*.nuspec')
+  while IFS= read -r dependency; do
+    [[ -z "$dependency" ]] && continue
+    id=$(sed -n 's/.*id="\([^"]*\)".*/\1/p' <<<"$dependency")
+    range=$(sed -n 's/.*version="\([^"]*\)".*/\1/p' <<<"$dependency")
+    if [[ "$range" != "[$version]" ]]; then
+      echo "$(basename -- "$package"): dependency $id has version '$range', expected '[$version]'." >&2
+      bad=1
+    fi
+  done < <(grep -o '<dependency [^>]*id="Princz\.Outbox[^"]*"[^>]*>' <<<"$nuspec" || true)
+done
+if (( bad != 0 )); then
+  echo "Sibling Princz.Outbox.* dependencies must be exact. See Directory.Build.targets." >&2
+  exit 1
+fi
+echo "Every Princz.Outbox.* dependency is exactly [$version]."
 echo "Packed ${#packages[@]} packages into $out."

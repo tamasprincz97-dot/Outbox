@@ -1,0 +1,19 @@
+<Project>
+  <!-- The package README: the project's own README.md when it has one, otherwise the repository README. -->
+  <ItemGroup Condition="'$(PackageReadmeFile)' == 'README.md'">
+    <None Update="README.md" Condition="Exists('$(MSBuildProjectDirectory)/README.md')" Pack="true" PackagePath="\" />
+    <None Include="$(MSBuildThisFileDirectory)README.md" Condition="!Exists('$(MSBuildProjectDirectory)/README.md')" Link="README.md" Visible="false" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!-- The packages are built, versioned and released together and use each other's internals (InternalsVisibleTo in
+       Princz.Outbox/Global.cs), so a Princz.Outbox.* project reference packs as an exact dependency, [version], instead of
+       NuGet's default minimum (>= version). A mixed-version install then fails at restore, not at run time with
+       MissingMethodException. ci/pack-release.sh checks every packed nuspec for it. -->
+  <Target Name="PinSiblingPackageVersions" AfterTargets="_GetProjectReferenceVersions">
+    <ItemGroup>
+      <_ProjectReferencesWithVersions Condition="'%(Filename)' == 'Princz.Outbox' or $([System.String]::Copy('%(Filename)').StartsWith('Princz.Outbox.'))">
+        <ProjectVersion>[%(ProjectVersion)]</ProjectVersion>
+      </_ProjectReferencesWithVersions>
+    </ItemGroup>
+  </Target>
+</Project>

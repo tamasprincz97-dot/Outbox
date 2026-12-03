@@ -177,8 +177,9 @@ internal sealed record OutboxWireRegistration(
     /// <summary>One message for both frameworks: body, content type and destination must agree.</summary>
     public static OutboxWireRegistration Merge(Type type, OutboxWireRegistration first, OutboxWireRegistration second)
     {
-        if (first.Framework == second.Framework)
-            ThrowHelper.ThrowArgumentException($"{type} already has a {first.Framework} wire format.");
+        // A merged pair's Framework names both, so a third registration of either framework is refused here too.
+        if (first.Framework.Contains(second.Framework, StringComparison.Ordinal))
+            ThrowHelper.ThrowArgumentException($"{type} already has a {second.Framework} wire format.");
         // The body and content type matter only where RabbitMQ can be reached: Kafka and NATS send the stored JSON as it is.
         var rabbitMq = first.Destination.Exchange is not null || first.Destination.IsEmpty;
         string? differs =

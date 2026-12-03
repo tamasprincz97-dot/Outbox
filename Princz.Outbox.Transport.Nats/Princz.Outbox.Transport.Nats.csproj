@@ -7,7 +7,6 @@
 
     <PackageId>Princz.Outbox.Transport.Nats</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Direct NATS JetStream publisher for Princz.Outbox over NATS.Net: an outcome per PubAck, the row id as Nats-Msg-Id for server-side deduplication.</Description>
     <PackageTags>outbox;transactional;messaging;nats;jetstream;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

@@ -1,5 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Compression.Zstd</PackageId><Version>0.1.0</Version></PropertyGroup>
+  <PropertyGroup>
+    <Description>Zstandard dictionary compression for Princz.Outbox: ZstdDictionaryOutboxSerializer wraps a MemoryPack or MessagePack serializer and compresses every payload with Zstandard level 3 and a trained dictionary.</Description>
+    <PackageTags>outbox;transactional;messaging;zstd;compression;dotnet</PackageTags>
+  </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" /><PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" /><PackageReference Include="ZstdSharp.Port" /><PackageReference Include="Microsoft.Extensions.ObjectPool" /></ItemGroup>
   <ItemGroup><PackageReference Include="CommunityToolkit.Diagnostics" /></ItemGroup>
 </Project>

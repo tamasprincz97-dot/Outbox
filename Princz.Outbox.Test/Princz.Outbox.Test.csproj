@@ -9,6 +9,8 @@
     <NoWarn>$(NoWarn);Ex0000;SA0001</NoWarn>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- TestUtils/Program.cs: tests start this assembly as a child process to measure under fixed JIT settings. -->
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>
