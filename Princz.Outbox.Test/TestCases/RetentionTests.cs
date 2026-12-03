@@ -15,11 +15,12 @@ namespace Princz.Outbox.Test.TestCases;
 public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
     /// <summary>The retention the Npgsql registration path builds for this layout.</summary>
-    private static ServiceProvider NpgsqlPath(NpgsqlDataSource source, OutboxStorageLayout layout)
+    private static ServiceProvider NpgsqlPath(NpgsqlDataSource source, OutboxStorageLayout layout, OutboxCompletion? completion = null)
     {
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddNpgsqlOutboxServices(source);
+        if (completion is { } chosen) services.AddOutboxCompletion(chosen);
         services.AddOutboxStorageLayout(layout);
         return services.BuildServiceProvider();
     }
@@ -91,10 +92,10 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
             Assert.Equal(5L, await assertContext.Database.SqlQueryRaw<long>($"SELECT count(*) AS \"Value\" FROM {table}").SingleAsync());
     }
 
-    // Under the default completion nothing is marked processed: published rows are gone at once, the processed purge finds
+    // Under DeleteMessage nothing is marked processed: published rows are gone at once, the processed purge finds
     // nothing, and dead letters still wait for FailedRetentionDuration and then go from every table.
     [Fact]
-    public async Task DefaultCompletion_LeavesNothingProcessed_AndRetentionStillPurgesDeadLetters()
+    public async Task DeleteMessage_LeavesNothingProcessed_AndRetentionStillPurgesDeadLetters()
     {
         await using var sp = TestDataFactory.BuildServiceProvider(TestDbContextFactory);
         var dbFactory = sp.GetRequiredService<IDbContextFactory<FirstMicroserviceDbContext>>();
@@ -106,7 +107,7 @@ public abstract class RetentionTests(LayoutDatabases databases, OutboxStorageLay
         await TestDataFactory.CreateTestData(dbFactory, count: 5);
 
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
-        await using var npgsql = NpgsqlPath(source, Layout);
+        await using var npgsql = NpgsqlPath(source, Layout, OutboxCompletion.DeleteMessage);
         var store = (NpgsqlOutboxStore)npgsql.GetRequiredService<IOutboxStore>();
         Assert.Equal(OutboxCompletion.DeleteMessage, store.Completion);
         await using (var batch = await store.ReadBatchAsync(10))

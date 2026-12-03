@@ -1,19 +1,28 @@
 # The "not measured" items, measured on a workstation (2026-11-27)
 
-The runs of unmeasured-items-benchmark-guide.md (R1 to R9), made on the owner's
+The runs of [unmeasured-items-benchmark-guide.md](unmeasured-items-benchmark-guide.md) (R1 to R9; copied to `main` from its branch on 2026-12-02), made on the owner's
 Windows workstation on 2026-11-27, analysed on 2026-11-28. This file holds what each run measures, its numbers, how far
 each number can be trusted, and the decisions taken from them. Every cell and every arm is in two appendices:
 [appendix-lanes.md](data/unmeasured-items-2026-11-27/appendix-lanes.md) (comparison lanes, 418 cells) and
 [appendix-micro.md](data/unmeasured-items-2026-11-27/appendix-micro.md) (micro rounds, 164 arms, and the experiments).
 
-The guide asked for a quiet Linux host. This was a Windows 11 desktop with Docker Desktop, so the rule of
-`.claude/rules/benchmarks.md` applies: **allocation numbers are results, time and throughput numbers are leads.** No
+The guide asked for a quiet Linux host. This was a Windows 11 desktop with Docker Desktop, so the rule now in
+[benchmark-rules.md](benchmark-rules.md) (then a separate rules file, deleted in `c685dd8`) applies: **allocation numbers are results, time and throughput numbers are leads.** No
 gate is decided here on time alone. Where a decision below rests on time, it says which two independent measurements
 agree.
 
 `docs/performance/release-notes.md` and `options.md` carry these results since 2026-11-30 (corrected 2026-12-02: this
 said 2026-11-28; the commit that added them, `fd66521`, is dated 2026-11-30): each entry this run measured says so and
 points here, and each entry it did not reach still says "not measured".
+
+> **Status (2026-12-02).** Several items this page lists as open or being applied are done in the code at `1f58651`:
+> D9's guard compares the stalled share of time with 0.5 (`benchmarks/Outbox.Gates/StallArm.cs:172-178`); D11's
+> "whether one slow publish may stop all four lanes" shipped as E2 (`9da333c`: one hung publish holds only its own lane);
+> `micro.py` no longer prints "faster" when the A/A arm moves more than the candidate (`AA_WIDER`); `run-ci.sh` records a
+> failed lane and runs the next (`run-ci.sh:24-34`), so failures a and b of section 5 no longer cost the later lanes; E17
+> creates and deletes topics in a second process (`--admin`, `e17-kafka-clients/Program.cs:29`); and `[SkipLocalsInit]`
+> is on `OutboxMessageIds.GetUnixMilliseconds` (`OutboxMessageIds.cs:53`). `micro-optimization-audit.md`, cited in
+> section 4.4, was removed in `c685dd8`. The measurements below are unchanged.
 
 ## 1. Summary
 

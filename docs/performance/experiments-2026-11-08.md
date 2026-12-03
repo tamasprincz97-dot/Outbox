@@ -1,5 +1,21 @@
 # Experiments 2026-11-08 (E1 to E8)
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. What changed since:
+
+- Results folders (`results/`, cited throughout, and "not git-ignored" in E5) are git-ignored since `505160d`; the raw
+  files are not in the repository.
+- E1: the retry lane shipped, built on the `separate` arm. The arm's figures were recorded without host, repetitions or
+  date.
+- E3: `PublishParallelism` defaults to 16 (`OutboxOptions.cs:34`), not "done, uncommitted".
+- E4: delete on complete is the default completion mode since `8477393`, not opt-in. At 8 KB the quiet-host run of
+  2026-11-12 (KVM, 2 vCPU AMD EPYC 9645, Linux 6.12) measured the delete 1.5x slower than MarkProcessed (2.635 against
+  1.765 ms, [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md)), not 12% within noise.
+- E5: the churn table's storage parameters shipped without E5 data.
+- E7: the Npgsql notifier reconnects with backoff (`NpgsqlOutboxNotifier.cs`).
+- E2: `PublishBatchTimeout` stayed at 30 s; the "summary below" it points to is the summary at the top.
+- The Split layout shipped opt-in, and `toast_tuple_target = 128` (`L1-T`) was rejected in E12
+  ([experiments-2026-11-10-e12.md](experiments-2026-11-10-e12.md)).
+
 Eight experiments from `docs/reviews/2026-11-08-research-corpus-vs-code.md` section 3, run one after another on one workstation. Each harness lives in `benchmarks/Experiments/<name>/` and writes its raw data to `results/` there. This file summarises them. The numbers come from the per-experiment reports. Nothing here was re-measured.
 
 No library code was changed. One harness had a compile fix: in E4, `Program.cs:230` used a deserializer method that does not exist. Nothing was committed.

@@ -59,6 +59,7 @@ var rabbitPublisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new 
     ChannelCount = 4,
 });
 // SAMPLE_FAULT_INJECTION=off registers the RabbitMQ publisher alone, so the sample-apps benchmark can price the wrapper.
+// Any other value, or none, keeps the wrapper (smoke.sh needs it for its flaky and poison orders).
 var faultInjection = Environment.GetEnvironmentVariable("SAMPLE_FAULT_INJECTION") != "off";
 builder.Services.AddSingleton<IOutboxPublisher>(sp => faultInjection
     ? new FaultInjectingPublisher(rabbitPublisher, sp.GetRequiredService<ILogger<FaultInjectingPublisher>>())
@@ -69,9 +70,14 @@ builder.Services.AddSingleton<IOutboxPublisher>(sp => faultInjection
 // Lanes: one open connection per lane (ConcurrentBatches + 1 for the retry lane), statements prepared once.
 builder.Services.AddDbContextFactory<OutboxDbContext>(options => options.UseNpgsql(connectionString));
 builder.Services.AddOutboxServices<OutboxDbContext>(OutboxDispatchConnections.Lanes);
-// MarkProcessed, not the default DeleteMessage: this sample shows processed history and its retention (below), smoke.sh
-// waits for processed_on_utc and replays a row by clearing it, and the sample-apps benchmark reads it as the publish time.
-builder.Services.AddOutboxCompletion(OutboxCompletion.MarkProcessed);
+// Worker:Completion picks the completion mode: MarkProcessed, DeleteMessage or DeleteInline. Absent, empty or "Default"
+// registers none, so the library default (MarkProcessed, since 0.1.1) applies. This project's appsettings.json sets it too: the
+// sample shows processed history and its retention (below), smoke.sh waits for processed_on_utc and replays a row by
+// clearing it, and the sample-apps benchmark reads processed_on_utc as the publish time. With a delete mode, published rows
+// are gone, so those checks and the benchmark's published stage no longer apply.
+var completion = builder.Configuration["Worker:Completion"];
+if (!string.IsNullOrEmpty(completion) && !string.Equals(completion, "Default", StringComparison.OrdinalIgnoreCase))
+    builder.Services.AddOutboxCompletion(Enum.Parse<OutboxCompletion>(completion, ignoreCase: true));
 
 // Wake on the API's NOTIFY. One held LISTEN connection, reconnected with backoff; the poll carries on as the safety net.
 await using var listenDataSource = NpgsqlDataSource.Create(connectionString);

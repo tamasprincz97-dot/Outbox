@@ -7,7 +7,6 @@
 
     <PackageId>Princz.Outbox.Transport.RabbitMq</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Direct RabbitMQ publisher for Princz.Outbox, with publisher confirms tracked per message.</Description>
     <PackageTags>outbox;transactional;messaging;rabbitmq;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
@@ -18,7 +17,6 @@
 
   <ItemGroup>
     <ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" />
-    <PackageReference Include="DotNext.Threading" />
     <PackageReference Include="RabbitMQ.Client" />
   </ItemGroup>
 </Project>

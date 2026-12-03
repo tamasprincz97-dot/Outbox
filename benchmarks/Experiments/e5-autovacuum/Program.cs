@@ -37,7 +37,7 @@ internal sealed class NullPublisher : IOutboxPublisher
 
 internal sealed record Settings(int Processes, int DurationSeconds, int Rate, int PerTx, int Producers, int Payload,
     int SeedRows, int Threshold, int NaptimeSeconds, int SampleSeconds, int Batch, int CleanupSeconds, string Image,
-    int PinSeconds, string Claim, string[] Arms)
+    int PinSeconds, string Claim, string[] Arms, string Completion)
 {
     /// <summary>An arm with a run that saw fewer autovacuum runs than this gets no verdict; the other arms still do.</summary>
     public const int MinVacuumRuns = 3;
@@ -50,18 +50,30 @@ internal sealed record Settings(int Processes, int DurationSeconds, int Rate, in
 
     public static readonly string[] AllArms = ["shipped", "threshold", "pgdefault"];
 
+    /// <summary>--completion: the library completion mode the dispatcher runs with. mark (MarkProcessed) is the default, as
+    /// in every E5 run before 2026-12-02, so earlier commands measure the same.</summary>
+    public OutboxCompletion CompletionMode => Completion switch
+    {
+        "mark" => OutboxCompletion.MarkProcessed,
+        "delete" => OutboxCompletion.DeleteMessage,
+        "inline" => OutboxCompletion.DeleteInline,
+        _ => ThrowHelper.ThrowArgumentException<OutboxCompletion>("--completion must be mark, delete or inline"),
+    };
+
     public static Settings Parse(string[] args)
     {
         string A(string name, string fallback) => Array.LastIndexOf(args, name) is var i && i >= 0 ? args[i + 1] : fallback;
         int I(string name, int fallback) => int.Parse(A(name, fallback.ToString(CultureInfo.InvariantCulture)), CultureInfo.InvariantCulture);
         var claim = A("--claim", "unbounded");
         if (claim is not ("unbounded" or "after-last")) ThrowHelper.ThrowArgumentException("--claim must be unbounded or after-last");
+        var completion = A("--completion", "mark");
+        if (completion is not ("mark" or "delete" or "inline")) ThrowHelper.ThrowArgumentException("--completion must be mark, delete or inline");
         var arms = A("--arms", string.Join(',', AllArms)).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (arms.Length == 0 || arms.Except(AllArms).Any() || arms.Distinct().Count() != arms.Length)
             ThrowHelper.ThrowArgumentException("--arms must be a comma list of distinct arms from: " + string.Join(',', AllArms));
         return new(I("--processes", 6), I("--duration", 100), I("--rate", 500), I("--per-tx", 10), I("--producers", 4),
             I("--payload", 512), I("--seed-rows", 600_000), I("--threshold", 10_000), I("--naptime", 15), I("--sample", 5),
-            I("--batch", 100), I("--cleanup", 20), A("--image", "postgres:17-alpine"), I("--pin-seconds", 0), claim, arms);
+            I("--batch", 100), I("--cleanup", 20), A("--image", "postgres:17-alpine"), I("--pin-seconds", 0), claim, arms, completion);
     }
     // Retention such that the seeded history ages out at the production rate: cleanup deletes about as fast as producers insert.
     public TimeSpan Retention => TimeSpan.FromSeconds((double)SeedRows / Rate);
@@ -308,7 +320,8 @@ internal static class Program
             await r.ReadAsync();
             (trigger, insertTrigger) = (r.GetInt64(0), r.GetInt64(1));
         }
-        // Dead tuples come from the dispatcher's UPDATE and the cleanup DELETE (about 2 x --rate per second), inserts at --rate.
+        // Dead tuples come from the dispatcher's UPDATE and the cleanup DELETE (about 2 x --rate per second; with --completion
+        // delete, the dispatcher's DELETE, about 1 x --rate, plus the cleanup DELETE of the seeded history), inserts at --rate.
         Console.WriteLine(string.Create(CultureInfo.InvariantCulture,
             $"[e5 {arm}#{index}] reloptions: {(reloptions.Length == 0 ? "(none)" : reloptions)}; vacuum triggers: {trigger} dead tuples (about {trigger / (2.0 * s.Rate):F0} s), {insertTrigger} inserts (about {insertTrigger / (double)s.Rate:F0} s); the sooner one drives, checked every {s.NaptimeSeconds} s"));
         var avBase = long.Parse((await Scalar(admin, "SELECT autovacuum_count FROM pg_stat_user_tables WHERE relid = 'outbox.outbox_messages'::regclass"))!, CultureInfo.InvariantCulture);
@@ -324,7 +337,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(new NullPublisher());
         services.AddNpgsqlOutboxServices(producerSource, dispatchDataSource: dispatchSource, writerMode: OutboxWriterMode.Array);
-        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
+        services.AddOutboxCompletion(s.CompletionMode); // --completion; default mark (MarkProcessed), as every run before 2026-12-02.
         services.Configure<OutboxOptions>(o => o.BatchSize = s.Batch);
         await using var provider = services.BuildServiceProvider();
         var units = provider.GetRequiredService<IOutboxUnitOfWorkProvider>();
@@ -549,6 +562,7 @@ internal static class Program
             md.AppendLine($"- pgstattuple available: {runs.All(r => r.Pgstattuple)}");
         }
         md.AppendLine().AppendLine("## Workload").AppendLine();
+        md.AppendLine($"Completion: `--completion {s.Completion}` ({s.CompletionMode}). With delete, and with inline at payloads up to about 2,000 B stored, the dispatcher deletes each row and the cleanup DELETE finds only the seeded history, so the table shrinks as the seed ages out; compare arms within one completion mode.").AppendLine();
         md.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Fresh `{s.Image}` container per process (fsync, synchronous_commit, full_page_writes on; autovacuum_naptime={s.NaptimeSeconds}s). " +
             $"Seed {s.SeedRows:N0} processed rows ({s.Payload + 40} B content) spread over a {s.Retention.TotalSeconds:F0} s retention window, VACUUM ANALYZE, CHECKPOINT. " +
             $"Then {s.DurationSeconds} s of {s.Rate} msg/s from {s.Producers} fixed-rate producers ({s.PerTx} msg/tx, Array writer), one dispatch loop " +

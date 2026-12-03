@@ -1,0 +1,961 @@
+class,case,arm,block,ns,instructions,cycles,branch_misses,bytes,multiplexed
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,0,43.6461,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,0,49.2782,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,1,43.5284,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,1,49.2944,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,2,49.2567,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,2,43.5051,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,3,49.2648,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,3,43.4895,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,4,49.284,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,4,43.5175,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,5,49.2338,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,5,43.5781,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,6,43.6408,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,6,49.3054,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,7,49.7511,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,7,43.8931,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,8,43.8897,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,8,49.452,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,9,43.889,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,9,49.4925,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,10,43.9065,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,10,49.3183,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,11,45.3902,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,11,49.1691,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,12,43.6511,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,12,49.186,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,13,43.8227,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,13,49.2116,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,14,49.2818,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,14,43.4927,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,15,49.3025,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,15,43.4587,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,16,49.3221,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,16,43.4928,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,17,43.6505,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,17,49.2641,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,18,43.4943,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,18,49.3021,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,19,43.4812,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,19,49.9617,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,20,49.1894,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,20,43.8734,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,21,43.9093,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,21,49.3041,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,22,43.8879,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,22,49.346,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,23,49.9872,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,23,43.4269,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,24,49.242,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,24,43.5693,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,25,43.5019,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,25,49.1785,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,26,43.6619,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,26,49.168,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,27,49.3023,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,27,43.4433,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,28,43.8762,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,28,49.1836,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,29,43.5862,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,29,49.2488,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,30,43.5552,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,30,49.2347,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,31,43.493,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,31,49.2159,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,32,49.789,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,32,43.5545,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,33,47.0528,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,33,43.5147,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,34,43.4744,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,34,46.9744,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,35,47.1038,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,35,44.3934,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,36,46.8907,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,36,43.6306,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,37,43.7623,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,37,47.1703,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,38,43.6322,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,38,47.3867,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,39,47.2119,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,39,43.6064,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,0,22.9261,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,0,22.7364,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,1,22.919,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,1,22.7028,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,2,22.7115,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,2,22.9458,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,3,22.9561,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,3,22.9819,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,4,22.7081,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,4,22.9353,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,5,22.7097,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,5,22.9212,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,6,22.9396,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,6,22.7348,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,7,22.8448,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,7,22.9316,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,8,22.9274,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,8,22.8182,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,9,23.2504,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,9,22.7503,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,10,23.0512,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,10,22.7681,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,11,23.072,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,11,22.81,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,12,23.0498,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,12,22.7883,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,13,23.0497,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,13,22.8234,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,14,23.0106,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,14,22.9377,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,15,22.7423,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,15,22.9622,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,16,23.3062,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,16,22.9484,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,17,22.96,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,17,22.8689,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,18,23.3172,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,18,22.756,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,19,22.955,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,19,22.7678,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,20,22.7308,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,20,22.927,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,21,22.9293,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,21,22.9618,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,22,22.9483,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,22,22.7131,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,23,22.9615,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,23,22.9377,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,24,22.7357,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,24,22.9378,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,25,22.9648,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,25,22.713,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,26,22.9741,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,26,22.7165,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,27,22.7134,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,27,22.9384,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,28,23.2504,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,28,22.8142,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,29,22.9665,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,29,22.9565,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,30,22.9335,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,30,22.7202,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,31,23.2817,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,31,22.7767,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,32,22.7631,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,32,22.9179,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,33,22.7342,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,33,22.9265,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,34,22.9177,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,34,23.0674,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,35,22.8556,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,35,22.9413,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,36,22.7332,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,36,22.9666,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,37,22.9201,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,37,22.7447,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,38,22.9248,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,38,22.8667,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,39,22.7231,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,39,22.9248,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,0,50.5002,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,0,47.8697,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,1,50.4519,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,1,47.9252,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,2,48.9133,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,2,50.6361,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,3,47.9026,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,3,50.4622,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,4,47.8369,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,4,50.744,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,5,47.8163,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,5,50.6806,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,6,50.4627,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,6,47.8867,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,7,47.8493,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,7,50.629,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,8,50.9425,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,8,47.7043,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,9,49.9716,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,9,47.7613,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,10,49.9719,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,10,47.7697,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,11,49.8426,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,11,47.8698,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,12,50.1805,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,12,47.851,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,13,51.4598,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,13,48.1778,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,14,47.9702,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,14,51.187,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,15,47.8824,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,15,50.1165,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,16,47.6501,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,16,50.2034,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,17,50.1913,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,17,47.7402,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,18,50.1322,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,18,47.725,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,19,49.7548,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,19,47.8069,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,20,47.7082,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,20,50.1217,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,21,52.0084,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,21,48.0161,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,22,50.4242,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,22,47.896,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,23,47.8704,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,23,49.7109,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,24,47.9417,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,24,49.7736,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,25,49.7123,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,25,47.7889,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,26,49.969,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,26,47.9255,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,27,47.926,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,27,49.781,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,28,49.8954,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,28,47.8123,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,29,49.9313,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,29,47.7217,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,30,50.2716,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,30,47.8545,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,31,49.9044,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,31,47.8791,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,32,47.801,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,32,49.8838,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,33,47.9214,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,33,49.8543,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,34,52.0091,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,34,47.9835,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,35,47.9337,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,35,50.654,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,36,47.8288,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,36,49.7858,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,37,49.7367,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,37,47.9147,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,38,50.0288,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,38,47.9131,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,39,47.8101,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,39,50.065,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,0,19.0217,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,0,18.1117,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,1,18.3324,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,1,17.9073,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,2,17.9559,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,2,18.3238,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,3,17.9386,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,3,18.601,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,4,17.8591,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,4,18.2454,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,5,17.8672,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,5,18.2544,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,6,18.2843,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,6,17.8778,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,7,17.8776,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,7,18.5046,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,8,18.271,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,8,17.9336,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,9,18.2855,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,9,17.8967,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,10,18.2647,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,10,17.9489,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,11,18.2908,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,11,17.9201,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,12,18.2582,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,12,17.9159,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,13,18.3177,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,13,17.8892,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,14,17.9074,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,14,18.3204,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,15,17.9137,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,15,18.2908,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,16,17.9137,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,16,18.4234,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,17,18.3459,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,17,17.9645,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,18,18.3361,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,18,18.0015,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,19,18.3123,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,19,17.8908,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,20,18.381,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,20,18.2894,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,21,18.2589,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,21,17.917,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,22,18.2838,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,22,17.8961,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,23,17.8941,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,23,18.3132,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,24,17.8863,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,24,18.2868,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,25,18.2886,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,25,17.8961,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,26,18.2683,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,26,17.9098,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,27,17.8886,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,27,18.2655,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,28,18.2732,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,28,17.9074,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,29,18.3869,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,29,17.8799,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,30,18.2625,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,30,18.4367,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,31,18.332,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,31,17.9231,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,32,17.9069,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,32,18.3138,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,33,17.9208,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,33,18.3194,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,34,18.3087,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,34,17.9113,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,35,17.9147,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,35,18.3151,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,36,17.9442,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,36,18.2977,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,37,18.3273,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,37,17.9467,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,38,18.3121,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,38,17.9114,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,39,17.9251,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,39,18.3128,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,0,49.5111,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,0,48.6486,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,1,51.9535,0,0,0,147.2502,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,1,48.1522,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,2,47.8789,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,2,50.0773,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,3,48.0277,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,3,49.8474,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,4,48.0523,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,4,50.0552,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,5,47.9763,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,5,49.832,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,6,49.7855,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,6,49.017,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,7,47.8503,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,7,49.8822,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,8,49.5987,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,8,47.9829,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,9,49.7733,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,9,47.987,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,10,49.8721,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,10,47.9679,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,11,49.8885,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,11,47.9776,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,12,49.8955,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,12,47.8795,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,13,49.6432,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,13,47.9189,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,14,47.9365,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,14,50.1102,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,15,47.9863,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,15,51.0058,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,16,47.9287,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,16,49.8195,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,17,49.5183,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,17,47.8476,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,18,49.8997,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,18,47.9443,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,19,49.8673,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,19,48.9881,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,20,47.8547,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,20,50.0791,0,0,0,147.2502,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,21,49.6322,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,21,47.8686,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,22,49.7397,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,22,47.9703,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,23,47.9847,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,23,49.7633,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,24,48.0018,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,24,49.922,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,25,49.578,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,25,47.9331,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,26,49.7798,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,26,47.9913,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,27,47.9049,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,27,50.2979,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,28,49.6665,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,28,49.0277,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,29,49.7067,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,29,47.9129,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,30,49.6673,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,30,47.9413,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,31,49.6378,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,31,48.6696,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,32,47.955,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,32,50.0331,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,33,48.0337,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,33,49.9195,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,34,49.7854,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,34,47.9955,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,35,47.9972,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,35,49.9534,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,36,48.016,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,36,49.8636,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,37,49.8289,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,37,48.0633,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,38,50.2953,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,38,48.0436,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,39,47.9173,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,39,50.0226,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,0,18.5068,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,0,18.0597,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,1,18.5303,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,1,18.0778,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,2,18.0982,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,2,18.4836,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,3,18.0539,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,3,18.4988,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,4,18.0465,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,4,18.4998,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,5,18.1095,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,5,18.4928,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,6,18.803,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,6,18.0853,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,7,18.0826,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,7,18.4858,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,8,18.4492,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,8,18.0864,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,9,18.461,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,9,18.0975,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,10,18.4632,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,10,18.1021,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,11,18.4416,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,11,18.108,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,12,18.4424,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,12,18.0954,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,13,18.4538,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,13,18.1196,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,14,18.0981,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,14,18.4724,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,15,18.5245,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,15,18.4901,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,16,18.0536,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,16,18.4977,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,17,18.526,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,17,18.0794,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,18,18.4992,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,18,18.4867,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,19,18.4319,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,19,18.099,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,20,18.1085,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,20,18.4541,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,21,18.4461,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,21,18.0845,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,22,18.4767,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,22,18.0886,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,23,18.1183,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,23,18.4566,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,24,18.101,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,24,18.4469,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,25,18.5482,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,25,18.0718,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,26,18.5892,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,26,18.1075,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,27,18.0986,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,27,18.5823,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,28,18.7623,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,28,18.1447,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,29,18.9792,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,29,18.0979,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,30,18.5297,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,30,18.1111,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,31,18.5237,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,31,18.0752,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,32,18.064,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,32,18.5493,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,33,18.1109,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,33,18.5136,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,34,18.5195,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,34,18.0864,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,35,18.0863,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,35,18.5304,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,36,18.069,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,36,18.5167,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,37,18.5099,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,37,18.1357,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,38,18.5223,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,38,18.0771,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,39,18.0797,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,39,18.4986,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,0,96.0808,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,0,110.9124,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,1,95.439,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,1,111.3236,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,2,110.6149,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,2,95.4735,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,3,110.8328,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,3,94.9341,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,4,110.7809,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,4,95.0979,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,5,111.8985,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,5,94.6815,0,0,0,280.0008,0
+P03_PublisherLayers,LockPending=False,Control,6,94.623,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,6,110.944,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,7,110.6584,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,7,94.9968,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,8,94.7077,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,8,110.767,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,9,94.8247,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,9,110.806,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,10,94.8335,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,10,111.2406,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,11,95.3889,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,11,111.1878,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,12,95.2525,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,12,111.2931,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,13,95.4356,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,13,111.583,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,14,111.4554,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,14,96.4951,0,0,0,280.0004,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,15,110.7264,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,15,94.8604,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,16,110.9598,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,16,94.8685,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,17,94.7775,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,17,111.211,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,18,97.3273,0,0,0,280.0004,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,18,110.6643,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,19,94.6032,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,19,110.8302,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,20,110.5107,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,20,94.8264,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,21,94.4037,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,21,110.7145,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,22,94.5959,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,22,110.754,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,23,110.4983,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,23,94.9716,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,24,110.6922,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,24,94.95,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,25,94.6656,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,25,114.6053,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,26,95.0966,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,26,110.743,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,27,110.4983,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,27,94.8039,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,28,94.5572,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,28,115.7845,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,29,94.9733,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,29,110.7538,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,30,94.9703,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,30,110.7069,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,31,97.5921,0,0,0,279.9992,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,31,110.6369,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,32,110.8667,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,32,95.1436,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,33,132.1834,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,33,95.9851,0,0,0,279.9996,0
+P03_PublisherLayers,LockPending=False,Control,34,94.4485,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,34,110.6225,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,35,110.6668,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,35,94.7085,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,36,110.6674,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,36,94.7493,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,37,94.541,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,37,110.708,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,38,98.7638,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,38,110.5912,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,39,110.6922,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,39,95.2014,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,0,118.2242,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,0,135.6628,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,1,122.4889,0,0,0,280.001,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,1,135.2591,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,2,135.5017,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,2,118.8612,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,3,135.7681,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,3,118.6968,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,4,136.6011,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,4,118.6806,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,5,135.5369,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,5,118.3224,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,6,118.2764,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,6,135.3999,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,7,135.0817,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,7,119.4219,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,8,118.32,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,8,135.5289,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,9,121.9838,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,9,135.5924,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,10,118.4588,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,10,135.2719,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,11,118.5616,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,11,135.6518,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,12,118.9567,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,12,135.5424,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,13,118.4108,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,13,135.4786,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,14,135.199,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,14,119.4639,0,0,0,280.001,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,15,135.6538,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,15,119.0886,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,16,135.776,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,16,118.2701,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,17,117.7689,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,17,137.5852,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,18,118.7061,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,18,136.8944,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,19,120.2061,0,0,0,279.9986,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,19,135.1362,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,20,135.178,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,20,120.3389,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,21,118.3567,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,21,135.5431,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,22,119.165,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,22,135.2587,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,23,135.1121,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,23,118.3702,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,24,135.2926,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,24,121.1448,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,25,122.2079,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,25,135.6435,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,26,119.1665,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,26,136.1083,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,27,135.7891,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,27,120.4327,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,28,118.4002,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,28,135.4855,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,29,118.7933,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,29,135.991,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,30,118.8528,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,30,138.8555,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,31,118.5502,0,0,0,280.001,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,31,135.5338,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,32,135.4961,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,32,118.6343,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,33,135.453,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,33,122.8116,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,34,121.9453,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,34,135.8944,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,35,135.2263,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,35,121.7025,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,36,135.432,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,36,118.8134,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,37,119.2978,0,0,0,280.0004,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,37,135.9841,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,38,118.4348,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,38,135.6842,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,39,135.1286,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,39,124.8675,0,0,0,280,0
+P04_CrossThreadCompletion,InFlight=1,Control,0,275.7613,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,0,279.217,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,1,275.6418,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,1,315.9809,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,2,326.5396,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,2,312.3362,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,3,250.5238,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,3,284.8292,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,4,296.6272,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,4,269.4856,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,5,320.9236,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,5,250.5185,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,6,240.4547,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,6,315.6405,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,7,318.7626,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,7,271.5287,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,8,256.8687,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,8,295.7157,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,9,309.1315,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,9,251.3894,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,10,294.5653,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,10,313.2539,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,11,273.1831,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,11,245.1912,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,12,283.6798,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,12,293.0353,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,13,272.042,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,13,291.3086,0,0,0,0.0913,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,14,276.1105,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,14,289.234,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,15,295.0832,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,15,263.6275,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,16,292.5471,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,16,314.4236,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,17,245.369,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,17,249.5058,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,18,284.2324,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,18,275.634,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,19,277.2622,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,19,276.6002,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,20,268.2099,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,20,280.7277,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,21,280.9532,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,21,293.0405,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,22,287.7641,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,22,300.6858,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,23,298.0624,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,23,275.1613,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,24,293.8588,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,24,315.8981,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,25,245.0182,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,25,286.3599,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,26,292.1695,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,26,277.9593,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,27,295.7305,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,27,272.2977,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,28,306.7376,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,28,320.8688,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,29,308.5822,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,29,316.0393,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,30,283.489,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,30,240.1027,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,31,276.8221,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,31,257.1829,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,32,297.3751,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,32,305.9345,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,33,305.6996,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,33,288.3853,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,34,275.3688,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,34,245.115,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,35,251.4893,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,35,280.0563,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,36,248.9968,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,36,278.5355,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,37,299.691,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,37,311.5175,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,38,295.0928,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,38,313.0549,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,39,316.205,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,39,288.2697,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,0,80.1087,0,0,0,133.0003,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,0,81.5002,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,1,79.8297,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,1,80.0718,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,2,80.5758,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,2,79.5944,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,3,81.2144,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,3,92.5294,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,4,81.2263,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,4,92.2554,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,5,81.2496,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,5,93.2826,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,6,92.717,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,6,79.8408,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,7,84.0925,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,7,92.9851,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,8,79.5541,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,8,80.5988,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,9,81.3684,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,9,80.6561,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,10,81.1194,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,10,80.4511,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,11,80.0442,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,11,80.1703,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,12,80.8037,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,12,81.364,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,13,80.3894,0,0,0,132.9997,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,13,81.4887,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,14,80.2155,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,14,79.7816,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,15,80.3819,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,15,81.9798,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,16,80.0562,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,16,79.9661,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,17,80.1249,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,17,82.1549,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,18,80.6583,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,18,81.6318,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,19,81.4408,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,19,82.1142,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,20,80.2458,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,20,82.2737,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,21,80.0095,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,21,81.3018,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,22,79.9246,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,22,82.2902,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,23,80.8784,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,23,80.4098,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,24,80.4581,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,24,79.4748,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,25,80.6532,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,25,80.6327,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,26,79.7151,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,26,82.2716,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,27,84.9634,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,27,80.3733,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,28,80.2577,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,28,81.8042,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,29,80.1841,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,29,83.6189,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,30,79.8019,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,30,80.9593,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,31,79.651,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,31,80.4616,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,32,81.4494,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,32,81.0308,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,33,80.2051,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,33,80.4015,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,34,81.2672,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,34,79.8474,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,35,81.8374,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,35,79.6656,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,36,81.6496,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,36,79.5599,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,37,79.5048,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,37,82.4082,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,38,81.7219,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,38,81.5049,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,39,81.7049,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,39,81.2307,0,0,0,133,0
+P05_InboxDelivery,Deliveries=1,Control,0,158.2458,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,0,182.7516,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,1,157.3453,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,1,182.8111,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,2,182.6544,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,2,159.8533,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,3,182.5681,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,3,158.3466,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,4,182.3855,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,4,157.5646,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,5,182.4764,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,5,157.4187,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,6,157.9811,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,6,182.0199,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,7,183.5779,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,7,157.1767,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,8,157.3681,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,8,182.4859,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,9,157.8268,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,9,185.1054,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,10,158.7416,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,10,185.7136,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,11,165.9893,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,11,184.2923,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,12,161.5191,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,12,183.874,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,13,159.9574,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,13,182.4696,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,14,182.5118,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,14,159.2391,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,15,183.7804,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,15,157.6256,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,16,182.6749,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,16,157.5036,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,17,157.9715,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,17,182.9401,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,18,158.1461,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,18,182.6694,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,19,157.8858,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,19,182.688,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,20,183.8931,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,20,156.5804,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,21,157.4474,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,21,182.6326,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,22,158.288,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,22,182.9124,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,23,182.788,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,23,162.5331,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,24,182.9747,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,24,158.526,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,25,159.5568,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,25,182.9129,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,26,157.8918,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,26,182.3574,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,27,182.2988,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,27,157.0153,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,28,157.7631,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,28,182.5295,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,29,157.2696,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,29,182.4473,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,30,157.4458,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,30,182.5404,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,31,156.9013,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,31,182.3728,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,32,182.6263,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,32,158.7783,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,33,183.0346,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,33,158.119,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,34,158.2278,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,34,182.9038,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,35,182.5631,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,35,157.7495,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,36,182.9115,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,36,161.4844,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,37,158.7245,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,37,183.2231,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,38,158.1665,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,38,183.0292,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,PromiseFlowingContext,39,182.8343,0,0,0,144,0
+P05_InboxDelivery,Deliveries=1,Control,39,158.4913,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,0,165.8083,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,0,180.2958,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,1,166.59,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,1,180.5695,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,2,180.2121,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,2,166.2449,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,3,180.5615,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,3,165.5931,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,4,179.8241,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,4,165.8257,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,5,179.7413,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,5,165.2522,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,6,165.7247,0,0,0,409.9993,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,6,193.2501,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,7,193.7155,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,7,167.2293,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,8,165.9879,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,8,193.8517,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,9,166.7166,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,9,190.5435,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,10,167.8454,0,0,0,410.0007,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,10,181.4919,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,11,167.6547,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,11,181.233,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,12,167.0522,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,12,181.2787,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,13,165.3867,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,13,180.4414,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,14,180.1731,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,14,165.9809,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,15,179.8591,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,15,164.6857,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,16,180.1305,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,16,165.0668,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,17,165.673,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,17,179.8532,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,18,166.0487,0,0,0,410.0007,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,18,181.323,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,19,164.8197,0,0,0,410.0007,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,19,179.855,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,20,179.7852,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,20,164.8239,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,21,165.2778,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,21,179.9169,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,22,172.6831,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,22,180.5767,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,23,180.604,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,23,165.1458,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,24,180.1135,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,24,165.9531,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,25,165.7268,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,25,180.096,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,26,166.9657,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,26,180.7846,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,27,180.8379,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,27,167.8256,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,28,165.5729,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,28,180.4137,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,29,170.8467,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,29,181.6178,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,30,168.6254,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,30,181.2567,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,31,168.354,0,0,0,410.0007,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,31,179.9966,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,32,180.015,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,32,165.601,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,33,180.5221,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,33,165.6974,0,0,0,410.0006,0
+P05_InboxDelivery,Deliveries=16,Control,34,165.5431,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,34,179.6423,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,35,180.2004,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,35,165.7942,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,36,179.8313,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,36,164.905,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,Control,37,165.3051,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,37,180.7223,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,38,166.0682,0,0,0,410,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,38,180.544,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,PromiseFlowingContext,39,180.2802,0,0,0,144,0
+P05_InboxDelivery,Deliveries=16,Control,39,165.1707,0,0,0,410,0

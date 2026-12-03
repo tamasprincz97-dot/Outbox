@@ -1,5 +1,7 @@
 # E14: STORAGE EXTERNAL and lz4 on the payload column (2026-11-11)
 
+Status (2026-12-02): the `STORAGE EXTERNAL` saving below comes from rewriting a processed row. It applies only to rows the save updates: `MarkProcessed`, the rows above 2,000 stored payload bytes that `DeleteInline` marks, and retries. With `DeleteMessage`, the default since `8477393`, a processed row is deleted, not rewritten ([storage-layouts.md](../storage-layouts.md#completion-modes)).
+
 The payload column (`content`, `bytea`) uses PostgreSQL's default storage, `EXTENDED`: when a row passes about 2 kB, the
 server first tries to compress the value (pglz) and then moves it out of line into the TOAST table if the row is still too
 large. The research notes proposed `STORAGE EXTERNAL` (out of line, never compressed by the server) for payloads the

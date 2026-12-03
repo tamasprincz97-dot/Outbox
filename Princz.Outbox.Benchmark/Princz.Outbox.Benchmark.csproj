@@ -10,6 +10,8 @@
 		<!-- No XML documentation here, which two analyzers report once per project. -->
 		<NoWarn>$(NoWarn);Ex0000;SA0001</NoWarn>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<!-- Not a package: keeps `dotnet pack Princz.Outbox.sln` to the fourteen library packages. -->
+		<IsPackable>false</IsPackable>
 	</PropertyGroup>
 
 	<ItemGroup>
@@ -19,9 +21,11 @@
 		<PackageReference Include="BenchmarkDotNet.Diagnostics.Windows" />
 		<PackageReference Include="Bogus" />
 		<PackageReference Include="CommunityToolkit.HighPerformance" />
+		<!-- Only for the lock baselines (DotNext AsyncExclusiveLock in N26 and P06, AsyncReaderWriterLock in N25); no library uses it. -->
+		<PackageReference Include="DotNext.Threading" />
 		<PackageReference Include="DotNext.Unsafe" />
 		<PackageReference Include="Ulid" />
-		<!-- Only for the ProtoPromise evaluation (P01, P02). -->
+		<!-- Only for the ProtoPromise evaluation (P01, P03, P04, P06). -->
 		<PackageReference Include="ProtoPromise" />
 		<!-- Only for the WhenAny arm of N23, which keeps the rejected design measurable. -->
 		<PackageReference Include="ValueTaskSupplement" />

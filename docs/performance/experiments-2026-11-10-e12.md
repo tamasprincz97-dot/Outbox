@@ -1,5 +1,7 @@
 # Experiment E12 core results (2026-11-10)
 
+Status (2026-12-02): the `results-core/` files cited below are git-ignored since `505160d` and are not in the repository. The fillfactor verdict was revisited on 2026-11-12 with a per-record breakdown ([experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md)).
+
 E12 (`benchmarks/Experiments/e12-split-layout`, rules fixed before the data in its README and design §7) compares the
 `SingleTable` and `Split` layouts and their completion modes. This is the core subset of the standard profile: 42 cells,
 3 interleaved reps, 60 s window. The owner stopped it after **99 of 126 runs** (rep 3 ran only for the first 15 cells, so

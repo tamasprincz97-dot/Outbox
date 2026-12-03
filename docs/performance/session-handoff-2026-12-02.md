@@ -1,5 +1,20 @@
 # Session handoff, 2026-12-02
 
+> **Superseded (note added 2026-12-02, evening).** The body below is kept as written; much of its state has changed:
+>
+> - The E2 work (`9da333c`) and the benchmark patch of section 6 (`c45c166`) reached `main` through PR #25, merged at
+>   `7eca285`. PR #24 was not merged as such. v0.1.0 is tagged at `7eca285` and is on nuget.org.
+> - CI is GitHub Actions (standard `ubuntu-24.04` runners) since `8c232e9`; Latchkey cannot run jobs. The Latchkey steps
+>   in sections 1, 8 and 9 (`micro.yml` on `large`, `counters.yml` on `xlarge`, manual Latchkey runs) no longer apply.
+> - The ProtoPromise results are on the branch stack of PRs #26 and #27, not only on `origin/protopromise-quiet-run`.
+> - D6 (owner, 2026-12-02, `1315831`): production is mostly Linux, so a quiet Linux host decides questions of time and
+>   the Windows workstation does not. Read section 9's "the decisive run is the owner's Windows workstation" in that light.
+> - The two Windows-only files of section 2 (`benchmarks/desktop-host.ps1`, `remaining-runs-windows-guide.md`) are still
+>   in no ref.
+>
+> Start from [handover-2026-12-02-continuation.md](../handover-2026-12-02-continuation.md) and
+> [handover-2026-12-02-protopromise-desktop.md](../handover-2026-12-02-protopromise-desktop.md) instead.
+
 Everything a later session needs from the cloud session of 2026-12-02 (branch `ccr-ad753e8f-o33xr5`, PR #24). That session took
 over three earlier sessions, merged their work, and changed the library so a hung publish holds only its own lane (E2).
 Later it collected every ProtoPromise measurement into one table and a dashboard, added a hardware-counter workflow, and

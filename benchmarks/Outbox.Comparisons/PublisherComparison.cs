@@ -19,7 +19,8 @@ namespace Outbox.Comparisons;
 internal static class PublisherComparison
 {
     // Which publisher a RabbitMQ row measures. Both direct routes send to one queue, read by one AMQP 0.9.1 consumer.
-    private enum Route { MassTransit, Amqp091, Amqp10 }
+    // Layers and Promise: the D4 pair (LayeredRabbitMqPublisher), the same AMQP 0.9.1 connection, queue and consumer as Amqp091.
+    private enum Route { MassTransit, Amqp091, Amqp10, Layers, Promise }
 
     internal static async Task Run(int samples, int iterations, string output)
     {
@@ -29,22 +30,21 @@ internal static class PublisherComparison
         var expected = new ExpectedData();
         // -batch: OutboxOptions.BatchPublish, so the dispatcher hands each batch to the publisher's own batch path. The other rows publish message by message.
         // -zerocopy: RabbitMqOutboxPublisherOptions.ZeroCopyBody. Each such row follows its control, the row of the same name without it.
-        foreach (var (route, parallelism, batch, zeroCopy) in new[]
+        // -layers and -promise (decision D4): the publisher's two per-message layers as pooled ValueTask and as async Promise with
+        // ProtoPromise's flowing switch on, which is process-wide and one-way, so -promise runs last of the RabbitMQ rows (the Kafka
+        // and NATS rows after it run no promise code); run each in its own process. RabbitMqRows checks that order before any row runs.
+        foreach (var (route, parallelism, batch, zeroCopy, name) in RabbitMqRows())
         {
-            (Route.MassTransit, 4, false, false), (Route.Amqp091, 4, false, false), (Route.Amqp091, 16, false, false), (Route.Amqp091, 16, false, true),
-            (Route.Amqp091, 16, true, false), (Route.Amqp091, 16, true, true), (Route.Amqp091, 64, false, false),
-            (Route.Amqp10, 16, false, false), (Route.Amqp10, 64, false, false),
-        })
-        {
-            var name = route switch { Route.Amqp091 => "RabbitMQ.Client-confirmed-raw", Route.Amqp10 => "RabbitMQ.AMQP.Client-confirmed-raw", _ => "MassTransit-confirmed-envelope" }
-                + (zeroCopy ? "-zerocopy" : "") + (batch ? "-batch" : "") + $"-p{parallelism}";
-            if (!Selected(name)) continue;
+            // The switch cannot be turned off again, so a row that is not -promise must not run after it was turned on.
+            if (route != Route.Promise && Proto.Promises.Promise.Config.AsyncFlowExecutionContextEnabled)
+                Program.Fail($"{name}: ProtoPromise's flowing switch is already on in this process; run the -promise row in a process of its own");
             var receiver = Channel.CreateUnbounded<Delivery>(new UnboundedChannelOptions { SingleReader = true });
             IBusControl? bus = null;
             IConnection? connection = null;
             IChannel? reader = null;
             RabbitMqOutboxPublisher? rawPublisher = null;
             RabbitMqAmqp10OutboxPublisher? amqp10Publisher = null;
+            LayeredRabbitMqPublisher? layeredPublisher = null;
             IOutboxPublisher publisher;
             try
             {
@@ -63,6 +63,14 @@ internal static class PublisherComparison
                         rawPublisher = await RabbitMqOutboxPublisher.CreateAsync(connection,
                             new RabbitMqOutboxPublisherOptions { RoutingKey = "outbox-publisher-direct", ChannelCount = 4, ZeroCopyBody = zeroCopy });
                         publisher = rawPublisher;
+                    }
+                    else if (route is Route.Layers or Route.Promise)
+                    {
+                        // As micro items P01 and P03 configure it: only the flowing switch, which the library would need for
+                        // Activity.Current and logger scopes. Set before the publisher exists, so no promise runs without it.
+                        if (route == Route.Promise) Proto.Promises.Promise.Config.AsyncFlowExecutionContextEnabled = true;
+                        layeredPublisher = await LayeredRabbitMqPublisher.CreateAsync(connection, "outbox-publisher-direct", channelCount: 4, promise: route == Route.Promise);
+                        publisher = layeredPublisher;
                     }
                     else
                     {
@@ -97,6 +105,7 @@ internal static class PublisherComparison
                 {
                     if (rawPublisher is not null) await rawPublisher.DisposeAsync();
                     if (amqp10Publisher is not null) await amqp10Publisher.DisposeAsync();
+                    if (layeredPublisher is not null) await layeredPublisher.DisposeAsync();
                 }
                 catch (Exception ex) { Console.Error.WriteLine($"{name}: closing the publisher failed: {ex.Message}"); }
                 if (reader is not null) { await reader.QueueDeleteAsync("outbox-publisher-direct"); await reader.DisposeAsync(); }
@@ -116,10 +125,19 @@ internal static class PublisherComparison
         await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new
         {
             completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads = Payloads, runtime = System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription,
-            boundary = "Already stored compact JSON -> the real OutboxDispatcher over an in-memory store (no PostgreSQL), so the clock holds its batch copy, outcome bookkeeping and publish path: message by message through its in-flight window, at most -p unconfirmed, over four channels for the direct route; the AMQP 1.0 rows (RabbitMQ.AMQP.Client) await the broker's outcome per message on one sender link; -batch sets OutboxOptions.BatchPublish, so a batch of more than one is one PublishBatchAsync call on one channel with at most -p unconfirmed, and a batch of one takes the single call -> all confirmations and consumer arrival. No input serialization in timing. Each cell warms up by time: at least 2 s, then until two seconds agree within 2%, at most 10 s. Confluent.Kafka rows: KafkaOutboxPublisher at its defaults (acks=all, idempotence, linger.ms 5), one-partition topic; -linger0 sets linger.ms 0. Dekaf rows: KafkaDekafOutboxPublisher at its defaults (acks=all, idempotence, a linger of 0 ms) on the same kind of topic, read by the same Confluent consumer; -linger5 sets a linger of 5 ms, which the Dekaf -fsync row also has, as its Confluent pair does. NATS.JetStream rows: NatsOutboxPublisher, a core request per message answered by a JetStream PubAck, one connection.",
+            boundary = "Already stored compact JSON -> the real OutboxDispatcher over an in-memory store (no PostgreSQL), so the clock holds its batch copy, outcome bookkeeping and publish path: message by message through its in-flight window, at most -p unconfirmed, over four channels for the direct route; the AMQP 1.0 rows (RabbitMQ.AMQP.Client) await the broker's outcome per message on one sender link; -batch sets OutboxOptions.BatchPublish, so a batch of more than one is one PublishBatchAsync call on one channel with at most -p unconfirmed, and a batch of one takes the single call -> all confirmations and consumer arrival. No input serialization in timing. Each cell warms up by time: at least 2 s, then until two seconds agree within 2%, at most 10 s. Confluent.Kafka rows: KafkaOutboxPublisher at its defaults (acks=all, idempotence, linger.ms 0, the publisher's default since 53766ab), one-partition topic; -linger0 sets linger.ms 0 explicitly, so it runs the same settings as the row without it. Dekaf rows: KafkaDekafOutboxPublisher at its defaults (acks=all, idempotence, a linger of 0 ms) on the same kind of topic, read by the same Confluent consumer; -linger5 sets a linger of 5 ms, which the Dekaf -fsync row also has. No Confluent row lingers 5 ms now, so the -linger5 rows and the Dekaf -fsync row have no Confluent pair at the same linger; the Confluent -fsync row lingers 0 ms. NATS.JetStream rows: NatsOutboxPublisher, a core request per message answered by a JetStream PubAck, one connection.",
             durability = "RabbitMQ: persistent messages, durable queues, broker confirms; direct uses mandatory routing. Direct routes to its queue; MT publishes its normal envelope through message-type exchange. Kafka: one broker, replication 1, acks=all is a page-cache append without an fsync, except the -fsync row, whose topic has flush.messages=1. NATS: one server, file storage, replication 1, a PubAck is a page-cache write (sync_interval 2 min). RabbitMQ classic queue confirms can precede fsync. The Kafka -fsync row varies Kafka's flush policy. These rows do not establish equivalent crash durability.",
             allocation = "Process-wide GC.GetTotalAllocatedBytes(true), producer AND consumer allocations; excludes native (librdkafka) and broker memory. The direct, Kafka and NATS consumers read the id and compare the data with a Utf8JsonReader, building no message; the MT consumer's pipeline deserializes as it always does.",
-            limitations = "Transport replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receivers (RabbitMQ consumer, Kafka consumer assigned to the partition, NATS ordered consumer) vs MT envelope and MT consumer pipeline. One row active at a time; sequential row order; local Docker shared host; one broker node each. Not a universal transport ranking. The -zerocopy rows send each body from the dispatcher batch's pooled slab through RabbitMQ.Client's bodyOwner publish; their control rows send the same slab, which the client copies. The default payloads are 512, 8192 and 51200 bytes; larger ones are opt-in through OUTBOX_COMPARISON_PAYLOADS, are meant for the RabbitMQ rows and are not part of the CI allocation gate. At the default sizes a gain that grows with payload size shows more in E16 (benchmarks/Experiments/e16-body-owner) than here. This lane's in-memory store ends each batch at once, usually before the client has released its hold, so a -zerocopy row takes a new slab and a new hold object for nearly every batch; a store that saves over a round trip ends the batch later. Their allocation therefore depends on timing and says little about a real store. The RabbitMQ.AMQP.Client rows publish on a connection of their own, the RabbitMQ.Client rows on the connection the consumer uses. The RabbitMQ.AMQP.Client rows publish over AMQP 1.0 to the queue the RabbitMQ.Client rows use, read by the same AMQP 0.9.1 consumer; the broker converts each message. They send on one link, the RabbitMQ.Client rows on four channels."
+            limitations = "Transport replacement tradeoff, not equivalent wire contracts: direct raw JSON and simple receivers (RabbitMQ consumer, Kafka consumer assigned to the partition, NATS ordered consumer) vs MT envelope and MT consumer pipeline. One row active at a time; sequential row order; local Docker shared host; one broker node each. Not a universal transport ranking. The -zerocopy rows send each body from the dispatcher batch's pooled slab through RabbitMQ.Client's bodyOwner publish; their control rows send the same slab, which the client copies. The default payloads are 512, 8192 and 51200 bytes; larger ones are opt-in through OUTBOX_COMPARISON_PAYLOADS, are meant for the RabbitMQ rows and are not part of the CI allocation gate. At the default sizes a gain that grows with payload size shows more in E16 (benchmarks/Experiments/e16-body-owner) than here. This lane's in-memory store ends each batch at once, usually before the client has released its hold, so a -zerocopy row takes a new slab and a new hold object for nearly every batch; a store that saves over a round trip ends the batch later. Their allocation therefore depends on timing and says little about a real store. The RabbitMQ.AMQP.Client rows publish on a connection of their own, the RabbitMQ.Client rows on the connection the consumer uses. The RabbitMQ.AMQP.Client rows publish over AMQP 1.0 to the queue the RabbitMQ.Client rows use, read by the same AMQP 0.9.1 consumer; the broker converts each message. They send on one link, the RabbitMQ.Client rows on four channels.",
+            d4 = "RabbitMQ.Client-confirmed-layers-p16 and -promise-p16 (decision D4) send every message through a copy of the RabbitMQ publisher's slow path, two async layers (publisher, then confirmed channel: send lock, sequence number, publish, confirm wait), as pooled ValueTask in -layers and as async Promise in -promise, which the dispatcher receives through AsValueTask(). The shipped publisher (-raw) sends most messages without either layer. At batch size 1 the dispatcher's own per-message method (PublishAtAsync) runs in both rows unchanged; at 100 its window holds the publisher's ValueTask.",
+            protoPromise = new
+            {
+                version = typeof(Proto.Promises.Promise).Assembly.GetName().Version?.ToString(),
+                // The package picks a Debug or a Release dll by the consumer's configuration; the Debug one records causality traces.
+                configuration = typeof(Proto.Promises.Promise).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyConfigurationAttribute), false)
+                    .OfType<System.Reflection.AssemblyConfigurationAttribute>().FirstOrDefault()?.Configuration,
+                asyncFlowExecutionContextEnabled = Proto.Promises.Promise.Config.AsyncFlowExecutionContextEnabled,
+            },
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 
@@ -142,10 +160,37 @@ internal static class PublisherComparison
         return sizes;
     }
 
+    // The selected RabbitMQ and MassTransit rows in the order they run. -promise turns on a process-wide, one-way switch, so
+    // a selection in which another of these rows would run after it fails here, before any broker work.
+    private static (Route Route, int Parallelism, bool Batch, bool ZeroCopy, string Name)[] RabbitMqRows()
+    {
+        var rows = new[]
+        {
+            (Route.MassTransit, 4, false, false), (Route.Amqp091, 4, false, false), (Route.Amqp091, 16, false, false), (Route.Amqp091, 16, false, true),
+            (Route.Amqp091, 16, true, false), (Route.Amqp091, 16, true, true), (Route.Amqp091, 64, false, false),
+            (Route.Amqp10, 16, false, false), (Route.Amqp10, 64, false, false),
+            (Route.Layers, 16, false, false), (Route.Promise, 16, false, false),
+        }.Select(row => (row.Item1, row.Item2, row.Item3, row.Item4, Name: RowName(row.Item1, row.Item2, row.Item3, row.Item4)))
+            .Where(row => Selected(row.Name)).ToArray();
+        var promise = Array.FindIndex(rows, row => row.Item1 == Route.Promise);
+        if (promise >= 0 && promise < rows.Length - 1)
+            throw new ArgumentException($"OUTBOX_COMPARISON_PUBLISHERS selects {rows[promise + 1].Name} after {rows[promise].Name}, whose ProtoPromise switch is process-wide and one-way; run -promise in a process of its own");
+        return rows;
+    }
+
+    private static string RowName(Route route, int parallelism, bool batch, bool zeroCopy) =>
+        route switch
+        {
+            Route.Amqp091 => "RabbitMQ.Client-confirmed-raw", Route.Amqp10 => "RabbitMQ.AMQP.Client-confirmed-raw",
+            Route.Layers => "RabbitMQ.Client-confirmed-layers", Route.Promise => "RabbitMQ.Client-confirmed-promise", _ => "MassTransit-confirmed-envelope",
+        }
+        + (zeroCopy ? "-zerocopy" : "") + (batch ? "-batch" : "") + $"-p{parallelism}";
+
     private static bool Selected(string name) =>
         SelectedPrefixes.Length == 0 || SelectedPrefixes.Any(prefix => name.StartsWith(prefix, StringComparison.Ordinal));
 
-    // Confluent rows, -linger0: linger.ms 0 instead of librdkafka's 5 ms. -fsync: a topic with flush.messages=1, so an ack waits for a disk flush.
+    // Confluent rows, -linger0: linger.ms 0 set explicitly; the publisher defaults to 0 since 53766ab, so it runs the same
+    // settings as the row without it. -fsync: a topic with flush.messages=1, so an ack waits for a disk flush.
     private static readonly (string Name, Func<string, ChannelWriter<Delivery>, ExpectedData, IComparisonEndpoint> EndpointFor, int Parallelism, bool Batch)[] EndpointRows =
     [
         ("Confluent.Kafka-confirmed-raw-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected), 16, false),
@@ -154,8 +199,8 @@ internal static class PublisherComparison
         ("Confluent.Kafka-confirmed-raw-linger0-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 0), 16, false),
         ("Confluent.Kafka-confirmed-raw-linger0-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, lingerMs: 0), 16, true),
         ("Confluent.Kafka-confirmed-raw-fsync-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, fsync: true), 16, true),
-        // The Dekaf publisher. Its client lingers 0 ms by default, so these pair with the Confluent -linger0 rows, and the
-        // -linger5 rows with the plain Confluent rows. The -fsync row lingers 5 ms, as the Confluent -fsync row does.
+        // The Dekaf publisher. It lingers 0 ms by default, as the Confluent publisher now does, so these pair with the plain
+        // and -linger0 Confluent rows. The -linger5 rows and the -fsync row linger 5 ms; no Confluent row does.
         ("Dekaf-confirmed-raw-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 16, false),
         ("Dekaf-confirmed-raw-batch-p16", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 16, true),
         ("Dekaf-confirmed-raw-p64", (name, received, expected) => new KafkaEndpoint(name, received, expected, dekaf: true), 64, false),

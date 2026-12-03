@@ -10,9 +10,15 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// </summary>
 public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class, IOutboxEvent
 {
-    private readonly IInboxRepository _inboxRepository = inboxRepository;
-    private readonly ILogger<InboxConsumer<T>> _logger = logger;
+    // Checked here, so a consumer built without them fails when it is built, not on its first message.
+    private readonly IInboxRepository _inboxRepository = inboxRepository ?? throw new ArgumentNullException(nameof(inboxRepository));
+    private readonly ILogger<InboxConsumer<T>> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     private int? _consumerId;
+
+    // The first consumer type of this message type and its id. MassTransit builds a consumer per delivery, so the default
+    // ConsumerId runs per message: a reference compare here instead of a dictionary lookup (N28: 1.4 vs 4.2 ns). Set once,
+    // never replaced, so a second consumer type of the same message allocates nothing and falls through to the dictionary.
+    private static FirstConsumer? _first;
 
     /// <summary>
     /// Runs <see cref="InboxProcessor.ProcessAsync{TState}"/> for the delivery with this consumer's logger. The task completes
@@ -44,5 +50,18 @@ public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger
     /// processed. The odds are about n^2 / 2^33 for n consumers. Override this with a fixed value to resolve a
     /// collision or to keep the id across a rename. The value is read once per consumer instance.
     /// </remarks>
-    protected virtual int ConsumerId => InboxConsumerId.Of(GetType());
+    protected virtual int ConsumerId
+    {
+        get
+        {
+            var type = GetType();
+            var first = Volatile.Read(ref _first);
+            if (first is not null && ReferenceEquals(first.Type, type)) return first.Id;
+            var id = InboxConsumerId.Of(type);
+            if (first is null) Interlocked.CompareExchange(ref _first, new FirstConsumer(type, id), null);
+            return id;
+        }
+    }
+
+    private sealed record FirstConsumer(Type Type, int Id);
 }

@@ -1,0 +1,4 @@
+You can press CTRL+C to stop profiling before the end of the process
+Profiling
+Unexpected error: Executable path dotnet must end with .exe
+Cannot write the log P01.log: The process cannot access the file 'C:\Users\tamas\results\protopromise-desktop-20261202-1054\4-ultra\P01.log' because it is being used by another process.

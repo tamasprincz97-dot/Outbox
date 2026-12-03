@@ -114,4 +114,4 @@ GitHub Actions runs again on the next push. Deleting `.latchkey/workflows/` stop
 - `ci/services.sh` and `reset-ci.sh` were checked locally (both containers healthy, reset works), on other ports
   because 55432 was in use; the decide scripts were checked in a local shallow clone. The rest was not run.
 - The benchmark numbers from Latchkey's runner have not been compared with GitHub's; until they are, a gate decided
-  there is a lead, not a finding (`.claude/rules/benchmarks.md`).
+  there is a lead, not a finding ([benchmark-rules.md](../performance/benchmark-rules.md); then an earlier rules file, deleted in `c685dd8`).

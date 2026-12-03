@@ -17,9 +17,11 @@ public enum OutboxStorageLayout
 public enum OutboxCompletion
 {
     /// <summary>Set processed_on_utc; rows stay until retention (<c>OutboxOptions.ProcessedRetentionDuration</c>), so published
-    /// messages keep a history. Both layouts. Choose it with <c>AddOutboxCompletion(OutboxCompletion.MarkProcessed)</c>.</summary>
+    /// messages keep a history. Both layouts. Default since 0.1.1: at 4-8 KB payloads its save is faster than DeleteMessage's
+    /// (E12: 1.765 vs 2.635 ms per batch of 100 at 8 KB), and it keeps the history.</summary>
     MarkProcessed = 0,
-    /// <summary>Delete the whole message (both tables under Split). No processed history. Default.</summary>
+    /// <summary>Delete the whole message (both tables under Split). No processed history. Faster for small payloads (about
+    /// 1.7x at 512 B) and less WAL below 64 KiB. Choose it with <c>AddOutboxCompletion(OutboxCompletion.DeleteMessage)</c>.</summary>
     DeleteMessage = 1,
     /// <summary>
     /// Delete published rows with a PostgreSQL stored payload size of at most 2,000 bytes. Mark larger rows as processed and

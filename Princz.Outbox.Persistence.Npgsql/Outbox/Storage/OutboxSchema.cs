@@ -68,9 +68,13 @@ public static class OutboxSchema
     /// <summary>
     /// Opt-in and not part of <see cref="PostCreateSql"/>: sets the heap fillfactor of the churn table (outbox_messages, or
     /// outbox_message_state under Split), which leaves room on each page for the row version a completing UPDATE writes. It
-    /// applies to pages filled afterwards. On a quiet table 50 cut the completion's WAL by two thirds, but experiment E12
-    /// measured no saving in total under load and a heap about 1.8 times larger, so measure it before using it
-    /// (docs/storage-layouts.md).
+    /// applies to pages filled afterwards. It helps only rows that the save UPDATEs: <c>MarkProcessed</c>, the rows above
+    /// 2,000 stored payload bytes that <c>DeleteInline</c> marks, and retries. It does nothing for <c>DeleteMessage</c>, the
+    /// default, and it is untested on a partitioned parent. Measured 2026-11-12 on a quiet KVM host (2 vCPU AMD EPYC 9645,
+    /// Linux 6.12), 1 KiB rows, MarkProcessed (docs/performance/experiments-2026-11-12-pr10.md): with 30-second checkpoints,
+    /// 4% (70) and 6% (50) less WAL per message, three reps; with 5-minute checkpoints and retention purges in a 660 s window,
+    /// one rep, 19.5% less with a heap 1.23 times larger (70) and 27% less with a heap 1.70 times larger (50). Measure it on
+    /// your own checkpoint interval before using it (docs/storage-layouts.md).
     /// </summary>
     /// <remarks>ponytail: partitions made by partition maintenance do not get it; add it to <see cref="StorageSqlOf"/> if it ships.</remarks>
     public static string ChurnFillFactorSql(OutboxStorageLayout layout, int fillFactor)

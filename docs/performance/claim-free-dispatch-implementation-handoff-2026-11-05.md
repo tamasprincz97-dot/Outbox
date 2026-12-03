@@ -1,5 +1,9 @@
 # Implementation handoff: remove persisted claims from outbox dispatch
 
+Status (2026-12-02): implemented in `b1c94aa` (2026-11-05). The lease store and the single-dispatcher store this
+document starts from were deleted; the row-lock dispatcher is the only one. The text below is the design as handed
+over.
+
 Status: **design only; no implementation in this document's change.**
 
 Repository: `tamasprincz97-dot/Outbox`. Work on the branch of open PR #4, currently `codex/performance-options`. Implementation baseline: `66d16f74349006c22497c332ec9f826e3ac9cdec`.

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Reports the counter runner's CSV (Princz.Outbox.Benchmark `counters`, Benchmarks/Micro/CounterRunner.cs).
 
-Every arm is paired with Control block by block (the same process, alternating blocks), and the per-block ratios give
-a median and a 10th to 90th percentile range per metric. The A/A arm (ControlAgain) shows how far identical code reads
+Every arm is paired with its control block by block (the same process, alternating blocks), and the per-block ratios
+give a median and a 10th to 90th percentile range per metric. The control is Control, or a second control Control<Suffix>
+for a candidate whose name ends in <Suffix> (N09's ThreadSlotAlternating against ControlAlternating): the rule of
+micro.py's control_named, imported from there. The A/A arm (ControlAgain) shows how far identical code reads
 apart on this host; a candidate whose range lies wholly outside 1 +/- that spread differs.
 
 Usage: python counters.py report <csv> [<csv> ...] <out.md> [--threshold 0.05]
@@ -15,6 +17,10 @@ import csv
 import statistics
 import sys
 from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from micro import CALIBRATION, CONTROL, control_named, is_control  # noqa: E402  (one rule for both reports)
 
 METRICS = [("instructions", "Instructions"), ("cycles", "Cycles"), ("ns", "Time"), ("branch_misses", "Branch misses")]
 
@@ -48,6 +54,11 @@ def ratios(arm_rows, control_rows, metric):
         if b > 0:
             out.append(float(row[metric]) / b)
     return out
+
+
+def _uncandidate(arm):
+    """Control, a second control or the A/A arm: reported, never judged."""
+    return is_control(arm) or arm == CALIBRATION
 
 
 def fmt_range(values):
@@ -84,48 +95,61 @@ def report(paths, out, threshold=0.05):
     counted = any(float(row["instructions"]) > 0
                   for arms in cases.values() for rows in arms.values() for row in rows.values())
     metrics = METRICS if counted else [m for m in METRICS if m[0] == "ns"]
+    # Runners from 2026-12-02 on write the gen0 collections that fell inside each block; older CSVs have no such column.
+    gc = any(row.get("gen0") not in (None, "")
+             for arms in cases.values() for rows in arms.values() for row in rows.values())
     lines = [
         "# Micro items: arms interleaved in one process"
         + (", with hardware counters" if counted else " (time only: this host exposes no CPU counters)"),
         "",
-        "Per arm: the median of the per-block ratio arm / Control, with the 10th to 90th percentile in brackets. "
-        "Below 1 is less than Control. Per-operation absolute medians follow the ratios. "
+        "Per arm: the median of the per-block ratio arm / its control, with the 10th to 90th percentile in brackets. "
+        "The control is Control unless the row names a second control (\"against ControlX\"); a second control's own row "
+        "is against Control and gets no verdict. Below 1 is less than the control. Per-operation absolute medians follow the ratios. "
         + ("Instructions, cycles and branch misses are user mode, benchmark thread only. " if counted else "")
-        + "Bytes are the process's.",
+        + "Bytes are the process's."
+        + (" Gen0/block is the mean number of gen0 collections inside a measured block (the runner collects fully "
+           "between blocks, so each block starts from an empty gen0; with a large gen0 budget a block may hold none, and the "
+           "time then leaves out allocation's GC cost)." if gc else ""),
         "",
         f"Verdict, on time: faster or slower when ahead (behind) in at least 90% of the blocks by a median of at least "
-        f"{threshold:.0%} or twice the A/A arm's (ControlAgain) median distance from 1, whichever is larger. Every arm "
+        f"{threshold:.0%} or twice the A/A arm's (ControlAgain, against Control) median distance from 1, whichever is "
+        "larger; that bar applies to the candidates of a second control too. Every arm "
         "runs in the same process, so a process's speed mode and the host's drift fall on all of them alike.",
         "",
     ]
     names = [p for p in paths]
     for (source, cls, case) in sorted(cases, key=lambda k: (k[1], k[2], k[0])):
         arms = cases[(source, cls, case)]
-        if "Control" not in arms:
+        if CONTROL not in arms:
             continue
-        control = arms["Control"]
+        control = arms[CONTROL]
         flowing = any("FlowingContext" in a for a in arms)
-        aa = ratios(arms["ControlAgain"], control, "ns") if "ControlAgain" in arms else None
+        aa = ratios(arms[CALIBRATION], control, "ns") if CALIBRATION in arms else None
         aa_median = statistics.median(aa) if aa else None
         title = f"## {cls} {case}" + (" (flowing-context process)" if flowing else "")
         lines += [title, "", f"Source: `{names[source]}`, {len(control)} blocks.", ""]
         lines.append("| Arm | " + " | ".join(m[1] + " ratio" for m in metrics) + (" | Instr/op" if counted else "")
-                     + " | ns/op | B/op | Verdict |")
-        lines.append("| --- |" + " --- |" * (len(metrics) + (4 if counted else 3)))
-        order = ["Control", "ControlAgain"] + sorted(a for a in arms if a not in ("Control", "ControlAgain"))
+                     + " | ns/op | B/op" + (" | Gen0/block" if gc else "") + " | Verdict |")
+        lines.append("| --- |" + " --- |" * (len(metrics) + (4 if counted else 3) + (1 if gc else 0)))
+        order = ([CONTROL, CALIBRATION] + sorted(a for a in arms if is_control(a) and a != CONTROL)
+                 + sorted(a for a in arms if not _uncandidate(a)))
         for arm in order:
             if arm not in arms:
                 continue
             rows = arms[arm]
-            cells = ["1" if arm == "Control" else fmt_range(ratios(rows, control, m)) for m, _ in metrics]
+            against = CONTROL if _uncandidate(arm) else control_named(arm, arms)
+            base = arms[against]
+            cells = ["1" if arm == CONTROL else fmt_range(ratios(rows, base, m)) for m, _ in metrics]
             if counted:
                 cells.append(f"{statistics.median(float(r['instructions']) for r in rows.values()):,.1f}")
             ns = statistics.median(float(r["ns"]) for r in rows.values())
             b = statistics.median(float(r["bytes"]) for r in rows.values())
+            gen0 = f" | {statistics.mean(int(r.get('gen0') or 0) for r in rows.values()):.2f}" if gc else ""
             mux = any(r["multiplexed"] == "1" for r in rows.values())
-            judged = "" if arm in ("Control", "ControlAgain") else verdict(ratios(rows, control, "ns"), aa_median, threshold)
-            lines.append(f"| {arm}{' (multiplexed)' if mux else ''} | " + " | ".join(cells)
-                         + f" | {ns:,.1f} | {b:,.1f} | {judged} |")
+            judged = "" if _uncandidate(arm) else verdict(ratios(rows, base, "ns"), aa_median, threshold)
+            label = arm if against == CONTROL else f"{arm} (against {against})"
+            lines.append(f"| {label}{' (multiplexed)' if mux else ''} | " + " | ".join(cells)
+                         + f" | {ns:,.1f} | {b:,.1f}{gen0} | {judged} |")
         lines.append("")
     with open(out, "w") as f:
         f.write("\n".join(lines) + "\n")

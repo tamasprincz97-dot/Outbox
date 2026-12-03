@@ -289,7 +289,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         if (_connection.ConnectionState != NatsConnectionState.Open) return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
         if (ex is NatsNoRespondersException)
         {
-            var text = "No JetStream stream captures the subject. " + OutboxErrorText.Describe(ex);
+            var text = OutboxErrorText.Describe("No JetStream stream captures the subject. ", ex);
             return destination?.Missing(text) ?? OutboxPublishResult.Unavailable(text);
         }
         return ex switch

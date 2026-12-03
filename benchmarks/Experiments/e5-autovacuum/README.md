@@ -92,7 +92,13 @@ when its achieved rate is within 5% of `--rate` and its backlog at the end (prod
 each cell prefixed with `not comparable: rate not kept`, so it does not enter the read-p99 comparison.
 
 Options: `--arms shipped,threshold,pgdefault --processes 6 --duration 100 --rate 500 --per-tx 10 --producers 4 --payload 512 --seed-rows 600000 --threshold 10000
---naptime 15 --sample 5 --batch 100 --cleanup 20 --image postgres:17-alpine --pin-seconds 0 --claim unbounded`.
+--naptime 15 --sample 5 --batch 100 --cleanup 20 --image postgres:17-alpine --pin-seconds 0 --claim unbounded --completion mark`.
+
+`--completion mark|delete|inline` (added 2026-12-02) sets the dispatcher's `AddOutboxCompletion`: `MarkProcessed`,
+`DeleteMessage` or `DeleteInline`. The default is `mark`, which every earlier run used, so earlier commands measure the same.
+With `delete` (and `inline` at the default 512 B payload) the dispatcher deletes each published row: dead tuples come from that
+DELETE and from the cleanup DELETE of the seeded history, and the table shrinks as the seed ages out, so compare arms within one
+completion mode and the modes by their before, during and after-pin windows.
 
 Smoke, three arms in both orders (about 40 s): `--processes 2 --duration 3 --sample 1 --naptime 1 --rate 200 --seed-rows 2000 --threshold 500 --cleanup 2`.
 One arm with the pin, about 35 s:

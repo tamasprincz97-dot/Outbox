@@ -131,8 +131,10 @@ public class OutboxProcessorTests(TestDbInDockerFixture testDbInDockerFixture) :
         var outboxProcessor = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
         await outboxProcessor.DispatchAsync(CancellationToken.None);
 
-        // Assert â€” the default completion (DeleteMessage) deleted every published message
+        // Assert â€” the default completion (MarkProcessed) marked every published message and kept it until retention
         using var testDbContext = dbFactory.CreateDbContext();
-        Assert.Empty(await testDbContext.OutboxMessages.ToListAsync());
+        var rows = await testDbContext.OutboxMessages.ToListAsync();
+        Assert.Equal(eventCount, rows.Count);
+        Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
     }
 }

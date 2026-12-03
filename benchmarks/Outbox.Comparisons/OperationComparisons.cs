@@ -58,6 +58,8 @@ internal static class StorageComparison
 {
     internal static async Task Run(int samples, int iterations, string root)
     {
+        // Read first, so a bad value fails before any database work.
+        var payloads = ReadPayloads(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_STORAGE_PAYLOADS"));
         await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         await using var asyncDb = Program.CreateAsyncCommitSource();
         await Program.AssertCommitModes(db, asyncDb);
@@ -66,8 +68,8 @@ internal static class StorageComparison
         await using var asyncDispatchDb = await Program.CreateDispatchSource(asyncCommit: true);
         await using var readBufferDb = await Program.CreateDispatchSource(asyncCommit: false, readBufferSize: 65536);
         LaneRecorder read = new(Path.Combine(root, "read"), "stored-rows-read"), complete = new(Path.Combine(root, "complete"), "read-rows-completed");
-        // Rows without "delete" in their name measure MarkProcessed, which was the library default when they were named: pinned,
-        // so their cells and base-against-head comparisons keep that meaning now that DeleteMessage is the default.
+        // Rows without "delete" in their name measure MarkProcessed, the library default since 0.1.1: pinned, so their cells and
+        // base-against-head comparisons keep that meaning if the default moves. "Princz" is the default row.
         Adapter[] adapters = Program.FilterAdapters([new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(dispatchDb) { Completion = OutboxCompletion.MarkProcessed }), new PrinczAdapter(db, name: "Princz-plainsource"),
             new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(asyncDispatchDb) { Completion = OutboxCompletion.MarkProcessed }, name: "Princz-asynccommit"),
             new PrinczAdapter(db, customStore: new NpgsqlPooledOutboxStore(dispatchDb) { Completion = OutboxCompletion.DeleteMessage }, name: "Princz-delete"),
@@ -82,7 +84,7 @@ internal static class StorageComparison
         try
         {
             foreach (var adapter in adapters) await adapter.Initialize();
-            foreach (var payloadBytes in new[] { 512, 8192 })
+            foreach (var payloadBytes in payloads)
                 foreach (var batchSize in new[] { 1, 100 })
                 {
                     foreach (var adapter in adapters)
@@ -110,9 +112,22 @@ internal static class StorageComparison
                 }
         }
         finally { foreach (var adapter in adapters) await adapter.DisposeAsync(); }
-        const string Limitations = "All rows stay initialized, and each sample runs them in an order shuffled with a fixed seed, after 20 warm-up cycles per row and cell. Princz, Princz-asynccommit, Princz-delete, Princz-deleteinline, Princz-split and Princz-readbuffer read and complete through a store on the dispatch data source README.md documents (UseOutboxDispatchSettings: No Reset On Close, a warm pool of its own; one source per commit mode, shared by these rows); their saving, outside the clock, stays on the shared source. Princz-plainsource is the control: the same store on the shared plain source, as before. Princz-readbuffer adds Read Buffer Size=65536 to that dispatch source, so an 8 KB payload fits one buffer. The Wolverine rows keep their default data source. Claims differ: Princz's read opens a transaction and locks the rows with FOR UPDATE SKIP LOCKED, committing nothing until its complete (which saves and commits), Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update (every Princz row without delete in its name pins OutboxCompletion.MarkProcessed, which is no longer the library default), Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. Princz-delete is the same store with OutboxCompletion.DeleteMessage, so it is the row that does what the deleting libraries do, and it keeps no processed history. Princz-deleteinline deletes rows up to 2,000 stored payload bytes and marks larger rows. Princz-split is OutboxStorageLayout.Split: the payload is written once to outbox_message_records and the update touches only the narrow outbox_message_state row; its saving, outside the clock, writes two rows per message. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. Neither read commits, so only the complete lane can gain. A PostgreSQL crash can forget those writes: see --crash in README.md.";
-        await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
-        await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+        const string Limitations = "All rows stay initialized, and each sample runs them in an order shuffled with a fixed seed, after 20 warm-up cycles per row and cell. Princz, Princz-asynccommit, Princz-delete, Princz-deleteinline, Princz-split and Princz-readbuffer read and complete through a store on the dispatch data source README.md documents (UseOutboxDispatchSettings: No Reset On Close, a warm pool of its own; one source per commit mode, shared by these rows); their saving, outside the clock, stays on the shared source. Princz-plainsource is the control: the same store on the shared plain source, as before. Princz-readbuffer adds Read Buffer Size=65536 to that dispatch source, so an 8 KB payload fits one buffer. The Wolverine rows keep their default data source. Claims differ: Princz's read opens a transaction and locks the rows with FOR UPDATE SKIP LOCKED, committing nothing until its complete (which saves and commits), Erickson and Slim lease rows, Wolverine's LoadOutgoingAsync is an unclaimed read that also decodes envelopes, and Slim parses headers while reading. Slim runs LockAndSelect, not the LockTableAndSelect its default MaintainSequence selects. Completion differs: Princz and Slim update (every Princz row without delete in its name pins OutboxCompletion.MarkProcessed, the library default since 0.1.1), Erickson (DeleteOnDispatch default), Wolverine and MassTransit delete. Princz-delete is the same store with the opt-in OutboxCompletion.DeleteMessage, so it is the row that does what the deleting libraries do, and it keeps no processed history. Princz-deleteinline deletes rows up to 2,000 stored payload bytes and marks larger rows. Princz-split is OutboxStorageLayout.Split: the payload is written once to outbox_message_records and the update touches only the narrow outbox_message_state row; its saving, outside the clock, writes two rows per message. MassTransit-replica replays its delivery service's statements through public entities in one RepeatableRead transaction, without its compiled queries or scope and retry wrappers, because it has no public single poll. At batch 100, its default limit, the real service takes three further transactions to finish that this row omits, so see the endtoend lane for its full cost. Princz-asynccommit and Wolverine-asynccommit run their store on a source with synchronous_commit=off and keep saving on the durable source. Neither read commits, so only the complete lane can gain. A PostgreSQL crash can forget those writes: see --crash in README.md.";
+        await read.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, limitations = Limitations });
+        await complete.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, limitations = Limitations });
+    }
+
+    // OUTBOX_COMPARISON_STORAGE_PAYLOADS sets the read and complete lanes' payload sizes in bytes, comma-separated (1 to
+    // 4,194,304 each); unset, 512 and 8192, the cells Outbox.Gates judges. Validated as the publishers lane's OUTBOX_COMPARISON_PAYLOADS.
+    private static int[] ReadPayloads(string? setting)
+    {
+        if (string.IsNullOrWhiteSpace(setting)) return [512, 8192];
+        var sizes = setting.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .Select(value => int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var size) ? size : 0)
+            .ToArray();
+        if (sizes.Length == 0 || sizes.Any(size => size is < 1 or > 4_194_304))
+            throw new ArgumentException($"OUTBOX_COMPARISON_STORAGE_PAYLOADS={setting}: each size is a whole number of bytes from 1 to 4194304");
+        return sizes;
     }
 
     private static async Task<(double, long, double, long)> Cycle(Adapter adapter, int payloadBytes, int batchSize)
@@ -325,6 +340,14 @@ internal static class InboxComparison
         foreach (var service in hosted) await service.StartAsync(CancellationToken.None);
         await using var scope = provider.CreateAsyncScope();
         var repository = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
+        // The EF Core integration's inbox (AddInboxServices<TDbContext>: a factory-made context per repository) on the same
+        // table, in a provider of its own, because AddNpgsqlInboxServices above has already registered IInboxRepository.
+        var efServices = new ServiceCollection();
+        efServices.AddDbContextFactory<Princz.Outbox.Persistence.EFCore.OutboxDbContext>(o => o.UseNpgsql(db));
+        Princz.Outbox.Persistence.EFCore.EFCoreInboxServiceCollectionExtensions.AddInboxServices<Princz.Outbox.Persistence.EFCore.OutboxDbContext>(efServices);
+        await using var efProvider = efServices.BuildServiceProvider();
+        await using var efScope = efProvider.CreateAsyncScope();
+        var efRepository = efScope.ServiceProvider.GetRequiredService<IInboxRepository>();
         var idempotency = new InboxIdempotencyChecker(new PostgreSqlIdempotencyRepository(db, new StaticOptionsMonitor<OutboxRuntimeOptions>(new OutboxRuntimeOptions { SchemaName = "erickson", TableName = "messages" })));
         var text = new string('a', 400);
         var body = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, text), Program.Json);
@@ -340,6 +363,15 @@ internal static class InboxComparison
             {
                 await using var session = await repository.BeginProcessingAsync(id, PrinczConsumerId);
                 Program.Assert(session is null, "Princz: duplicate accepted");
+            }),
+            ("Princz-ef-repository", "outbox.inbox_messages", async id =>
+            {
+                await using var session = await efRepository.BeginProcessingAsync(id, PrinczConsumerId);
+                Program.Assert(session is not null, "Princz EF: first delivery rejected"); await session!.CommitAsync();
+            }, async id =>
+            {
+                await using var session = await efRepository.BeginProcessingAsync(id, PrinczConsumerId);
+                Program.Assert(session is null, "Princz EF: duplicate accepted");
             }),
             ("EricksonLopez-checker", "erickson.messages_idempotency", id => Check(db, idempotency, id, expected: true), id => Check(db, idempotency, id, expected: false)),
             ("Wolverine-store", "wolverine.wolverine_incoming_envelopes", async id =>
@@ -397,7 +429,7 @@ internal static class InboxComparison
             foreach (var service in hosted.Reverse()) await service.StopAsync(CancellationToken.None);
             foreach (var adapter in new Adapter[] { massTransit, wolverine, erickson, princz }) await adapter.DisposeAsync();
         }
-        const string Limitations = "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox.";
+        const string Limitations = "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, Princz-ef-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Princz-ef-repository is the EF Core integration's inbox (AddInboxServices<OutboxDbContext>): the same insert as Princz-repository inside an EF Core transaction, plus a SaveChangesAsync with nothing tracked before the commit. Like Princz-repository it keeps one scope, so one context, for the whole run, where an application makes a scope and a context per delivery. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox.";
         await first.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
         await duplicate.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
     }

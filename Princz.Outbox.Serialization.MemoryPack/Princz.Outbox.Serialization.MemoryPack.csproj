@@ -1,4 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Serialization.MemoryPack</PackageId><Version>0.1.0</Version></PropertyGroup>
+  <PropertyGroup>
+    <Description>MemoryPack serializer for Princz.Outbox: stores events in the MemoryPack format (application/x-memorypack). Event types need MemoryPack's generated contracts.</Description>
+    <PackageTags>outbox;transactional;messaging;memorypack;serialization;dotnet</PackageTags>
+  </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Princz.Outbox.Abstractions/Princz.Outbox.Abstractions.csproj" /><PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" /><PackageReference Include="CommunityToolkit.Diagnostics" /><PackageReference Include="MemoryPack" /></ItemGroup>
 </Project>

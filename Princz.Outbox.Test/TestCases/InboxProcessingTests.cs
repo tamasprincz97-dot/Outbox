@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Princz.Outbox.Test.ExampleServices.FirstMicroservice.Entities;
 using Princz.Outbox.Test.ExampleServices.IntegrationEvents;
+using Princz.Outbox.Test.TestUtils;
 using Princz.Outbox.Test.TestUtils.PostgreSql;
 using Npgsql;
 using Xunit;
@@ -89,57 +90,49 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
     }
 
     /// <summary>
-    /// A warm first delivery through the direct Npgsql repository (begin, commit, dispose): 1,984 B before the insert became a
-    /// pooled ValueTask on the reader and the session's commit lost its state machine, about 1,580 B after. What remains is
-    /// mostly Npgsql's: the connection object, its open, execute and commit boxes, the transaction, and the session.
+    /// A warm delivery through the direct Npgsql repository (begin, commit, dispose): 1,984 B before the insert became a
+    /// pooled ValueTask on the reader and the session's commit lost its state machine; 1,288 B on 2026-12-02 (shared Linux
+    /// VM, Npgsql 10.0.3, .NET 10), the same as a tier-1 measurement in the test host after a 2 s warm-up. What remains is
+    /// mostly Npgsql's: the connection object, its open, execute and commit boxes, the transaction, and the session. In some
+    /// child processes on the same VM nearly every delivery took 416 B instead (3 of 13 runs); the bound is an upper bound.
     /// </summary>
-    // Whether Npgsql's path is promoted to tier 1 within the warm-up depends on what else the process runs: on GitHub's
-    // runners and when run alone, every measured delivery took 1,864 B or more, in a full local run under 1,800 B. Remove the
-    // Skip to measure it in a full Release run.
-    [Fact(Skip = "Not reliable: the warm-up does not always reach the optimized code (1,864 B against the 1,800 B bound).")]
+    // Measured in a child process with tiered compilation off, so every method is fully optimized from its first call. In
+    // the test host the result depended on whether tiering promoted Npgsql's path within the warm-up: until it does, Npgsql
+    // 10.0.3 boxes in Enum.HasFlag (576 B per delivery, 1,864 B in all), and on GitHub's runners 2 s were not enough.
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
     public async Task NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound()
     {
-        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
-        var repository = new NpgsqlInboxRepository(source);
-
-        // Each delivery has an id of its own: a repeated id is a dedup hit, which is another path.
-        async Task<long> DeliverAsync()
+        var start = new System.Diagnostics.ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
-            var messageId = Guid.NewGuid();
-            var before = GC.GetTotalAllocatedBytes(precise: true);
-            await using (var session = await repository.BeginProcessingAsync(messageId, 11))
-                await session!.CommitAsync();
-            return GC.GetTotalAllocatedBytes(precise: true) - before;
-        }
-
-        // Warm until the code is optimized: Npgsql 10.0.3 calls Enum.HasFlag in this path, which boxes (576 B per delivery)
-        // until tiered compilation promotes it, about 1.5 s in when this test runs alone. The bytes stay flat before that,
-        // so the warm-up runs at least 2 s, then until the median of the last 20 deliveries is not lower than the 20 before.
-        const int Window = 20;
-        var warmUp = new List<long>();
-        var clock = System.Diagnostics.Stopwatch.StartNew();
-        while (true)
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            Environment = { ["DOTNET_TieredCompilation"] = "0" },
+        };
+        foreach (var argument in new[] { "exec", typeof(InboxWarmDeliveryProbe).Assembly.Location, InboxWarmDeliveryProbe.Mode, TestDbContextFactory.ConnectionString })
+            start.ArgumentList.Add(argument);
+        using var child = System.Diagnostics.Process.Start(start)!;
+        var stdout = child.StandardOutput.ReadToEndAsync();
+        var stderr = child.StandardError.ReadToEndAsync();
+        try { await child.WaitForExitAsync().WaitAsync(TimeSpan.FromMinutes(2)); }
+        catch (TimeoutException)
         {
-            warmUp.Add(await DeliverAsync());
-            if (clock.Elapsed >= TimeSpan.FromSeconds(2) && warmUp.Count >= 2 * Window
-                && Median(warmUp[^Window..]) >= Median(warmUp[^(2 * Window)..^Window]))
-                break;
-            if (clock.Elapsed >= TimeSpan.FromSeconds(5))
-                Assert.Fail($"The bytes per delivery were still falling after 5 s of warm-up ({warmUp.Count} deliveries, last median {Median(warmUp[^Window..])} B).");
+            // Disposing the Process object does not end the child: kill it and whatever it started, then fail.
+            child.Kill(entireProcessTree: true);
+            await child.WaitForExitAsync();
+            Assert.Fail($"The probe did not exit within 2 minutes and was killed: {await stderr}");
         }
-        output.WriteLine($"Warm-up: {clock.Elapsed.TotalSeconds:F1} s, {warmUp.Count} deliveries.");
+        Assert.True(child.ExitCode == 0, $"The probe exited with {child.ExitCode}: {await stderr}");
 
-        var measured = new long[15];
-        for (var i = 0; i < measured.Length; i++) measured[i] = await DeliverAsync();
-
-        output.WriteLine($"Measured: median {Median(measured)} B of {string.Join(", ", measured)}.");
-        Assert.True(Median(measured) < 1_800,$"A warm delivery allocated {Median(measured)} B.");
-
-        static long Median(IReadOnlyCollection<long> values)
-        {
-            var sorted = values.Order().ToArray();
-            return sorted[sorted.Length / 2];
-        }
+        var measured = (await stdout).Trim().Split(',').Select(long.Parse).Order().ToArray();
+        output.WriteLine($"Measured {measured.Length} deliveries after {InboxWarmDeliveryProbe.WarmUpDeliveries}: {string.Join(", ", measured)} B.");
+        Assert.Equal(InboxWarmDeliveryProbe.MeasuredDeliveries, measured.Length);
+        // The median: a delivery now and then also pays for something of Npgsql's own (184 or 448 B more).
+        var median = measured[measured.Length / 2];
+        Assert.True(median < 1_600, $"A warm delivery allocated {median} B (median of {measured.Length}).");
     }
 
     [Fact]
@@ -599,6 +592,123 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         Assert.Equal(LogLevel.Debug, entry.Level);
         Assert.Contains(id.ToString(), entry.Message, StringComparison.Ordinal);
         Assert.Equal([$"OutboxMessageId: {id}"], entry.Scopes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_RecordsTheHandlerDuration_OnSuccessAndOnThrow_ButNotForADuplicate(bool directNpgsql)
+    {
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        using var durations = new HandlerDurationListener();
+        var id = OutboxMessageIds.New();
+
+        await durations.RecordAsync(() => InboxProcessor.ProcessAsync(repository.Repository, id, 25,
+            static (_, _, ct) => new ValueTask(Task.Delay(50, ct)), 0, NullLogger.Instance));
+        // Task.Delay can end a timer tick early; the handler and the commit together take longer than 40 ms.
+        Assert.InRange(Assert.Single(durations.Values), 40, 60_000);
+
+        await durations.RecordAsync(() => Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessAsync(
+            repository.Repository, OutboxMessageIds.New(), 25, static async (_, _, ct) =>
+            {
+                await Task.Delay(50, ct);
+                throw new InvalidOperationException("handler failed");
+            }, 0, NullLogger.Instance).AsTask()));
+        Assert.Equal(2, durations.Values.Count);
+        Assert.InRange(durations.Values[1], 40, 60_000);
+
+        // A duplicate claims no marker, runs no handler and records nothing.
+        await durations.RecordAsync(() => InboxProcessor.ProcessAsync(repository.Repository, id, 25,
+            static (_, _, _) => ValueTask.CompletedTask, 0, NullLogger.Instance));
+        Assert.Equal(2, durations.Values.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_CanceledDuringTheHandler_Throws_RollsBackItsWrite_AndTheRedeliveryRuns(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-canceled-{id}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        using var durations = new HandlerDurationListener();
+        using var cancellation = new CancellationTokenSource();
+
+        await durations.RecordAsync(() => Assert.ThrowsAnyAsync<OperationCanceledException>(() => InboxProcessor.ProcessAsync(
+            repository.Repository, id, 26, static async (state, session, ct) =>
+            {
+                await InsertProductAsync(session, state.Name, ct);
+                // Canceled while the handler holds the uncommitted marker and its own write.
+                await state.Cancellation.CancelAsync();
+                await Task.Delay(Timeout.Infinite, ct);
+            }, (Name: name, Cancellation: cancellation), NullLogger.Instance, cancellation.Token).AsTask()));
+        // The attempt that claimed the marker records its duration also when it is canceled.
+        Assert.Single(durations.Values);
+
+        await using (var observer = TestDbContextFactory.CreateDbContext())
+        {
+            Assert.False(await observer.Products.AnyAsync(x => x.Name == name));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == id));
+        }
+
+        var calls = new CallCount();
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 26, static async (state, session, ct) =>
+        {
+            state.Calls.Value++;
+            await InsertProductAsync(session, state.Name, ct);
+        }, (Name: name, Calls: calls), NullLogger.Instance);
+
+        Assert.Equal(1, calls.Value);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await verification.InboxMessages.CountAsync(x => x.MessageId == id));
+    }
+
+    /// <summary>
+    /// Collects <c>inbox.handler_duration</c> measurements recorded inside <see cref="RecordAsync"/> only: the histogram is
+    /// recorded on the attempt's own async flow, so an AsyncLocal set here keeps out what other tests or hosts record.
+    /// </summary>
+    private sealed class HandlerDurationListener : IDisposable
+    {
+        private static readonly AsyncLocal<HandlerDurationListener?> Recording = new();
+        private readonly System.Diagnostics.Metrics.MeterListener _listener = new();
+        private readonly List<double> _values = [];
+
+        public HandlerDurationListener()
+        {
+            _listener.InstrumentPublished = static (instrument, listener) =>
+            {
+                if (instrument.Meter.Name == OutboxInstrumentation.MeterName && instrument.Name == "inbox.handler_duration")
+                    listener.EnableMeasurementEvents(instrument);
+            };
+            _listener.SetMeasurementEventCallback<double>(static (_, value, _, _) =>
+            {
+                if (Recording.Value is { } owner)
+                    lock (owner._values) owner._values.Add(value);
+            });
+            _listener.Start();
+        }
+
+        public IReadOnlyList<double> Values
+        {
+            get { lock (_values) return _values.ToArray(); }
+        }
+
+        public async Task RecordAsync(Func<ValueTask> action)
+        {
+            Recording.Value = this;
+            try { await action(); }
+            finally { Recording.Value = null; }
+        }
+
+        public async Task RecordAsync(Func<Task> action)
+        {
+            Recording.Value = this;
+            try { await action(); }
+            finally { Recording.Value = null; }
+        }
+
+        public void Dispose() => _listener.Dispose();
     }
 
     private static async ValueTask InsertProductAsync(IInboxProcessingSession session, string name, CancellationToken ct)

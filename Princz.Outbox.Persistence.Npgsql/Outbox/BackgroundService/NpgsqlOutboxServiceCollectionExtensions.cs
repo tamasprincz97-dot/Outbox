@@ -95,12 +95,12 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     internal static int Lanes(IServiceProvider sp) => sp.GetRequiredService<IOptions<OutboxOptions>>().Value.ConcurrentBatches + 1;
 
     /// <summary>
-    /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default DeleteMessage).
-    /// DeleteMessage deletes the whole message: E12 measured 38-47% less WAL than MarkProcessed under SingleTable below
-    /// 64 KiB and no payload rewrite, but it keeps no history of published messages, so
-    /// <see cref="OutboxOptions.ProcessedRetentionDuration"/> does not delete anything, and at 8 KB payloads its complete was
-    /// 1.5x slower than MarkProcessed's. <c>AddOutboxCompletion(OutboxCompletion.MarkProcessed)</c> keeps published rows,
-    /// with processed_on_utc set, until retention, as before 0.1.0. DeleteInline deletes a message stored in its row and marks
+    /// Selects what the dispatcher does with a published message (<see cref="OutboxCompletion"/>; default MarkProcessed, which
+    /// keeps published rows, with processed_on_utc set, until <see cref="OutboxOptions.ProcessedRetentionDuration"/>).
+    /// MarkProcessed is the default because the library targets 4-8 KB messages, where its complete is about 1.5x faster than
+    /// DeleteMessage's (which must delete the TOAST chunks too). <c>AddOutboxCompletion(OutboxCompletion.DeleteMessage)</c>
+    /// deletes the whole message: about 1.7x faster at 512 B, and E12 measured 38-47% less WAL than MarkProcessed under
+    /// SingleTable below 64 KiB, but it keeps no history of published messages, so ProcessedRetentionDuration deletes nothing. DeleteInline deletes a message stored in its row and marks
     /// one whose content is stored out of line (TOAST, above about 2 KB once compressed), so large messages keep their history
     /// until retention; not measured yet. Retries, dead letters and replay are the same in every mode, and inbox deduplication
     /// does not depend on outbox rows. The first call wins. Applies to the
@@ -118,7 +118,7 @@ public static class NpgsqlOutboxServiceCollectionExtensions
     private sealed record CompletionMarker(OutboxCompletion Completion);
 
     private static OutboxCompletion Completion(IServiceProvider sp) =>
-        sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.DeleteMessage;
+        sp.GetService<CompletionMarker>()?.Completion ?? OutboxCompletion.MarkProcessed;
 
     /// <summary>
     /// Selects the table layout for the store, writer and retention that the outbox registrations build. Call before or

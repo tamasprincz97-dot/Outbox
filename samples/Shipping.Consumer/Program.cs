@@ -9,7 +9,13 @@ var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSampleTelemetry(); // the inbox's duplicate counter and handler duration
 
 // The inbox: a dedicated context per delivery, created by the factory, holds the marker and the business writes.
-builder.Services.AddDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("Shipping")));
+// Samples:PooledDbContextFactory (default false) uses AddPooledDbContextFactory instead, so each delivery leases a reused
+// context instance. The inbox needs only the factory either way.
+var shippingConnection = builder.Configuration.GetConnectionString("Shipping");
+if (builder.Configuration.GetValue("Samples:PooledDbContextFactory", false))
+    builder.Services.AddPooledDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(shippingConnection));
+else
+    builder.Services.AddDbContextFactory<ShippingDbContext>(options => options.UseNpgsql(shippingConnection));
 builder.Services.AddInboxServices<ShippingDbContext>();
 
 var rabbit = builder.Configuration.GetSection("RabbitMq");

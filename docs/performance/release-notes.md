@@ -1,4 +1,222 @@
-# 0.1.0 (unreleased)
+# Unreleased
+
+Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
+
+- Changed (behaviour, outbox completion): the default completion is `OutboxCompletion.MarkProcessed` again, the default
+  before 0.1.0. The library targets 4-8 KB messages (a MassTransit envelope around a domain message), where marking
+  completed a batch of 100 at 8 KB in 1.765 ms against 2.635 ms for deleting (quiet KVM, pr10), because a delete also
+  removes the payload's TOAST chunks. Published rows now stay, with `processed_on_utc` set, until
+  `ProcessedRetentionDuration` (7 days) and the cleanup service deletes them: register `AddOutboxCleanupService()`, or
+  the table grows. `AddOutboxCompletion(OutboxCompletion.DeleteMessage)` keeps the 0.1.0 behaviour: about 1.7x faster at
+  512 B and 38-47% less WAL below 64 KiB (E12), no history. `NpgsqlOutboxStore.Completion` defaults to `MarkProcessed`
+  too. The enum's numbers are unchanged. The benchmark gates judge the `MarkProcessed` rows again.
+
+- Changed (failure text, no change to any stored text): `OutboxErrorText.ForStorage` looks only at the first 2,048
+  characters and removes NULs and repairs lone surrogate halves in one pass, instead of `Replace("\0", ...)` over the
+  whole text first: a long text with a NUL costs one 4,120 B string instead of 10,144 B. A test pins it to the 0.1.0
+  output and instance reuse over 40,000 random and every short text. Prefixed failure texts (RabbitMQ missing exchange,
+  unroutable return, NATS no responders) are capped while they are built. A RabbitMQ interruption that is not
+  republished alone carries only the exception's type name: the dispatcher never stores its text, so a channel close no
+  longer formats one text per message in flight. An outage keeps its full text (once per batch; direct callers read it). A text whose exception's `Message` is null no longer throws.
+- Changed (inbox): `InboxConsumer<T>` checks its repository and logger in its constructor, so a missing one fails when
+  the consumer is built instead of on each message.
+- Changed (inbox, N28, no change to any stored id): `InboxConsumer<T>.ConsumerId` answers the first consumer type of its
+  message type from a static field instead of `InboxConsumerId.Of`'s dictionary. MassTransit builds a consumer per
+  delivery, so this runs once per message: 1.4 ns against 3.9 to 4.3 ns (cloud VM lead, 2026-12-03, one run). Other
+  consumer types of the same message fall back to the dictionary and allocate nothing. The first lookup of a consumer
+  type hashes its stable name without building it: 0.54x to 0.69x of the time for a generic type, 112 B instead of
+  1,336 B for a nested one (a test pins that both hashes agree).
+- Changed (RabbitMQ 0.9.1, decision D1 of [ProtoPromise results of 2026-12-02](protopromise-results-2026-12-02.md)), not
+  measured end to end: the lock a send takes on its channel (`RabbitMqConfirmedChannel`, its `TrySend` fast path and the
+  publisher's send run) is `SemaphoreSlim(1, 1)` instead of DotNext's `AsyncExclusiveLock`. It was the transport's only
+  DotNext use, so the package no longer depends on DotNext.Threading; the benchmark project references it directly for
+  its DotNext arms (N25, N26, P06). This reverses owner decision K3 (keep the DotNext lock, 2026-11-27; owner go for D1
+  on 2026-12-02); object here if K3 should stand. Evidence is micro benchmarks only, on the Windows desktop unless
+  named. Uncontended, `SemaphoreSlim` is faster: P06 (ten rounds, 2026-11-27 and 2026-12-02) 0.64 to 0.66 of the lock's
+  time (0.69 on a Linux VM in three rounds, a host that cannot decide time), N26 (2026-11-27,
+  [results](unmeasured-items-results-2026-11-27.md), section 4.4, ten rounds) 0.634x to 0.645x (`Hold=Sync`). These are
+  the async acquire; the `TrySend` path (`Wait(0, CancellationToken.None)`) is not measured (N26 `Hold=Try`, below).
+  Contended, it is not faster. In P06, where 15 sends queue before the first release, it takes 0.48 of the time (0.67 on
+  the reserved-cores Linux VM), about 34 ns saved per send, and allocates about 83 B per acquire (P06's figures are per
+  queue of 16 acquires: 1,061 to 512 ns and 1,321 B per queue). In N26 with an await inside the lock (`Hold=Yield`,
+  cancelable token), it takes 1.056x at 4 tasks (slower shown, faster in 0 of 10 rounds) and 1.044x at 8 (no difference
+  shown), and allocates about 376 B per acquire (385,153 B per 1,024 acquisitions against 680 B). Against about 92 µs
+  per RabbitMQ publish with 16 in flight (E3, desktop) neither difference shows in throughput; the change is made for
+  the dependency it removes. Behaviour kept: a queued sender leaves on its token with an `OperationCanceledException`,
+  as before; the lock is still never disposed (a disposed `SemaphoreSlim` would not wake a queued sender). One
+  difference: a release without a hold would throw `SemaphoreFullException` instead of `SynchronizationLockException`;
+  every path pairs its release, and no code catches either. Still owed: N26 and the publishers lane row
+  `RabbitMQ.Client-confirmed-raw-p16` on a quiet Linux host (measurement plan B15). N26 has a third arm for that run,
+  `Own` (option C, `OwnSendLock` in the benchmark project only: one interlocked operation per uncontended acquire and
+  release, pooled waiters, no allocation with waiters). If `SemaphoreSlim`'s bytes per contended acquire (about 376 B in
+  N26 `Hold=Yield`) show up in the lane's bytes per message beyond the A/A spread, option C is the candidate.
+- Behaviour change (Kafka, Confluent publisher): `KafkaOutboxPublisher` now sets `linger.ms=0` when the caller's
+  `ProducerConfig` sets neither `linger.ms` nor its alias `queue.buffering.max.ms`. librdkafka's own default is 5 ms,
+  which held every send for 5 ms. At batch 1 that capped the publisher at about 64 msg/s (options.md, Dekaf comparison,
+  workstation, 2026-11-27). On the shared VM, linger 0 gave about 8.8k msg/s against 2.2k msg/s with 5 ms
+  (session-handoff-2026-12-02.md:132; a lead, not a gate). To keep the old behaviour, set `LingerMs = 5`. The isolated
+  retry publisher is built from the same settings and gets 0 ms too. Tests: `Linger_DefaultsToZero_WhenTheCallerSetNeitherName`
+  and `Linger_KeepsTheCallersValue_UnderEitherName` in `KafkaOutboxPublisherTests`. Made before the measurement, which
+  the owner may prefer to wait for (open-changes O2; the change is commit `53766ab` alone). The run against the new
+  default is owed (measurement plan A9).
+- Fixed (interop): `OutboxWireFormats` now throws `ArgumentException` for a third registration of one type, whether
+  MassTransit or Wolverine, after a MassTransit/Wolverine pair has merged. Before, the third registration was merged
+  again with the frameworks' roles swapped. Test: `AThirdRegistration_AfterAMergedPair_Throws_AndKeepsThePair`.
+- Breaking (interop start-up): `AddOutboxWireFormats`'s start-up check fails the start when a registered type has no id
+  from `MessageTypeHelper.Add` in that process. Such a type could be neither written nor matched to its format. A host
+  that registers its ids only after hosted services start (lazily, or from a later `IHostedService`) now fails to start.
+  The check also logs a Warning (EventId 1) when a type's `SystemTextJsonOutboxSerializer` options hold a
+  `JsonStringEnumConverter` (generic or not), because its MassTransit or Wolverine consumers must then read enums as
+  strings; it does not see `[JsonConverter]` attributes or converters added through a `TypeInfoResolver`. Tests:
+  `StartUpCheck_RefusesATypeWithoutATypeId` and `StartUpCheck_WarnsOnAStringEnumConverter_AndStillStarts` in
+  `OutboxWireFormatsTests`.
+- Fixed (RabbitMqAmqp10): `RabbitMqAmqp10OutboxPublisher.CreateAsync` now throws `PublisherException` for a missing
+  exchange even when the broker's detach arrives after its attach. RabbitMQ refuses such a link with an attach that has
+  no target and then a detach. RabbitMQ.AMQP.Client 1.4.1 completed the open on the attach, so on some networks (about
+  3 in 10 on the owner's Windows desktop with Docker Desktop, from earlier investigation notes, not measured here) the
+  publisher was created and the first publish failed instead. `CreateAsync` now sends one management request on the
+  same connection after the open (information on a queue named `princz-outbox-link-check`, usually answered "not
+  found") and then reads the link's state through the client's private `_senderLink` field (a test pins the field). This
+  adds one round trip at create. Reproduced on Linux by passing the broker's bytes on 16 at a time, one chunk per
+  millisecond: 20 of 20 creates succeeded before the fix, 0 after. Test:
+  `Create_ForAMissingExchange_Throws_WhenTheBrokersDetachArrivesAfterItsAttach`.
+
+- Packaging (0.1.1):
+  - Sibling dependencies are exact: each Princz.Outbox.* package now depends on the other Princz.Outbox.* packages at
+    exactly its own version (`[0.1.1]`), not `>= 0.1.0`. The packages share internals, so a mixed-version install used
+    to restore and then fail at run time (MissingMethodException). NuGet now refuses it at restore. Upgrade all
+    Princz.Outbox.* packages together.
+  - NuGet metadata: every package has a description, the author "Tamás Princz", a packed README (Zstd, MemoryPack and
+    MessagePack use their own README; the others use the repository README), and a symbol package (.snupkg). In 0.1.0,
+    Compression.Zstd, Serialization.MemoryPack and Serialization.MessagePack showed "Package Description" and the
+    package id as author. Not done, owner decisions: a license for those three packages (the other eleven declare
+    MIT), a LICENSE file, and `RepositoryUrl`.
+  - Dependency: Microsoft.Extensions.ObjectPool goes from 11.0.0 to 10.0.0, the line the other Microsoft.Extensions
+    packages use. No 11-only API was used. Affects Princz.Outbox, Persistence.Npgsql and Compression.Zstd.
+  - `ci/pack-release.sh` fails the release pack when a packed Princz.Outbox.* dependency is not exactly the release
+    version. `Princz.Outbox.Benchmark` is no longer packable.
+
+- Tests: the Npgsql inbox warm-delivery allocation test runs again. It measures in a child process with tiered
+  compilation off: median 1,288 B per delivery (begin, commit, dispose; shared Linux VM, Npgsql 10.0.3, .NET 10,
+  2026-12-02; 416 B in 3 of 13 runs), bound 1,600 B. The "about 1,580 B" figure in the 0.1.0 notes was measured in the
+  test host and was not guarded.
+- Tests: `InboxProcessor` is now covered for `inbox.handler_duration` on success, throw and cancellation (none for a
+  duplicate), and for cancellation during the handler (the exception propagates, the enlisted write and the marker roll
+  back, the redelivery runs).
+
+- Docs: `OutboxOptions.PublishParallelism` and `OutboxOptions.BatchPublish` now state that a broker stall gives up to
+  `PublishParallelism` duplicates, or twice that when the batch had a confirmed publish and retries were charged. The
+  batch path was measured once, before the option existed: run #6 of 2026-11-12 on `6e237ce` (GitHub-hosted, 2 vCPU,
+  Intel Xeon 6975P-C) gave 32, 32, 32, 32 and 16 at parallelism 16 and 100 to 128 at 64. The comparison with the
+  per-message path is owed (measurement plan A3).
+- Docs: `OutboxSchema.ChurnFillFactorSql` now gives the 2026-11-12 quiet-KVM figures (2 vCPU EPYC 9645, Linux 6.12) and
+  its scope: it helps only rows the save updates (MarkProcessed, DeleteInline's marked rows, retries), not
+  DeleteMessage, and is untested on a partitioned parent.
+- Docs: options.md's "Direct RabbitMQ binary default" describes the shipped format (plain MessagePack or an
+  Lz4BlockArray extension, format and compression from `content_format` and `content_encoding`, the publisher's
+  `Serializer` only for custom formats 1000 and above). The benchmark rule has a page of its own
+  (`docs/performance/benchmark-rules.md`), in place of the earlier rules file deleted in `c685dd8`. Tracker and decision
+  documents that existed only on branches are archived under `docs/archive/`, and `docs/2026-11-26-feature-gaps-and-interop.md`,
+  which these notes cite, is on main.
+
+- Samples: `Billing:CommitWithInsert` (default false) sets `OutboxOptions.CommitWithInsert` on the billing service's
+  capture, for the sample-apps benchmark's CommitWithInsert arm. It works with `Billing:WriterMode` Array or Batch only:
+  with Copy, Billing.Service stops at startup with an InvalidOperationException.
+- Samples: `Samples:PooledDbContextFactory` (default false) registers Orders.Api's and Shipping.Consumer's contexts with
+  `AddPooledDbContextFactory` instead of `AddDbContextFactory`.
+- Samples: Orders.Worker's completion mode comes from `Worker:Completion`. If the key is absent, empty or `Default`, the
+  worker uses the library default, DeleteMessage. The worker's appsettings.json keeps `MarkProcessed`, which smoke.sh
+  and the sample-apps benchmark's `published` stage need.
+- Samples: `samples/README.md` has a Switches table covering `SAMPLE_FAULT_INJECTION`, `SAMPLE_TELEMETRY_RAW` and the
+  keys above.
+
+- Benchmarks only: the ProtoPromise run guide and evaluation are in the repository
+  (`docs/performance/protopromise-benchmarks-guide.md`, `protopromise-evaluation-2026-11-22.md`; until now only on the
+  branch `protopromise-quiet-run`, while `ci/micro-measure.sh` and the micro README pointed at the guide). The guide has
+  a short path for the Windows desktop: the interleaved pass in time-only mode, instruction counts through ETW, and the
+  Ultra profiler (4.4.1) on the interleaved runner for the functions and code versions behind a difference.
+  No library or benchmark code changed.
+- Benchmarks only: the ProtoPromise desktop runs of 2026-12-02 (Ryzen 9 9900X, Windows 11) are in
+  `docs/performance/data/protopromise/desktop-2026-12-02/`: run 1 the interleaved pass (time only, three launches), run
+  2 BenchmarkDotNet with ETW instruction, cycle and branch-miss counts (three rounds), run 3 ten BenchmarkDotNet rounds,
+  and the failed Ultra run 4. `benchmarks/protopromise-desktop.sh` runs them from one start.
+  [protopromise-results-2026-12-02.md](protopromise-results-2026-12-02.md) gathers every P01 to P06 result across the
+  Linux VMs and the desktop with decisions D1 to D9. The owner answered D6 the same day: production runs mostly on
+  Linux, so Linux decides questions of time (`1315831`). Not in `protopromise-all-runs.csv`; the 2026-12-02 runs are only
+  in the raw folder.
+- Benchmarks only: ProtoPromise items `P02_PhaseDeadline` (3.1 to 8.9 times slower on every host) and
+  `P05_InboxDelivery` (10 to 28% slower on the desktop, no gain at one delivery on Linux) are removed, by decisions D2 and
+  D5 of the results page, with their `micro.py` entries and P05 from the desktop Ultra loop. The four ProtoPromise items
+  left (P01, P03, P04, P06) are 72 cases per round.
+- Benchmarks only, not measured: the publishers lane has the D4 pair `RabbitMQ.Client-confirmed-layers-p16` and
+  `RabbitMQ.Client-confirmed-promise-p16`. Both send every message through a copy of the RabbitMQ publisher's slow path
+  (publisher layer, then confirmed-channel layer with the library's `SemaphoreSlim` send lock) over the real
+  `OutboxDispatcher`, the raw rows' connection, queue and consumer, 4 channels and 16 in flight. `-layers` writes the two
+  layers as pooled async `ValueTask` (the control); `-promise` as async `Promise` with
+  `Promise.Config.AsyncFlowExecutionContextEnabled` on, handed out through `AsValueTask()`. The shipped publisher's
+  synchronous fast path is in neither row; `-raw-p16` stays the reference. ProtoPromise is now also referenced from
+  `benchmarks/Outbox.Comparisons`, so decision D9's removal of ProtoPromise covers that project too. Smoke-run once on a
+  shared VM. D4 is reopened pending the Linux run (measurement plan B16).
+- Benchmarks only (docs), 2026-12-02: the ProtoPromise results page, its chart page and the desktop handover state P06's
+  contended figures per acquire (a P06 operation with 15 waiters is a queue of 16 acquires: about 34 ns saved per send,
+  not about 550 ns; about 83 B per acquire, not 1,321 B per send). D1 now quotes N26 `Hold=Yield`. The Linux
+  uncontended 0.69 is labelled as a three-round vm3 figure. D3, D4, D6, D7 and D8 follow the owner's answer that
+  production runs mostly on Linux (D4 reopened for a Linux end-to-end run). No code changed. The private chart page
+  still shows the old figures until it is republished from the updated `.html`.
+- Harnesses, not measured on a quiet host (smoke runs on a shared VM only prove they start):
+  - Decision gates (`benchmarks/Outbox.Gates`): O3-complete and O3-endtoend now require the default completion mode,
+    DeleteMessage: `Princz-delete` past `Wolverine` and `PrinczDispatcher-p16-delete` past `Wolverine-native-pass`, all
+    four cells (512 B and 8 KiB, batch 1 and 100). The MarkProcessed rows (`Princz` complete, `PrinczDispatcher-p16`)
+    stay in the report as supporting checks. O1 gains a supporting check: `Princz-deleteinline` against `Princz-delete`
+    at 8 KiB. On the quiet KVM host's figures of 2026-11-12 (delete ahead of Wolverine in 7 of 10 rounds at 512 B x 100,
+    the check needs 9) O3-complete is likely not met (measurement plan A1, step 6).
+  - Comparisons: new end-to-end row `PrinczDispatcher-p16-delete`, which carries every shipped default
+    (PublishParallelism 16, four channels, message by message, DeleteMessage). The CI broker lane gains one row.
+  - Comparisons: `OUTBOX_COMPARISON_STORAGE_PAYLOADS` sets the read/complete lanes' payload sizes (default 512,8192; 1 to
+    4,194,304 bytes each), recorded in `environment.json`.
+  - Comparisons: new inbox row `Princz-ef-repository` (the EF Core integration's inbox, `AddInboxServices<OutboxDbContext>`;
+    like `Princz-repository`, one context for the whole run).
+  - Comparisons: the publishers lane refuses a selection in which another RabbitMQ or MassTransit row would run after
+    `RabbitMQ.Client-confirmed-promise-p16`, because ProtoPromise's flowing switch is process-wide and one-way.
+  - Stall arm (`benchmarks/Outbox.Gates`, B9): `--stall batch`. One claimed batch hangs from its first publish until
+    `--stall-ms` or its publish limit, while the other lanes publish. New flags: `--concurrent-batches` (default 4),
+    `--publish-timeout` (seconds, default the library's 30 s) and `--completion mark|delete|inline` (default mark).
+    Every mode's JSON now reports `publisherOutages`, `messagesRetried` and the worker's backoff time (`backoffMs`,
+    `backoffs`). Batch mode also reports, per stall, the time to the first confirm of another batch and of a message
+    scheduled after the stall started, and the age of messages scheduled during a stall. Batch mode's `stalledShare` is
+    the hang (the shorter of `--stall-ms` and `--publish-timeout`) over the cycle of `--stall-ms` plus `--every`
+    publishes at `--rate`.
+  - E4 (`e4-delete-on-complete`) has arms `lib-mark`, `lib-delete` and `lib-inline` on the library's
+    `NpgsqlPooledOutboxStore`, registered with `AddOutboxCompletion(MarkProcessed | DeleteMessage | DeleteInline)`. The
+    prototype arms `update` and `delete` keep their meaning.
+  - E5, E2 and E3 take `--completion mark|delete|inline` in place of the pinned `MarkProcessed`. The default stays
+    `mark`, so earlier commands measure the same.
+  - `N09_JsonWriterSlot` has two more arms, `ControlAlternating` (one writer pool per serializer instance, as before
+    N09) and `ThreadSlotAlternating` (the shipped per-thread slot). Each operation serializes once with each of two
+    serializer instances (default and Web options) on one thread, so every call switches instance (measurement plan
+    B14). `micro.py` judges `ThreadSlotAlternating` against `ControlAlternating`: a class may now have a second control
+    `Control<Suffix>`, and candidates named `…<Suffix>` are judged against it. One Dry invocation on a 4-core Xeon VM
+    (vm3) allocated 272 B per operation for the slot arm against 0 B for the pool arm: a lead, not a result.
+    `counters.py` does not know the second control yet.
+  - `N26_RabbitMqSendLock` has a `Hold=Try` case for the `TrySend` fast path: `AsyncExclusiveLock.TryAcquire`,
+    `SemaphoreSlim.Wait(0, CancellationToken.None)` and `OwnSendLock.TryAcquire`, each with its release, falling back to
+    the async acquire only when the try fails (27 cases). The class header no longer names plan item K3.
+  - New `N27_SignalDuringRelayedDrain` (measurement plan B10) measures what `OutboxNotifier.SignalNewMessages` costs at
+    1, 4 and 16 producer threads (1,024 signals each per operation). `Control` and `ControlAgain` use a notifier left
+    pending, as it stayed for a whole drain before the wake relay. `Relayed` adds a running `OutboxWakeRelay` attached
+    to a sink that takes each wake at once. `micro.py` lists it as informational and contended (`Threads`).
+  - `micro.py`: items shipped in 0.1.0 are now "applied" (M11, M14, M15, M17, M23, N02 to N09, N11 to N21, N23, N25),
+    so the report says keep or revert, not apply. M03, M12, M13 and M16 are "left out". N22 is "informational". The
+    arms the library does not have (M15 `ValueRows`, M23 `IdPerRow`, N23 `WhenAny`) are judged as follow-ups. N26 stays
+    informational, with the reason that D1 shipped `SemaphoreSlim`. The README and the report header point to `ITEMS`
+    instead of the removed `micro-optimization-audit.md`.
+  - CodecComparison: the arms measure what their names say (review row 23). Every `-lz4` arm compresses at every size
+    (`lz4MinBytes: 0`). From 21d0b89 until this fix, `contractless-lz4-pooled` measured plain MessagePack, and the
+    512-character `-lz4` cells were plain, so earlier numbers for those arms are not comparable. New arms:
+    `rabbitmq-default` (the library default) and `rabbitmq-lz4` (`useLz4` with the 1024 threshold). Each run checks and
+    records the encoding it wrote, and broker mode publishes and verifies the real `content_encoding`.
+
+# 0.1.0 (2026-12-02)
 
 First version on nuget.org. Versions restart at 0.1.0; none of the 1.2.0 previews below was published there. Packages
 are published by the manual "Publish to nuget.org" workflow; the "Publish tested packages" workflow, its GitLab feed push
@@ -18,8 +236,17 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
   - `InboxProcessingTests.NpgsqlRepository_WarmDelivery_StaysUnderItsAllocationBound` is skipped: on GitHub's runners,
     and when run alone, its 2 s warm-up did not always reach Npgsql's optimized code (1,864 B against the 1,800 B bound;
     under the bound in a full local run). The 1,580 B figure below stands as measured; nothing guards it until the test
-    runs again in a full Release run.
+    runs again in a full Release run. (2026-12-02: the test runs again, measured in a child process; see Unreleased,
+    Tests.)
 
+- Changed (default) since 1.2.0-preview.1, recorded 2026-12-02 (it shipped in 0.1.0 without a note): in `21d0b89`
+  (2026-11-09) `AddRabbitMqOutboxSerializer()` and `MessagePackOutboxSerializer.CreateRabbitMqDefault()` write plain
+  MessagePack by default. Before (`66d16f7`, `a35dedb`) they wrote MessagePack/LZ4 (`useLz4 = true`). LZ4 is used only
+  with `useLz4: true`, and then only for bodies of at least `lz4MinBytes` serialized bytes (default 1024). The 1024-byte
+  threshold has not been measured (measurement plan B20). The earlier evidence is mixed: 8 KB high-entropy, plain 3,207
+  against LZ4 2,438 msg/s (results-2026-11-04.md:72), and 5,113 against 4,553 msg/s with overlapping ranges
+  (rabbitmq-codecs-streaming-2026-11-05.md:40-41, random base64); 8 KB repeated text, LZ4 5,309 against plain 4,003
+  msg/s (results-2026-11-04.md:70). Rows written with LZ4 still decode: `content_encoding` selects the decoder.
 - Changed (default): `OutboxCompletion.DeleteMessage` is the default completion. The dispatcher's save deletes each
   published message (both tables under Split) instead of setting `processed_on_utc`, in the same commit and with the same
   count check. This applies to `AddNpgsqlOutboxServices`, `AddOutboxServices<T>` and a store built by hand. The enum's
@@ -199,7 +426,7 @@ Local preview only. This preview breaks the dispatch API.
     `prepare`, `smoke`, `micro`, `bdn`, `protopromise`, `aa`, `e16`, `zerocopy`, `e17` and `stall`. Each block checks
     that it runs in the shell it needs (pinned to the reserved CCD, or not), whether Docker is up or down, and that
     every container has its published port. It also appends its start and end to `timeline.txt`. The guide is
-    remaining-runs-windows-guide.md. No block has run as a whole yet.
+    remaining-runs-windows-guide.md (on the owner's desktop only; it is in no ref as of 2026-12-02). No block has run as a whole yet.
   - Smoke-checked on 2026-11-30, unpinned and untuned: the stall guard refused
     `--rate 5000 --every 10000` in 1 s, and `--rate 2500 --every 10000` finished without OVERLOADED. E17 with one size
     left no topic behind. The four 1 MiB publisher rows ran at 131 to 193 msg/s, which may be the limit of Docker
@@ -236,7 +463,7 @@ Local preview only. This preview breaks the dispatch API.
 - Harnesses (review of `c0173a3`), not measured:
   - Stall arm (`benchmarks/Outbox.Gates`): the wake is timed at the commit's notifier signal (a wrapper around the in-process notifier), not after `CommitAsync` returns; each `--stall first` repetition waits until the worker is idle (waiting on its notifier, no row pending); `--stall first` stalls the batch that holds the backlog's lowest id, the one claimed first; `--stall every` without `--rate` only measures capacity and prints a suggested rate, so a comparison passes one `--rate` to both builds.
   - E5: an arm enters the read-p99 comparison only when every run kept the rate (achieved within 5% of `--rate`, final backlog at most 2 s of production); otherwise its cells read `not comparable: rate not kept` with the numbers. `--claim after-last` prints the rows each claim returned (raw.csv `claim_rows`, `bounded_rows`); the counts differ by timing, so they are diagnostic.
-  - `micro.py`: N26 has the new status `informational` (owner decision K3: keep the DotNext lock) and never recommends apply; N25 reports the cases with more contending threads than the runner can run as `oversubscribed: not judged` (the rule is in the first entry above).
+  - `micro.py`: N26 has the new status `informational` (owner decision K3: keep the DotNext lock; superseded by D1, 2026-12-02) and never recommends apply; N25 reports the cases with more contending threads than the runner can run as `oversubscribed: not judged` (the rule is in the first entry above).
 - Fixed. A `DbUpdateConcurrencyException` left `OutboxSaveChangesInterceptor`'s save attempt open, because EF reports it through `ThrowingConcurrencyException` and never calls the interceptor's `SaveChangesFailed`. The next save on that context threw "An outbox SaveChanges operation is already in progress", and the ambient messages it held stayed claimed, so no other context could save them. The interceptor now ends the attempt on EF's `DbContext.SaveChangesFailed` event, which EF raises for every save that fails inside its update `try`, the concurrency path included, after every interceptor had its say. A failed save releases the ambient messages and detaches the outbox entities at once; context-bound messages stay pending for that context's retry. An interceptor registered after the outbox one that suppresses the exception lets the save finish with the claims still held, so it writes the messages once. This replaces the first fix of `977238d`, which released the claims in `ThrowingConcurrencyException`: there, a second context saving in the same async flow before a later interceptor suppressed the exception competed for the same primary key (PostgreSQL 55P03 under a lock timeout, a wait without one), and a retry answered by an earlier interceptor consumed the pending messages without writing them. The interceptor no longer overrides `ThrowingConcurrencyException`. Tests: the `*Concurrency*` cases in `OutboxInterceptorLifecycleTests`, among them `ConcurrencyFailure_SuppressedAfterAnotherContextSavedInTheFlow_WritesTheMessageOnce` and `ConcurrencyFailure_DetachesTheOutboxEntitiesAtOnce`.
 - Fixed. A save that an interceptor answers without writing (`InterceptionResult<int>.SuppressWithResult`) no longer marks the outbox messages as saved, whichever side of the outbox interceptor it is registered on. The count comparison this entry first described is replaced by the evidence rule in the first entry above. Tests: `SaveAnsweredByLaterInterceptor_KeepsAmbientAndBoundMessages`, `ConcurrencyFailure_ThenSaveAnsweredByEarlierInterceptor_KeepsAmbientAndBoundMessages`.
 - Behaviour change (owner decision A-3): `OutboxSaveChangesInterceptor` no longer throws "An outbox SaveChanges operation is already in progress on this context." EF calls nothing back when a save throws before its `try`: an interceptor registered after the outbox interceptor that throws from `SavingChanges`, a `DetectChanges` that throws, or an application `SaveChangesFailed` handler subscribed before the outbox one that throws. That used to leave the attempt open, so every later save on the context threw and its ambient messages stayed claimed. Now the context's next save, also one with nothing to write, ends the open attempt: as saved when EF accepted all its outbox entities (`Unchanged`), otherwise as failed (ambient claims released, outbox entities detached, context-bound messages kept). The first case fixes a save nested inside another: an interceptor registered before the outbox one that calls `SaveChanges` again from its `SavedChanges` (audit interceptors do) no longer writes the outer save's messages twice (23505). Still lost: the ambient messages of a context discarded after such a throw without another save. The library no longer detects two saves running at once on one context; EF's concurrency detector still reports them. With `SaveChanges(acceptAllChangesOnSuccess: false)` a nested save re-inserts every entity the outer save left `Added`, outbox rows included, and fails with 23505; do not save again from `SavedChanges` in that mode. Tests: `LaterInterceptorThrowsInSavingChanges_ThenRetry_WritesTheMessageOnce` (no longer skipped) and its sync twin, `LaterInterceptorThrowsInSavingChanges_OnPooledContext_NextLeaseWritesOnce`, `DetectChangesThrows_ThenRetryOnSameContext_WritesTheMessageOnce`, `StaleAttempt_HealedByAnEmptySave_LetsAnotherContextWriteTheAmbientMessage`, `NestedSaveFromEarlierInterceptorsSavedChanges_WritesEachMessageOnce` and its sync twin.
@@ -247,7 +474,7 @@ Local preview only. This preview breaks the dispatch API.
   - E5 (`benchmarks/Experiments/e5-autovacuum`) now probes a copy of the shipped fresh claim (`OutboxLayoutSql` SingleTable `FreshRead`, `FOR NO KEY UPDATE SKIP LOCKED`, `LIMIT 100`) in every sample window and records shared blocks hit and read separately. It has three arms: `shipped` (the migrations' reloptions), `threshold` (both vacuum triggers, dead tuples and inserts, at `--threshold`) and `pgdefault`, which resets every reloption the migrations set, so it runs on PostgreSQL's defaults (cost delay 2 ms and `vacuum_truncate` on included). Each run records `pg_class.reloptions` and both autovacuum triggers in effect. The "at least 3 autovacuum runs" rule applies per arm; `--processes` defaults to 6 (was 4; review round 3: at least five runs per arm), because the forward and reversed run order balances only for an even count. `--pin-seconds N` holds an xid in a separate session from a third of the run; `--claim after-last` adds a probe bounded by the highest processed id (the completed-prefix floor, not the highest claimed id of workstream F). Smoke runs only: during a 10 s pin the unbounded probe rose from about 40 to 1,285 hit blocks and fell back after it, the bounded probe stayed at 42 to 73. A pgdefault verdict needs `--duration 900` at naptime 15 s and `--duration 1000` at 60 s. Not measured.
   - E10 (`benchmarks/Experiments/e10-pooled-vs-lanes`): `--db-delay-ms <one-way ms>` adds a constant network delay to the PostgreSQL server with `tc netem` from a sidecar container, so a round trip grows by twice the value; `--delays a,b,c` sweeps several values and writes `summary.md` with, per delay and `ConcurrentBatches`, SELECT 1 p50, msg/s and read p50 per arm, Lanes/Pooled ratios per repetition, and a line "Lanes helps from <d> ms one way on" from E10's rule (read p50 lower with ranges that do not overlap, drain not slower). Each delay is verified (SELECT 1 p50 before and after) and the run aborts when it did not take; a delay needs an explicit `--pg-container` other than the shared `outbox-comparisons-pg`. Owner decision K1: `Lanes` stays until this sweep shows where it helps. Sweep result (one workstation, 5 runs per arm, delays 0 to 5 ms one way, round trips 0.3 to 10.5 ms, `ConcurrentBatches` 1 and 4): none of the five sampled round trips met the E10 rule, and Pooled stays the default. It does not show equal throughput: at localhost with four concurrent batches Pooled's median was 40,310 msg/s against 38,157 for Lanes, ahead in all five paired runs. Nothing was lost in P4 and P5, which did not interrupt a publish in flight. Deleting `Lanes` waits for the owner.
   - `benchmarks/Outbox.Gates` has a single-lane stall arm (`Outbox.Gates.dll stall --stall every|first`, see its README): the real worker, pipeline and Npgsql store at `ConcurrentBatches` 4 with a stub publisher that stalls one publish. `every` reports `outbox.message_age_at_publish` p50, p99 and p99.9 of batches without a stall under an open-loop load, and flags an overloaded run (the first entry above); `first` reports the time from a wake to the first confirmed message of another batch. It is the measurement for E2 and E3. Not in `STEPS` or `CHECKS`.
-  - `N24` measures the shipped `KafkaMessageScratch` against a keep-last-only control, adds the `Burst` and `Skewed` length streams, and an `AlternateOff` arm (the shipped scratch with the option off, which allocates as the control does). Dry run, allocations only: Burst 0.67x and Skewed 0.77x of the control. `N25` (new) compares the AMQP 1.0 publisher's DotNext read lock with the 0.9.1 count-then-check gate at 1, 2, 4 and 8 threads. `N26` (new, owner decision K3: keep the lock, measure it) compares the RabbitMQ 0.9.1 publisher's DotNext `AsyncExclusiveLock` with `SemaphoreSlim(1, 1)`, uncontended and contended. Not run.
+  - `N24` measures the shipped `KafkaMessageScratch` against a keep-last-only control, adds the `Burst` and `Skewed` length streams, and an `AlternateOff` arm (the shipped scratch with the option off, which allocates as the control does). Dry run, allocations only: Burst 0.67x and Skewed 0.77x of the control. `N25` (new) compares the AMQP 1.0 publisher's DotNext read lock with the 0.9.1 count-then-check gate at 1, 2, 4 and 8 threads. `N26` (new, owner decision K3: keep the lock, measure it; K3 superseded by D1, 2026-12-02) compares the RabbitMQ 0.9.1 publisher's DotNext `AsyncExclusiveLock` with `SemaphoreSlim(1, 1)`, uncontended and contended. Not run.
   - `OutboxDrainAndMetricsTests.ARowCommittedWhileOneLaneHangs_IsNotClaimedUntilTheHangEnds` pins the end-of-drain barrier ([options.md](options.md#bounded-overlapping-dispatch-batches)).
 
 - Breaking. `OutboxStoredMessage.TraceParent` is now `ReadOnlyMemory<byte>` containing UTF-8 with an empty value for an untraced row. Treat it like `Content` and copy it if it must outlive its owning batch. PostgreSQL keeps the existing text column and producer writes. Dispatch reads directly into its slab and links parsed contexts. The RabbitMQ transport sends AMQP long-string bytes and retains the client's existing tracing injection behavior.
@@ -356,7 +583,7 @@ Local preview only. This preview breaks the dispatch API.
 - CI: the comparison workflow's allocation gate (`compare_results.py`) warns and does not fail when the base commit's two lowest samples of a cell are further apart than the limit. The 8 KB read cells failed three runs on unchanged read code: Npgsql allocates per payload read that waits for the socket, so their lowest sample moves between 7 KB and 30 KB on one commit. See `docs/performance/decision-gates-2026-11-12.md`.
 - Measured on 2026-11-12 and decided by the owner. The entries below carry their item number (B1, C1, C2, E1, A1, A2). The numbers are in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) (one quiet host, measured before the window fix) and [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md) (five runs of the CI workflow "Decision gates" on a shared runner). What stayed unmeasured is in [not-measured-2026-11-12.md](not-measured-2026-11-12.md). The workflow's checks for these items are removed; it now only compares duplicates after a broker stall against the base commit (label `benchmark-experiments`):
   - Changed, kept (B1): the dispatcher no longer publishes through `Parallel.ForAsync`. It starts every publish on the dispatching thread and keeps at most `PublishParallelism` unfinished in a reused window. A publish that completes synchronously costs nothing more; any finished publish frees its place, so a slow message still holds back only itself. `PublishParallelism` keeps its meaning. A dispatch whose publishes all complete synchronously now completes synchronously itself. Measured: 688 B per batch against 1,168 B in every run; the process lane 1.18x at 512 B (6 of 10 rounds, ranges overlap) and 1.63x at 8 KB (10 of 10) on the quiet host, and a median 7% to 35% ahead of the previous build in CI, ahead in 8 to 10 of 10 rounds. When publishes complete later, speed is level and the BenchmarkDotNet session allocates 1.5x the previous build's (20 KB to 30 KB per batch of 100); two rounds with a real broker did not show that.
-  - New, opt-in (C1): `OutboxOptions.BatchPublish` (default false) and `IOutboxBatchPublisher : IOutboxPublisher`, with `PublishBatchAsync(messages, results, maxInFlight, ct)`. With the option on, the dispatcher hands such a publisher every batch of more than one message in one call and reads one `OutboxPublishResult` per message; with it off, and for other publishers, nothing changes. `RabbitMqOutboxPublisher` implements it: a batch goes out on one channel, as many messages as the limit allows back to back under one hold of the send lock and one read of the sequence number, and the confirmations are read in sending order. Per-message results, mandatory returns, nacks and `PublishAloneAsync` isolation are unchanged. With the option on, a batch's in-flight messages share one channel, so a message that closes it interrupts up to `PublishParallelism` messages of its batch (per message: those that shared one of the four channels). The batch then continues on a replacement channel. Measured: its gate (parallelism 16 reaching the per-message rate at 64) was not met, 0.79x on the quiet host and 18% to 26% behind in CI. It allocates 10% less per batch at parallelism 16 and 28% less at 64, and is about 1.1x its per-message twin at 64 and level at 16. Not measured: duplicates after a broker stall on this path. Rows: `PrinczDispatcher-p16-batch` and `-p64-batch` against `PrinczDispatcher-p16` and `-p64`, and `RabbitMQ.Client-confirmed-raw-batch-p16` against `-p16` and `-p64`.
+  - New, opt-in (C1): `OutboxOptions.BatchPublish` (default false) and `IOutboxBatchPublisher : IOutboxPublisher`, with `PublishBatchAsync(messages, results, maxInFlight, ct)`. With the option on, the dispatcher hands such a publisher every batch of more than one message in one call and reads one `OutboxPublishResult` per message; with it off, and for other publishers, nothing changes. `RabbitMqOutboxPublisher` implements it: a batch goes out on one channel, as many messages as the limit allows back to back under one hold of the send lock and one read of the sequence number, and the confirmations are read in sending order. Per-message results, mandatory returns, nacks and `PublishAloneAsync` isolation are unchanged. With the option on, a batch's in-flight messages share one channel, so a message that closes it interrupts up to `PublishParallelism` messages of its batch (per message: those that shared one of the four channels). The batch then continues on a replacement channel. Measured: its gate (parallelism 16 reaching the per-message rate at 64) was not met, 0.79x on the quiet host and 18% to 26% behind in CI. It allocates 10% less per batch at parallelism 16 and 28% less at 64, and is about 1.1x its per-message twin at 64 and level at 16. Duplicates after a broker stall on this path (corrected 2026-12-02; this said "not measured"): measured once before the option existed, run #6 of 2026-11-12 (GitHub-hosted, 2 vCPU), up to twice `PublishParallelism` (32 at 16, 100 to 128 at 64); the comparison with the per-message path is owed (plan A3). Rows: `PrinczDispatcher-p16-batch` and `-p64-batch` against `PrinczDispatcher-p16` and `-p64`, and `RabbitMQ.Client-confirmed-raw-batch-p16` against `-p16` and `-p64`.
   - New, opt-in (C2): `OutboxOptions.ClaimWithSave` (default false), `IOutboxReadBatch.SaveAndReadNextAsync(confirmed, failures, batchSize, ct)` and `OutboxSavedAndNext`. With the option on, while a lane drains, a full batch's save also claims the lane's next batch in the same round trip (outcomes, `COMMIT`, `BEGIN`, a marker row, the claim), so each further batch costs one database round trip instead of two. If the claim fails after the commit, the save is still reported as committed and the lane reads as usual. The interface default saves and claims nothing, so custom stores are unaffected. A claimed batch that is not dispatched (an outage, an error or a stop came first) is rolled back. `outbox.read_duration` is recorded only for batches that were read on their own. Measured: its gate (10% at a round trip of 0.5 ms or more) was not met, 1.09x with one lane and 1.03x with four at 0.66 ms on the quiet host, level on localhost, 1% to 5% in CI at 0.76 ms. Not measured: a round trip of 1 ms or more, where it should pay. Arms: `Outbox.Tuning --stage chain`.
   - Changed, kept (E1): `NpgsqlInboxRepository.BeginProcessingAsync` returns null for a duplicate as soon as the insert reports the conflict. The rollback of its empty transaction and the return of its connection finish in the background, so the connection is busy as long as before. The EF repository is unchanged. Measured: 1.10 ms against 1.77 ms with 0.5 ms added to the database's replies (ranges apart, 6 of 6 rounds), no gain on localhost, and 33% to 42% ahead of `Wolverine-store` in CI. About 350 B per duplicate.
   - New, opt-in (A2): `OutboxSchema.ChurnFillFactorSql(layout, fillFactor)` returns the `ALTER TABLE ... SET (fillfactor = n)` statement for the table dispatch updates. Nothing runs it by default; see [storage-layouts.md](../storage-layouts.md). Measured: the gate to ship is not met (6% less WAL at most with 30-second checkpoints); with checkpoints five minutes apart fillfactor 70 wrote 19.5% less WAL for a heap 1.23x as large (one run), so it stays an option for rows near 1 KiB.

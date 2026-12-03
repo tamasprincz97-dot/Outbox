@@ -11,6 +11,8 @@ working tree of 2026-11-11 (`45bf50f` plus the local performance work), not the 
 Status (2026-11-15): a dated record. The `CAP` row is in the harness; the harness pins MassTransit 8.5.12, and
 its broker lane changed since. Nothing here is re-measured on the current code.
 
+Status (2026-12-02): the workstation's OS and CPU were not recorded for these runs, so every time and throughput column below is a lead only ([benchmark-rules.md](benchmark-rules.md)); allocation columns stand.
+
 ## How to read it
 
 These are local measurements on one shared workstation. They say how the rows behaved here, in these two lanes. They are

@@ -2,6 +2,13 @@
 
 > **Historical (2026-11-10 review).** Sections 1-3 are ShortRun or scratch benchmarks that are not in the repository, and sections 4, 4b and 7 time a ~1.2 ms read with one call per iteration; their conclusions are inconclusive. The benchmarks behind sections 4-6 were deleted in 1189479, so nothing can be rerun.
 
+> **Status (2026-12-02).** The legacy read classes and the `NpgsqlBatchBuffers` slots described below are removed; the
+> pooled store prepares its statements once per physical connection (`NpgsqlPooledOutboxStore.cs:7-10`).
+> `[SkipLocalsInit]` is on three methods (`NpgsqlOutboxReadBatch.cs:197`, `NpgsqlOutboxCommands.cs:217`,
+> `OutboxMessageIds.cs:53`), not on the module. Of the four open items at the end: the first was done (section 4b), the
+> second is superseded by the read path that replaced the one measured, the third is moot because `BatchSize` is
+> capped at 1,000 (`OutboxOptions.MaxBatchSize`), and the fourth was not done.
+
 This document covers every benchmark run while simplifying the dispatch path on `perf/dispatch-allocations`. For each one it explains the question, shows the code that answers it, gives the full numbers, and says what was decided.
 
 ## Environment

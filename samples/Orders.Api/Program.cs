@@ -25,10 +25,23 @@ builder.Services.AddOutboxListenNotify(notifyDataSource);
 // outbox row commit together or not at all. AddOutboxWriter registers the serializer and the interceptor, which takes the
 // registered notifier; UseOutbox attaches it to the context.
 builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-// The factory also registers OrdersDbContext as a scoped service for the endpoints.
-builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options
-    .UseNpgsql(connectionString)
-    .UseOutbox(sp));
+// Samples:PooledDbContextFactory picks the context factory: false (the default) AddDbContextFactory, which also registers
+// OrdersDbContext as a scoped service for the endpoints; true AddPooledDbContextFactory, which reuses context instances and
+// registers no scoped context, so the endpoints get one leased from the pool. The interceptor keys its pending messages
+// on the context's lease, so a pooled instance does not carry a failed request's messages into the next one.
+if (builder.Configuration.GetValue("Samples:PooledDbContextFactory", false))
+{
+    builder.Services.AddPooledDbContextFactory<OrdersDbContext>((sp, options) => options
+        .UseNpgsql(connectionString)
+        .UseOutbox(sp));
+    builder.Services.AddScoped(sp => sp.GetRequiredService<IDbContextFactory<OrdersDbContext>>().CreateDbContext());
+}
+else
+{
+    builder.Services.AddDbContextFactory<OrdersDbContext>((sp, options) => options
+        .UseNpgsql(connectionString)
+        .UseOutbox(sp));
+}
 
 // The outbox store, for the admin endpoints only (dead letters, replay, backlog). This API runs no dispatcher:
 // it never calls AddOutboxProcessorBackgroundService, so it needs no publisher. Orders.Worker dispatches.

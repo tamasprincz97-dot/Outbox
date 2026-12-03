@@ -491,6 +491,30 @@ public sealed class KafkaOutboxPublisherTests(KafkaPublisherFixture fixture)
         }
     }
 
+    [Fact]
+    public async Task Linger_DefaultsToZero_WhenTheCallerSetNeitherName()
+    {
+        var config = new ProducerConfig { BootstrapServers = fixture.BootstrapServers };
+        await using var publisher = new KafkaOutboxPublisher(config, new KafkaOutboxPublisherOptions { Topic = "unused" });
+        // librdkafka's own default is 5 ms, which caps a one-message-per-batch dispatcher at about 200 batches per second.
+        Assert.Equal("0", publisher.Settings["linger.ms"]);
+        Assert.False(publisher.Settings.ContainsKey("queue.buffering.max.ms"));
+        Assert.Null(config.LingerMs);
+    }
+
+    [Theory]
+    [InlineData("linger.ms")]
+    [InlineData("queue.buffering.max.ms")]
+    public async Task Linger_KeepsTheCallersValue_UnderEitherName(string key)
+    {
+        var config = new ProducerConfig { BootstrapServers = fixture.BootstrapServers };
+        config.Set(key, "5");
+        await using var publisher = new KafkaOutboxPublisher(config, new KafkaOutboxPublisherOptions { Topic = "unused" });
+        Assert.Equal("5", publisher.Settings[key]);
+        // The two names are aliases; adding the other would override the caller's value.
+        Assert.Single(publisher.Settings.Keys, name => name is "linger.ms" or "queue.buffering.max.ms");
+    }
+
     [Theory]
     [InlineData(ErrorCode.NoError, false, OutboxPublishStatus.Published)]
     [InlineData(ErrorCode.NoError, true, OutboxPublishStatus.Published)]

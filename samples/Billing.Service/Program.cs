@@ -35,14 +35,25 @@ dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
 await using var dispatchDataSource = dispatch.Build();
 
 var writerMode = Enum.Parse<OutboxWriterMode>(billing["WriterMode"] ?? nameof(OutboxWriterMode.Array)); // Array, Batch or Copy
+// Billing:CommitWithInsert (default false, the library default): see the OutboxOptions block below. Binary COPY has no batch to
+// carry COMMIT, so the library rejects Copy with it; fail here, at startup, with the switch names rather than at the first capture.
+var commitWithInsert = billing.GetValue("CommitWithInsert", false);
+if (commitWithInsert && writerMode == OutboxWriterMode.Copy)
+    throw new InvalidOperationException("Billing:CommitWithInsert=true needs Billing:WriterMode Array or Batch; Copy cannot commit with the insert.");
 builder.Services.AddOutboxStorageLayout(OutboxStorageLayout.Split);   // must match the database (outbox-split.sql)
 builder.Services.AddOutboxPartitioning();                             // must match OutboxPartitioning.EnableSql; runs maintenance
-// Completion: the default, DeleteMessage. No history: read published counts from the metrics.
+// Completion: the DeleteMessage opt-in (the library default is MarkProcessed since 0.1.1). This sample shows it: no
+// history, so read published counts from the metrics; smoke.sh checks that the billing outbox keeps no row.
+builder.Services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
 builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode, dispatchDataSource, OutboxDispatchConnections.Lanes);
 builder.Services.AddNpgsqlInboxServices(dataSource);
 builder.Services.Configure<OutboxOptions>(options =>
 {
     options.ConcurrentBatches = concurrentBatches;
+    // Billing:CommitWithInsert (default false, the library default) sends COMMIT in the outbox insert's round trip, one round
+    // trip less per capture. A harness arm, not a recommendation: see OutboxOptions.CommitWithInsert for the wider ambiguous
+    // window. The capture is safe to retry: its UPDATE matches only a pending payment.
+    options.CommitWithInsert = commitWithInsert;
     // The writers of this process wake the dispatcher in-process after each commit; the poll covers rows written elsewhere.
     options.PollInterval = TimeSpan.FromSeconds(2);
     // InboxRetentionDuration must cover every way a message can come again, FailedRetentionDuration of the producer included

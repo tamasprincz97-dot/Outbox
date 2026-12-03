@@ -405,7 +405,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         RabbitMqWireFormat? sendingWire = null;
         try
         {
-            await channel.SendLock.AcquireAsync(ct);
+            await channel.SendLock.WaitAsync(ct);
             try
             {
                 // The lock keeps every other send off the channel, so the run's sequence numbers follow this one.
@@ -644,32 +644,32 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
                 return true;
             case RabbitMqFormatDestinationException { OwnMessage: var own } when (own || alone) && wire?.ExchangeName is { Length: > 0 } exchange:
                 MarkMissing(exchange);
-                result = wire.Missing($"The exchange '{exchange}' does not exist. " + OutboxErrorText.Describe(ex));
+                result = wire.Missing(OutboxErrorText.Describe($"The exchange '{exchange}' does not exist. ", ex));
                 return true;
             // Others were in flight too, so the close may be theirs: republished alone, each finds out.
             case RabbitMqFormatDestinationException:
-                result = OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                result = OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // A send on a channel that a 404 closed before its shutdown was handled: the message that closed it may have been a
             // format's, so this one is republished alone rather than taken for the publisher's own exchange.
             case AlreadyClosedException closed when _wire is not null && closed.ShutdownReason?.ReplyCode == Constants.NotFound:
-                result = OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                result = OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // The publisher's own exchange is fixed, so these two replies mean no message can be sent.
             case OperationInterruptedException interrupted:
                 result = interrupted.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
                     ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
-                    : OutboxPublishResult.Interrupted(OutboxErrorText.Describe(ex));
+                    : OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
             // the dispatcher charges a return only when another message of the batch was confirmed; otherwise it is an outage.
             // A format's queue that does not exist, or a format's exchange with nothing bound: the message's own failure.
             case PublishReturnException when wire?.ExchangeName is not null:
-                result = wire.Missing("The broker returned the message as unroutable: its queue does not exist, or nothing is bound to its exchange. " +
-                                      OutboxErrorText.Describe(ex));
+                result = wire.Missing(OutboxErrorText.Describe(
+                    "The broker returned the message as unroutable: its queue does not exist, or nothing is bound to its exchange. ", ex));
                 return true;
             case PublishReturnException:
-                result = OutboxPublishResult.Unavailable("The broker returned the message as unroutable. " + OutboxErrorText.Describe(ex));
+                result = OutboxPublishResult.Unavailable(OutboxErrorText.Describe("The broker returned the message as unroutable. ", ex));
                 return true;
             // A broker nack belongs to this message.
             case PublishException:

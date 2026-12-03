@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # The runs that are still owed after the workstation run of 2026-11-27, one block at a time, on the owner's Windows desktop
-# (Git Bash). The guide: docs/performance/remaining-runs-windows-guide.md. Each block checks the shell it needs:
+# (Git Bash). The steps and their order: docs/performance/measurement-plan-2026-12-02.md, section 4 (the Windows guide
+# that used to be cited here is on the owner's desktop only, in no ref). Each block checks the shell it needs:
 #   unpinned  a plain Git Bash: the BenchmarkDotNet host stays off the reserved cores, and MICRO_AFFINITY pins the
 #             measured processes (micro, bdn, protopromise; Docker stopped)
-#   pinned    a Git Bash started with `start /affinity 555000` (guide, step 3): it and every process it starts run on
-#             one logical processor of each core of the second CCD, while the brokers' VM stays on the first
+#   pinned    a Git Bash started from cmd with `start /affinity 555000` and the path to git-bash.exe: it and every
+#             process it starts run on one logical processor of each core of the second CCD, while the brokers' VM stays
+#             on the first
 #   linux     the quiet Linux host (docs/performance/measurement-plan-2026-12-02.md): gates.py reads /proc/stat, and a
 #             time gate is decided only there
 #
@@ -39,7 +41,7 @@ affinity() { powershell.exe -NoProfile -Command '[Diagnostics.Process]::GetCurre
 need() {
   local current; current=$(affinity)
   if [ "$1" = pinned ] && [ "$current" != "$pinned_mask" ]; then
-    echo "block $block needs the pinned shell (affinity $pinned_mask), this one has $current; see the guide, step 3" >&2; exit 2
+    echo "block $block needs the pinned shell (affinity $pinned_mask), this one has $current; start one with start /affinity 555000 (see this script's header)" >&2; exit 2
   fi
   if [ "$1" = unpinned ] && [ "$current" = "$pinned_mask" ]; then
     echo "block $block needs a plain shell: here the BenchmarkDotNet host would share the measured cores" >&2; exit 2
@@ -90,7 +92,7 @@ no_docker() {
 
 # BenchmarkDotNet finds two projects with one name when a worktree sits inside this folder.
 if git worktree list --porcelain | sed -n 's/^worktree //p' | grep -v "^$(git rev-parse --show-toplevel)\$" | grep -q "^$(git rev-parse --show-toplevel)/"; then
-  echo "a git worktree lies inside this checkout; run from a checkout outside it (guide, step 1)" >&2; exit 2
+  echo "a git worktree lies inside this checkout; run from a checkout outside it (measurement plan, section 2.1)" >&2; exit 2
 fi
 
 mark start
@@ -132,7 +134,7 @@ case $block in
       --session "$results/micro-n24/session" || true
     ;;
   protopromise)
-    # D11, optional: P01 to P06 on the tuned desktop, ten rounds (about two hours).
+    # D11, optional: P01, P03, P04 and P06 on the tuned desktop, ten rounds (about two hours).
     need unpinned; no_docker
     [ ! -e results ] || { echo "move ./results aside first: ci/micro-measure.sh writes there" >&2; exit 2; }
     MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' OUTBOX_MICRO_ROUNDS=10 MICRO_MAX_ROUNDS=10 MICRO_AFFINITY=$micro_mask bash ci/micro-measure.sh
@@ -175,7 +177,7 @@ case $block in
     done
     ;;
   e17)
-    # U9, the Dekaf batch flush: R7 of the guide, on a fresh broker.
+    # U9, the Dekaf batch flush: R7 of docs/performance/unmeasured-items-benchmark-guide.md, on a fresh broker.
     need pinned
     services kafka
     dotnet run -c Release --no-build --project benchmarks/Experiments/e17-kafka-clients -- --paths batch,window --lanes 1,4 --rounds 10 > "$results/e17-plain.txt"
@@ -231,16 +233,22 @@ case $block in
     ;;
   e5pin)
     # Plan B11: autovacuum while one session holds its transaction open for PublishBatchTimeout + 30 s (60 s), as a hung
-    # lane does, with the shipped autovacuum settings; then the same without the pin. MarkProcessed only: E5 has no
-    # completion option. E5 starts its own PostgreSQL per process, so the compose containers go.
+    # lane does, with the shipped autovacuum settings; then the same without the pin. Each with MarkProcessed and with
+    # DeleteMessage (--completion mark|delete), and each with the unbounded and the after-last claim (--claim, plan A11):
+    # eight sets, about 4 hours. Compare within one completion mode, not across. E5 starts its own PostgreSQL per
+    # process, so the compose containers go.
     need pinned
     docker compose -f "$compose" down -v
     dotnet build benchmarks/Experiments/e5-autovacuum "${build[@]}"
-    for pin in 60 0; do
-      dotnet run -c Release --no-build --project benchmarks/Experiments/e5-autovacuum -- --arms shipped --processes 6 \
-        --duration 240 --pin-seconds "$pin"
-      latest=$(ls -td benchmarks/Experiments/e5-autovacuum/results/*/ | head -1)
-      cp -r "$latest" "$results/e5pin-$pin"
+    for completion in mark delete; do
+      for claim in unbounded after-last; do
+        for pin in 60 0; do
+          dotnet run -c Release --no-build --project benchmarks/Experiments/e5-autovacuum -- --arms shipped --processes 6 \
+            --duration 240 --pin-seconds "$pin" --completion "$completion" --claim "$claim"
+          latest=$(ls -td benchmarks/Experiments/e5-autovacuum/results/*/ | head -1)
+          cp -r "$latest" "$results/e5pin-$completion-$claim-$pin"
+        done
+      done
     done
     ;;
   u12)

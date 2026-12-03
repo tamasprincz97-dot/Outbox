@@ -7,6 +7,8 @@ split. The library has since removed the same allocations in its own way (the 20
 column is not this code. The harness was ported to the current packages and builds; nothing here is re-measured on
 them, and the dispatch tables describe a dispatcher that still used `Parallel.ForAsync`.
 
+Status (2026-12-02): two items of "Not removed, with the reason" changed since: `Parallel.ForAsync` was replaced by the B1 publish window, and a batch's three deadline sources are one reused `OutboxPhaseDeadline` (release notes, 2026-11-12 entries).
+
 Harness: `benchmarks/Experiments/e15-pipeline-allocations`.
 
 ## Result

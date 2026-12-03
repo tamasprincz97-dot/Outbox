@@ -2,6 +2,7 @@ using CommunityToolkit.Diagnostics;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using RabbitMQ.AMQP.Client;
@@ -183,6 +184,10 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// Opens a connection from <paramref name="settings"/> that the publisher owns, and opens the link of
     /// <c>options.RoutingKey</c> on it, so a missing exchange fails here and not at the first publish.
     /// </summary>
+    /// <remarks>
+    /// After the open, one management request (information on a queue named <c>princz-outbox-link-check</c>, usually
+    /// answered "not found") makes sure that a detach the broker sent right after its attach has been read.
+    /// </remarks>
     /// <exception cref="ArgumentException">The exchange and the routing key are both empty, or the content type is blank.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><c>MaxMessageBytes</c> or <c>QueueFullRetryDelay</c> is negative.</exception>
     /// <exception cref="PublisherException">The link could not be opened; the connection is closed again.</exception>
@@ -218,18 +223,59 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         var publisher = new RabbitMqAmqp10OutboxPublisher(connect, options, send);
         publisher._connection = await connect(ct);
         publisher._connection.ChangeState += publisher.OnConnectionStateChanged;
-        FailedOpen? failed;
-        try { failed = (await publisher.OpenAsync(publisher._defaultLink, ct)).Failed; }
+        Exception? error;
+        try
+        {
+            var (sender, failed) = await publisher.OpenAsync(publisher._defaultLink, ct);
+            error = sender is null ? failed?.Error : await RefusedAfterAttachAsync(sender, ct);
+        }
         catch
         {
             await CloseQuietlyAsync(publisher.Connection);
             throw;
         }
-        if (failed is null) return publisher;
+        if (error is null) return publisher;
         await CloseQuietlyAsync(publisher.Connection);
-        ExceptionDispatchInfo.Throw(failed.Error);
+        ExceptionDispatchInfo.Throw(error);
         return publisher;
     }
+
+    // RabbitMQ.AMQP.Client 1.4.1 keeps the native link here and exposes neither its state nor the broker's attach. Read
+    // only; a client without the field skips the check (RabbitMqAmqp10OutboxPublisherTests pins it for 1.4.1).
+#pragma warning disable S3011 // The only way to the link's state; nothing is written through it.
+    internal static readonly FieldInfo? NativeSenderLink =
+        typeof(AmqpPublisher).GetField("_senderLink", BindingFlags.Instance | BindingFlags.NonPublic);
+#pragma warning restore S3011
+
+    /// <summary>
+    /// The error of a link that the broker answered with an attach and then refused, or null when the link is attached.
+    /// </summary>
+    /// <remarks>
+    /// RabbitMQ refuses a link to a missing exchange with an attach that has no target, followed by a detach. The client
+    /// completes the open on the attach and checks the link's state once, so an open whose detach has not been read by then
+    /// succeeds, and the first publish fails instead. The broker writes the detach before anything it sends later, so after a
+    /// management request on the same connection has been answered the detach has been read. Only the first open pays the
+    /// round trip; a later open that meets this race fails at its first send, which the outcomes already classify.
+    /// </remarks>
+    private static async ValueTask<Exception?> RefusedAfterAttachAsync(Sender sender, CancellationToken ct)
+    {
+        // A publisher of a test double has no native link.
+        if (sender.Publisher is not AmqpPublisher client || NativeSenderLink?.GetValue(client) is not global::Amqp.Link link) return null;
+        if (link.LinkState == global::Amqp.LinkState.Attached)
+        {
+            // Any answer will do, a missing queue's included; the request only orders the reads. Only the caller's cancellation
+            // ends the open: the client's own request timeout (1.4.1) also ends in an OperationCanceledException, of a linked
+            // token, and is swallowed like any other failed request.
+            try { await sender.Connection.Management().GetQueueInfoAsync(OrderingProbeQueue, ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { }
+        }
+        if (link.LinkState == global::Amqp.LinkState.Attached) return null;
+        // The client's own text for an open it saw fail, so the failure reads the same either way.
+        return new PublisherException(
+            $"{sender.Publisher} Failed to create sender link. Link state is not attached, error: {link.Error?.ToString() ?? "unknown"}");
+    }
+
+    private const string OrderingProbeQueue = "princz-outbox-link-check";
 
     /// <summary>For tests: the connection the publisher uses now.</summary>
     internal IConnection Connection => Volatile.Read(ref _connection);
@@ -634,7 +680,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     {
         // The client gives no error code, only text: its whole exception, with the stack and the connection settings.
         var message = error.Message;
-        var text = OutboxErrorText.Describe(error);
+        string text;
         if (message.LastIndexOf("error: ", StringComparison.Ordinal) is >= 0 and var at)
         {
             var line = message.AsSpan(at + "error: ".Length);
@@ -642,6 +688,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             text = $"Failed to create sender link to exchange '{link.Exchange}', routing key '{link.RoutingKey}': {line}";
             text = OutboxErrorText.Cap(text);
         }
+        else text = OutboxErrorText.Describe(error);
         return targetGone ? Amqp10Outcomes.TargetGone(text, OnlyTarget) : OutboxPublishResult.Outage(text);
     }
 

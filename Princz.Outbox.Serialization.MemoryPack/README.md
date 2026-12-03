@@ -1,6 +1,6 @@
 # Optional MemoryPack serializer
 
-Reference this project explicitly; the package ID is `Princz.Outbox.Serialization.MemoryPack`. This change does not publish a NuGet package.
+Reference this package explicitly; the package ID is `Princz.Outbox.Serialization.MemoryPack`. It is published with the other Princz.Outbox packages, at the same version, and requires the Princz.Outbox packages it depends on at exactly that version.
 
 ```csharp
 services.AddMemoryPackSerializer();

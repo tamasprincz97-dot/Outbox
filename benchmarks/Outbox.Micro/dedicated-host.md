@@ -39,6 +39,10 @@ git fetch origin 6c89de58addd0efd2371798043db7cecc3b31193
 The second command fetches the commit before the audit, which the dispatcher session uses as its base. The measure
 script builds before it measures, so there is no separate build step.
 
+Remove any git worktree inside the repository folder (`git worktree list`), or run from a worktree outside it and pass
+the project explicitly. A nested one, such as `artifacts/leased-baseline` (which `benchmarks/LeasedBaseline.props`
+creates), gives BenchmarkDotNet two projects with one name.
+
 ## Step 2: quiet the machine
 
 Do this for every class above `shared`.

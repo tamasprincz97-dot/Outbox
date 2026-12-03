@@ -95,7 +95,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 #pragma warning disable S2292 // Configure writes these fields after construction, which an init-only auto-property does not allow.
     /// <summary>
     /// What a published message's save does (<see cref="OutboxCompletion"/>); retention follows it. Retries and dead letters
-    /// are the same in every mode. Set once, when the store is built. Default DeleteMessage.
+    /// are the same in every mode. Set once, when the store is built. Default MarkProcessed.
     /// </summary>
     public OutboxCompletion Completion { get => _completion; init => _completion = value; }
 
@@ -120,7 +120,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     public ILogger? Logger { get => _logger; init => _logger = value; }
 #pragma warning restore S2292
 
-    private OutboxCompletion _completion = OutboxCompletion.DeleteMessage;
+    private OutboxCompletion _completion = OutboxCompletion.MarkProcessed;
     private OutboxStorageLayout _layout;
     private OutboxPartitioning? _partitioning;
     private TimeProvider _timeProvider = TimeProvider.System;

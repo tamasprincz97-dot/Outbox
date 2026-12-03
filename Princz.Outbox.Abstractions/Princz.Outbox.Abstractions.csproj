@@ -9,7 +9,6 @@
 
     <PackageId>Princz.Outbox.Abstractions</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Contracts of Princz.Outbox: the event interfaces and ids, and the interfaces a storage, publisher, serializer or inbox repository implements. No hosting, database or broker dependency.</Description>
     <PackageTags>outbox;inbox;transactional;messaging;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

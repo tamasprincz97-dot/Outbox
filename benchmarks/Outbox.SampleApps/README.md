@@ -49,9 +49,13 @@ Each percentile is computed per round; the table shows the median of the rounds 
 
 - Everything runs on one machine: the apps, PostgreSQL, RabbitMQ and the generator compete for CPU. On a small VM the
   numbers say where time goes, not what a deployment would reach. Decide nothing from one host's run
-  (`.claude/rules/benchmarks.md`).
+  ([benchmark-rules.md](../../docs/performance/benchmark-rules.md); then the earlier benchmark rules file, deleted in `c685dd8`).
 - The samples run with their own settings (`samples/compose.yml`: stock PostgreSQL 17 with `fsync` and
   `synchronous_commit` on; the worker's and billing's `OutboxOptions` as in their `Program.cs`).
+- `run.sh` sets none of the apps' switches ([samples/README.md](../../samples/README.md), "Switches"); an arm sets them
+  as environment variables before `run.sh`, which the apps inherit (for example `Billing__CommitWithInsert=true`).
+  `Billing:CommitWithInsert` `true` works with `Billing:WriterMode` `Array` or `Batch` only: binary COPY cannot carry the
+  COMMIT, so `Copy` with `true` stops Billing.Service at startup with an `InvalidOperationException`.
 - `enqueued` has 1 ms resolution, and is when the event object was made, before the producer's commit. The commit
   itself is inside the client's request latency.
 - There is no A/B control in this harness: it measures the samples, not a change. A change to the library is compared

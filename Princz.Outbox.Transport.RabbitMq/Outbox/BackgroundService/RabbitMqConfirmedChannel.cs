@@ -1,7 +1,6 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
-using DotNext.Threading;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
 using RabbitMQ.Client.Exceptions;
@@ -19,7 +18,10 @@ namespace Princz.Outbox.Transport.RabbitMq;
 /// <see cref="PublishReturnException"/> and a closed channel an <see cref="OperationInterruptedException"/>, except a 404 with a
 /// wire format's message in flight, which is a <see cref="RabbitMqFormatDestinationException"/>.
 /// </remarks>
-#pragma warning disable CA1001 // Disposing the send lock under a late publish would throw instead of reporting the closed channel.
+// The send lock is never disposed. SemaphoreSlim.Dispose does not wake a queued sender (it would wait until its token fires),
+// and a late publish would throw ObjectDisposedException instead of reporting the closed channel. Without AvailableWaitHandle
+// the semaphore holds no kernel handle, so leaving it to the GC releases nothing.
+#pragma warning disable CA1001 // See above: the send lock is deliberately not disposed.
 internal sealed class RabbitMqConfirmedChannel
 #pragma warning restore CA1001
 {
@@ -32,7 +34,9 @@ internal sealed class RabbitMqConfirmedChannel
     private readonly Stack<ConfirmWaiter> _free = new();
     // Reading the next sequence number and sending must not interleave with another send on this channel.
     // ponytail: one send at a time per channel; the client serializes frame writes per connection anyway.
-    private readonly AsyncExclusiveLock _send = new();
+    // A queued sender leaves on its own token (OperationCanceledException). Release hands the lock to the oldest waiter and runs
+    // its continuation asynchronously. A release without a hold throws SemaphoreFullException, so every path pairs exactly.
+    private readonly SemaphoreSlim _send = new(1, 1);
     private ShutdownEventArgs? _closed;
     // The close was a 404 with a wire format's message in flight: a later send on this channel is interrupted, not an outage.
     private bool _closedByFormat;
@@ -65,7 +69,7 @@ internal sealed class RabbitMqConfirmedChannel
     /// Held while sending. A caller that sends a run of messages itself takes it once, reads the channel's next sequence
     /// number once and gives each message the following number through <see cref="Arm"/>: nothing else sends meanwhile.
     /// </summary>
-    internal AsyncExclusiveLock SendLock => _send;
+    internal SemaphoreSlim SendLock => _send;
 
     /// <summary>
     /// Hands an armed message to the client. With zero-copy on and a leased message, the client reads the batch's memory
@@ -94,7 +98,7 @@ internal sealed class RabbitMqConfirmedChannel
         string type, RabbitMqWireFormat? wire, OutboxStoredMessage message, CancellationToken ct)
     {
         ConfirmWaiter waiter;
-        await _send.AcquireAsync(ct);
+        await _send.WaitAsync(ct);
         try
         {
             var sequence = await Channel.GetNextPublishSequenceNumberAsync(ct);
@@ -122,7 +126,8 @@ internal sealed class RabbitMqConfirmedChannel
         string type, RabbitMqWireFormat? wire, in OutboxStoredMessage message, CancellationToken ct, out ValueTask rest)
     {
         rest = default;
-        if (!_send.TryAcquire())
+        // Never waits, so it takes no token (as DotNext's TryAcquire did); the steps below observe ct.
+        if (!_send.Wait(0, CancellationToken.None))
         {
             rest = SendAsync(exchange, routingKey, contentType, contentEncoding, type, wire, message, ct);
             return null;

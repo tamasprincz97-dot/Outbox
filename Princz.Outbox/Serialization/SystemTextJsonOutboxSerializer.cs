@@ -12,6 +12,9 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
 
     private readonly JsonSerializerOptions _options = jsonSerializerOptions;
 
+    /// <summary>The options it serializes with, for the wire formats' start-up check.</summary>
+    internal JsonSerializerOptions Options => _options;
+
     // The writer's options win over the serializer options for escaping and indentation, so they come from them: the buffer
     // path then writes the same bytes as SerializeToUtf8Bytes.
     private readonly JsonWriterOptions _writerOptions = new()

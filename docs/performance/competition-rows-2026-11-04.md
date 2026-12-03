@@ -1,5 +1,10 @@
 # One-trip commit and publish-after-commit rows: results, 2026-11-04
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. In the comparison of 2026-11-11 (one
+shared workstation, OS and CPU not recorded) `PrinczArrayOneTrip` allocates 3,000 B at 512 B batch 1, not 5,640 B
+([comparison-2026-11-11.md](comparison-2026-11-11.md)). The publish-after-commit rows were removed with the
+committed-memory mode (`b1c94aa`). The note on crash behaviour of the one-trip path still stands.
+
 **Note, 2026-11-05:** these figures predate commits `1c78870` to `66d16f7`, so re-run them on the current branch. The batch-1 after-commit rows are serial and call the dispatcher directly, so they are a best case: with 16 concurrent producers saving single messages, only 6% to 13% of messages used the queue.
 
 These are the first two items in the build order of an internal competition research run, which is not in this repository. Results are from five separate runs on one Windows host, with PostgreSQL 17 and RabbitMQ 4 in Docker. They haven't been measured on GitHub's runners, which have disagreed with local runs before.

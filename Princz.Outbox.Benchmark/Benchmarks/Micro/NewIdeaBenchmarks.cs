@@ -276,27 +276,22 @@ public class N08_TypeIdCache : MicroBenchmark
 /// it carries. Both are copies of SystemTextJsonOutboxSerializer's writer handling, before and after the change: the
 /// library's writer options and the parking reset on return. One thread here, so the sharing itself is not shown.
 /// </summary>
+/// <remarks>
+/// Measurement plan B14: with per-type serializers one thread can alternate between serializer instances, and the slot holds
+/// one writer per thread, so the library creates a writer at each switch (the comment on its <c>t_writer</c> says so).
+/// <c>ControlAlternating</c> and <c>ThreadSlotAlternating</c> serialize once with each of two instances (two slot keys, two
+/// option sets: the defaults and <see cref="JsonSerializerDefaults.Web"/>) per operation, so every call switches instance;
+/// the pool arm has one pool per instance, as the library had. micro.py judges <c>ThreadSlotAlternating</c> against
+/// <c>ControlAlternating</c>, not against <c>Control</c>. A writer per switch shows as allocation in the alternating arm.
+/// </remarks>
 public class N09_JsonWriterSlot : MicroBenchmark
 {
     private sealed record Order(Guid Id, string Customer, int Quantity, decimal Total);
 
-    private static readonly JsonSerializerOptions Options = JsonSerializerOptions.Default;
-
-    private static readonly JsonWriterOptions WriterOptions = new()
+    // The library's policy before N09: each serializer instance had a pool of writers with its options.
+    private sealed class WriterPolicy(JsonWriterOptions options) : PooledObjectPolicy<Utf8JsonWriter>
     {
-        Encoder = Options.Encoder,
-        Indented = Options.WriteIndented,
-        IndentCharacter = Options.IndentCharacter,
-        IndentSize = Options.IndentSize,
-        NewLine = Options.NewLine,
-        MaxDepth = Options.MaxDepth,
-        SkipValidation = true,
-    };
-
-    // The library's policy before N09.
-    private sealed class WriterPolicy : PooledObjectPolicy<Utf8JsonWriter>
-    {
-        public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, WriterOptions);
+        public override Utf8JsonWriter Create() => new(ParkingBuffer.Instance, options);
 
         public override bool Return(Utf8JsonWriter writer)
         {
@@ -320,51 +315,86 @@ public class N09_JsonWriterSlot : MicroBenchmark
         public Span<byte> GetSpan(int sizeHint = 0) => throw new InvalidOperationException("The parked JSON writer cannot be written to.");
     }
 
+    /// <summary>What one serializer instance holds for its writers: its options, its pool (before) and its slot key (after).</summary>
+    private sealed class Instance
+    {
+        public Instance(JsonSerializerOptions options)
+        {
+            Options = options;
+            WriterOptions = new JsonWriterOptions
+            {
+                Encoder = options.Encoder,
+                Indented = options.WriteIndented,
+                IndentCharacter = options.IndentCharacter,
+                IndentSize = options.IndentSize,
+                NewLine = options.NewLine,
+                MaxDepth = options.MaxDepth,
+                SkipValidation = true,
+            };
+            Pool = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy(WriterOptions));
+        }
+
+        public JsonSerializerOptions Options { get; }
+        public JsonWriterOptions WriterOptions { get; }
+        public ObjectPool<Utf8JsonWriter> Pool { get; }
+        public object SlotKey { get; } = new();
+    }
+
     [ThreadStatic] private static Utf8JsonWriter? t_writer;
     [ThreadStatic] private static object? t_owner;
-    private readonly object _slotKey = new();
-    private readonly ObjectPool<Utf8JsonWriter> _writers = new DefaultObjectPool<Utf8JsonWriter>(new WriterPolicy());
+    private readonly Instance _first = new(JsonSerializerOptions.Default);
+    private readonly Instance _second = new(new JsonSerializerOptions(JsonSerializerDefaults.Web));
     private readonly System.Buffers.ArrayBufferWriter<byte> _buffer = new(1024);
     private readonly Order _order = new(Guid.CreateVersion7(), "Contoso", 3, 129.90m);
 
     [Benchmark(Baseline = true)]
-    public int Control()
+    public int Control() => Pooled(_first);
+
+    [Benchmark]
+    public int ThreadSlot() => Slotted(_first);
+
+    [Benchmark]
+    public int ControlAlternating() => Pooled(_first) + Pooled(_second);
+
+    [Benchmark]
+    public int ThreadSlotAlternating() => Slotted(_first) + Slotted(_second);
+
+    private int Pooled(Instance instance)
     {
         _buffer.ResetWrittenCount();
-        var writer = _writers.Get();
+        var writer = instance.Pool.Get();
         try
         {
             writer.Reset(_buffer);
-            JsonSerializer.Serialize(writer, _order, Options);
+            JsonSerializer.Serialize(writer, _order, instance.Options);
         }
-        finally { _writers.Return(writer); }
+        finally { instance.Pool.Return(writer); }
         return _buffer.WrittenCount;
     }
 
-    [Benchmark]
-    public int ThreadSlot()
+    private int Slotted(Instance instance)
     {
         _buffer.ResetWrittenCount();
-        var writer = Rent(_buffer);
+        var writer = Rent(instance, _buffer);
         try
         {
-            JsonSerializer.Serialize(writer, _order, Options);
+            JsonSerializer.Serialize(writer, _order, instance.Options);
         }
-        finally { Return(writer); }
+        finally { Return(instance, writer); }
         return _buffer.WrittenCount;
     }
 
     // The library's Rent and Return after N09.
-    private Utf8JsonWriter Rent(System.Buffers.IBufferWriter<byte> destination)
+    private static Utf8JsonWriter Rent(Instance instance, System.Buffers.IBufferWriter<byte> destination)
     {
         var writer = t_writer;
-        if (writer is null || !ReferenceEquals(t_owner, _slotKey)) return new Utf8JsonWriter(destination, WriterOptions);
+        if (writer is null || !ReferenceEquals(t_owner, instance.SlotKey)) return new Utf8JsonWriter(destination, instance.WriterOptions);
         t_writer = null;
         writer.Reset(destination);
         return writer;
     }
 
-    private void Return(Utf8JsonWriter writer)
+    private static void Return(Instance instance, Utf8JsonWriter writer)
     {
         try
         {
@@ -374,7 +404,7 @@ public class N09_JsonWriterSlot : MicroBenchmark
         {
             return;
         }
-        t_owner = _slotKey;
+        t_owner = instance.SlotKey;
         t_writer = writer;
     }
 }

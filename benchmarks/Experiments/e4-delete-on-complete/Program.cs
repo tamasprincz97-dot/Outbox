@@ -6,6 +6,8 @@
 // results/report.md, results/runs.csv, results/samples.csv, results/cleanup.csv and results/environment.json.
 // Options (defaults): --reps 3 --payloads 512,8192 --arms update,delete --rate 1000 --warmup 10 --seconds 45
 //   --backlog 10000 --cleanup-interval 10 --retention 0 --parallelism 32 --concurrent-batches 1 --output <project>/results
+// Arms: update and delete run the harness prototype store (ExperimentStore.cs); lib-mark, lib-delete and lib-inline run
+// the library's NpgsqlPooledOutboxStore with AddOutboxCompletion(MarkProcessed | DeleteMessage | DeleteInline).
 // Connection strings: OUTBOX_COMPARISON_CONNECTION and OUTBOX_COMPARISON_AMQP, same defaults as benchmarks/Outbox.Tuning.
 using CommunityToolkit.Diagnostics;
 using System.Diagnostics;
@@ -96,6 +98,7 @@ internal static class Program
         var reps = IntArg("--reps", 3);
         var payloads = Arg("--payloads", "512,8192").Split(',').Select(int.Parse).ToArray();
         var arms = Arg("--arms", "update,delete").Split(',');
+        foreach (var arm in arms) _ = ArmCompletion(arm); // reject an unknown arm before the first run
         var output = Path.GetFullPath(Arg("--output", Path.Combine(ProjectDirectory(), "results")));
         Directory.CreateDirectory(output);
         var perRun = IntArg("--warmup", 10) + IntArg("--seconds", 45) + 15;
@@ -127,7 +130,7 @@ internal static class Program
                 result ??= Failed(arm, payloads[p], rep, order, $"child exited with {exit} and wrote no result");
                 runs.Add(result);
                 order++;
-                await WriteOutputs(output, runs, environment);
+                await WriteOutputs(output, runs, environment, arms);
             }
         }
         Console.WriteLine($"Report: {Path.Combine(output, "report.md")}");
@@ -153,7 +156,7 @@ internal static class Program
     private static async Task<int> Child()
     {
         var arm = Arg("--arm", "update");
-        if (arm is not ("update" or "delete")) ThrowHelper.ThrowArgumentException("--arm must be update or delete");
+        _ = ArmCompletion(arm);
         var payload = IntArg("--payload", 512);
         var rep = IntArg("--rep", 0);
         var order = IntArg("--order", 0);
@@ -172,6 +175,16 @@ internal static class Program
             return 1;
         }
     }
+
+    /// <summary>null for the prototype arms (update, delete); the library completion mode for the lib-* arms.</summary>
+    private static OutboxCompletion? ArmCompletion(string arm) => arm switch
+    {
+        "update" or "delete" => null,
+        "lib-mark" => OutboxCompletion.MarkProcessed,
+        "lib-delete" => OutboxCompletion.DeleteMessage,
+        "lib-inline" => OutboxCompletion.DeleteInline,
+        _ => ThrowHelper.ThrowArgumentException<OutboxCompletion?>($"Unknown arm '{arm}': use update, delete, lib-mark, lib-delete or lib-inline."),
+    };
 
     private static async Task<RunResult> Measure(string arm, int payloadBytes, int rep, int order)
     {
@@ -242,8 +255,18 @@ internal static class Program
             services.AddLogging(b => b.SetMinimumLevel(LogLevel.Warning));
             services.AddSingleton<IOutboxSerializer>(serializer);
             services.AddSingleton<IOutboxPublisher>(publisher);
-            services.AddSingleton<IOutboxStore>(new ExperimentStore(dispatchSource, deleteOnComplete: arm == "delete"));
-            services.AddNpgsqlOutboxServices(producerSource, OutboxWriterMode.Array);
+            if (ArmCompletion(arm) is { } completion)
+            {
+                // The library's store, as an application registers it: NpgsqlPooledOutboxStore on the dispatch source,
+                // with the completion mode set through AddOutboxCompletion.
+                services.AddOutboxCompletion(completion);
+                services.AddNpgsqlOutboxServices(producerSource, OutboxWriterMode.Array, dispatchSource, OutboxDispatchConnections.Pooled);
+            }
+            else
+            {
+                services.AddSingleton<IOutboxStore>(new ExperimentStore(dispatchSource, deleteOnComplete: arm == "delete"));
+                services.AddNpgsqlOutboxServices(producerSource, OutboxWriterMode.Array);
+            }
             services.AddOutboxProcessorBackgroundService();
             services.Configure<OutboxOptions>(o =>
             {
@@ -558,7 +581,7 @@ internal static class Program
         ("Autovacuum runs during the run", "runs", r => r.Autovacuums),
     ];
 
-    private static async Task WriteOutputs(string output, List<RunResult> runs, Dictionary<string, string?> environment)
+    private static async Task WriteOutputs(string output, List<RunResult> runs, Dictionary<string, string?> environment, string[] arms)
     {
         static string F(double v) => double.IsNaN(v) ? "" : v.ToString("0.###", CultureInfo.InvariantCulture);
         var csv = new StringBuilder("order,rep,arm,payload_bytes,wire_bytes,rate,window_s,produced_in_window,sustained_msg_s,producer_max_lag," +
@@ -588,34 +611,42 @@ internal static class Program
 
         var md = new StringBuilder();
         md.AppendLine("# E4: delete-on-complete vs UPDATE + cleanup").AppendLine();
-        md.AppendLine("Both arms run the same harness store (ExperimentStore.cs) and differ only in the completion statement: `update` sets processed_on_utc and a cleanup loop deletes processed rows; `delete` deletes the row on completion (the cleanup loop still runs and finds nothing).").AppendLine();
-        md.AppendLine("Each cell is min / **median** / max over fresh processes; the per-process values (sorted) show the distribution. Ratio = delete median / update median.").AppendLine();
+        md.AppendLine("Arms `update` and `delete` run the same harness store (ExperimentStore.cs) and differ only in the completion statement: `update` sets processed_on_utc and a cleanup loop deletes processed rows; `delete` deletes the row on completion. Arms `lib-mark`, `lib-delete` and `lib-inline` run the library's NpgsqlPooledOutboxStore with AddOutboxCompletion(MarkProcessed), (DeleteMessage) and (DeleteInline). The cleanup loop runs in every arm and finds nothing where rows are deleted on completion.").AppendLine();
+        var reference = arms[0];
+        md.AppendLine($"Each cell is min / **median** / max over fresh processes; the per-process values (sorted) follow the table. Ratio = arm median / {reference} median ({reference} is the first arm in --arms).").AppendLine();
         md.AppendLine("## Environment").AppendLine().AppendLine("| Item | Value |").AppendLine("|---|---|");
         foreach (var (key, value) in environment) md.AppendLine($"| {key} | {(value ?? "n/a").Replace("|", "\\|").Replace("\n", " ")} |");
         md.AppendLine();
         var ok = runs.Where(r => r.Error is null).ToList();
         foreach (var payload in ok.Select(r => r.PayloadBytes).Distinct().Order())
         {
-            var update = ok.Where(r => r.PayloadBytes == payload && r.Arm == "update").ToList();
-            var delete = ok.Where(r => r.PayloadBytes == payload && r.Arm == "delete").ToList();
+            var byArm = arms.Select(a => (Arm: a, Runs: ok.Where(r => r.PayloadBytes == payload && r.Arm == a).ToList())).Where(x => x.Runs.Count > 0).ToList();
             var wire = ok.First(r => r.PayloadBytes == payload).WireBytes;
-            md.AppendLine($"## {payload} B text ({wire} B JSON per message), update n={update.Count}, delete n={delete.Count}").AppendLine();
-            md.AppendLine("| Metric | Unit | update (min / median / max) | delete (min / median / max) | ratio | update values | delete values |");
-            md.AppendLine("|---|---|---|---|---:|---|---|");
+            md.AppendLine($"## {payload} B text ({wire} B JSON per message), {string.Join(", ", byArm.Select(x => $"{x.Arm} n={x.Runs.Count}"))}").AppendLine();
+            var others = byArm.Where(x => x.Arm != reference).ToList();
+            var refRuns = byArm.Where(x => x.Arm == reference).SelectMany(x => x.Runs).ToList();
+            md.AppendLine($"| Metric | Unit | {string.Join(" | ", byArm.Select(x => $"{x.Arm} (min / median / max)"))} |{string.Concat(others.Select(x => $" {x.Arm} / {reference} |"))}");
+            md.AppendLine($"|---|---|{string.Concat(byArm.Select(_ => "---|"))}{string.Concat(others.Select(_ => "---:|"))}");
+            var values = new StringBuilder();
             foreach (var (name, unit, get) in Metrics)
             {
-                var u = update.Select(get).Order().ToArray();
-                var d = delete.Select(get).Order().ToArray();
-                var ratio = u.Length > 0 && d.Length > 0 && Median(u) != 0 ? F(Median(d) / Median(u)) : "";
-                md.AppendLine($"| {name} | {unit} | {Summary(u)} | {Summary(d)} | {ratio} | {string.Join(", ", u.Select(F))} | {string.Join(", ", d.Select(F))} |");
+                var sorted = byArm.Select(x => x.Runs.Select(get).Order().ToArray()).ToList();
+                var refValues = refRuns.Select(get).Order().ToArray();
+                var ratios = others.Select(x =>
+                {
+                    var v = x.Runs.Select(get).Order().ToArray();
+                    return refValues.Length > 0 && v.Length > 0 && Median(refValues) != 0 ? F(Median(v) / Median(refValues)) : "";
+                });
+                md.AppendLine($"| {name} | {unit} | {string.Join(" | ", sorted.Select(Summary))} |{string.Concat(ratios.Select(r => $" {r} |"))}");
+                values.AppendLine($"- {name} ({unit}): {string.Join("; ", byArm.Select((x, i) => $"{x.Arm} {string.Join(", ", sorted[i].Select(F))}"))}");
             }
-            md.AppendLine();
+            md.AppendLine().AppendLine("Per-process values:").AppendLine().Append(values).AppendLine();
             md.AppendLine("n_dead_tup during the window (median across processes, by second since producer start):").AppendLine();
-            md.AppendLine("| s | update | delete |").AppendLine("|---:|---:|---:|");
-            foreach (var second in update.Concat(delete).SelectMany(r => r.Samples).Where(s => s.Phase == "measure").Select(s => (int)Math.Round(s.Seconds)).Distinct().Order().Where(s => s % 5 == 0))
+            md.AppendLine($"| s | {string.Join(" | ", byArm.Select(x => x.Arm))} |").AppendLine($"|---:|{string.Concat(byArm.Select(_ => "---:|"))}");
+            foreach (var second in byArm.SelectMany(x => x.Runs).SelectMany(r => r.Samples).Where(s => s.Phase == "measure").Select(s => (int)Math.Round(s.Seconds)).Distinct().Order().Where(s => s % 5 == 0))
             {
                 string At(List<RunResult> arm) => arm.Count == 0 ? "" : F(Median([.. arm.Select(r => r.Samples.Where(s => (int)Math.Round(s.Seconds) == second).Select(s => (double)s.DeadTup).DefaultIfEmpty(double.NaN).First()).Where(v => !double.IsNaN(v)).Order()]));
-                md.AppendLine($"| {second} | {At(update)} | {At(delete)} |");
+                md.AppendLine($"| {second} | {string.Join(" | ", byArm.Select(x => At(x.Runs)))} |");
             }
             md.AppendLine();
         }
@@ -639,7 +670,7 @@ internal static class Program
             - Cleanup = the library's processed-row DELETE (batches of 1000, MATERIALIZED + SKIP LOCKED) with `processed_on_utc < clock_timestamp() - retention`, on a shortened cadence. The library default runs every 300 s with 7 d retention; this run shortens both (see args) so cleanup actually works inside the window.
             - Shortened from the spec's 1 h to the window in args to fit the ~15 min budget; autovacuum (naptime 60 s by default) may run zero or one time per run, so this measures the short-term trend, not steady-state bloat. The 128 KiB payload from the spec is not run by default (pass --payloads 512,8192,131072).
             - Payload text is seeded random base64 (incompressible), so 8 KiB values are TOASTed out of line rather than pglz-compressed.
-            - The store is a harness prototype for both arms (no command pooling, payloads copied to byte[]), so absolute msg/s is below the library store; the comparison is between arms.
+            - The prototype store (update, delete) has no command pooling and copies payloads to byte[], so its absolute msg/s is below the library store's: compare update with delete, and the lib-* arms with each other. lib-inline deletes rows whose stored payload is at most 2,000 bytes and marks larger ones, which the cleanup loop then deletes.
             - One host shared by client, PostgreSQL and RabbitMQ.
             - statements.csv and relations.csv are written per run (run = order-arm-payload): pg_stat_statements is reset at the start of the window (covers window, tail and drain); pgstatindex/pgstattuple relations are read at run end.
             """);

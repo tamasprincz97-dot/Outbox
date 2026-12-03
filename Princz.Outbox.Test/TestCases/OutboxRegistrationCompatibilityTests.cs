@@ -41,13 +41,13 @@ public class OutboxRegistrationCompatibilityTests
         Assert.Equal(100, provider.GetRequiredService<IOptions<OutboxOptions>>().Value.BatchSize);
     }
 
-    // null: no AddOutboxCompletion call, so the default (DeleteMessage). MarkProcessed is the opt-in back to the old default.
+    // null: no AddOutboxCompletion call, so the default (MarkProcessed, since 0.1.1). DeleteMessage was the 0.1.0 default.
     public static TheoryData<OutboxDispatchConnections, Type, OutboxCompletion?> ConnectionsAndCompletion() => new()
     {
         { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), null },
         { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), null },
-        { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.MarkProcessed },
-        { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.MarkProcessed },
+        { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.DeleteMessage },
+        { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.DeleteMessage },
         { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.DeleteInline },
         { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.DeleteInline },
     };
@@ -65,7 +65,7 @@ public class OutboxRegistrationCompatibilityTests
         await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
-        Assert.Equal(completion ?? OutboxCompletion.DeleteMessage, store.Completion);
+        Assert.Equal(completion ?? OutboxCompletion.MarkProcessed, store.Completion);
     }
 
     [Theory]
@@ -81,19 +81,19 @@ public class OutboxRegistrationCompatibilityTests
         await using var provider = services.BuildServiceProvider();
         var store = (NpgsqlOutboxStore)provider.GetRequiredService<IOutboxStore>();
         Assert.IsType(expected, store);
-        Assert.Equal(completion ?? OutboxCompletion.DeleteMessage, store.Completion);
+        Assert.Equal(completion ?? OutboxCompletion.MarkProcessed, store.Completion);
     }
 
     [Fact]
-    public void Completion_DefaultsToDeleteMessage_OnAStoreBuiltDirectly()
+    public void Completion_DefaultsToMarkProcessed_OnAStoreBuiltDirectly()
     {
         using var source = NpgsqlDataSource.Create(Unused);
         using var pooled = new NpgsqlPooledOutboxStore(source);
         using var lanes = new NpgsqlLaneOutboxStore(source, lanes: 2);
-        using var marking = new NpgsqlPooledOutboxStore(source) { Completion = OutboxCompletion.MarkProcessed };
-        Assert.Equal(OutboxCompletion.DeleteMessage, pooled.Completion);
-        Assert.Equal(OutboxCompletion.DeleteMessage, lanes.Completion);
-        Assert.Equal(OutboxCompletion.MarkProcessed, marking.Completion);
+        using var deleting = new NpgsqlPooledOutboxStore(source) { Completion = OutboxCompletion.DeleteMessage };
+        Assert.Equal(OutboxCompletion.MarkProcessed, pooled.Completion);
+        Assert.Equal(OutboxCompletion.MarkProcessed, lanes.Completion);
+        Assert.Equal(OutboxCompletion.DeleteMessage, deleting.Completion);
         // The enum's numbers stay as they were: configuration may store them.
         Assert.Equal(0, (int)OutboxCompletion.MarkProcessed);
         Assert.Equal(1, (int)OutboxCompletion.DeleteMessage);

@@ -1,5 +1,11 @@
 # Stack storage, native allocators and library evaluation — 2026-11-04
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. `OutboxWriterMode` now has three
+values (`Array`, `Batch`, `Copy`), and `Enum.IsDefined` runs once at registration
+(`NpgsqlOutboxServiceCollectionExtensions.cs:75`), not per unit of work. Of the next priorities, the producer
+INSERT+COMMIT and the completion plus next claim shipped as opt-ins (`CommitWithInsert`, `ClaimWithSave`); the JSON
+writer uses a per-thread writer (N09), not the object pool; the row-lock store is the only dispatcher (`b1c94aa`).
+
 Evaluation on the PR #4 working tree, branch `codex/performance-options`, based on `8b9207c`. The goal is less allocation and higher throughput while preserving durable business/outbox commits, fenced recovery and confirmed publication. Uploaded research and upstream claims were treated as evidence to check, not instructions to execute.
 
 **The clearest result is to reuse owners and buffers before changing allocators.** Every allocator reached zero steady-state managed allocation when its owner was retained, including ArrayPool. Native allocation did not establish a consistent speed advantage, and real asynchronous transport still allocated substantial managed memory. InlineArray frequently enlarged managed owners or suspended/captured state. Nino did not demonstrate an allocation advantage over existing binary codecs.

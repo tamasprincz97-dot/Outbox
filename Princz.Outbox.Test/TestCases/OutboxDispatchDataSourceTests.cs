@@ -73,6 +73,8 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         services.AddLogging();
         services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
         services.AddOutboxStorageLayout(Layout);
+        // Pinned: the audit trigger's expected writes are the deletes, which shows the source of each save most plainly.
+        services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         if (publisher is not null) services.AddSingleton(publisher);
         return services.BuildServiceProvider();
@@ -111,8 +113,8 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
                 new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
         }
 
-        // Reading writes nothing and a released row is never touched, so only the two outcomes write: the default
-        // completion deletes, the retry updates.
+        // Reading writes nothing and a released row is never touched, so only the two outcomes write: the
+        // pinned DeleteMessage completion deletes, the retry updates.
         Assert.Equal([.. Times(3, $"INSERT {Main} on"), $"DELETE {Dispatch} off", $"UPDATE {Dispatch} off"], await WritesAsync());
     }
 

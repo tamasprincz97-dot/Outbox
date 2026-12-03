@@ -1,5 +1,11 @@
 # COPY, one-trip insertion and CommandPool — 2026-11-04
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. The CommandPool adapter, its pins and
+the dispatch comparison harness were deleted in `03021df`, so "keep CommandPool opt-in" no longer applies. The one-trip
+producer commit shipped opt-in as `OutboxOptions.CommitWithInsert` ([options.md](options.md#committing-in-the-inserts-round-trip)).
+The `SharedArrayPool` retention finding came from the lease-era store; whether it is closed is owner decision O11 of
+[results-review-2026-12-02.md](results-review-2026-12-02.md).
+
 Follow-up on PR #4 after JSON writer reuse. This comparison separates producer database writes from dispatch storage, then checks dispatch choices through persistent, mandatory, confirmed RabbitMQ publication. Production code and defaults are unchanged in this round. The existing COPY writer and optional CommandPool integration remain selectable.
 
 **Result:** COPY is a workload-dependent bulk-write candidate; CommandPool lowers some isolated allocation but has no consistent confirmed-delivery throughput win here. The strongest allocation result came from runtime pool retention: about 98.4% lower allocation in the overlapping store workload and 38.7% lower allocation through the real publisher, with more retained memory and inconclusive latency results.

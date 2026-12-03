@@ -36,12 +36,16 @@ internal static class Program
         var output = Path.GetFullPath(Arg("--output", "artifacts/codec-streaming/codec.json"));
         if (chars < 1 || iterations < 1 || minimumMilliseconds < 0 || concurrency is < 1 or > 64) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args));
         var text = Text(chars, entropy);
-        var codec = CreateCodec(name, text);
+        var (codec, expectedEncoding) = CreateCodec(name, text);
         using var writer = new ReusableWriter();
         codec.Write(writer);
         var wire = writer.WrittenMemory.ToArray();
         Validate(codec.Decode(wire), text);
-        var checks = new List<string> { "generic-buffer-writer-encode;runtime-type-memory-decode;exact-guid-number-and-full-text-roundtrip" };
+        // The arm name must match what is measured: a library default change cannot silently turn an LZ4 arm plain.
+        if (expectedEncoding is { } expected && codec.Encoding != expected)
+            ThrowHelper.ThrowInvalidOperationException($"Codec {name} wrote {codec.Encoding}, expected {expected}.");
+        var encoding = codec.Encoding.ToString();
+        var checks = new List<string> { "generic-buffer-writer-encode;runtime-type-memory-decode;exact-guid-number-and-full-text-roundtrip;content-encoding-matches-arm" };
         object metrics = mode switch
         {
             "micro" => Micro(codec, writer, wire, text, iterations, minimumMilliseconds),
@@ -53,7 +57,7 @@ internal static class Program
             typeof(MessagePackOutboxSerializer).Assembly, typeof(ConnectionFactory).Assembly };
         var report = new
         {
-            mode, codec = name, chars, entropy, iterations, concurrency, minimumMilliseconds, sample, payloadBytes = wire.Length,
+            mode, codec = name, encoding, chars, entropy, iterations, concurrency, minimumMilliseconds, sample, payloadBytes = wire.Length,
             payloadSha256 = Convert.ToHexString(SHA256.HashData(wire)), checks, metrics,
             runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription,
             processors = Environment.ProcessorCount, serverGc = System.Runtime.GCSettings.IsServerGC,
@@ -63,7 +67,7 @@ internal static class Program
         };
         Directory.CreateDirectory(Path.GetDirectoryName(output)!);
         await File.WriteAllTextAsync(output, JsonSerializer.Serialize(report, ReportJson));
-        Console.WriteLine(JsonSerializer.Serialize(new { mode, codec = name, chars, entropy, payloadBytes = wire.Length, metrics }));
+        Console.WriteLine(JsonSerializer.Serialize(new { mode, codec = name, encoding, chars, entropy, payloadBytes = wire.Length, metrics }));
     }
 
     private static object Micro(ICodec codec, ReusableWriter writer, byte[] wire, string text, int iterations, int minimumMilliseconds)
@@ -119,6 +123,7 @@ internal static class Program
         {
             await receiver.BasicQosAsync(0, 256, false, ct);
             var contentType = codec.ContentType;
+            var contentEncoding = OutboxContentTypes.ContentEncoding(codec.Encoding);
             var expected = new HashSet<Guid>();
             var seen = new HashSet<Guid>();
             var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -128,9 +133,9 @@ internal static class Program
             {
                 try
                 {
-                    if (delivery.BasicProperties.ContentType != contentType || !delivery.BasicProperties.Persistent ||
+                    if (delivery.BasicProperties.ContentType != contentType || delivery.BasicProperties.ContentEncoding != contentEncoding || !delivery.BasicProperties.Persistent ||
                         !Guid.TryParse(delivery.BasicProperties.MessageId, out var id) || !expected.Contains(id) || !seen.Add(id))
-                        ThrowHelper.ThrowInvalidOperationException("Wrong content type, persistence, identity or duplicate receipt.");
+                        ThrowHelper.ThrowInvalidOperationException("Wrong content type, content encoding, persistence, identity or duplicate receipt.");
                     if (seen.Count == 1 && !delivery.Body.Span.SequenceEqual(wire)) ThrowHelper.ThrowInvalidOperationException("Wire bytes changed.");
                     Validate(codec.Decode(delivery.Body), text);
                     await receiver.BasicAckAsync(delivery.DeliveryTag, false, ct);
@@ -166,12 +171,12 @@ internal static class Program
                         for (var i = workerIndex; i < count; i += concurrency)
                         {
                             writer.Reset(); codec.Write(writer);
-                            await publisher.PublishAsync(new OutboxStoredMessage(ids[i], 9110, writer.WrittenMemory, 0, OutboxContentFormat.Raw, OutboxContentEncoding.None), ct);
+                            await publisher.PublishAsync(new OutboxStoredMessage(ids[i], 9110, writer.WrittenMemory, 0, OutboxContentFormat.Raw, codec.Encoding), ct);
                         }
                     }
                 }
                 await Phase(Math.Max(128, concurrency * 8));
-                checks.Add("warm-and-measured-durable-classic-queue;persistent-mandatory-confirmed;first-delivery-exact-wire-body;all-content-types-and-unique-header-ids;all-full-consumer-decode;awaited-consumer-ack");
+                checks.Add("warm-and-measured-durable-classic-queue;persistent-mandatory-confirmed;first-delivery-exact-wire-body;all-content-types-content-encodings-and-unique-header-ids;all-full-consumer-decode;awaited-consumer-ack");
                 using var process = Process.GetCurrentProcess();
                 var before = GC.GetTotalAllocatedBytes(true);
                 process.Refresh();
@@ -200,30 +205,39 @@ internal static class Program
         }
     }
 
-    private static ICodec CreateCodec(string name, string text)
+    // Every -lz4 arm passes lz4MinBytes: 0, so LZ4 applies at every payload size, including the 512-character cells.
+    // rabbitmq-default is exactly what AddRabbitMqOutboxSerializer() registers (plain MessagePack);
+    // rabbitmq-lz4 is the useLz4 opt-in with the library's 1024-byte threshold.
+    private static (ICodec Codec, OutboxContentEncoding? Expected) CreateCodec(string name, string text)
     {
         var payload = new EventPayload { Id = Guid.Parse("a1b2c3d4-e5f6-7890-abcd-ef1234567890"), Text = text, Number = 42 };
+        var plain = new PlainPayload { Id = payload.Id, Number = payload.Number, Text = payload.Text };
+        const OutboxContentEncoding None = OutboxContentEncoding.None, Lz4 = OutboxContentEncoding.MessagePackLz4BlockArray;
         return name switch
         {
-            "json" => new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)), payload, "application/json"),
-            "json-generated" => new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(PayloadJsonContext.Default.Options), payload, "application/json"),
-            "memorypack" => new Codec<EventPayload>(new MemoryPackOutboxSerializer(), payload, "application/x-memorypack"),
-            "messagepack" => new Codec<EventPayload>(new MessagePackOutboxSerializer(false), payload, MessagePackOutboxSerializer.ContentType),
-            "messagepack-lz4" => new Codec<EventPayload>(new MessagePackOutboxSerializer(true), payload, MessagePackOutboxSerializer.ContentType),
-            "contractless" or "contractless-lz4" => new Codec<PlainPayload>(new MessagePackOutboxSerializer(name.EndsWith("-lz4", StringComparison.Ordinal),
-                options: ContractlessStandardResolver.Options), new PlainPayload { Id = payload.Id, Number = payload.Number, Text = payload.Text }, MessagePackOutboxSerializer.ContentType),
-            "contractless-lz4-pooled" => RabbitMqDefault(payload),
-            _ => ThrowHelper.ThrowArgumentException<ICodec>("Unknown codec " + name)
+            "json" => (new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)), payload, "application/json"), None),
+            "json-generated" => (new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(PayloadJsonContext.Default.Options), payload, "application/json"), None),
+            "memorypack" => (new Codec<EventPayload>(new MemoryPackOutboxSerializer(), payload, "application/x-memorypack"), None),
+            "messagepack" => (new Codec<EventPayload>(new MessagePackOutboxSerializer(useLz4: false), payload, MessagePackOutboxSerializer.ContentType), None),
+            "messagepack-lz4" => (new Codec<EventPayload>(new MessagePackOutboxSerializer(useLz4: true, lz4MinBytes: 0), payload, MessagePackOutboxSerializer.ContentType), Lz4),
+            "contractless" => (new Codec<PlainPayload>(new MessagePackOutboxSerializer(useLz4: false,
+                options: ContractlessStandardResolver.Options), plain, MessagePackOutboxSerializer.ContentType), None),
+            "contractless-lz4" => (new Codec<PlainPayload>(new MessagePackOutboxSerializer(useLz4: true,
+                options: ContractlessStandardResolver.Options, lz4MinBytes: 0), plain, MessagePackOutboxSerializer.ContentType), Lz4),
+            "contractless-lz4-pooled" => (RabbitMq(plain, s => s.AddRabbitMqOutboxSerializer(useLz4: true, lz4MinBytes: 0)), Lz4),
+            "rabbitmq-default" => (RabbitMq(plain, s => s.AddRabbitMqOutboxSerializer()), None),
+            // Plain below 1024 serialized bytes, LZ4 from there: the encoding depends on the payload size.
+            "rabbitmq-lz4" => (RabbitMq(plain, s => s.AddRabbitMqOutboxSerializer(useLz4: true)), null),
+            _ => ThrowHelper.ThrowArgumentException<(ICodec, OutboxContentEncoding?)>("Unknown codec " + name)
         };
     }
 
-    private static ICodec RabbitMqDefault(EventPayload payload)
+    private static ICodec RabbitMq(PlainPayload payload, Action<IServiceCollection> register)
     {
         var services = new ServiceCollection();
-        services.AddRabbitMqOutboxSerializer();
+        register(services);
         using var provider = services.BuildServiceProvider();
-        return new Codec<PlainPayload>(provider.GetRequiredService<IOutboxSerializer>(),
-            new PlainPayload { Id = payload.Id, Number = payload.Number, Text = payload.Text }, MessagePackOutboxSerializer.ContentType);
+        return new Codec<PlainPayload>(provider.GetRequiredService<IOutboxSerializer>(), payload, MessagePackOutboxSerializer.ContentType);
     }
 
     private static void Validate(IPayload payload, string text)
@@ -241,6 +255,7 @@ internal static class Program
     private interface ICodec
     {
         string ContentType { get; }
+        OutboxContentEncoding Encoding { get; }
         void Write(IBufferWriter<byte> writer);
         IPayload Decode(ReadOnlyMemory<byte> bytes);
     }
@@ -249,6 +264,7 @@ internal static class Program
         public string ContentType => contentType;
         // The payload is fixed, so every write applies the same encoding.
         private OutboxContentEncoding _encoding;
+        public OutboxContentEncoding Encoding => _encoding;
         public void Write(IBufferWriter<byte> writer) => _encoding = serializer.Serialize(payload, writer);
         public IPayload Decode(ReadOnlyMemory<byte> bytes) => (IPayload)serializer.DeserializeMemory(bytes, typeof(T), serializer.Format, _encoding)!;
     }

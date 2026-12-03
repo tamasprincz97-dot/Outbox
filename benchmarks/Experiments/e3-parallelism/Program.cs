@@ -5,6 +5,8 @@
 //   options: --reps 5 --arms 4,16,32,64 --messages 20000 --payload 512 --stall-messages 5000
 //            --stall-seconds 10 --publish-timeout 5 --budget-minutes 14 --output <dir>
 //            --batch-publish: OutboxOptions.BatchPublish, the publisher's batch path (default: one publish call per message)
+//            --completion mark|delete|inline: AddOutboxCompletion(MarkProcessed | DeleteMessage | DeleteInline); default mark,
+//            as every run before 2026-12-02
 //
 // PostgreSQL: the disposable server the other benchmarks use (OUTBOX_COMPARISON_CONNECTION, default 127.0.0.1:55432); outbox.outbox_messages is TRUNCATED.
 // RabbitMQ: a Testcontainers rabbitmq:4-alpine started by the orchestrator, because the stall phase runs `docker pause` on it.
@@ -32,7 +34,18 @@ using Princz.Outbox.Transport.RabbitMq;
 
 namespace E3Parallelism;
 
-internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds, bool BatchPublish);
+internal sealed record Settings(int Messages, int Payload, int StallMessages, int StallSeconds, int PublishTimeoutSeconds, bool BatchPublish,
+    OutboxCompletion Completion)
+{
+    /// <summary>--completion mark|delete|inline (default mark: MarkProcessed, as every run before 2026-12-02).</summary>
+    internal static OutboxCompletion ParseCompletion(string value) => value switch
+    {
+        "mark" => OutboxCompletion.MarkProcessed,
+        "delete" => OutboxCompletion.DeleteMessage,
+        "inline" => OutboxCompletion.DeleteInline,
+        _ => throw new ArgumentException("--completion takes mark, delete or inline, not " + value),
+    };
+}
 
 internal sealed record ChildResult(int Parallelism, double MessagesPerSecond, double ThroughputSeconds, double CpuMsPerMessage,
     int ThroughputRetries, int ThroughputDuplicates, int ConfirmSamples, double ConfirmP50, double ConfirmP90, double ConfirmP99,
@@ -54,7 +67,7 @@ internal static class Program
         var settings = new Settings(int.Parse(Arg("--messages", "20000")), int.Parse(Arg("--payload", "512")),
             int.Parse(Arg("--stall-messages", "5000")), int.Parse(Arg("--stall-seconds", "10")), int.Parse(Arg("--publish-timeout", "5")),
             // The publisher's batch path (OutboxOptions.BatchPublish), for the stall clause of plan item C1. Off: the default path.
-            args.Contains("--batch-publish"));
+            args.Contains("--batch-publish"), Settings.ParseCompletion(Arg("--completion", "mark")));
         if (Arg("--child", "") is { Length: > 0 } arm)
         {
             var result = await Child(int.Parse(arm), settings, Arg("--amqp", ""), Arg("--container", ""), Arg("--child-output", ""), Arg("--run", ""));
@@ -211,7 +224,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(dispatch);
-        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
+        services.AddOutboxCompletion(s.Completion); // --completion; MarkProcessed by default, as every run before 2026-12-02.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {

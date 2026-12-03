@@ -14,17 +14,30 @@ each check is `faster` with the Wolverine row as A, the Princz row as B and nine
 | Item | Step and arms | Required checks |
 | --- | --- | --- |
 | `O3-producer` | `producer`: `PrinczArray`, `Princz`, `Wolverine`, `Wolverine-native-publish`, `Wolverine-native-publish-batched` | `PrinczArray`, the default writer, past each Wolverine row in all four cells; the Batch writer (row `Princz`) against `Wolverine` supports |
-| `O3-read`, `O3-complete` | `storage`: `Princz`, `Princz-deleteinline`, `Princz-readbuffer`, `Wolverine` | `Princz` past `Wolverine` in all four cells of each lane |
-| `O3-endtoend` | `endtoend`: `PrinczDispatcher-p16`, `Wolverine-native-pass` | `PrinczDispatcher-p16` past `Wolverine-native-pass` in all four cells |
+| `O3-read` | `storage`: `Princz`, `Princz-delete`, `Princz-deleteinline`, `Princz-readbuffer`, `Wolverine` | `Princz` past `Wolverine` in all four cells of the read lane; `Princz-readbuffer` at 8 KiB supports |
+| `O3-complete` | the `storage` arms above | `Princz` (`MarkProcessed`, the default) past `Wolverine` in all four cells of the complete lane; `Princz-delete` (`DeleteMessage`, the opt-in) against `Wolverine` supports |
+| `O3-endtoend` | `endtoend`: `PrinczDispatcher-p16-delete`, `PrinczDispatcher-p16`, `Wolverine-native-pass` | `PrinczDispatcher-p16` (the shipped defaults: parallelism 16, four channels, `MarkProcessed`) past `Wolverine-native-pass` in all four cells; `PrinczDispatcher-p16-delete` (`DeleteMessage`, the opt-in) supports |
 | `O3-inbox` | `inbox`, through `delay_proxy.py`: `Princz-repository`, `Wolverine-store` | first delivery and duplicate |
-| `O1` | the `storage` arms above | `Princz-deleteinline` past `Wolverine` at 512 B and 8 KiB, batch sizes 1 and 100 |
+| `O1` | the `storage` arms above | `Princz-deleteinline` past `Wolverine` at 512 B and 8 KiB, batch sizes 1 and 100; `Princz-deleteinline` faster than `Princz` (the default) at 8 KiB, batch sizes 1 and 100, supports |
 | `R3` | the `storage` arms above | `Princz-readbuffer` (Read Buffer Size 64 KiB on the dispatch source) faster than `Princz` at 8 KB, and not slower at 512 B; allocation at 8 KB supports. O-5 also requires a separate 128 KiB memory check before adopting a default |
 
 The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-store-batch`, and end to end at batch 1 against
 `Wolverine-native`, `-native-asynccommit` and `-native-confirmed`) are by design, not targets, so no arm measures them.
-Use ten quiet-host rounds for O-1. `DeleteMessage` became the default in 0.1.0 without this run; the run is still owed
-(measurement plan A1) and decides whether `DeleteInline` should replace it. The `Princz` arm pins `MarkProcessed`, so
-`O3-complete` keeps measuring the mode it measured before the change.
+Use ten quiet-host rounds for O-1. `DeleteMessage` was the default in 0.1.0 only; `MarkProcessed` is the default again
+since 0.1.1, because the library targets 4-8 KB messages, where marking completes about 1.5x faster than deleting (1.765
+against 2.635 ms per batch of 100 at 8 KB). `DeleteMessage` stays an opt-in through
+`AddOutboxCompletion(OutboxCompletion.DeleteMessage)` and is faster at 512 B. The run that decides whether `DeleteInline`
+should replace the default is still owed (measurement plan A1).
+
+The required `O3-complete` and `O3-endtoend` checks judge the default completion mode, `MarkProcessed` (rows `Princz` and
+`PrinczDispatcher-p16`). The `Princz-delete` and `PrinczDispatcher-p16-delete` arms pin `DeleteMessage`, the opt-in: they
+are still measured and their checks are supporting, so they no longer decide the items. From 2026-12-02 until 0.1.1 the
+required checks judged the delete rows. `Princz` is also the required `O3-read` row. On the quiet KVM host (2 vCPU EPYC
+9645, Linux 6.12, 2026-11-12, `docs/performance/experiments-2026-11-12-pr10.md`) the complete lane with delete at 512 B x
+100 took 1.067 ms per operation against 1.222 ms for Wolverine, ahead in 7 of 10 rounds where the check needs 9, and at
+8 KiB x 100 2.635 ms against 2.910 ms with overlapping ranges. Marking at 8 KiB x 100 took 1.765 ms. The supporting O1
+check at 8 KiB asks whether `DeleteInline`, which marks rows above 2,000 stored bytes processed, is faster there than the
+default row `Princz`; it should tie, because both mark at that size.
 
 The items B1, C1, C2, E1, A1 and A2 were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
@@ -36,7 +49,7 @@ its batch path (`OutboxOptions.BatchPublish`) against the base commit. See "The 
 
 ## Adding an undecided change
 
-Give the change a control in the same build (`.claude/rules/benchmarks.md`), then in `gates.py`:
+Give the change a control in the same build ([benchmark-rules.md](../../docs/performance/benchmark-rules.md); then the earlier benchmark rules file, deleted in `c685dd8`), then in `gates.py`:
 
 - its item in `ITEMS`: `"B1": "The dispatcher's own in-flight window instead of Parallel.ForAsync"`;
 - one `Step` per harness run in `STEPS`, with an arm per process:
@@ -141,7 +154,7 @@ python3 benchmarks/Outbox.Gates/gates.py experiments artifacts/gates/results/exp
 ## The single-lane stall arm
 
 Plan 2026-11-22, Task D3, the measurement for Tasks E2 and E3 (M8). Not in `STEPS` or `CHECKS`, so CI does not run it.
-The real worker, pipeline and Npgsql store (`ConcurrentBatches` 4, batch 100, about 512 B payloads) with a stub publisher
+The real worker, pipeline and Npgsql store (`ConcurrentBatches` 4 by default, batch 100, about 512 B payloads) with a stub publisher
 that completes at once except for the publishes it stalls. Same PostgreSQL as above (`OUTBOX_COMPARISON_CONNECTION`); it
 migrates the schema and truncates `outbox.outbox_messages`.
 
@@ -180,6 +193,24 @@ spawns no child processes, so it sets no `DOTNET_TC_CallCountingDelayMs`; keep `
   id. Reports the time from the commit's notifier signal (the wake, timed by a wrapper around the in-process notifier)
   to the first confirmed message of any other batch, `--reps 5` after one warm-up rep that is printed and not counted. A rep
   in which the worker's poll woke it between the commit and the signal is invalid (the poll may have claimed first).
+- `--stall batch` (added 2026-12-02 for B9 of `docs/performance/measurement-plan-2026-12-02.md`): the open loop of
+  `--stall every`, but a stall is one claimed batch. After `--every` publishes counted since the previous stall ended, the
+  batch whose first publish comes next hangs: each of its publishes waits until `--stall-ms` after the stall's start or until
+  the batch's publish limit cancels it, while the other lanes' publishes complete. With `--publish-timeout` below
+  `--stall-ms` the batch reaches the limit with nothing published, which the library counts as a broker outage: the drain
+  stops reading on every lane and the worker backs off (1 s, doubling). Stalls never overlap, so the 50% refusal does not
+  apply; `stalledShare` reports the hang (the shorter of `--stall-ms` and `--publish-timeout`) over the cycle (`--stall-ms`
+  plus `--every` publishes at `--rate`; 3 s over 9 s = 0.33 for the example below). The JSON adds, per stall (`perStall`)
+  and as medians, the time from the stall's start to the first confirmed message of another batch (`stallToFirstOtherConfirmMedianMs`) and to the
+  first confirmed message scheduled after the start (`stallToFirstNewConfirmMedianMs`), and the age of the messages
+  scheduled during a stall (`scheduledDuringStalls`). Example (B9):
+  `stall --stall batch --stall-ms 5000 --publish-timeout 3 --concurrent-batches 4 --rate 2500 --every 10000`, against the
+  same with `--concurrent-batches 1`.
+- Every mode takes `--concurrent-batches` (default 4), `--publish-timeout` in seconds (default: the library's 30 s) and
+  `--completion mark|delete|inline` (default `mark`, as every run before 2026-12-02), and its JSON reports
+  `publisherOutages` and `messagesRetried` (the `outbox.publisher_outages` and `outbox.messages_retried` meters, from the
+  start of the measured phase to the end of the drain) and `backoffMs` and `backoffs`: the time from each "Broker
+  unavailable" warning of the fresh worker to its next fresh read, which is the worker's outage pause.
 - The library records the age per batch when its save returns, so a stalled message's batch mates wait for it as well.
   The arm tells the batches apart through the batch span, which it samples: both builds of a comparison pay that span.
 - The control: build the same arm against the other checkout,

@@ -1,5 +1,6 @@
 // E2: row lock while the broker stalls.
 // Run: dotnet run -c Release --project benchmarks/Experiments/e2-broker-stall [-- --reps 3 --stalls 10,60 --cbs 1,4 --rate 200 --pool 10 --skip-fsync]
+//   --completion mark|delete|inline: AddOutboxCompletion(MarkProcessed | DeleteMessage | DeleteInline); default mark, as every run before 2026-12-02.
 // The 300 s extension (about 66 min): -- --reps 5 --stalls 300 --post 45 --output benchmarks/Experiments/e2-broker-stall/results/stall300
 // Needs Docker and the PostgreSQL 17 at OUTBOX_COMPARISON_CONNECTION (default: the Outbox.Tuning server on 127.0.0.1:55432); it truncates the outbox tables.
 // Writes results/results.md, runs.csv, timeseries.csv, environment.json, pg_test_fsync.txt and raw/run-NN.json.
@@ -36,8 +37,17 @@ public sealed class Event : IOutboxEvent
 }
 
 internal sealed record Settings(int Reps, int[] Stalls, int[] Cbs, int Rate, int Pool, int Accounts, int Warmup, int Pre,
-    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync, int StallPost)
+    int BaselineWindow, int Seed, string Output, string Connection, bool SkipFsync, int StallPost, OutboxCompletion Completion)
 {
+    /// <summary>--completion mark|delete|inline (default mark: MarkProcessed, as every run before 2026-12-02).</summary>
+    internal static OutboxCompletion ParseCompletion(string value) => value switch
+    {
+        "mark" => OutboxCompletion.MarkProcessed,
+        "delete" => OutboxCompletion.DeleteMessage,
+        "inline" => OutboxCompletion.DeleteInline,
+        _ => throw new ArgumentException("--completion takes mark, delete or inline, not " + value),
+    };
+
     // The stall window, or the matching no-pause window of a baseline run (it mirrors the shortest stall's timeline).
     public int Window(int stall) => stall == 0 ? BaselineWindow : stall;
     // Long enough for the worker's outage backoff (1, 2, 4, 8, 16 s) to retry and the backlog to drain: 13 s after 10 s, 30 s after 60 s.
@@ -79,7 +89,8 @@ internal static class Program
             Seed: int.Parse(Arg("--seed", "42")), Output: Path.GetFullPath(Arg("--output", Path.Combine(Here(), "results"))),
             Connection: Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ??
                 "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare",
-            SkipFsync: args.Contains("--skip-fsync"), StallPost: int.Parse(Arg("--post", "0")));
+            SkipFsync: args.Contains("--skip-fsync"), StallPost: int.Parse(Arg("--post", "0")),
+            Completion: Settings.ParseCompletion(Arg("--completion", "mark")));
         if (args.Contains("--child"))
         {
             var summary = await Child(settings, int.Parse(Arg("--run", "0")), int.Parse(Arg("--rep", "0")), int.Parse(Arg("--cb", "1")),
@@ -185,7 +196,7 @@ internal static class Program
             ["rabbitContainer"] = await Try(() => Exec("docker", "inspect", "--format", "{{.Name}} {{.Config.Image}} NanoCpus={{.HostConfig.NanoCpus}} Memory={{.HostConfig.Memory}}", rabbitId)),
             ["rabbitClient"] = "ConnectionFactory defaults: RequestedHeartbeat 60 s, AutomaticRecoveryEnabled true, NetworkRecoveryInterval 5 s",
             ["settings"] = s with { Connection = new NpgsqlConnectionStringBuilder(s.Connection) { Password = null }.ConnectionString },
-            ["outboxOptions"] = "BatchSize 100, PublishParallelism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, other defaults; dispatch shares the producer data source (library default registration)",
+            ["outboxOptions"] = $"BatchSize 100, PublishParallelism 4, PublishBatchTimeout 30 s, BatchReadTimeout 30 s, poll 5 s, completion {s.Completion}, other defaults; dispatch shares the producer data source (library default registration)",
         };
         await using (var admin = Source(s.Connection, "e2-setup", 1))
         {
@@ -295,7 +306,7 @@ internal static class Program
         services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
         services.AddSingleton<IOutboxPublisher>(publisher);
         services.AddNpgsqlOutboxServices(producerSource);
-        services.AddOutboxCompletion(OutboxCompletion.MarkProcessed); // MarkProcessed was the default when this ran; pinned so reruns measure the same.
+        services.AddOutboxCompletion(s.Completion); // --completion; MarkProcessed by default, as every run before 2026-12-02.
         services.AddOutboxProcessorBackgroundService();
         services.Configure<OutboxOptions>(o =>
         {

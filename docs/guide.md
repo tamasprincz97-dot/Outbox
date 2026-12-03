@@ -166,7 +166,8 @@ wakes every `RetryPollInterval` (default 1 s) and dispatches the retries whose t
 first (`IX_outbox_messages_due` or `IX_outbox_message_state_due`), one batch at a time until a batch comes back short. Both use the
 same dispatcher, retry accounting and outage backoff, so a backlog of waiting retries no
 longer slows fresh dispatch and a retry burst no longer starves fresh rows (experiment E1:
-200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 20-30k). A
+200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 20-30k; host,
+repetitions and date of those figures were not recorded, so they are a lead). A
 retry is sent up to `RetryPollInterval` after its delay. A replayed dead letter rejoins the
 fresh lane.
 
@@ -180,14 +181,16 @@ dispatcher alone applies this rule: it hands the store each failure's delay
 `OutboxInitialSchema` migration creates the two partial indexes; databases from earlier
 versions must be recreated (see the release notes).
 
-By default (`OutboxCompletion.DeleteMessage`) the batch's save deletes each published message,
-with a count check, in the same commit. The payload is never rewritten and cleanup has nothing
-to delete for it. In experiment E12 that wrote 38% to 47% less WAL than marking the row below
-64 KiB payloads, and on a quiet host a complete of 100 messages of 512 B took 1.067 ms, against
-1.222 ms for Wolverine and 1.823 ms for `MarkProcessed`. At 8 KB payloads the delete was 1.5x
-slower than `MarkProcessed`, because it also removes the payload's TOAST chunks. The cost is
-history: published messages leave no row to audit or query, so read published counts from the
-`outbox.messages_*` counters, and `ProcessedRetentionDuration` deletes nothing.
+By default (`OutboxCompletion.MarkProcessed`, since 0.1.1) the batch's save sets
+`processed_on_utc` on each published message, with a count check, in the same commit, and
+cleanup deletes the row after `ProcessedRetentionDuration`. The library targets 4-8 KB messages
+(a MassTransit envelope around a domain message), and at 8 KB payloads marking completed a batch
+of 100 in 1.765 ms against 2.635 ms for deleting, which must also remove the payload's TOAST
+chunks. `AddOutboxCompletion(OutboxCompletion.DeleteMessage)` (the 0.1.0 default) deletes each
+published message instead: on a quiet host a complete of 100 messages of 512 B took 1.067 ms,
+against 1.222 ms for Wolverine and 1.823 ms for `MarkProcessed`, and in experiment E12 it wrote
+38% to 47% less WAL than marking below 64 KiB. Its cost is history: published messages leave no
+row to audit or query, so read published counts from the `outbox.messages_*` counters.
 
 To keep published rows, with `processed_on_utc` set, until the cleanup service deletes them
 after `ProcessedRetentionDuration` (the default before 0.1.0):

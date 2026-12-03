@@ -12,6 +12,9 @@ public static class MessageTypeHelper
 
     internal static ICollection<Type> RegisteredTypes => _typeToIdCache.Keys;
 
+    /// <summary>Whether this process has an id registered for <paramref name="type"/>.</summary>
+    internal static bool IsRegistered(Type type) => _typeToIdCache.ContainsKey(type);
+
     // The id in the low 32 bits; bit 32 is set once it is cached, because 0 is a valid id and the field starts at 0.
     private static class IdOf<T>
     {

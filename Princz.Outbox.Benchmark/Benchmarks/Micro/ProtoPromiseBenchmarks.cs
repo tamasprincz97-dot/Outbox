@@ -14,6 +14,8 @@ namespace Princz.Outbox.Benchmark.Micro;
 //   (docs/Guides/async-interoperability.md).
 // Every arm checks in its GlobalCleanup that it produced the outcomes the control produces, so an arm that skipped work
 // fails its case instead of winning it.
+// P02 (phase deadline) and P05 (inbox delivery) were removed on 2026-12-02 by decisions D2 and D5
+// (docs/performance/protopromise-results-2026-12-02.md); the numbering of the rest is kept.
 
 /// <summary>Shared pieces of the ProtoPromise items.</summary>
 internal static class ProtoPromiseBench
@@ -211,89 +213,6 @@ public class P01_PublishStateMachine : MicroBenchmark
         try { result = await source.WaitAsync(); }
         catch (Exception) { _results[index] = -1; return; }
         _results[index] = ProtoPromiseBench.Classify(result);
-    }
-}
-
-/// <summary>
-/// ProtoPromise item 2: one phase deadline of a batch (read, publish or save). Control is the library's reused
-/// <see cref="OutboxPhaseDeadline"/>. The arms build the deadline from ProtoPromise's pooled <c>CancelationSource</c> with
-/// its timer and the host-stop link. Npgsql, RabbitMQ.Client and the other clients take a
-/// <see cref="CancellationToken"/>, so the realistic arm converts with <c>ToCancellationToken()</c>, which creates a BCL
-/// source per ProtoPromise source; <c>ProtoTokenOnly</c> skips that and shows what a promise-only path would cost.
-/// </summary>
-public class P02_PhaseDeadline : MicroBenchmark
-{
-    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
-    private readonly OutboxPhaseDeadline _deadline = new();
-    private readonly CancellationTokenSource _host = new();
-    private CancelationSource _protoHost;
-    private CancelationToken _protoHostToken;
-
-    [GlobalSetup]
-    public void Setup()
-    {
-        _protoHost = CancelationSource.New();
-        _protoHostToken = _protoHost.Token;
-    }
-
-    [GlobalCleanup]
-    public void Cleanup()
-    {
-        _protoHost.Dispose();
-        _host.Dispose();
-    }
-
-    [Benchmark(Baseline = true, OperationsPerInvoke = Repeats)]
-    public bool Control()
-    {
-        var canceled = false;
-        for (var i = 0; i < Repeats; i++)
-        {
-            canceled |= _deadline.Start(Limit, _host.Token).IsCancellationRequested;
-            _deadline.Stop();
-        }
-        return canceled;
-    }
-
-    /// <summary>The A/A arm: Control's code again, so the report can show what this host's spread is.</summary>
-    [Benchmark(OperationsPerInvoke = Repeats)]
-    public bool ControlAgain()
-    {
-        var canceled = false;
-        for (var i = 0; i < Repeats; i++)
-        {
-            canceled |= _deadline.Start(Limit, _host.Token).IsCancellationRequested;
-            _deadline.Stop();
-        }
-        return canceled;
-    }
-
-    [Benchmark(OperationsPerInvoke = Repeats)]
-    public bool CancelationSourceToBcl()
-    {
-        var canceled = false;
-        // Converted once per invocation: the host token is the same for the dispatcher's life.
-        var hostToken = _host.Token.ToCancelationToken();
-        for (var i = 0; i < Repeats; i++)
-        {
-            var source = CancelationSource.New(Limit, hostToken);
-            canceled |= source.Token.ToCancellationToken().IsCancellationRequested;
-            source.Dispose();
-        }
-        return canceled;
-    }
-
-    [Benchmark(OperationsPerInvoke = Repeats)]
-    public bool ProtoTokenOnly()
-    {
-        var canceled = false;
-        for (var i = 0; i < Repeats; i++)
-        {
-            var source = CancelationSource.New(Limit, _protoHostToken);
-            canceled |= source.Token.IsCancelationRequested;
-            source.Dispose();
-        }
-        return canceled;
     }
 }
 
@@ -620,124 +539,6 @@ public class P04_CrossThreadCompletion : MicroBenchmark
         catch (Exception) { _results[index] = -1; return; }
         _results[index] = ProtoPromiseBench.Classify(result);
     }
-}
-
-/// <summary>
-/// ProtoPromise item 5: one inbox delivery. The consumer (<c>InboxConsumer&lt;T&gt;.Consume</c>, a <c>Task</c> because
-/// MassTransit calls it) awaits <c>IInboxRepository.BeginProcessingAsync</c>, runs the handler and awaits
-/// <c>IInboxProcessingSession.CommitAsync</c>. Both are public <c>ValueTask</c> members whose Npgsql implementations pool
-/// their state machines, and each waits on the database. <see cref="Deliveries"/> are in flight at once (a consumer's
-/// prefetch).
-/// </summary>
-/// <remarks>
-/// The consumer's own <c>Task</c> is the same in every arm, as MassTransit fixes it. A promise-based repository hands its
-/// promises out through <c>AsValueTask()</c>, because the interfaces are public.
-/// </remarks>
-public class P05_InboxDelivery : MicroBenchmark
-{
-    private DeliverySource[] _begins = [];
-    private DeliverySource[] _commits = [];
-    private Task[] _consumers = [];
-    private readonly int[] _results = new int[Rows];
-    private readonly object _session = new();
-
-    [Params(1, 16)]
-    public int Deliveries { get; set; }
-
-    [GlobalSetup]
-    public void Setup()
-    {
-        _begins = [.. Enumerable.Range(0, Deliveries).Select(_ => new DeliverySource())];
-        _commits = [.. Enumerable.Range(0, Deliveries).Select(_ => new DeliverySource())];
-        _consumers = new Task[Deliveries];
-    }
-
-    [GlobalSetup(Target = nameof(PromiseFlowingContext))]
-    public void SetupFlowingContext()
-    {
-        Setup();
-        ProtoPromiseBench.FlowExecutionContext();
-    }
-
-    [GlobalCleanup]
-    public void Cleanup() => ProtoPromiseBench.RequireAll(_results, 1, nameof(P05_InboxDelivery));
-
-    [Benchmark(Baseline = true, OperationsPerInvoke = Rows)]
-    public async Task<int> Control()
-    {
-        for (var batch = 0; batch < Rows; batch += Deliveries)
-        {
-            for (var i = 0; i < Deliveries; i++) _consumers[i] = Consume(i, batch + i, promises: false);
-            await Settle();
-        }
-        return _results[^1];
-    }
-
-    [Benchmark(OperationsPerInvoke = Rows)]
-    public async Task<int> ControlAgain()
-    {
-        for (var batch = 0; batch < Rows; batch += Deliveries)
-        {
-            for (var i = 0; i < Deliveries; i++) _consumers[i] = Consume(i, batch + i, promises: false);
-            await Settle();
-        }
-        return _results[^1];
-    }
-
-    [Benchmark(OperationsPerInvoke = Rows)]
-    public async Task<int> PromiseAsValueTask()
-    {
-        for (var batch = 0; batch < Rows; batch += Deliveries)
-        {
-            for (var i = 0; i < Deliveries; i++) _consumers[i] = Consume(i, batch + i, promises: true);
-            await Settle();
-        }
-        return _results[^1];
-    }
-
-    [Benchmark(OperationsPerInvoke = Rows)]
-    public async Task<int> PromiseFlowingContext()
-    {
-        for (var batch = 0; batch < Rows; batch += Deliveries)
-        {
-            for (var i = 0; i < Deliveries; i++) _consumers[i] = Consume(i, batch + i, promises: true);
-            await Settle();
-        }
-        return _results[^1];
-    }
-
-    // The database answers the inserts, then the commits; then every consumer has finished.
-    private async Task Settle()
-    {
-        for (var i = 0; i < Deliveries; i++) _begins[i].Complete();
-        for (var i = 0; i < Deliveries; i++) _commits[i].Complete();
-        for (var i = 0; i < Deliveries; i++) await _consumers[i];
-    }
-
-    private async Task Consume(int slot, int index, bool promises)
-    {
-        var session = promises ? await PromiseBegin(slot).AsValueTask() : await PooledBegin(slot);
-        if (session is null)
-        {
-            _results[index] = 2;
-            return;
-        }
-        _results[index] = 1; // the handler
-        if (promises) await PromiseCommit(slot).AsValueTask();
-        else await PooledCommit(slot);
-    }
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<object?> PooledBegin(int slot) =>
-        (await _begins[slot].WaitAsync()).Status == OutboxPublishStatus.Published ? _session : null;
-
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask PooledCommit(int slot) => await _commits[slot].WaitAsync();
-
-    private async Promise<object?> PromiseBegin(int slot) =>
-        (await _begins[slot].WaitAsync()).Status == OutboxPublishStatus.Published ? _session : null;
-
-    private async Promise PromiseCommit(int slot) => await _commits[slot].WaitAsync();
 }
 
 /// <summary>

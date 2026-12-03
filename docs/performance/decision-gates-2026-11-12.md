@@ -1,5 +1,7 @@
 # Decision gates: first runs on PR #10 (2026-11-12)
 
+Status (2026-12-02): a dated record; the runs below are unchanged. CI runs on GitHub Actions again since `b5c11e0` (tests, `benchmarks-dry`, package publish). The Decision gates workflow with the stall comparison is `.latchkey/workflows/gates.yml`, started by the commit marker `[benchmark-experiments]` rather than a label, and Latchkey cannot run jobs since `8c232e9`, so that comparison has still not run; it is measurement plan A3. On 2026-11-27 the dispatcher session (Windows workstation, ten paired rounds, BenchmarkDotNet, both sides after B1) allocated about 15.4 KB per batch of 100 on the asynchronous path, base and head within 49 B ([unmeasured-items-results-2026-11-27.md](unmeasured-items-results-2026-11-27.md), section 4.4). That is other code on another host, so the 1.5x question is not settled. The stall-duplicate figures of run #6 are now cited by `OutboxOptions.BatchPublish` and options.md.
+
 What the "Decision gates" workflow measured for the items B1, C1, C2, E1, A1 and A2
 that wait for a decision, what else the work turned up, and what is still open. How the workflow works is in
 `benchmarks/Outbox.Gates/README.md`.

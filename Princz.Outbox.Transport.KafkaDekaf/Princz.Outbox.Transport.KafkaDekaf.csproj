@@ -7,7 +7,6 @@
 
     <PackageId>Princz.Outbox.Transport.KafkaDekaf</PackageId>
     <Version>0.1.0</Version>
-    <Authors>Tamás Princz</Authors>
     <Description>Direct Kafka publisher for Princz.Outbox over Dekaf, a Kafka client written in C#: idempotent, acks=all, an outcome per record, no native library.</Description>
     <PackageTags>outbox;transactional;messaging;kafka;dekaf;dotnet</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

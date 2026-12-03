@@ -1,9 +1,11 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using MassTransit;
 using MassTransit.RabbitMqTransport;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Test.WireContracts;
 using Wolverine.Util;
@@ -55,6 +57,9 @@ namespace Princz.Outbox.Test.WireContracts
     public sealed record WithNestedContract(string Text) : Holder.INestedContract;
 
     public sealed record CacheLate(string Text);
+
+    // Never given a type id: the start-up check must refuse a wire format for it.
+    public sealed record WithoutTypeId(string Text);
 }
 
 namespace Princz.Outbox.Test.TestCases
@@ -233,6 +238,24 @@ namespace Princz.Outbox.Test.TestCases
         {
             var formats = new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.SendToQueue("q"));
             Assert.Throws<ArgumentException>(() => formats.Wolverine<OrderPlaced>(w => w.SendToQueue("q")));
+        }
+
+        [Theory]
+        [InlineData("MassTransit")]
+        [InlineData("Wolverine")]
+        public void AThirdRegistration_AfterAMergedPair_Throws_AndKeepsThePair(string framework)
+        {
+            var formats = new OutboxWireFormats()
+                .MassTransit<OrderPlaced>(m => m.RawJson().ToExchange("orders"))
+                .Wolverine<OrderPlaced>(w => w.ToExchange("orders"));
+            // The same arguments again, so only the framework check can refuse it.
+            var error = Assert.Throws<ArgumentException>(() => _ = framework == "MassTransit"
+                ? formats.MassTransit<OrderPlaced>(m => m.RawJson().ToExchange("orders"))
+                : formats.Wolverine<OrderPlaced>(w => w.ToExchange("orders")));
+            Assert.Contains($"already has a {framework} wire format", error.Message, StringComparison.Ordinal);
+            formats.ResolveAmqp(9701, out var format);
+            Assert.Equal(typeof(OrderPlaced).FullName, format!.TypeName);
+            Assert.Equal(["MT-MessageType", "MT-Activity-Id", "parent-id"], format.Headers.Select(h => h.Name));
         }
 
         [Fact]
@@ -449,6 +472,46 @@ namespace Princz.Outbox.Test.TestCases
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 CheckAsync(new ServiceCollection().AddOutboxSerializers(json, s => s.For<OrderPlaced>(zstd))));
             Assert.Contains("ZstdDictionaryOutboxSerializer", error.Message, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public async Task StartUpCheck_RefusesATypeWithoutATypeId()
+        {
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>().Wolverine<WithoutTypeId>(w => w.SendToQueue("q"));
+            var check = new OutboxWireFormatsCheck(formats);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => check.StartAsync(CancellationToken.None));
+            Assert.Contains(typeof(WithoutTypeId).FullName!, error.Message, StringComparison.Ordinal);
+            Assert.Contains("MessageTypeHelper.Add", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(typeof(OrderPlaced).FullName!, error.Message, StringComparison.Ordinal);
+        }
+
+        public static TheoryData<JsonConverter> StringEnumConverters => [new JsonStringEnumConverter(), new JsonStringEnumConverter<DayOfWeek>()];
+
+        [Theory]
+        [MemberData(nameof(StringEnumConverters))]
+        public async Task StartUpCheck_WarnsOnAStringEnumConverter_AndStillStarts(JsonConverter converter)
+        {
+            var options = new JsonSerializerOptions();
+            options.Converters.Add(converter);
+            var logger = new ListLogger();
+            var formats = new OutboxWireFormats().MassTransit<OrderPlaced>();
+            await new OutboxWireFormatsCheck(formats, new SystemTextJsonOutboxSerializer(options), logger).StartAsync(CancellationToken.None);
+            var warning = Assert.Single(logger.Entries, e => e.Level == LogLevel.Warning);
+            Assert.Contains(nameof(OrderPlaced), warning.Message, StringComparison.Ordinal);
+            Assert.Contains("JsonStringEnumConverter", warning.Message, StringComparison.Ordinal);
+
+            var plain = new ListLogger();
+            await new OutboxWireFormatsCheck(formats, new SystemTextJsonOutboxSerializer(new JsonSerializerOptions()), plain).StartAsync(CancellationToken.None);
+            Assert.DoesNotContain(plain.Entries, e => e.Level == LogLevel.Warning);
+        }
+
+        private sealed class ListLogger : ILogger<OutboxWireFormatsCheck>
+        {
+            public List<(LogLevel Level, string Message)> Entries { get; } = [];
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+                Entries.Add((logLevel, formatter(state, exception)));
         }
 
         [Fact]

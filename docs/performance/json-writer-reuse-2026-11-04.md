@@ -1,5 +1,9 @@
 # JSON writer reuse — 2026-11-04
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. The library no longer rents its
+`Utf8JsonWriter` from an object pool: `SystemTextJsonOutboxSerializer` keeps one parked writer per thread (N09,
+`SystemTextJsonOutboxSerializer.cs:32-33`). The `Serialization.WriterReuse` harness probes that per-thread writer.
+
 Follow-up implementation on PR #4's `codex/performance-options` working tree after the [stack/native allocator/library evaluation](stack-native-codec-evaluation-2026-11-04.md). That evaluation found no allocation advantage requiring a new native allocator or codec dependency. The existing JSON buffer-writing path had a smaller, directly measured opportunity: it constructed a Utf8JsonWriter for every message.
 
 ## Result
