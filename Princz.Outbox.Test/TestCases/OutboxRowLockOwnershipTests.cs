@@ -273,7 +273,9 @@ public abstract class OutboxRowLockOwnershipTests(LayoutDatabases databases, Out
 
         Assert.Equal(12, result.Acknowledged);
         Assert.Equal(8, publisher.MaxInFlight);
-        Assert.Equal(0, await CountAsync("true")); // the default completion deleted every published row
+        // The default completion marks every published row processed and keeps it.
+        Assert.Equal(12, await CountAsync("processed_on_utc IS NOT NULL"));
+        Assert.Equal(0, await CountAsync("processed_on_utc IS NULL"));
         Assert.Equal(0, await CountSessionsAsync(name, "idle in transaction"));
     }
 

@@ -113,8 +113,8 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
                 new OutboxRetry[] { new(ids[1], 0, "temporary", TimeSpan.FromMinutes(1)) }));
         }
 
-        // Reading writes nothing and a released row is never touched, so only the two outcomes write: the default
-        // completion deletes, the retry updates.
+        // Reading writes nothing and a released row is never touched, so only the two outcomes write: the
+        // pinned DeleteMessage completion deletes, the retry updates.
         Assert.Equal([.. Times(3, $"INSERT {Main} on"), $"DELETE {Dispatch} off", $"UPDATE {Dispatch} off"], await WritesAsync());
     }
 
