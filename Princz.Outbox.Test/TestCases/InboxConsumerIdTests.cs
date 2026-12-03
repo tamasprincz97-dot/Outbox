@@ -1,0 +1,92 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Princz.Outbox.Transport.MassTransit;
+using Xunit;
+
+namespace Princz.Outbox.Test.TestCases;
+
+public class InboxConsumerIdTests
+{
+    public static TheoryData<Type> Types =>
+    [
+        typeof(string),
+        typeof(int[]),
+        typeof(List<int>),
+        typeof(List<int[]>),
+        typeof(List<>),
+        typeof(Dictionary<string, List<KeyValuePair<Guid, int[]>>>),
+        typeof(Outer<int>.Inner<string>),
+        typeof(Outer<List<int>>.Inner<Dictionary<int, string>>),
+        typeof(List<>).GetGenericArguments()[0],
+        typeof(List<>).MakeGenericType(typeof(Dictionary<,>).GetGenericArguments()[1]),
+        typeof(Nested.Deeper),
+        typeof(ValueTuple<int, string, Guid, long, byte, short, char, ValueTuple<int>>),
+    ];
+
+    // The id is stored in every inbox row: the hash without the name must hash exactly the stable name's characters.
+    [Theory]
+    [MemberData(nameof(Types))]
+    public void Hash_EqualsTheHashOfTheStableName(Type type)
+    {
+        Assert.Equal(InboxConsumerId.Of(InboxConsumerId.StableName(type)), InboxConsumerId.Hash(type));
+        Assert.Equal(InboxConsumerId.Hash(type), InboxConsumerId.Of(type));
+    }
+
+    [Fact]
+    public void ConsumerId_OfTwoConsumersOfOneMessage_IsEachOnesOwn_InAnyOrder()
+    {
+        for (var round = 0; round < 3; round++)
+        {
+            Assert.Equal(InboxConsumerId.Of(typeof(FirstConsumer)), new FirstConsumer().Id);
+            Assert.Equal(InboxConsumerId.Of(typeof(SecondConsumer)), new SecondConsumer().Id);
+            Assert.Equal(InboxConsumerId.Of(typeof(SecondConsumer)), new SecondConsumer().Id);
+            Assert.Equal(42, new OverridingConsumer().Id);
+        }
+    }
+
+#if DEBUG
+    [Fact(Skip = "Allocation bound is measured on Release builds only.")]
+#else
+    [Fact]
+#endif
+    public void ConsumerId_OfARepeatedConsumerType_AllocatesNothing()
+    {
+        _ = new FirstConsumer().Id;
+        var consumer = new FirstConsumer();
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var id = consumer.Id;
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(InboxConsumerId.Of(typeof(FirstConsumer)), id);
+        Assert.Equal(0, allocated);
+    }
+
+    public sealed class Outer<T>
+    {
+        public sealed class Inner<TInner>;
+    }
+
+    public static class Nested
+    {
+        public sealed class Deeper;
+    }
+
+    public sealed record Message(Guid OutboxMessageId) : IOutboxEvent;
+
+    public abstract class ExposingConsumer : InboxConsumer<Message>
+    {
+        protected ExposingConsumer() : base(null!, NullLogger<InboxConsumer<Message>>.Instance) { }
+
+        public int Id => ConsumerId;
+
+        protected override Task ConsumeMessage(Message message, IInboxProcessingSession session, CancellationToken ct) =>
+            Task.CompletedTask;
+    }
+
+    public sealed class FirstConsumer : ExposingConsumer;
+
+    public sealed class SecondConsumer : ExposingConsumer;
+
+    public sealed class OverridingConsumer : ExposingConsumer
+    {
+        protected override int ConsumerId => 42;
+    }
+}

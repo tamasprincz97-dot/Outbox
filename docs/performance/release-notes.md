@@ -2,6 +2,12 @@
 
 Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
 
+- Changed (inbox, N28, no change to any stored id): `InboxConsumer<T>.ConsumerId` answers the first consumer type of its
+  message type from a static field instead of `InboxConsumerId.Of`'s dictionary. MassTransit builds a consumer per
+  delivery, so this runs once per message: 1.4 ns against 3.9 to 4.3 ns (cloud VM lead, 2026-12-03, one run). Other
+  consumer types of the same message fall back to the dictionary and allocate nothing. The first lookup of a consumer
+  type hashes its stable name without building it: 0.54x to 0.69x of the time for a generic type, 112 B instead of
+  1,336 B for a nested one (a test pins that both hashes agree).
 - Changed (RabbitMQ 0.9.1, decision D1 of [ProtoPromise results of 2026-12-02](protopromise-results-2026-12-02.md)), not
   measured end to end: the lock a send takes on its channel (`RabbitMqConfirmedChannel`, its `TrySend` fast path and the
   publisher's send run) is `SemaphoreSlim(1, 1)` instead of DotNext's `AsyncExclusiveLock`. It was the transport's only

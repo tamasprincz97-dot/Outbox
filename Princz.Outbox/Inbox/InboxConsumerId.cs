@@ -16,9 +16,9 @@ namespace Princz.Outbox;
 /// </remarks>
 public static class InboxConsumerId
 {
-    // MassTransit builds a consumer per message, and a generic consumer's stable name is a new string each time.
-    // ponytail: keeps every consumer type alive, so a collectible assembly's consumer cannot unload; use a
-    // ConditionalWeakTable if consumers ever come from one.
+    // InboxConsumer<T> answers its usual type from a static field first (N28); this cache serves the other callers. It keeps
+    // every consumer type alive, so a collectible assembly's consumer cannot unload; use a ConditionalWeakTable if consumers
+    // ever come from one. N28 measured an array of the seen types scanned by reference: faster only up to about 4 types.
     private static readonly ConcurrentDictionary<Type, int> Ids = new();
 
     private const uint FnvOffsetBasis = 2166136261u;
@@ -34,26 +34,50 @@ public static class InboxConsumerId
     public static int Of(Type consumerType)
     {
         ArgumentNullException.ThrowIfNull(consumerType);
-        return Ids.GetOrAdd(consumerType, static type => Of(StableName(type)));
+        return Ids.GetOrAdd(consumerType, static type => Hash(type));
     }
 
-    internal static int Of(string name)
-    {
-        var hash = FnvOffsetBasis;
-        foreach (var c in name)
-        {
-            hash = (hash ^ (byte)c) * FnvPrime;
-            hash = (hash ^ (byte)(c >> BitsPerByte)) * FnvPrime;
-        }
-        return unchecked((int)hash);
-    }
+    internal static int Of(string name) => unchecked((int)Append(FnvOffsetBasis, name));
+
+    /// <summary>The hash of <see cref="StableName"/> of <paramref name="type"/>, without building the name.</summary>
+    internal static int Hash(Type type) => unchecked((int)Append(FnvOffsetBasis, type));
 
     /// <summary>
     /// The full name, except that a closed generic type spells its arguments by their stable names: its own full name
     /// embeds each argument's assembly-qualified name, so bumping that assembly's version would change the id.
+    /// <see cref="Hash"/> must hash exactly these characters.
     /// </summary>
     internal static string StableName(Type type) =>
         type.IsConstructedGenericType
             ? $"{type.GetGenericTypeDefinition().FullName}[{string.Join(',', type.GenericTypeArguments.Select(StableName))}]"
             : type.FullName ?? type.Name;
+
+    private static uint Append(uint hash, Type type)
+    {
+        if (!type.IsConstructedGenericType) return Append(hash, type.FullName ?? type.Name);
+        hash = Append(hash, type.GetGenericTypeDefinition().FullName);
+        hash = Append(hash, '[');
+        var arguments = type.GenericTypeArguments;
+        for (var i = 0; i < arguments.Length; i++)
+        {
+            if (i > 0) hash = Append(hash, ',');
+            hash = Append(hash, arguments[i]);
+        }
+        return Append(hash, ']');
+    }
+
+    // FNV-1a over the UTF-16 code units, low byte first; a null string adds nothing, as interpolating it does.
+    private static uint Append(uint hash, string? text)
+    {
+        foreach (var c in text.AsSpan()) hash = Append(hash, c);
+        return hash;
+    }
+
+    private static uint Append(uint hash, char c)
+    {
+        hash = (hash ^ (byte)c) * FnvPrime;
+        return (hash ^ (byte)(c >> BitsPerByte)) * FnvPrime;
+    }
+
+    private readonly record struct Entry(Type Type, int Id);
 }
