@@ -73,10 +73,33 @@ public class InboxConsumerIdTests
 
     public abstract class ExposingConsumer : InboxConsumer<Message>
     {
-        protected ExposingConsumer() : base(null!, NullLogger<InboxConsumer<Message>>.Instance) { }
+        protected ExposingConsumer() : base(new NoRepository(), NullLogger<InboxConsumer<Message>>.Instance) { }
 
         public int Id => ConsumerId;
 
+        protected override Task ConsumeMessage(Message message, IInboxProcessingSession session, CancellationToken ct) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class NoRepository : IInboxRepository
+    {
+        public ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
+            CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void Constructor_WithoutRepositoryOrLogger_Throws()
+    {
+        Assert.Equal("inboxRepository", Assert.Throws<ArgumentNullException>(() => new NullArguments(null, NullLogger<InboxConsumer<Message>>.Instance)).ParamName);
+        Assert.Equal("logger", Assert.Throws<ArgumentNullException>(() => new NullArguments(new NoRepository(), null)).ParamName);
+    }
+
+    private sealed class NullArguments(IInboxRepository? repository, Microsoft.Extensions.Logging.ILogger<InboxConsumer<Message>>? logger)
+        : InboxConsumer<Message>(repository!, logger!)
+    {
         protected override Task ConsumeMessage(Message message, IInboxProcessingSession session, CancellationToken ct) =>
             Task.CompletedTask;
     }

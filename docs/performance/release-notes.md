@@ -2,6 +2,15 @@
 
 Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
 
+- Changed (failure text, no change to any stored text): `OutboxErrorText.ForStorage` looks only at the first 2,048
+  characters and removes NULs and repairs lone surrogate halves in one pass, instead of `Replace("\0", ...)` over the
+  whole text first: a long text with a NUL costs one 4,120 B string instead of 10,144 B. A test pins it to the 0.1.0
+  output and instance reuse over 40,000 random and every short text. Prefixed failure texts (RabbitMQ missing exchange,
+  unroutable return, NATS no responders) are capped while they are built. An outage, and an interruption that is not
+  republished alone, carry only the exception's type name: the dispatcher never stores their text, so a broker outage no
+  longer formats one text per message. A text whose exception's `Message` is null no longer throws.
+- Changed (inbox): `InboxConsumer<T>` checks its repository and logger in its constructor, so a missing one fails when
+  the consumer is built instead of on each message.
 - Changed (inbox, N28, no change to any stored id): `InboxConsumer<T>.ConsumerId` answers the first consumer type of its
   message type from a static field instead of `InboxConsumerId.Of`'s dictionary. MassTransit builds a consumer per
   delivery, so this runs once per message: 1.4 ns against 3.9 to 4.3 ns (cloud VM lead, 2026-12-03, one run). Other

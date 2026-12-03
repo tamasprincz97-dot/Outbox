@@ -286,10 +286,10 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         // The client refused this message alone (headers and payload above max_payload), and nothing was sent.
         if (ex is NatsPayloadTooLargeException) return OutboxPublishResult.Rejected(OutboxErrorText.Describe(ex));
         // No message can be sent, whatever happened to this one, so this must not charge it.
-        if (_connection.ConnectionState != NatsConnectionState.Open) return OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
+        if (_connection.ConnectionState != NatsConnectionState.Open) return OutboxPublishResult.Outage(OutboxErrorText.NameOf(ex));
         if (ex is NatsNoRespondersException)
         {
-            var text = "No JetStream stream captures the subject. " + OutboxErrorText.Describe(ex);
+            var text = OutboxErrorText.Describe("No JetStream stream captures the subject. ", ex);
             return destination?.Missing(text) ?? OutboxPublishResult.Unavailable(text);
         }
         return ex switch
@@ -297,7 +297,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             // No ack in time (the stream may have stored it), or the writer stayed blocked (it was not sent).
             NatsNoReplyException or NatsTimeoutException or OperationCanceledException => OutboxPublishResult.Unavailable(OutboxErrorText.Describe(ex)),
             NatsConnectionFailedException or ObjectDisposedException or NatsServerException { IsAuthError: true } =>
-                OutboxPublishResult.Outage(OutboxErrorText.Describe(ex)),
+                OutboxPublishResult.Outage(OutboxErrorText.NameOf(ex)),
             _ => OutboxPublishResult.Failed(OutboxErrorText.Describe(ex)),
         };
     }

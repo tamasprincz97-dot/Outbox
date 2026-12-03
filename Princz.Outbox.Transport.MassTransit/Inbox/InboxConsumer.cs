@@ -10,8 +10,9 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// </summary>
 public abstract class InboxConsumer<T>(IInboxRepository inboxRepository, ILogger<InboxConsumer<T>> logger) : IConsumer<T> where T : class, IOutboxEvent
 {
-    private readonly IInboxRepository _inboxRepository = inboxRepository;
-    private readonly ILogger<InboxConsumer<T>> _logger = logger;
+    // Checked here, so a consumer built without them fails when it is built, not on its first message.
+    private readonly IInboxRepository _inboxRepository = inboxRepository ?? throw new ArgumentNullException(nameof(inboxRepository));
+    private readonly ILogger<InboxConsumer<T>> _logger = logger ?? throw new ArgumentNullException(nameof(logger));
     private int? _consumerId;
 
     // The first consumer type of this message type and its id. MassTransit builds a consumer per delivery, so the default

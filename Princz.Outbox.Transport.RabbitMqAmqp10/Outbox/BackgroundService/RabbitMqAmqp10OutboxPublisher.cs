@@ -680,7 +680,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     {
         // The client gives no error code, only text: its whole exception, with the stack and the connection settings.
         var message = error.Message;
-        var text = OutboxErrorText.Describe(error);
+        string text;
         if (message.LastIndexOf("error: ", StringComparison.Ordinal) is >= 0 and var at)
         {
             var line = message.AsSpan(at + "error: ".Length);
@@ -688,6 +688,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             text = $"Failed to create sender link to exchange '{link.Exchange}', routing key '{link.RoutingKey}': {line}";
             text = OutboxErrorText.Cap(text);
         }
+        else text = OutboxErrorText.Describe(error);
         return targetGone ? Amqp10Outcomes.TargetGone(text, OnlyTarget) : OutboxPublishResult.Outage(text);
     }
 

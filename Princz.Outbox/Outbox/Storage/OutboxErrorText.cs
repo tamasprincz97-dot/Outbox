@@ -7,14 +7,40 @@ internal static class OutboxErrorText
     internal const int MaxLength = 2048;
 
     /// <summary>What a failed publish stores: <c>"{exception type}: {message}"</c>, capped at <see cref="MaxLength"/>.</summary>
-    internal static string Describe(Exception error)
+    internal static string Describe(Exception error) => Describe(string.Empty, error);
+
+    /// <summary>
+    /// <paramref name="prefix"/>, then <see cref="Describe(Exception)"/>'s text, capped at <see cref="MaxLength"/> in one string:
+    /// adding a prefix to a capped text would pass the cap and cost a second cut when it is stored.
+    /// </summary>
+    internal static string Describe(string prefix, Exception error)
     {
         var type = error.GetType().FullName ?? string.Empty;
-        var message = error.Message;
+        // A third-party Message override may return null.
+        var message = error.Message ?? string.Empty;
+        var total = (long)prefix.Length + type.Length + 2 + message.Length;
+        if (total <= MaxLength) return string.Concat(prefix, type, ": ", message);
         // One string, cut while it is made: a long message is not formatted whole first.
-        var room = MaxLength - type.Length - 2;
-        if (room >= message.Length) return string.Concat(type, ": ", message);
-        return room >= 0 ? string.Concat(type.AsSpan(), ": ", message.AsSpan(0, room)) : (type + ": ")[..MaxLength];
+        return string.Create(MaxLength, (Prefix: prefix, Type: type, Message: message), static (buffer, state) =>
+        {
+            var written = Append(buffer, 0, state.Prefix);
+            written = Append(buffer, written, state.Type);
+            written = Append(buffer, written, ": ");
+            Append(buffer, written, state.Message);
+        });
+    }
+
+    /// <summary>
+    /// What a result that is not stored carries: the exception's type name, which the runtime already holds, so building the
+    /// result allocates nothing. The dispatcher drops the text of an outage, and of an interruption not republished alone.
+    /// </summary>
+    internal static string NameOf(Exception error) => error.GetType().FullName ?? error.GetType().Name;
+
+    private static int Append(Span<char> buffer, int at, string text)
+    {
+        var count = Math.Min(text.Length, buffer.Length - at);
+        text.AsSpan(0, count).CopyTo(buffer[at..]);
+        return at + count;
     }
 
     /// <summary>A transport's own error text, cut to <see cref="MaxLength"/>.</summary>
@@ -26,38 +52,73 @@ internal static class OutboxErrorText
     /// </summary>
     internal static string ForStorage(string error)
     {
-        var text = error.Replace("\0", string.Empty, StringComparison.Ordinal);
-        var length = Math.Min(text.Length, MaxLength);
-        var span = text.AsSpan(0, length);
-        var first = span.IndexOfAnyInRange('\uD800', '\uDFFF');
-        if (first >= 0)
+        var window = error.AsSpan(0, Math.Min(error.Length, MaxLength));
+        // Only the chars that can be kept are looked at: a NUL past them cannot change the result.
+        var at = NextSuspect(window);
+        while (at >= 0)
         {
-            for (var i = first; i < span.Length; i++)
-            {
-                if (!char.IsSurrogate(span[i]))
-                    continue;
-                if (i + 1 < span.Length && char.IsSurrogatePair(span[i], span[i + 1]))
-                {
-                    i++;
-                    continue;
-                }
-
-                return string.Create(length, (Text: text, FirstInvalid: i), static (buffer, state) =>
-                {
-                    state.Text.AsSpan(0, buffer.Length).CopyTo(buffer);
-                    for (var j = state.FirstInvalid; j < buffer.Length; j++)
-                    {
-                        if (!char.IsSurrogate(buffer[j]))
-                            continue;
-                        if (j + 1 < buffer.Length && char.IsSurrogatePair(buffer[j], buffer[j + 1]))
-                            j++;
-                        else
-                            buffer[j] = '\uFFFD';
-                    }
-                });
-            }
+            // Only a well-formed pair inside the window keeps the fast path; a NUL, a lone half, or a pair the cut splits does not.
+            if (!char.IsHighSurrogate(window[at]) || at + 1 >= window.Length || !char.IsLowSurrogate(window[at + 1]))
+                return Repair(error, at);
+            at += 2;
+            var next = NextSuspect(window[at..]);
+            at = next < 0 ? -1 : at + next;
         }
+        return window.Length == error.Length ? error : error[..MaxLength];
+    }
 
-        return length == text.Length ? text : text[..length];
+    /// <summary>The first NUL or surrogate, or -1.</summary>
+    private static int NextSuspect(ReadOnlySpan<char> text)
+    {
+        // One range scan for both: everything from U+0001 to U+D7FF (ASCII, Latin, Cyrillic, CJK...) is safe.
+        var at = text.IndexOfAnyExceptInRange('\u0001', '\uD7FF');
+        if (at < 0 || text[at] < '\uE000') return at;
+        // A char at U+E000 or above (private use, fullwidth forms, U+FFFD) is safe too; two exact scans then go on from it
+        // rather than one stop per such char.
+        var rest = text[at..];
+        var nul = rest.IndexOf('\0');
+        var half = rest.IndexOfAnyInRange('\uD800', '\uDFFF');
+        var first = nul < 0 ? half : half < 0 ? nul : Math.Min(nul, half);
+        return first < 0 ? -1 : at + first;
+    }
+
+    // Rare. The chars before `from` hold no NUL and only whole pairs, so they are kept as they are. From there NULs are dropped,
+    // chars from past the first MaxLength move up as they make room, and only then are lone halves replaced: halves a NUL kept
+    // apart join into one pair, as Replace-then-check did, and a pair the cut splits becomes U+FFFD.
+    private static string Repair(string error, int from)
+    {
+        var rest = error.AsSpan(from);
+        var length = from;
+        while (length < MaxLength)
+        {
+            var want = Math.Min(rest.Length, MaxLength - length);
+            var nul = rest[..want].IndexOf('\0');
+            if (nul < 0) { length += want; break; }
+            length += nul;
+            rest = rest[(nul + 1)..];
+        }
+        return string.Create(length, (Error: error, From: from), static (buffer, state) =>
+        {
+            state.Error.AsSpan(0, state.From).CopyTo(buffer);
+            var rest = state.Error.AsSpan(state.From);
+            var filled = state.From;
+            while (filled < buffer.Length)
+            {
+                var want = buffer.Length - filled;
+                var nul = rest[..want].IndexOf('\0');
+                if (nul < 0) { rest[..want].CopyTo(buffer[filled..]); break; }
+                rest[..nul].CopyTo(buffer[filled..]);
+                filled += nul;
+                rest = rest[(nul + 1)..];
+            }
+            for (var j = state.From; j < buffer.Length; )
+            {
+                var next = buffer[j..].IndexOfAnyInRange('\uD800', '\uDFFF');
+                if (next < 0) break;
+                j += next;
+                if (j + 1 < buffer.Length && char.IsSurrogatePair(buffer[j], buffer[j + 1])) j += 2;
+                else buffer[j++] = '\uFFFD';
+            }
+        });
     }
 }
