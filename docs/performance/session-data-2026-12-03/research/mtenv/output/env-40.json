@@ -1,0 +1,320 @@
+{
+  "messageId": "ba193ea4-9a23-48a6-bc1d-8fa0b65f43e3",
+  "requestId": null,
+  "correlationId": "a545771e-3f7f-4bd1-b024-856a270571dc",
+  "conversationId": "b23d2802-f1bb-494c-9f9d-1b730a9b0af6",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://rabbit.internal/billing-service_OrderSvc_bus_abcdefgh",
+  "destinationAddress": "rabbitmq://rabbit.internal/Contracts:OrderSubmitted",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [],
+  "message": {
+    "orderId": "3adb86b4-03d1-4080-92b4-5305af2cc90e",
+    "customerId": "55cbdf77-cadf-41fe-a35c-47caa897d4a2",
+    "orderNumber": "ORD-2026-000123",
+    "currency": "EUR",
+    "total": "149.90",
+    "lineCount": 40,
+    "submittedAt": "2026-12-03T13:24:57.8204949+00:00",
+    "country": "HU",
+    "city": "Budapest",
+    "lines": [
+      {
+        "sku": "SKU-225071",
+        "name": "Laptop Stand",
+        "qty": 3,
+        "price": "3.01",
+        "lineId": "77b2a47e-eec7-48b6-bb82-5c4b5967cb74"
+      },
+      {
+        "sku": "SKU-615993",
+        "name": "Webcam HD",
+        "qty": 1,
+        "price": "154.51",
+        "lineId": "7fae0b89-d02a-4fd8-8920-a56a46064421"
+      },
+      {
+        "sku": "SKU-791227",
+        "name": "Webcam HD",
+        "qty": 2,
+        "price": "117.40",
+        "lineId": "ee24ca2f-8ed1-46af-bfb0-5fe1c6d6d29c"
+      },
+      {
+        "sku": "SKU-372335",
+        "name": "Mechanical Keyboard",
+        "qty": 1,
+        "price": "67.66",
+        "lineId": "b0fae4ea-c312-4e1a-a289-92679f5686ee"
+      },
+      {
+        "sku": "SKU-841016",
+        "name": "USB-C Cable 2m",
+        "qty": 3,
+        "price": "37.17",
+        "lineId": "20e36409-8ba4-453f-b4ba-7f2d5c3b45b3"
+      },
+      {
+        "sku": "SKU-605622",
+        "name": "Desk Lamp",
+        "qty": 3,
+        "price": "151.04",
+        "lineId": "3e8ff80c-7588-4c43-b992-2d913165d1a9"
+      },
+      {
+        "sku": "SKU-501051",
+        "name": "SSD 1TB",
+        "qty": 1,
+        "price": "117.88",
+        "lineId": "5a868f46-ff6e-4ee3-acdb-225f5473d30a"
+      },
+      {
+        "sku": "SKU-753684",
+        "name": "Mechanical Keyboard",
+        "qty": 4,
+        "price": "88.48",
+        "lineId": "fecfe35f-9615-4e03-be9c-fcf7f7b3b110"
+      },
+      {
+        "sku": "SKU-214598",
+        "name": "Laptop Stand",
+        "qty": 2,
+        "price": "174.38",
+        "lineId": "1da60574-76ae-450f-b863-6f04b82e700f"
+      },
+      {
+        "sku": "SKU-858684",
+        "name": "USB-C Cable 2m",
+        "qty": 4,
+        "price": "185.07",
+        "lineId": "7a4cccfc-3d08-4f4d-a615-6f70f6173ec0"
+      },
+      {
+        "sku": "SKU-835790",
+        "name": "Docking Station",
+        "qty": 2,
+        "price": "11.45",
+        "lineId": "d3f734c2-acd8-42de-995d-b7637195c233"
+      },
+      {
+        "sku": "SKU-903472",
+        "name": "Headset Pro",
+        "qty": 2,
+        "price": "49.13",
+        "lineId": "240fe188-c5e0-4a91-9165-f5be1be5f66c"
+      },
+      {
+        "sku": "SKU-258421",
+        "name": "Docking Station",
+        "qty": 1,
+        "price": "9.44",
+        "lineId": "39a4f7c2-d1d8-42e4-be40-ec9e2f722cfe"
+      },
+      {
+        "sku": "SKU-432462",
+        "name": "Headset Pro",
+        "qty": 4,
+        "price": "103.34",
+        "lineId": "10f3c338-b1ae-4593-b61f-0ce0da3cf40f"
+      },
+      {
+        "sku": "SKU-752202",
+        "name": "Headset Pro",
+        "qty": 3,
+        "price": "129.22",
+        "lineId": "c5b87de0-65ba-4d41-90b2-4c25b5378507"
+      },
+      {
+        "sku": "SKU-461593",
+        "name": "Laptop Stand",
+        "qty": 1,
+        "price": "96.69",
+        "lineId": "cd6a47c2-8597-41ca-b356-3d1d1283d291"
+      },
+      {
+        "sku": "SKU-649965",
+        "name": "SSD 1TB",
+        "qty": 2,
+        "price": "173.64",
+        "lineId": "5dd642d0-5806-4d07-bc8a-3f4c90ab55db"
+      },
+      {
+        "sku": "SKU-956596",
+        "name": "USB-C Cable 2m",
+        "qty": 2,
+        "price": "128.84",
+        "lineId": "1e41e7bb-b31a-482e-8c25-39b3ac07918c"
+      },
+      {
+        "sku": "SKU-441438",
+        "name": "Headset Pro",
+        "qty": 2,
+        "price": "148.86",
+        "lineId": "04b74c0c-ad68-4218-93b7-5d8e46176670"
+      },
+      {
+        "sku": "SKU-273106",
+        "name": "Desk Lamp",
+        "qty": 4,
+        "price": "132.52",
+        "lineId": "40ba5bd1-27d3-4e14-829c-e9f9cd6d9d16"
+      },
+      {
+        "sku": "SKU-625487",
+        "name": "SSD 1TB",
+        "qty": 2,
+        "price": "171.27",
+        "lineId": "8037ecb4-bac8-47a7-aa8a-2fb3be47b91c"
+      },
+      {
+        "sku": "SKU-321824",
+        "name": "Docking Station",
+        "qty": 1,
+        "price": "66.24",
+        "lineId": "27a973e6-fcdd-4042-9a83-0abffc440743"
+      },
+      {
+        "sku": "SKU-595260",
+        "name": "Headset Pro",
+        "qty": 1,
+        "price": "11.14",
+        "lineId": "a322551d-37aa-42be-bfbc-49522e2dbcf7"
+      },
+      {
+        "sku": "SKU-648725",
+        "name": "USB-C Cable 2m",
+        "qty": 3,
+        "price": "65.35",
+        "lineId": "405fca2f-383f-409a-8a32-17e341c385ca"
+      },
+      {
+        "sku": "SKU-794157",
+        "name": "SSD 1TB",
+        "qty": 2,
+        "price": "191.75",
+        "lineId": "6bc14c7e-70df-4e71-acc8-7a3ef2b136d2"
+      },
+      {
+        "sku": "SKU-391043",
+        "name": "Laptop Stand",
+        "qty": 2,
+        "price": "3.99",
+        "lineId": "214317ca-56e6-4f0b-8d6e-c045824d6b16"
+      },
+      {
+        "sku": "SKU-437211",
+        "name": "27in Monitor",
+        "qty": 3,
+        "price": "133.02",
+        "lineId": "75a85a88-da38-4f4b-86e4-bbacaf975105"
+      },
+      {
+        "sku": "SKU-485058",
+        "name": "USB-C Cable 2m",
+        "qty": 2,
+        "price": "13.73",
+        "lineId": "a224dfbf-6410-4358-8606-562684d702a4"
+      },
+      {
+        "sku": "SKU-932352",
+        "name": "SSD 1TB",
+        "qty": 1,
+        "price": "95.85",
+        "lineId": "364e0ee3-edd2-4551-a957-86e253076ca7"
+      },
+      {
+        "sku": "SKU-169675",
+        "name": "USB-C Cable 2m",
+        "qty": 1,
+        "price": "151.82",
+        "lineId": "45dc682f-587d-4bb7-921e-1f51b8f3c12e"
+      },
+      {
+        "sku": "SKU-874929",
+        "name": "USB-C Cable 2m",
+        "qty": 2,
+        "price": "36.14",
+        "lineId": "407e9de9-46d1-4d6e-afe5-a4b0ba90df7a"
+      },
+      {
+        "sku": "SKU-107950",
+        "name": "Laptop Stand",
+        "qty": 1,
+        "price": "53.00",
+        "lineId": "b6df4d91-2064-4acc-aa53-a86dd77b8e07"
+      },
+      {
+        "sku": "SKU-262628",
+        "name": "Wireless Mouse",
+        "qty": 4,
+        "price": "49.17",
+        "lineId": "053a5736-e938-4ead-b69e-830f5e4a8d4d"
+      },
+      {
+        "sku": "SKU-288836",
+        "name": "SSD 1TB",
+        "qty": 2,
+        "price": "21.75",
+        "lineId": "c53f3a09-5694-4d92-adb1-64a7f9851b31"
+      },
+      {
+        "sku": "SKU-665738",
+        "name": "27in Monitor",
+        "qty": 2,
+        "price": "170.52",
+        "lineId": "741efeb7-fd3c-4872-adce-a789a2f06a54"
+      },
+      {
+        "sku": "SKU-265707",
+        "name": "Laptop Stand",
+        "qty": 4,
+        "price": "82.10",
+        "lineId": "b9108a30-53ef-40c0-a7da-c20179d6dccd"
+      },
+      {
+        "sku": "SKU-502080",
+        "name": "Wireless Mouse",
+        "qty": 1,
+        "price": "140.57",
+        "lineId": "b94d237c-01ce-4f37-a766-6c19aec43232"
+      },
+      {
+        "sku": "SKU-146939",
+        "name": "Wireless Mouse",
+        "qty": 1,
+        "price": "116.28",
+        "lineId": "4bef6ffe-0017-434f-9fcc-31545bfeb443"
+      },
+      {
+        "sku": "SKU-738554",
+        "name": "Desk Lamp",
+        "qty": 1,
+        "price": "38.98",
+        "lineId": "4621f709-9e4a-42e2-9bd4-e073919a6f3f"
+      },
+      {
+        "sku": "SKU-241510",
+        "name": "USB-C Cable 2m",
+        "qty": 1,
+        "price": "187.01",
+        "lineId": "3b363c33-a73a-47b9-aa19-d87d80963023"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "2026-12-03T13:24:57.8205223Z",
+  "headers": {
+    "MT-Activity-Id": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+  },
+  "host": {
+    "machineName": "vm",
+    "processName": "mtenv",
+    "processId": 21446,
+    "assembly": "mtenv",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "10.0.15",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "Unix 6.18.44.1157"
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "mode": "batch",
+  "every": 2000,
+  "stallMs": 3000,
+  "concurrentBatches": 4,
+  "publishTimeoutS": 1,
+  "completion": "MarkProcessed",
+  "targetRate": 500,
+  "offeredRate": 500,
+  "confirmedRate": 500,
+  "lateInWindow": 0,
+  "overloaded": false,
+  "valid": true,
+  "stalledShare": 0.2,
+  "confirmedInWindow": 6000,
+  "stalledPublishes": 4,
+  "failures": 0,
+  "drained": true,
+  "freshReadsPerSecond": 320.75,
+  "schedulerMaxLagMs": 95.334661,
+  "notStalledBatches": {
+    "n": 6000,
+    "p50": 6,
+    "p99": 988,
+    "p999": 1046,
+    "max": 2016
+  },
+  "stalledBatches": null,
+  "publisherOutages": 2,
+  "messagesRetried": 0,
+  "backoffMs": 1996.249051,
+  "backoffs": 2,
+  "stalls": 2,
+  "stallToFirstOtherConfirmMedianMs": 57.360318,
+  "stallToFirstNewConfirmMedianMs": 57.3619695,
+  "scheduledDuringStalls": {
+    "n": 3000,
+    "p50": 32,
+    "p99": 1014,
+    "p999": 1044,
+    "max": 1050
+  },
+  "perStall": [
+    {
+      "startS": 4.005733918,
+      "toFirstOtherConfirmMs": 61.79979,
+      "toFirstNewConfirmMs": 61.801689,
+      "scheduledDuringStall": {
+        "n": 1501,
+        "p50": 32,
+        "p99": 1006,
+        "p999": 1034,
+        "max": 1036
+      }
+    },
+    {
+      "startS": 11.001036931,
+      "toFirstOtherConfirmMs": 52.920846,
+      "toFirstNewConfirmMs": 52.92225,
+      "scheduledDuringStall": {
+        "n": 1499,
+        "p50": 31,
+        "p99": 1022,
+        "p999": 1048,
+        "max": 1050
+      }
+    }
+  ]
+}

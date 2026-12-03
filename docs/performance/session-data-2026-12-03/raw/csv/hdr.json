@@ -1,0 +1,5 @@
+{"file_path":"Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs",
+ "workspace_path":"Princz.Outbox.sln","require_workspace":true,"atomic":true,"apply":true,
+ "operations":[
+  {"operation":"replace_text","old_text":"// fails its case instead of winning it.\n","new_text":"// fails its case instead of winning it.\n// P02 (phase deadline) and P05 (inbox delivery) were removed on 2026-12-02 by decisions D2 and D5\n// (docs/performance/protopromise-results-2026-12-02.md); the numbering of the rest is kept.\n"}
+ ]}
