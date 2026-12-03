@@ -26,6 +26,14 @@ code, change one stage at a time:
 dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq --messages 20000 --warmup 500 --producers 4 --concurrent-batches 4 --consumers 8 --inbox-batch 16
 ```
 
+`sweep.sh` starts the services, builds the runner and runs the serial and the tuned arms of both brokers in interleaved
+rounds. After each run it prints PostgreSQL's WAL counters and its most expensive statements. Start it on an idle
+machine; it refuses to start while a test host runs.
+
+```powershell
+bash benchmarks/Outbox.EndToEnd/sweep.sh 2
+```
+
 `--bytes` sets the exact encoded event length before broker headers or framing. Use `512`, `1024`, `2048`, `4096`, `8192`, `12288` and `16384` for a size sweep. The event body contains deterministic base64url text and a unique ULID. `--codec json|messagepack` lets the same broker run both codecs. Defaults are 100 warmup messages, 1,000 measured messages, producer batches of 100 and publish parallelism 16. Use `--help` for the full options and `--output out.json` for per-message results.
 
 Insert-to-business-commit latency starts before opening the producer transaction for each batch and ends when `InboxProcessor` returns after committing. The runner reports p50, p95 and p99 latency and throughput to producer commit, business commit and the broker acknowledgement boundary. Duplicate counts cover measured deliveries through the last first-time acknowledgement. A run verifies every expected ID against the processed outbox row, inbox marker and business row in PostgreSQL. Warmup finishes and is verified before the timed cohort starts.
