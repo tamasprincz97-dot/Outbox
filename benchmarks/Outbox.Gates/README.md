@@ -15,27 +15,29 @@ each check is `faster` with the Wolverine row as A, the Princz row as B and nine
 | --- | --- | --- |
 | `O3-producer` | `producer`: `PrinczArray`, `Princz`, `Wolverine`, `Wolverine-native-publish`, `Wolverine-native-publish-batched` | `PrinczArray`, the default writer, past each Wolverine row in all four cells; the Batch writer (row `Princz`) against `Wolverine` supports |
 | `O3-read` | `storage`: `Princz`, `Princz-delete`, `Princz-deleteinline`, `Princz-readbuffer`, `Wolverine` | `Princz` past `Wolverine` in all four cells of the read lane; `Princz-readbuffer` at 8 KiB supports |
-| `O3-complete` | the `storage` arms above | `Princz-delete` (`DeleteMessage`, the default) past `Wolverine` in all four cells of the complete lane; `Princz` (`MarkProcessed`, pinned) against `Wolverine` supports |
-| `O3-endtoend` | `endtoend`: `PrinczDispatcher-p16-delete`, `PrinczDispatcher-p16`, `Wolverine-native-pass` | `PrinczDispatcher-p16-delete` (the shipped defaults: parallelism 16, four channels, `DeleteMessage`) past `Wolverine-native-pass` in all four cells; `PrinczDispatcher-p16` (`MarkProcessed`, pinned) supports |
+| `O3-complete` | the `storage` arms above | `Princz` (`MarkProcessed`, the default) past `Wolverine` in all four cells of the complete lane; `Princz-delete` (`DeleteMessage`, the opt-in) against `Wolverine` supports |
+| `O3-endtoend` | `endtoend`: `PrinczDispatcher-p16-delete`, `PrinczDispatcher-p16`, `Wolverine-native-pass` | `PrinczDispatcher-p16` (the shipped defaults: parallelism 16, four channels, `MarkProcessed`) past `Wolverine-native-pass` in all four cells; `PrinczDispatcher-p16-delete` (`DeleteMessage`, the opt-in) supports |
 | `O3-inbox` | `inbox`, through `delay_proxy.py`: `Princz-repository`, `Wolverine-store` | first delivery and duplicate |
-| `O1` | the `storage` arms above | `Princz-deleteinline` past `Wolverine` at 512 B and 8 KiB, batch sizes 1 and 100; `Princz-deleteinline` faster than `Princz-delete` at 8 KiB, batch sizes 1 and 100, supports |
+| `O1` | the `storage` arms above | `Princz-deleteinline` past `Wolverine` at 512 B and 8 KiB, batch sizes 1 and 100; `Princz-deleteinline` faster than `Princz` (the default) at 8 KiB, batch sizes 1 and 100, supports |
 | `R3` | the `storage` arms above | `Princz-readbuffer` (Read Buffer Size 64 KiB on the dispatch source) faster than `Princz` at 8 KB, and not slower at 512 B; allocation at 8 KB supports. O-5 also requires a separate 128 KiB memory check before adopting a default |
 
 The rows that give up a guarantee (every `*-asynccommit` row, `Wolverine-native-store-batch`, and end to end at batch 1 against
 `Wolverine-native`, `-native-asynccommit` and `-native-confirmed`) are by design, not targets, so no arm measures them.
-Use ten quiet-host rounds for O-1. `DeleteMessage` became the default in 0.1.0 without this run; the run is still owed
-(measurement plan A1) and decides whether `DeleteInline` should replace it.
+Use ten quiet-host rounds for O-1. `DeleteMessage` was the default in 0.1.0 only; `MarkProcessed` is the default again
+since 0.1.1, because the library targets 4-8 KB messages, where marking completes about 1.5x faster than deleting (1.765
+against 2.635 ms per batch of 100 at 8 KB). `DeleteMessage` stays an opt-in through
+`AddOutboxCompletion(OutboxCompletion.DeleteMessage)` and is faster at 512 B. The run that decides whether `DeleteInline`
+should replace the default is still owed (measurement plan A1).
 
-Since 2026-12-02 the required `O3-complete` and `O3-endtoend` checks judge the default completion mode, `DeleteMessage`
-(rows `Princz-delete` and `PrinczDispatcher-p16-delete`). The `Princz` and `PrinczDispatcher-p16` arms pin
-`MarkProcessed`, the default when O-3 was decided; their complete and end-to-end checks stay in the report as supporting
-history and no longer decide the items. `Princz` stays the required `O3-read` row, because a read does not depend on the
-completion mode. Expect `O3-complete` not to be met: on the quiet KVM host (2 vCPU EPYC 9645, Linux 6.12, 2026-11-12,
-`docs/performance/experiments-2026-11-12-pr10.md`) the complete lane at 512 B x 100 took 1.067 ms per operation with
-delete against 1.222 ms for Wolverine, ahead in 7 of 10 rounds where the check needs 9, and at 8 KiB x 100 2.635 ms
-against 2.910 ms with overlapping ranges. At 8 KiB delete was 1.5x slower than `MarkProcessed` (1.765 ms), because a
-delete also removes the TOAST chunks. The supporting O1 check at 8 KiB asks whether `DeleteInline`, which marks rows
-above 2,000 stored bytes processed instead, is faster there than the default.
+The required `O3-complete` and `O3-endtoend` checks judge the default completion mode, `MarkProcessed` (rows `Princz` and
+`PrinczDispatcher-p16`). The `Princz-delete` and `PrinczDispatcher-p16-delete` arms pin `DeleteMessage`, the opt-in: they
+are still measured and their checks are supporting, so they no longer decide the items. From 2026-12-02 until 0.1.1 the
+required checks judged the delete rows. `Princz` is also the required `O3-read` row. On the quiet KVM host (2 vCPU EPYC
+9645, Linux 6.12, 2026-11-12, `docs/performance/experiments-2026-11-12-pr10.md`) the complete lane with delete at 512 B x
+100 took 1.067 ms per operation against 1.222 ms for Wolverine, ahead in 7 of 10 rounds where the check needs 9, and at
+8 KiB x 100 2.635 ms against 2.910 ms with overlapping ranges. Marking at 8 KiB x 100 took 1.765 ms. The supporting O1
+check at 8 KiB asks whether `DeleteInline`, which marks rows above 2,000 stored bytes processed, is faster there than the
+default row `Princz`; it should tie, because both mark at that size.
 
 The items B1, C1, C2, E1, A1 and A2 were measured here
 in five runs and decided by the owner on 2026-11-12. The runs, the numbers and the decisions are in
