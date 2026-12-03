@@ -2,6 +2,13 @@
 
 Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
 
+- Fixed (options validation): values that passed validation and then failed inside a worker are rejected at start.
+  `PollInterval`, `CleanupInterval` and `RetryPollInterval` must be at least 1 ms (`PeriodicTimer` throws below that and
+  stopped the hosted service). The three retention durations must be at most the new
+  `OutboxOptions.MaxRetentionDuration`, 36,500 days (`TimeSpan.MaxValue` made every cleanup cycle throw, so nothing was
+  purged and partitions were not maintained). `ChargeUnavailableAfter` must be positive when set (zero charged a retry to
+  every unavailable fresh batch after the first).
+
 - Changed (behaviour, outbox completion): the default completion is `OutboxCompletion.MarkProcessed` again, the default
   before 0.1.0. The library targets 4-8 KB messages (a MassTransit envelope around a domain message), where marking
   completed a batch of 100 at 8 KB in 1.765 ms against 2.635 ms for deleting (quiet KVM, pr10), because a delete also
