@@ -3,10 +3,13 @@
 
   micro.py report BDN_ARTIFACTS OUTPUT_MD [--host-class shared|dedicated|bare-metal] [--session DIR]
 
-The benchmarks are the classes of Princz.Outbox.Benchmark/Benchmarks/Micro. One class is one item of
-docs/performance/micro-optimization-audit.md: its name starts with the item's id, its Control method is the code before
-the change and every other method is a candidate, except ControlAgain: a second copy of Control (A/A) whose differences
-are the host's, reported apart as a calibration of the threshold. OUTBOX_MICRO_ROUNDS repeats every case, and
+The benchmarks are the classes of Princz.Outbox.Benchmark/Benchmarks/Micro. One class is one item of ITEMS below (the
+audit of 2026-11-16 that first listed them, micro-optimization-audit.md, was removed in c685dd8; what shipped is in
+docs/performance/release-notes.md): its name starts with the item's id, its Control method is the code before the change
+and every other method is a candidate, except ControlAgain: a second copy of Control (A/A) whose differences are the
+host's, reported apart as a calibration of the threshold. A class may have a second control, Control<Suffix>: a
+candidate whose name ends in <Suffix> is judged against it instead (N09's ThreadSlotAlternating against
+ControlAlternating). OUTBOX_MICRO_ROUNDS repeats every case, and
 BenchmarkDotNet runs the arms of one round next to each other, so each round gives one ratio of a candidate to its
 control. Those ratios are judged with the rule of benchmarks/Outbox.Gates/gates.py: a candidate is faster when it is ahead
 in every round (nine of ten) and the median gain is at least what the host class can show, slower when it is behind in as
@@ -35,12 +38,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Outbox.Gates"))
 import gates  # noqa: E402  (the judging rule lives there, and one rule is enough)
 
-AUDIT = "docs/performance/micro-optimization-audit.md"
-# Item id -> (what changes, where the audit left it). M is the audit's rank; N is an idea found after it.
+AUDIT = "ITEMS in benchmarks/Outbox.Micro/micro.py"
+# Item id -> (what changes, where it stands). M is the rank in the audit of 2026-11-16; N is an idea found after it.
+# "applied": in the library (release-notes.md); "left out": not applied, or applied and reverted.
 ITEMS = {
     "M01": ("Read ids from descriptors in the Npgsql store", "applied"),
     "M02": ("Decode the id's timestamp without a big-endian copy", "applied"),
-    "M03": ("Size the RabbitMQ and Kafka waiter arrays by the in-flight window", "follow-up"),
+    "M03": ("Size the RabbitMQ and Kafka waiter arrays by the in-flight window", "left out"),
     "M04": ("Pack the dispatcher's private publish result (32 B to 24 B)", "applied"),
     "M05": ("Keep the Npgsql insert holders as values in their list", "applied"),
     "M06": ("Enumerate large values by readonly reference", "applied"),
@@ -48,46 +52,53 @@ ITEMS = {
     "M08": ("Compare purge ids with Guid.CompareTo", "applied"),
     "M09": ("Skip zeroing the ownership check's stack scratch", "applied"),
     "M10": ("Fetch a failed row once", "applied"),
-    "M11": ("Embed the Dekaf header state in its waiter", "follow-up"),
-    "M12": ("Cap the Dekaf free list and track live waiters", "follow-up"),
-    "M13": ("Value slots in the RabbitMQ channel array", "follow-up"),
-    "M14": ("Value entries for a bound context's pending events", "follow-up"),
-    "M15": ("Return dead-letter rows as values", "follow-up"),
-    "M16": ("Store partition catalog pairs as values", "follow-up"),
-    "M17": ("Format a type id straight to UTF-8", "follow-up"),
+    "M11": ("Embed the Dekaf header state in its waiter", "applied"),
+    "M12": ("Cap the Dekaf free list and track live waiters", "left out"),
+    "M13": ("Value slots in the RabbitMQ channel array", "left out"),
+    "M14": ("Value entries for a bound context's pending events", "applied"),
+    "M15": ("Return dead-letter rows as values", "applied"),
+    "M16": ("Store partition catalog pairs as values", "left out"),
+    "M17": ("Format a type id straight to UTF-8", "applied"),
     "M18": ("Unsafe.SkipInit on the timestamp buffer", "applied"),
     "M19": ("Force inlining of the timestamp reader", "left out"),
     "M20": ("Repack the public retry row's nullable delay", "applied"),
     "M21": ("Search the batch's ids as a span on a routing miss", "applied"),
     "M22": ("Monotonic ULIDs", "left out"),
-    "M23": ("Read ids, not rows, in the dispatcher", "follow-up"),
+    "M23": ("Read ids, not rows, in the dispatcher", "applied"),
     "M24": ("Split the Dekaf append result into out values", "left out"),
     "N01": ("Ownership check: one merge walk in batch order, sorts as the fallback", "applied"),
-    "N02": ("Copy a batch's ids with one liveness check", "new"),
-    "N03": ("Clear only the outcome slots a batch used", "new"),
-    "N04": ("Fetch the row in Classify only when it is read", "new"),
-    "N05": ("Reserve the payload slab once in CopyFrom", "new"),
-    "N06": ("Content type bytes by format, not by text lookup", "new"),
-    "N07": ("Time-order check on ticks", "new"),
-    "N08": ("Type id from a generic static field", "new"),
-    "N09": ("JSON writer in a thread slot instead of an object pool", "new"),
-    "N11": ("Read batch.Count once per in-flight window", "new"),
-    "N12": ("Five clock readings per batch instead of eight", "new"),
-    "N13": ("Pending flag in front of the notifier's channel", "new"),
-    "N14": ("Kafka: return the waiter's task instead of awaiting it", "new"),
-    "N15": ("NATS and AMQP 1.0: one state machine per publish instead of two", "new"),
-    "N16": ("Kafka: in-flight set as a slot list, count outside the lock", "new"),
-    "N17": ("RabbitMQ: count sends with interlocked operations", "new"),
-    "N18": ("RabbitMQ: unconfirmed sends in a ring by sequence number", "new"),
-    "N19": ("Batch writer: clear only the inserts a unit bound", "new"),
-    "N20": ("EF unit of work: compare-exchange instead of a semaphore", "new"),
-    "N21": ("One clock reading per unit of work", "new"),
-    "N22": ("Per-type serializers: what a selector costs the Array writer", "new"),
-    "N23": ("Wolverine: wait for a pending send with Task.WaitAsync or ValueTaskSupplement WhenAny", "new"),
+    "N02": ("Copy a batch's ids with one liveness check", "applied"),
+    "N03": ("Clear only the outcome slots a batch used", "applied"),
+    "N04": ("Fetch the row in Classify only when it is read", "applied"),
+    "N05": ("Reserve the payload slab once in CopyFrom", "applied"),
+    "N06": ("Content type bytes by format, not by text lookup", "applied"),
+    "N07": ("Time-order check on ticks", "applied"),
+    "N08": ("Type id from a generic static field", "applied"),
+    "N09": ("JSON writer in a thread slot instead of an object pool", "applied"),
+    "N11": ("Read batch.Count once per in-flight window", "applied"),
+    "N12": ("Five clock readings per batch instead of eight", "applied"),
+    "N13": ("Pending flag in front of the notifier's channel", "applied"),
+    "N14": ("Kafka: return the waiter's task instead of awaiting it", "applied"),
+    "N15": ("NATS and AMQP 1.0: one state machine per publish instead of two", "applied"),
+    "N16": ("Kafka: in-flight set as a slot list, count outside the lock", "applied"),
+    "N17": ("RabbitMQ: count sends with interlocked operations", "applied"),
+    "N18": ("RabbitMQ: unconfirmed sends in a ring by sequence number", "applied"),
+    "N19": ("Batch writer: clear only the inserts a unit bound", "applied"),
+    "N20": ("EF unit of work: compare-exchange instead of a semaphore", "applied"),
+    "N21": ("One clock reading per unit of work", "applied"),
+    # Informational: per-type serializers shipped, and neither arm is the code before them (Control is the shipped writer
+    # without a selector), so a verdict prices the selector and does not say revert.
+    "N22": ("Per-type serializers: what a selector costs the Array writer", "informational"),
+    "N23": ("Wolverine: wait for a pending send with Task.WaitAsync or ValueTaskSupplement WhenAny", "applied"),
     "N24": ("Kafka: keep a second payload array for alternating lengths", "applied"),
-    "N25": ("AMQP 1.0: count sends with interlocked operations instead of a read lock", "new"),
-    # Informational while the owner's decision K3 (keep the DotNext lock) stands: reported, never "apply".
-    "N26": ("RabbitMQ 0.9.1: SemaphoreSlim instead of the DotNext send lock", "informational"),
+    "N25": ("AMQP 1.0: count sends with interlocked operations instead of a read lock", "applied"),
+    # Informational: Control is the DotNext lock the channel used before D1. D1 (owner, 2026-12-02) shipped SemaphoreSlim,
+    # so these rounds apply neither arm: the owner's run on a quiet Linux host compares Own with Semaphore, the Yield cases
+    # for bytes per contended acquire and the Try cases for TrySend's uncontended path.
+    "N26": ("RabbitMQ 0.9.1: SemaphoreSlim (shipped, D1) or an own lock instead of the DotNext send lock", "informational"),
+    # Informational: Control is the notifier before the wake relay, Relayed the shipped relay. Measurement plan B10 decides:
+    # Relayed slower by 3% or more at 4 or 16 threads in 9 of 10 rounds, or allocating, moves the relay's re-arm point.
+    "N27": ("A producer's signal while a relayed drain reads the notifier, against a notifier left pending", "informational"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -95,18 +106,17 @@ ITEMS = {
     "I05": ("Interop: Dekaf Kafka MassTransit rider header setup against plain JSON", "new"),
     "I06": ("Interop: NATS Wolverine-native header setup against plain JSON", "new"),
     "P01": ("ProtoPromise: the per-message publish method as async Promise, Task and ValueTask", "new"),
-    "P02": ("ProtoPromise: a phase deadline from CancelationSource instead of the reused source", "new"),
     "P03": ("ProtoPromise: the RabbitMQ publisher's two async layers per message as promises", "new"),
     "P04": ("ProtoPromise: the per-message publish method with confirms on another thread", "new"),
-    "P05": ("ProtoPromise: the inbox repository's begin and commit as promises behind ValueTask", "new"),
     "P06": ("ProtoPromise: AsyncLock instead of DotNext's AsyncExclusiveLock for the send lock", "new"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
-REFINEMENTS = {("M02", "DirectRead"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"), ("N01", "MergeWalk")}
+REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
+               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
-CONTENDED = {"N25": "Threads"}
+CONTENDED = {"N25": "Threads", "N27": "Threads"}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"
@@ -121,8 +131,29 @@ MODE_CV, MODE_RATIO = 0.02, 1.15
 DECIDING_ROUNDS = 10
 LAUNCH_MODES = "launch modes: owner decides"
 Arm = namedtuple("Arm", "item case method")
-# modes: the arms of the row (Control, the candidate) whose rounds fell into launch modes. paired: a session row judged by rounds.
-Row = namedtuple("Row", "item case arm state text control candidate bytes_before bytes_after modes paired", defaults=((), True))
+# modes: the arms of the row (its control, the candidate) whose rounds fell into launch modes. paired: a session row judged by
+# rounds. against: the control arm the candidate was judged against (Control, or a Control<Suffix>, see control_of).
+Row = namedtuple("Row", "item case arm state text control candidate bytes_before bytes_after modes paired against",
+                 defaults=((), True, CONTROL))
+
+
+def is_control(method):
+    """Control, or a second control Control<Suffix> of a class; ControlAgain is the A/A arm, not a control."""
+    return method.startswith(CONTROL) and method != CALIBRATION
+
+
+def control_named(method, methods):
+    """The control a candidate method is judged against, among the methods of its case: Control<Suffix> when the case has
+    that method and the candidate's name ends in <Suffix> (N09's ThreadSlotAlternating against ControlAlternating), the
+    longest such suffix first; Control otherwise. counters.py uses the same rule."""
+    controls = sorted((m for m in set(methods) if is_control(m) and m != CONTROL and method.endswith(m[len(CONTROL):])),
+                      key=len, reverse=True)
+    return controls[0] if controls else CONTROL
+
+
+def control_of(arm, cells):
+    """The control a candidate is judged against (see control_named), among the arms of its item and case."""
+    return control_named(arm.method, (c.method for c in cells if c.item == arm.item and c.case == arm.case))
 
 
 def recommend(decision, speed, bytes_before, bytes_after, rounds):
@@ -254,9 +285,10 @@ def judge(cells, threshold, calibration=False, processors=None):
     """
     rows = []
     for arm in sorted(cells):
-        if arm.method == CONTROL or (arm.method == CALIBRATION) != calibration:
+        if is_control(arm.method) or (arm.method == CALIBRATION) != calibration:
             continue
-        control, candidate = cells.get(arm._replace(method=CONTROL), {"ns": {}, "alloc": {}}), cells[arm]
+        against = control_of(arm, cells)
+        control, candidate = cells.get(arm._replace(method=against), {"ns": {}, "alloc": {}}), cells[arm]
         check = gates.Check(arm.item, arm.method, "ns", "faster", None, None, ahead_share=0.9)
         verdict = gates.judge(check, control["ns"], candidate["ns"], threshold)
         before, after = (min(c["alloc"].values()) if c["alloc"] else None for c in (control, candidate))
@@ -265,13 +297,14 @@ def judge(cells, threshold, calibration=False, processors=None):
         shared = control["ns"].keys() & candidate["ns"].keys()
         gains = [1 - candidate["ns"][r] / control["ns"][r] for r in shared]
         reaches = len(gains) > 1 and any(min(gains) < line <= max(gains) for line in (threshold, -threshold))
-        modes = tuple(name for name, cell in ((CONTROL, control), (arm.method, candidate)) if reaches and launch_modes(cell, threshold))
+        modes = tuple(name for name, cell in ((against, control), (arm.method, candidate)) if reaches and launch_modes(cell, threshold))
         state, text = STATES[verdict.state], verdict.text
         if oversubscribed(arm, processors):
             state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} cores minus one; {text}", ()
-        elif not calibration and state in (FASTER, SLOWER) and wider_than(cells.get(arm._replace(method=CALIBRATION)), control, candidate):
+        elif (not calibration and against == CONTROL and state in (FASTER, SLOWER)
+              and wider_than(cells.get(arm._replace(method=CALIBRATION)), control, candidate)):
             state, text, modes = AA_WIDER, AA_WIDER, ()
-        rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes))
+        rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes, True, against))
     return rows
 
 
@@ -392,10 +425,11 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
         decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
         single = row.item in CONTENDED and (threads(row.item, row.case) or 0) <= 1 and row.state != MISSING
         advice = "not judged" if row.state in (OVERSUBSCRIBED, AA_WIDER) else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
-        lines.append(f"| {row.item} | {row.case or 'one case'} | {row.arm} | {_time(row.control)} | {_time(row.candidate)} | "
+        arm = row.arm if row.against == CONTROL else f"{row.arm} (against {row.against})"
+        lines.append(f"| {row.item} | {row.case or 'one case'} | {arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
     lines.append("")
-    flagged = {(row.item, row.case, arm): row.control if arm == CONTROL else row.candidate for row in rows for arm in row.modes}
+    flagged = {(row.item, row.case, arm): row.candidate if arm == row.arm else row.control for row in rows for arm in row.modes}
     if flagged:
         lines += ["## Launch modes", "",
                   "Arms whose round medians fall into speed modes of their processes. Investigate these only: more launches, the "

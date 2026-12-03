@@ -10,9 +10,11 @@ using BenchmarkDotNet.Running;
 namespace Princz.Outbox.Benchmark.Micro;
 
 /// <summary>
-/// Base of the micro-optimization A/B benchmarks (docs/performance/micro-optimization-audit.md). One class is one audit
-/// item: its name starts with the item's id (M02, N01), its <c>Control</c> method is the code before the change and every
-/// other benchmark method is a candidate. benchmarks/Outbox.Micro/micro.py pairs them and writes the verdicts.
+/// Base of the micro-optimization A/B benchmarks (the items are <c>ITEMS</c> in benchmarks/Outbox.Micro/micro.py; the audit
+/// of 2026-11-16 that first listed them was removed). One class is one item: its name starts with the item's id (M02, N01),
+/// its <c>Control</c> method is the code before the change and every other benchmark method is a candidate, except a
+/// second control <c>Control&lt;Suffix&gt;</c>, against which the candidates named <c>…&lt;Suffix&gt;</c> are judged.
+/// benchmarks/Outbox.Micro/micro.py pairs them and writes the verdicts.
 /// </summary>
 /// <remarks>
 /// <see cref="Round"/> repeats every case OUTBOX_MICRO_ROUNDS times (default 1). BenchmarkDotNet runs the cases of one

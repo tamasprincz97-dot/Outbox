@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--mode", choices=["micro", "broker"], default="micro")
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--chars", default="512,8192,131072")
-    parser.add_argument("--codecs", default="json,json-generated,memorypack,messagepack,messagepack-lz4,contractless,contractless-lz4,contractless-lz4-pooled")
+    parser.add_argument("--codecs", default="json,json-generated,memorypack,messagepack,messagepack-lz4,contractless,contractless-lz4,contractless-lz4-pooled,rabbitmq-default,rabbitmq-lz4")
     parser.add_argument("--entropy", choices=["both", "repeated", "random"], default="both")
     parser.add_argument("--iterations", type=int)
     parser.add_argument("--minimum-ms", type=int, default=200)
@@ -58,7 +58,8 @@ def main():
             groups.setdefault(key, []).append(row)
         summary = []
         for (codec, chars, ent), rows in sorted(groups.items()):
-            cell = dict(codec=codec, chars=chars, entropy=ent, samples=len(rows), payloadBytes=rows[0]["payloadBytes"])
+            cell = dict(codec=codec, chars=chars, entropy=ent, samples=len(rows), payloadBytes=rows[0]["payloadBytes"],
+                        encoding=rows[0].get("encoding"))
             for metric in rows[0]["metrics"]:
                 values = [r["metrics"][metric] for r in rows]
                 cell[metric] = dict(median=statistics.median(values), min=min(values), max=max(values))
@@ -68,7 +69,7 @@ def main():
         if summary:
             with (output / "summary.csv").open("w", newline="") as f:
                 writer = csv.writer(f)
-                keys = list(summary[0])[:5]
+                keys = list(summary[0])[:6]
                 metrics = list(manifest["records"][0]["metrics"])
                 writer.writerow(keys + [m + "_" + s for m in metrics for s in ["median", "min", "max"]])
                 for row in summary:
@@ -104,7 +105,7 @@ def main():
                            for name in ["nanosecondsPerMessage", "allocatedBytesPerMessage"]}
             else:
                 metrics = {name: metrics[name] for name in ["messagesPerSecond", "allocatedBytesPerMessage", "cpuMillisecondsPerMessage"]}
-            manifest["records"].append(dict(cell=cell, sample=sample, payloadBytes=row["payloadBytes"],
+            manifest["records"].append(dict(cell=cell, sample=sample, payloadBytes=row["payloadBytes"], encoding=row["encoding"],
                                             metrics=metrics, resultFile=result.name,
                                             processSeconds=time.monotonic() - start))
             save()

@@ -1,7 +1,10 @@
 # Micro-optimization benchmarks
 
-Decides the items of `docs/performance/micro-optimization-audit.md` on CI, because a developer workstation cannot:
-its timing differs by a factor of two between identical runs, and these changes are worth nanoseconds.
+Decides the micro-optimization items listed in `ITEMS` of `micro.py`, because a developer workstation cannot: its timing
+differs by a factor of two between identical runs, and these changes are worth nanoseconds. (Note of 2026-12-02: the
+audit of 2026-11-16 that first listed the items, `docs/performance/micro-optimization-audit.md`, was removed in
+`c685dd8`. Which items shipped is in `docs/performance/release-notes.md`, and `ITEMS` gives each one's status: applied,
+left out, informational, or new.)
 
 The benchmarks are BenchmarkDotNet classes in `Princz.Outbox.Benchmark/Benchmarks/Micro`. This folder holds the script
 that judges their results (`micro.py`) and its tests. CI runs them as the Latchkey CI workflow **Micro-optimization
@@ -11,11 +14,13 @@ benchmarks** (`.latchkey/workflows/micro.yml`) and writes the report to the job 
 ## How one item is measured
 
 - **One class is one item.** Its name starts with the item's id: `M02_UuidTimestamp` is rank 2 of the audit, `N01_…`
-  is an idea found after it, `P01_…` to `P06_…` are the ProtoPromise evaluation
-  (protopromise-benchmarks-guide.md). `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
+  is an idea found after it, `P01_…`, `P03_…`, `P04_…` and `P06_…` are the ProtoPromise evaluation
+  (protopromise-benchmarks-guide.md; P02 and P05 were removed on 2026-12-02). `ITEMS` in `micro.py` names each one; `test_micro.py` fails when a class has no entry.
 - **`Control` is the code before the change. Every other method is a candidate**, so the control is in the same build
   and the same process image. Where the library already has the change, the candidate calls the library and the control
-  is a copy of the old code; where it does not, the candidate is a prototype in the benchmark.
+  is a copy of the old code; where it does not, the candidate is a prototype in the benchmark. A class may add a second
+  control, `Control<Suffix>`: a candidate whose name ends in `<Suffix>` is judged against it, and the report names it
+  (`N09`'s `ThreadSlotAlternating` against `ControlAlternating`, two serializer instances in turn on one thread).
 - **One operation is one batch**, usually 1,024 rows, so a case takes microseconds. A single id read takes a nanosecond,
   which no timer resolves.
 - **A copy fails when it stops being faithful.** The layout benchmarks check the byte sizes they claim in their setup
@@ -67,6 +72,9 @@ The workflow measures; the owner decides. The last column is `recommend` in `mic
 - **A follow-up or a new idea**: apply when it is faster or allocates less, drop when it is slower or allocates more, and
   "drop, or measure on a quieter host" when nothing was shown.
 - **An item the audit left out**: reconsider when it is faster or allocates less; otherwise it stays left out.
+- **An informational item** (N22, N26, N27): the verdict is shown, and the column says the owner's decision stands. N26
+  measures the RabbitMQ send lock that D1 replaced (the owner's Linux run compares `Own` with `Semaphore`); N27 is
+  measurement plan B10, whose own rule decides the wake relay's re-arm point.
 - **Time against memory** (faster and allocates more, or slower and allocates less): "owner decides".
 
 "Keep" and "reconsider" need ten rounds. Five rounds need every round on one side, so one process in another speed mode

@@ -52,16 +52,20 @@ DEFAULT_CONNECTION = "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username
 Arm = namedtuple("Arm", "build row")
 Step = namedtuple("Step", "name harness args lane arms delayed", defaults=(False,))
 # Decision O-3: each default Princz row against each Wolverine target of its lane, all on this build, one row per process.
-# The storage step's "Princz" row pins OutboxCompletion.MarkProcessed (the default when O-3 was decided), so O3-complete
-# still measures MarkProcessed; DeleteMessage, the default from 0.1.0, is the harness's "Princz-delete" row.
+# DeleteMessage, the completion default from 0.1.0, is the "Princz-delete" row of the storage step and the
+# "PrinczDispatcher-p16-delete" row of the endtoend step (the shipped defaults: parallelism 16, four channels, DeleteMessage).
+# Their checks are the required ones of O3-complete and O3-endtoend. "Princz" and "PrinczDispatcher-p16" pin
+# OutboxCompletion.MarkProcessed (the default when O-3 was decided): their complete and endtoend checks stay as supporting
+# history, and "Princz" stays the required O3-read row, because reading does not depend on the completion mode.
 # The by-design rows (*-asynccommit, Wolverine-native-store-batch, end to end at batch 1 against Wolverine-native,
 # -native-asynccommit and -native-confirmed) are not targets, so they are not measured here.
 STEPS = [
     Step("producer", "comparisons", ["--iterations", "20"], "producer",
          [Arm("head", "PrinczArray"), Arm("head", "Princz"), Arm("head", "Wolverine"), Arm("head", "Wolverine-native-publish"),
           Arm("head", "Wolverine-native-publish-batched")]),
-    Step("storage", "comparisons", ["--storage", "--iterations", "10"], "", [Arm("head", "Princz"), Arm("head", "Princz-deleteinline"), Arm("head", "Princz-readbuffer"), Arm("head", "Wolverine")]),
-    Step("endtoend", "comparisons", ["--broker", "--iterations", "10"], "endtoend", [Arm("head", "PrinczDispatcher-p16"), Arm("head", "Wolverine-native-pass")]),
+    Step("storage", "comparisons", ["--storage", "--iterations", "10"], "", [Arm("head", "Princz"), Arm("head", "Princz-delete"), Arm("head", "Princz-deleteinline"), Arm("head", "Princz-readbuffer"), Arm("head", "Wolverine")]),
+    Step("endtoend", "comparisons", ["--broker", "--iterations", "10"], "endtoend",
+         [Arm("head", "PrinczDispatcher-p16-delete"), Arm("head", "PrinczDispatcher-p16"), Arm("head", "Wolverine-native-pass")]),
     Step("inbox", "comparisons", ["--inbox", "--iterations", "20"], "", [Arm("head", "Princz-repository"), Arm("head", "Wolverine-store")], delayed=True),
 ]
 
@@ -79,8 +83,8 @@ Check = namedtuple("Check", "item text metric rule a b required min_gain ahead_s
 ITEMS = {
     "O3-producer": "Saving: PrinczArray (the default writer) past Wolverine, Wolverine-native-publish and -publish-batched",
     "O3-read": "Reading: Princz past Wolverine",
-    "O3-complete": "Completing: Princz past Wolverine",
-    "O3-endtoend": "End to end: PrinczDispatcher-p16 past Wolverine-native-pass",
+    "O3-complete": "Completing: Princz-delete (DeleteMessage, the default) past Wolverine",
+    "O3-endtoend": "End to end: PrinczDispatcher-p16-delete (the shipped defaults) past Wolverine-native-pass",
     "O3-inbox": "Inbox, delayed database: Princz-repository past Wolverine-store",
     "O1": "Opt-in DeleteInline completion past Wolverine",
     "R3": "Read Buffer Size 64 KiB on the dispatch source (decision O-5)",
@@ -99,10 +103,18 @@ CHECKS = (
     [_past("O3-producer", "producer", "producer", target, "PrinczArray", p, b)
      for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched") for p, b in _CELLS]
     + [_past("O3-producer", "producer", "producer", "Wolverine", "Princz", p, b, required=False) for p, b in _CELLS]
-    + [_past(f"O3-{lane}", "storage", lane, "Wolverine", "Princz", p, b) for lane in ("read", "complete") for p, b in _CELLS]
+    + [_past("O3-read", "storage", "read", "Wolverine", "Princz", p, b) for p, b in _CELLS]
+    + [_past("O3-complete", "storage", "complete", "Wolverine", "Princz-delete", p, b) for p, b in _CELLS]
+    + [_past("O3-complete", "storage", "complete", "Wolverine", "Princz", p, b, required=False) for p, b in _CELLS]
     + [_past("O1", "storage", "complete", "Wolverine", "Princz-deleteinline", p, b) for p, b in _CELLS]
+    # At 8 KiB DeleteInline marks the rows processed (they are above its 2,000-byte limit) where the default deletes them;
+    # on the quiet KVM host (2026-11-12) delete was 1.5x slower than marking there. Supporting: O1's rule is against Wolverine.
+    + [Check("O1", f"Complete 8192 B x {b}: Princz-deleteinline faster than Princz-delete (the default)", "rate", "faster",
+             ("storage", "head", "complete", "Princz-delete", 8192, b), ("storage", "head", "complete", "Princz-deleteinline", 8192, b),
+             required=False, ahead_share=0.9) for b in (1, 100)]
     + [_past("O3-read", "storage", "read", "Wolverine", "Princz-readbuffer", 8192, b, required=False) for b in (1, 100)]
-    + [_past("O3-endtoend", "endtoend", "endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", p, b) for p, b in _CELLS]
+    + [_past("O3-endtoend", "endtoend", "endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16-delete", p, b) for p, b in _CELLS]
+    + [_past("O3-endtoend", "endtoend", "endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", p, b, required=False) for p, b in _CELLS]
     + [_past("O3-inbox", "inbox", lane, "Wolverine-store", "Princz-repository", None, 1) for lane in ("inbox-first", "inbox-duplicate")]
     # The larger buffer must earn its place where a payload outgrows the default 8 KiB buffer, and cost nothing at 512 B.
     + [Check("R3", f"Read 8192 B x {b}: Princz-readbuffer faster than Princz", "rate", "faster", ("storage", "head", "read", "Princz", 8192, b),

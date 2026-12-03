@@ -15,7 +15,7 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Run: <c>dotnet Princz.Outbox.Benchmark.dll counters --filter P0 [--blocks 40] [--block-ms 40] [--flowing] [--time-only]</c>,
+/// Run: <c>dotnet Princz.Outbox.Benchmark.dll counters --filter P0 [--blocks 40] [--block-ms 40] [--flowing] [--time-only] [--no-collect]</c>,
 /// one CSV row per arm and block on stdout. <c>--time-only</c> runs without <c>perf_event_open</c> (a VM that exposes no
 /// PMU, or another OS) and writes 0 for the counters: the interleaving alone still cancels the process's speed mode and
 /// the host's drift, which is what makes time readable on a shared VM (ci/micro-measure.sh runs every micro class so). <c>benchmarks/Outbox.Micro/counters.py</c> pairs each arm with <c>Control</c>
@@ -28,6 +28,15 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// both threads spin, so P04's instruction counts are a partial, timing-dependent reading. Allocation is the process's.
 /// </para>
 /// <para>
+/// Before every block the runner collects fully (<see cref="Collect"/>), outside the measured window, as BenchmarkDotNet
+/// does before each iteration, and the CSV's <c>gen0</c>, <c>gen1</c>, <c>gen2</c> and <c>gc_pause_us</c> give the
+/// collections and the GC pause inside the block. Every arm and every class shares one heap: without the collection, a
+/// class that leaves much promoted garbage behind (P02's token conversion, 85 to 190 MB) made each later gen0 collection
+/// 35 to 60 times as long, and only the arms that allocate paid for it. That was decision D7 of
+/// docs/performance/protopromise-results-2026-12-02.md, the allocating <c>Control</c> arms of P03, P04 and P05 read 1.7 to
+/// 3.3 times slower than in BenchmarkDotNet. Longer blocks do not help; <c>--no-collect</c> brings the old behaviour back.
+/// </para>
+/// <para>
 /// A class in <see cref="SetupPerTurn"/> starts a thread in its setup that spins for as long as the instance lives (P04's
 /// completer). With every arm set up at once, all those threads would spin together and take the cores from the arm being
 /// measured, so such an arm is set up before each of its turns (warm-up, calibration, block) and cleaned up after it.
@@ -37,7 +46,7 @@ internal static class CounterRunner
 {
     private static readonly string[] SetupPerTurn = ["P04_CrossThreadCompletion"];
 
-    private const string Header = "class,case,arm,block,ns,instructions,cycles,branch_misses,bytes,multiplexed";
+    private const string Header = "class,case,arm,block,ns,instructions,cycles,branch_misses,bytes,multiplexed,gen0,gen1,gen2,gc_pause_us";
 
     internal static int Run(string[] args)
     {
@@ -47,6 +56,7 @@ internal static class CounterRunner
         var warmupMs = double.Parse(Option(args, "--warmup-ms") ?? "1500", CultureInfo.InvariantCulture);
         var flowing = args.Contains("--flowing");
         var timeOnly = args.Contains("--time-only");
+        var collect = !args.Contains("--no-collect");
 
         using var counters = timeOnly ? null : PerfCounters.Open();
         Console.Out.WriteLine(Header);
@@ -58,7 +68,7 @@ internal static class CounterRunner
         {
             foreach (var parameters in Cases(type))
             {
-                try { RunCase(type, parameters, counters, blocks, blockMs, warmupMs, flowing); }
+                try { RunCase(type, parameters, counters, blocks, blockMs, warmupMs, flowing, collect); }
                 catch (Exception ex)
                 {
                     failed++;
@@ -70,7 +80,7 @@ internal static class CounterRunner
     }
 
     private static void RunCase(Type type, IReadOnlyList<(PropertyInfo Property, object Value)> parameters,
-        PerfCounters? counters, int blocks, double blockMs, double warmupMs, bool flowing)
+        PerfCounters? counters, int blocks, double blockMs, double warmupMs, bool flowing, bool collect)
     {
         var methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance)
             .Where(m => m.GetCustomAttribute<BenchmarkAttribute>() is not null)
@@ -99,12 +109,14 @@ internal static class CounterRunner
                 foreach (var index in order)
                 {
                     var arm = arms[index];
+                    if (collect) Collect();
                     var reading = arm.Measure(counters);
                     var ops = (double)arm.Invocations * arm.OperationsPerInvoke;
                     Console.Out.WriteLine(string.Join(',',
                         type.Name, caseName, arm.Name, block.ToString(CultureInfo.InvariantCulture),
                         F(reading.Nanoseconds / ops), F(reading.Instructions / ops), F(reading.Cycles / ops),
-                        F(reading.BranchMisses / ops), F(reading.Bytes / ops), reading.Multiplexed ? "1" : "0"));
+                        F(reading.BranchMisses / ops), F(reading.Bytes / ops), reading.Multiplexed ? "1" : "0",
+                        I(reading.Gen0), I(reading.Gen1), I(reading.Gen2), F(reading.PauseMicroseconds)));
                 }
             }
         }
@@ -115,6 +127,17 @@ internal static class CounterRunner
     }
 
     private static string F(double value) => value.ToString("0.####", CultureInfo.InvariantCulture);
+
+    private static string I(int value) => value.ToString(CultureInfo.InvariantCulture);
+
+    // A full collection outside the measured window, so every block starts from an empty gen0, as each of
+    // BenchmarkDotNet's iterations does (its GcMode.Force), and no arm pays for the garbage another arm or class left.
+    private static void Collect()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        GC.Collect();
+    }
 
     private static string Describe(IReadOnlyList<(PropertyInfo Property, object Value)> parameters) =>
         parameters.Count == 0 ? "-" : string.Join(' ', parameters.Select(p => $"{p.Property.Name}={p.Value}"));
@@ -269,14 +292,22 @@ internal static class CounterRunner
         {
             Begin();
             var bytes = GC.GetTotalAllocatedBytes(precise: true);
+            int gen0 = GC.CollectionCount(0), gen1 = GC.CollectionCount(1), gen2 = GC.CollectionCount(2);
+            var pause = GC.GetTotalPauseDuration();
             counters?.Start();
             var start = Stopwatch.GetTimestamp();
             for (var i = 0L; i < Invocations; i++) _sink += _invoke();
             var elapsed = Stopwatch.GetElapsedTime(start);
             var (instructions, cycles, branchMisses, multiplexed) = counters?.Stop() ?? default;
+            pause = GC.GetTotalPauseDuration() - pause;
+            // CollectionCount(n) also counts every collection of a higher generation: report each generation alone.
+            gen2 = GC.CollectionCount(2) - gen2;
+            gen1 = GC.CollectionCount(1) - gen1 - gen2;
+            gen0 = GC.CollectionCount(0) - gen0 - gen1 - gen2;
             bytes = GC.GetTotalAllocatedBytes(precise: true) - bytes;
             End();
-            return new Reading(elapsed.TotalNanoseconds, instructions, cycles, branchMisses, bytes, multiplexed);
+            return new Reading(elapsed.TotalNanoseconds, instructions, cycles, branchMisses, bytes, multiplexed,
+                gen0, gen1, gen2, pause.TotalMicroseconds);
         }
 
         internal void Cleanup()
@@ -286,7 +317,8 @@ internal static class CounterRunner
         }
     }
 
-    private readonly record struct Reading(double Nanoseconds, double Instructions, double Cycles, double BranchMisses, double Bytes, bool Multiplexed);
+    private readonly record struct Reading(double Nanoseconds, double Instructions, double Cycles, double BranchMisses, double Bytes, bool Multiplexed,
+        int Gen0, int Gen1, int Gen2, double PauseMicroseconds);
 
     /// <summary>A perf_event group on the calling thread: instructions (leader), cycles, branch misses; user mode only.</summary>
     private sealed class PerfCounters : IDisposable

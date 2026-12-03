@@ -429,14 +429,35 @@ class OvertakeStepTests(unittest.TestCase):
             for batch in (1, 100):
                 for target in ("Wolverine", "Wolverine-native-publish", "Wolverine-native-publish-batched"):
                     self.assertIn(("producer", target, "PrinczArray", payload, batch), required)
-                for lane in ("read", "complete"):
-                    self.assertIn((lane, "Wolverine", "Princz", payload, batch), required)
-                self.assertIn(("endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16", payload, batch), required)
+                self.assertIn(("read", "Wolverine", "Princz", payload, batch), required)
+                # The default completion mode (DeleteMessage) and the shipped end-to-end defaults decide.
+                self.assertIn(("complete", "Wolverine", "Princz-delete", payload, batch), required)
+                self.assertIn(("endtoend", "Wolverine-native-pass", "PrinczDispatcher-p16-delete", payload, batch), required)
         for lane in ("inbox-first", "inbox-duplicate"):
             self.assertIn((lane, "Wolverine-store", "Princz-repository", None, 1), required)
 
+    def test_the_markprocessed_rows_support_and_decide_nothing(self):
+        # "Princz" and "PrinczDispatcher-p16" pin MarkProcessed, no longer the default: kept as history, not required.
+        for lane, row in (("complete", "Princz"), ("endtoend", "PrinczDispatcher-p16")):
+            checks = [c for c in gates.CHECKS if c.item.startswith("O3-") and c.b[2:4] == (lane, row)]
+            self.assertEqual({(p, b) for p in (512, 8192) for b in (1, 100)}, {c.b[4:] for c in checks}, row)
+            self.assertFalse(any(c.required for c in checks), row)
+
+    def test_the_default_completion_rows_are_measured(self):
+        arms = {(step.name, arm.row) for step in gates.STEPS for arm in step.arms}
+        self.assertIn(("storage", "Princz-delete"), arms)
+        self.assertIn(("endtoend", "PrinczDispatcher-p16-delete"), arms)
+
+    def test_deleteinline_against_the_default_at_8192_bytes_supports(self):
+        checks = [c for c in gates.CHECKS if c.item == "O1" and c.a[3] == "Princz-delete"]
+        self.assertEqual({(8192, 1), (8192, 100)}, {c.b[4:] for c in checks})
+        for c in checks:
+            self.assertEqual(("storage", "head", "complete", "Princz-delete"), c.a[:4])
+            self.assertEqual(("storage", "head", "complete", "Princz-deleteinline"), c.b[:4])
+            self.assertEqual(("rate", "faster", False), (c.metric, c.rule, c.required))
+
     def test_deleteinline_has_its_own_paired_completion_checks(self):
-        checks = [c for c in gates.CHECKS if c.item == "O1"]
+        checks = [c for c in gates.CHECKS if c.item == "O1" and c.required]
         self.assertEqual({(p, b) for p in (512, 8192) for b in (1, 100)}, {c.b[4:] for c in checks})
         for c in checks:
             self.assertEqual(("complete", "Wolverine"), c.a[2:4])

@@ -26,7 +26,7 @@ status=0
 for launch in $(seq 1 "${INTERLEAVED_LAUNCHES:-2}"); do
   locked dotnet "$dll" counters --filter "${INTERLEAVED_FILTER:-}" $mode > "results/interleaved/launch-$launch.csv" 2> "results/interleaved/launch-$launch.log" \
     || { status=1; echo "error: an interleaved case failed; see results/interleaved/launch-$launch.log."; }
-  # Only classes with a FlowingContext arm run here (P01 to P05); the runner skips the rest before setting them up.
+  # Only classes with a FlowingContext arm run here (P01, P03, P04); the runner skips the rest before setting them up.
   locked dotnet "$dll" counters --filter "${INTERLEAVED_FILTER:-}" $mode --flowing > "results/interleaved/launch-$launch-flowing.csv" 2>> "results/interleaved/launch-$launch.log" \
     || { status=1; echo "error: an interleaved flowing-context case failed; see results/interleaved/launch-$launch.log."; }
 done

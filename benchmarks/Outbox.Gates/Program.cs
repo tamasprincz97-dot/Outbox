@@ -26,7 +26,7 @@ internal static class Program
     /// </summary>
     private static int Main(string[] args)
     {
-        // The stall arm is not a BenchmarkDotNet session: `stall --stall every|first ...`, see StallArm.
+        // The stall arm is not a BenchmarkDotNet session: `stall --stall every|first|batch ...`, see StallArm.
         if (args is ["stall", .. var rest]) return StallArm.RunAsync(rest).GetAwaiter().GetResult();
         var rounds = int.Parse(Environment.GetEnvironmentVariable("OUTBOX_GATES_ROUNDS") ?? "1", CultureInfo.InvariantCulture);
         var baseRoot = Environment.GetEnvironmentVariable("OUTBOX_GATES_BASE_ROOT");

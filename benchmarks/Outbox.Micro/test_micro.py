@@ -227,7 +227,7 @@ class MicroTests(unittest.TestCase):
                                   "DOTNET_ and COMPlus_ variables of the run: `DOTNET_TieredPGO=0`.")
 
     def test_an_informational_item_never_recommends_apply(self):
-        # N26: the owner keeps the DotNext lock (K3), so a faster SemaphoreSlim is reported, not applied.
+        # N26: D1 shipped SemaphoreSlim and keeps the own lock as an arm to measure, so a faster arm is reported, not applied.
         self.assertEqual(micro.ITEMS["N26"][1], "informational")
         for speed in (micro.FASTER, micro.LEVEL, micro.SLOWER):
             self.assertEqual(micro.recommend("informational", speed, 64, 0, 10), "informational: the owner's decision stands")
@@ -252,7 +252,7 @@ class MicroTests(unittest.TestCase):
         # The runner has too few cores for any contended case: the summary says so, and the run does not fail for it.
         self.assertEqual(micro.item_state(rows), micro.OVERSUBSCRIBED)
         self.assertIn("| N25 |", text)
-        self.assertRegex(text, r"\| N25 \| AMQP 1\.0[^|]*\| new \| CountThenCheck \| \*\*oversubscribed: not judged\*\* \|")
+        self.assertRegex(text, r"\| N25 \| AMQP 1\.0[^|]*\| applied \| CountThenCheck \| \*\*oversubscribed: not judged\*\* \|")
         self.assertNotIn("N25", micro.unmeasured(rows))
         self.assertEqual(micro.item_state([r for r in rows if r.case == "Threads=4"]), micro.OVERSUBSCRIBED)
         # Four threads need five cores: one is left for the harness, the OS and the GC.
@@ -289,14 +289,14 @@ class MicroTests(unittest.TestCase):
         self.assertEqual(micro.item_state(rows), micro.LEVEL)
         self.assertNotRegex(text, r"\| N25 \|.*\| apply \|")
         self.assertRegex(text, r"\| N25 \| Threads=1 \|.*\| uncontended cost only \|")
-        self.assertRegex(text, r"\| N25 \| Threads=2 \|.*\| drop, or measure on a quieter host \|")
+        self.assertRegex(text, r"\| N25 \| Threads=2 \|.*\| keep unless the old code reads better \|")
         # Slower on two threads: the item is slower.
         rows, _ = self.n25((1000, 1500, 10), processors=4)
         self.assertEqual(micro.item_state(rows), micro.SLOWER)
-        # Faster on two threads: the item is faster, and the two-thread row recommends apply.
+        # Faster on two threads: the item is faster, and the two-thread row recommends keeping the shipped gate.
         rows, text = self.n25((1000, 500, 10), processors=4)
         self.assertEqual(micro.item_state(rows), micro.FASTER)
-        self.assertRegex(text, r"\| N25 \| Threads=2 \|.*\| apply \|")
+        self.assertRegex(text, r"\| N25 \| Threads=2 \|.*\| keep \|")
         self.assertNotIn("N25", micro.unmeasured(rows))
 
     def test_the_exit_code_follows_the_summary(self):
@@ -318,6 +318,53 @@ class MicroTests(unittest.TestCase):
             report["HostEnvironmentInfo"] = {"LogicalCoreCount": 8, "PhysicalCoreCount": 4}
             full.write_text(json.dumps(report), encoding="utf-8")
             self.assertEqual(micro.processor_count(directory), 4)
+
+    def test_a_second_control_judges_the_candidates_named_after_it(self):
+        # N09 (B14): ThreadSlotAlternating is judged against ControlAlternating, ThreadSlot against Control, and
+        # ControlAlternating is a control, not a candidate.
+        rows, failures = self.rows([benchmark("N09_JsonWriterSlot", m, v, r, allocated=a)
+                                    for r in range(1, 11) for m, v, a in (("Control", 100, 0), ("ThreadSlot", 90, 0),
+                                                                           ("ControlAlternating", 200, 0),
+                                                                           ("ThreadSlotAlternating", 260, 152))])
+        self.assertEqual({(row.arm, row.against, row.state) for row in rows},
+                         {("ThreadSlot", "Control", micro.FASTER),
+                          ("ThreadSlotAlternating", "ControlAlternating", micro.SLOWER)})
+        alternating = next(row for row in rows if row.arm == "ThreadSlotAlternating")
+        self.assertEqual((alternating.bytes_before, alternating.bytes_after), (0, 152))
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N09 \| one case \| ThreadSlotAlternating \(against ControlAlternating\) \| 200\.0 ns .*\| revert \|")
+        self.assertRegex(text, r"\| N09 \| one case \| ThreadSlot \| 100\.0 ns .*\| keep \|")
+        self.assertIn("| N09 | JSON writer in a thread slot instead of an object pool | applied | ThreadSlot, ThreadSlotAlternating |", text)
+        # ControlAgain is still the A/A arm, not a second control.
+        self.assertFalse(micro.is_control("ControlAgain"))
+        self.assertTrue(micro.is_control("ControlAlternating"))
+
+    def test_n27_is_contended_and_informational(self):
+        # B10: Relayed against a notifier left pending, at 1, 4 and 16 producer threads; ControlAgain is the A/A arm.
+        self.assertEqual(micro.CONTENDED["N27"], "Threads")
+        self.assertEqual(micro.ITEMS["N27"][1], "informational")
+        benchmarks = [benchmark("N27_SignalDuringRelayedDrain", m, v, r, f"Threads={t}", allocated=a)
+                      for r in range(1, 11) for t in (1, 4, 16)
+                      for m, v, a in (("Control", 1000, 0), ("Relayed", 1100, 64), ("ControlAgain", 1001, 0))]
+        with tempfile.TemporaryDirectory() as directory:
+            cells, failures = micro.load(write(directory, benchmarks))
+        rows = micro.judge(cells, 0.05, processors=8)
+        self.assertEqual({row.case: row.state for row in rows},
+                         {"Threads=1": micro.SLOWER, "Threads=4": micro.SLOWER, "Threads=16": micro.OVERSUBSCRIBED})
+        self.assertEqual(micro.item_state(rows), micro.SLOWER)
+        self.assertEqual(len(micro.judge(cells, 0.05, calibration=True)), 3)
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N27 \| Threads=4 \| Relayed \|.*\| 0 B to 64 B \|.*\| informational: the owner's decision stands \|")
+
+    def test_shipped_items_are_applied_and_reverted_or_slower_ones_left_out(self):
+        # Release notes of 0.1.0: these shipped; M03 was reverted, M12, M13 and M16 were slower and stay out.
+        for item in ("M11", "M14", "M15", "M17", "M23", "N02", "N09", "N13", "N21", "N23", "N24", "N25"):
+            self.assertEqual(micro.ITEMS[item][1], "applied", item)
+        for item in ("M03", "M12", "M13", "M16", "M19", "M22", "M24"):
+            self.assertEqual(micro.ITEMS[item][1], "left out", item)
+        # Arms the library does not have stay candidates of their applied item.
+        self.assertLessEqual({("M15", "ValueRows"), ("M23", "IdPerRow"), ("N23", "WhenAny")}, micro.REFINEMENTS)
+        self.assertNotIn("new", {decision for item, (_, decision) in micro.ITEMS.items() if item[0] in "MN"})
 
     def test_every_benchmark_class_has_an_item_and_every_item_a_class(self):
         sources = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro").glob("*.cs")

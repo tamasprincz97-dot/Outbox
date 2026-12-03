@@ -44,8 +44,8 @@ The default local connection is visible in the source. Override it with `OUTBOX_
 
 - Producer: `Princz`, `PrinczArray`, `PrinczCopy`, `PrinczOneTrip`, `PrinczArrayOneTrip`, `EricksonLopez`, `SlimMessageBus`, `CAP`, `Wolverine`, `MassTransit`, `Wolverine-native-publish`, `Wolverine-native-publish-batched`, `Wolverine-native-store-batch`.
 - Read and complete: `Princz`, `Princz-plainsource`, `Princz-asynccommit`, `Princz-delete`, `Princz-deleteinline`, `Princz-split`, `Princz-readbuffer`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `Wolverine-asynccommit`, `MassTransit`. MassTransit is reported as `MassTransit-replica`.
-- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-deleteinline`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-kafka-p16`, `PrinczDispatcher-kafka-p16-batch`, `PrinczDispatcher-kafka-linger0-p16`, `PrinczDispatcher-kafka-linger0-p16-batch`, `PrinczDispatcher-kafkadekaf-p16`, `PrinczDispatcher-kafkadekaf-p16-batch` (the Dekaf publisher, linger 0 ms: pair each with the `-kafka-linger0` row of the same shape), `PrinczDispatcher-nats-p16`, `PrinczDispatcher-nats-p16-batch`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
-- Inbox (`--inbox`): `Princz-repository`, `EricksonLopez-checker`, `Wolverine-store`, `Princz-consumer-inmemory`, `MassTransit-consumer-inmemory`.
+- Broker: `PrinczDispatcher-p4`, `PrinczDispatcher-p16`, `PrinczDispatcher-p16-deleteinline`, `PrinczDispatcher-p16-batch`, `PrinczDispatcher-p64`, `PrinczDispatcher-p64-batch`, `PrinczDispatcher-p64-asynccommit`, `PrinczDispatcher-p64-delete`, `PrinczDispatcher-p16-delete`, `PrinczDispatcher-kafka-p16`, `PrinczDispatcher-kafka-p16-batch`, `PrinczDispatcher-kafka-linger0-p16`, `PrinczDispatcher-kafka-linger0-p16-batch`, `PrinczDispatcher-kafkadekaf-p16`, `PrinczDispatcher-kafkadekaf-p16-batch` (the Dekaf publisher, linger 0 ms: pair each with the `-kafka-linger0` row of the same shape), `PrinczDispatcher-nats-p16`, `PrinczDispatcher-nats-p16-batch`, `Princz`, `EricksonLopez`, `SlimMessageBus`, `Wolverine`, `MassTransit`, `Wolverine-native`, `Wolverine-native-asynccommit`, `Wolverine-native-confirmed`, `Wolverine-native-pass`.
+- Inbox (`--inbox`): `Princz-repository`, `Princz-ef-repository`, `EricksonLopez-checker`, `Wolverine-store`, `Princz-consumer-inmemory`, `MassTransit-consumer-inmemory`.
 
 Each producer and broker row is initialized, measured and disposed independently, so a different library's idle dispatcher or started host does not poll or allocate during its measurements. The producer, broker and publisher lanes warm up with 50 operations per cell, past the 30 calls after which tiered compilation promotes a method. The read/complete and inbox lanes keep every row initialized and run the rows of each sample in an order shuffled with a fixed seed, so no row always runs first while the code the rows share tiers up.
 
@@ -57,11 +57,13 @@ The Princz rows that read and complete through a store, `Princz`, `Princz-asyncc
 
 The `PrinczDispatcher-p4`, `-p16` and `-p64` rows run the defaults: the dispatcher publishes message by message through its own in-flight window. The `-batch` rows turn on `OutboxOptions.BatchPublish`, so each batch goes to the RabbitMQ publisher's batch path (`IOutboxBatchPublisher`): one channel, sends back to back, confirmations read together. Compare a row with its `-batch` twin to price the batch path in one run. The `PrinczDispatcher-kafka-*` and `-nats-*` rows run the same dispatcher at `-p16` over `KafkaOutboxPublisher` and `NatsOutboxPublisher`; their broker and consumer start with the row and stop after it, so no Kafka or NATS consumer polls while another row is measured.
 
-Every Princz row without `delete` in its name pins `OutboxCompletion.MarkProcessed`, the library default when the rows were named. `DeleteMessage` became the default in 0.1.0; the pin keeps each cell and every base-against-head comparison measuring what its name says. `Princz-delete` and `PrinczDispatcher-p64-delete` measure the new default.
+Every Princz row without `delete` in its name pins `OutboxCompletion.MarkProcessed`, the library default when the rows were named. `DeleteMessage` became the default in 0.1.0; the pin keeps each cell and every base-against-head comparison measuring what its name says. `Princz-delete`, `PrinczDispatcher-p16-delete` and `PrinczDispatcher-p64-delete` measure the new default. `PrinczDispatcher-p16-delete` (added 2026-12-02) is the end-to-end row with every shipped default: `PublishParallelism` 16, four channels, message by message, `DeleteMessage`. `benchmarks/Outbox.Gates` requires it and `Princz-delete` for `O3-endtoend` and `O3-complete`; the `MarkProcessed` rows stay there as supporting history.
+
+The read/complete lane (`--storage`) runs payloads of 512 and 8192 bytes. `OUTBOX_COMPARISON_STORAGE_PAYLOADS` (comma-separated byte counts, 1 to 4,194,304, validated as the publisher lane's `OUTBOX_COMPARISON_PAYLOADS`) replaces them, for example `512,2048,8192,65536` for measurement plan A1; the lanes' `environment.json` records the sizes. `benchmarks/Outbox.Gates` judges only 512 and 8192 bytes, so leave the variable unset for a gate run.
 
 `Princz-deleteinline` and `PrinczDispatcher-p16-deleteinline` use the opt-in completion mode. It deletes rows up to 2,000 stored payload bytes and keeps larger rows until retention. The paired completion checks for this mode are separate from the default-row results.
 
-The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comma-separated list of row-name beginnings (`Confluent.Kafka,Dekaf` runs the two Kafka clients alone, and then only Kafka has to be up); unset, every row runs. Each row runs the real `OutboxDispatcher` over an in-memory store, so it measures the dispatcher's own publish path with no database. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (message by message through the dispatcher's in-flight window, that many unconfirmed) and `RabbitMQ.Client-confirmed-raw-batch-p16` (`OutboxOptions.BatchPublish`: one `PublishBatchAsync` per batch of more than one, at most 16 unconfirmed; a batch of one takes the single call), `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `RabbitMQ.Client-confirmed-raw-zerocopy-batch-p16` (`RabbitMqOutboxPublisherOptions.ZeroCopyBody`: the client sends each body from the batch's memory; the control of each is the row of the same name without `-zerocopy`, which runs just before it), `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` (`RabbitMqAmqp10OutboxPublisher`: the same queue and the same AMQP 0.9.1 consumer as the `RabbitMQ.Client` rows, published over AMQP 1.0 on one sender link, each message awaiting the broker's outcome; compare them with `RabbitMQ.Client-confirmed-raw-p16` and `-p64`), then the same shapes for the two newer publishers:
+The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comma-separated list of row-name beginnings (`Confluent.Kafka,Dekaf` runs the two Kafka clients alone, and then only Kafka has to be up); unset, every row runs. Each row runs the real `OutboxDispatcher` over an in-memory store, so it measures the dispatcher's own publish path with no database. Its rows are `MassTransit-confirmed-envelope-p4`, `RabbitMQ.Client-confirmed-raw-p4`, `-p16`, `-p64` (message by message through the dispatcher's in-flight window, that many unconfirmed) and `RabbitMQ.Client-confirmed-raw-batch-p16` (`OutboxOptions.BatchPublish`: one `PublishBatchAsync` per batch of more than one, at most 16 unconfirmed; a batch of one takes the single call), `RabbitMQ.Client-confirmed-raw-zerocopy-p16` and `RabbitMQ.Client-confirmed-raw-zerocopy-batch-p16` (`RabbitMqOutboxPublisherOptions.ZeroCopyBody`: the client sends each body from the batch's memory; the control of each is the row of the same name without `-zerocopy`, which runs just before it), `RabbitMQ.AMQP.Client-confirmed-raw-p16` and `-p64` (`RabbitMqAmqp10OutboxPublisher`: the same queue and the same AMQP 0.9.1 consumer as the `RabbitMQ.Client` rows, published over AMQP 1.0 on one sender link, each message awaiting the broker's outcome; compare them with `RabbitMQ.Client-confirmed-raw-p16` and `-p64`), `RabbitMQ.Client-confirmed-layers-p16` and `-promise-p16` (the ProtoPromise pair, below), then the same shapes for the two newer publishers:
 
 - `Confluent.Kafka-confirmed-raw-p16`, `-batch-p16`, `-p64`: `KafkaOutboxPublisher` at its defaults (acks=all, idempotence, librdkafka's `linger.ms` of 5 ms).
 - `Confluent.Kafka-confirmed-raw-linger0-p16`, `-linger0-batch-p16`: `linger.ms` 0, which prices the 5 ms a batch otherwise waits before it is sent.
@@ -70,6 +72,81 @@ The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comm
 - `Dekaf-confirmed-raw-linger5-p16`, `-linger5-batch-p16`: a linger of 5 ms, librdkafka's default. Compare them with the plain `Confluent.Kafka-confirmed-raw-p16` and `-batch-p16`.
 - `Dekaf-confirmed-raw-linger5-fsync-batch-p16`: the pair of the Confluent `-fsync` row, with the same linger of 5 ms.
 - `NATS.JetStream-confirmed-raw-p4`, `-p16`, `-batch-p16`, `-p64`: `NatsOutboxPublisher`, a JetStream PubAck per message on one connection.
+
+### The ProtoPromise pair (decision D4)
+
+`RabbitMQ.Client-confirmed-layers-p16` and `RabbitMQ.Client-confirmed-promise-p16` are the end-to-end run that decision D4 of
+[the ProtoPromise results](../../docs/performance/protopromise-results-2026-12-02.md) asks for: internal `async Promise`
+against the library's pooled `async ValueTask`, on Linux. Both use `LayeredRabbitMqPublisher.cs`, a copy of the RabbitMQ
+publisher's per-message slow path that sends every message through two async layers: the publisher's layer awaits the
+channel's, which takes the send lock (DotNext's `AsyncExclusiveLock`, as `RabbitMqConfirmedChannel` has it before D1;
+once D1 replaces that lock, change the copy's to match, for both rows), reads the
+sequence number, arms a reusable confirm waiter, hands the frames to the client, releases the lock and awaits the confirm
+(micro item P03). The two rows differ only there:
+
+- `-layers`: both layers are `async ValueTask` with `PoolingAsyncValueTaskMethodBuilder`, as the library writes them. The
+  control.
+- `-promise`: both layers are `async Promise` (ProtoPromise, the version in `Directory.Packages.props`), and the publisher
+  hands its promise to the dispatcher through `AsValueTask()`, because `IOutboxPublisher` keeps `ValueTask` (D3). The row
+  turns on `Promise.Config.AsyncFlowExecutionContextEnabled` before it starts, as the `PromiseFlowingContext` arms of P01
+  and P03 do; the library would need it for `Activity.Current` and logger scopes. Nothing else of `Promise.Config` is
+  changed.
+
+Everything else is shared: the real `OutboxDispatcher` over the in-memory store, the connection, queue and consumer of the
+`RabbitMQ.Client-confirmed-raw-*` rows, four confirmed channels (publisher confirms on, the client's tracking off), 16 in
+flight, the payloads. The dispatcher's own per-message method (`PublishAtAsync`) runs at batch size 1 in both rows
+unchanged; at batch size 100 its window holds the publisher's `ValueTask` and has no per-message method. The copy has no
+wire formats, alone republish, channel replacement, disposal count, or the `traceparent` header and `Headers` the shipped
+`ConfirmWaiter.Arm` sets, which both rows would carry alike.
+
+These rows are not the shipped publisher. `RabbitMqOutboxPublisher` first tries a synchronous send
+(`RabbitMqConfirmedChannel.TrySend`) and, when nothing had to wait, hands the confirm waiter itself to the dispatcher, so
+its usual message runs neither layer. The pair measures the layered path forced for every message, which is the only
+place a promise can change anything; `RabbitMQ.Client-confirmed-raw-p16` shows where the shipped code stands.
+
+The flowing switch is process-wide and one-way, so run each row in its own process. In one process `-promise` runs after
+`-layers` and the other RabbitMQ rows: a selection in which another RabbitMQ or MassTransit row would run after
+`-promise` fails before any broker work, and a non-promise RabbitMQ row fails if the switch is already on. The Kafka and
+NATS rows, which run no promise code, may still follow it. `environment.json` records the ProtoPromise version, which of its dlls loaded
+(`Release` in a Release build; the package's Debug dll records causality traces and is much slower) and the switch's
+state at the end of the run.
+
+On a quiet Linux host (section 5 of
+[the measurement plan](../../docs/performance/measurement-plan-2026-12-02.md), or the reserved-cores recipe of
+[the evaluation](../../docs/performance/protopromise-evaluation-2026-11-22.md)), ten rounds, one row per process, the
+order of the two arms alternating, `--samples 5 --iterations 20` per process as the lane's other paired runs use, a second
+`-layers` process per round as the A/A, and the shipped row as the reference. About 40 minutes, estimated from the
+warm-ups (2 to 10 s per cell, six cells per process); not timed on such a host.
+
+```bash
+docker compose -f benchmarks/compose.yml down -v && docker compose -f benchmarks/compose.yml up -d --wait rabbit
+dotnet build benchmarks/Outbox.Comparisons -c Release --artifacts-path artifacts/comparisons -p:RunAnalyzers=false
+CMP=artifacts/comparisons/bin/Outbox.Comparisons/release/Outbox.Comparisons.dll
+R=$HOME/results/d4-$(date +%Y%m%d-%H%M)
+for round in $(seq 1 10); do
+  arms="layers promise layers-again raw"
+  [ $((round % 2)) -eq 0 ] && arms="promise layers raw layers-again"
+  for arm in $arms; do
+    OUTBOX_COMPARISON_PUBLISHERS="RabbitMQ.Client-confirmed-${arm%-again}-p16" \
+      dotnet $CMP --publishers --samples 5 --iterations 20 --output "$R/round-$round/$arm"
+  done
+done
+```
+
+Each process writes `samples.json` and `environment.json` to `$R/round-<n>/<arm>/`. D4's rule: `-promise` beats `-layers`
+in messages per second or bytes per message by more than the spread between `-layers` and `-layers-again`. The repository's
+paired-round rule for a dedicated host (`benchmarks/Outbox.Gates/README.md`) is the median of the per-round ratios at least
+3% and the promise ahead in 9 of 10 rounds, per cell. No script reads these folders yet. The D8 Ultra profiles belong to
+the same host and session.
+
+The `-layers-again` arm is this pair's A/A floor. The floor of the whole comparison on the same host is
+`bash benchmarks/remaining-runs.sh aa` (`run-ci.sh` twice with the same build, then `compare_results.py`); run it in the
+same session, before or after the rounds, so both floors describe the host the rounds ran on.
+
+Decision D9 removes the ProtoPromise package once D1 and D4 are settled. That removal also covers this project: the
+`ProtoPromise` `PackageReference` in `Outbox.Comparisons.csproj`, the promise path of `LayeredRabbitMqPublisher.cs`,
+the `Route.Promise` row in `PublisherComparison.cs` and its `protoPromise` block in `environment.json`. `-layers` can stay
+as the record of D4's control.
 
 The publisher lane's payloads are 512, 8192 and 51200 bytes. `OUTBOX_COMPARISON_PAYLOADS` (comma-separated byte counts, 1 to 4,194,304) replaces them, for example `262144,1048576` for the `-zerocopy` rows against their controls; sizes above 51,200 B are meant for the RabbitMQ rows and are not part of the CI allocation gate.
 
@@ -122,9 +199,9 @@ The Latchkey CI workflow `.latchkey/workflows/benchmarks.yml` runs on pull reque
 | `process` | Per-message work between reading and publishing, no I/O | Princz at its default parallelism, Erickson, Slim replica, Wolverine, MassTransit |
 | `publishers` | Confirmed publishing of stored bytes through the dispatcher, no database | Princz's direct RabbitMQ, MassTransit, Kafka and NATS publishers |
 | `endtoend` | Saved rows to publish, complete and consumer arrival, with a read where the row does one | Princz's real dispatcher at parallelism 4, 16 and 64, with the batch path, with async commit and with delete on complete, on the dispatch data source, over Kafka and NATS at parallelism 16, the adapters described above, MassTransit's delivery service, and four `Wolverine-native*` rows |
-| `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz, Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
+| `inbox-first`, `inbox-duplicate` | A first delivery and a rejected duplicate | Princz (Npgsql repository, EF Core repository and the consumer), Erickson, Wolverine, MassTransit; SlimMessageBus has no inbox |
 
-These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the three direct storage rows with each other.
+These lanes do not measure identical work. Each lane's `environment.json` states its limits, such as claimed versus unclaimed reads, updates versus deletes, confirmed versus unconfirmed publishes, and which MassTransit and Slim rows replay internal steps through public types. Compare the two inbox consumer rows with each other, and the four direct storage rows with each other. `Princz-ef-repository` is the EF Core integration's inbox (`AddInboxServices<OutboxDbContext>`): the same insert as `Princz-repository` in an EF Core transaction, plus `SaveChangesAsync` before the commit; both keep one scope and one context for the run.
 
 ## How the comparison stands
 
@@ -156,7 +233,7 @@ Some Wolverine rows lead because they give up a guarantee Princz keeps. They are
 - `Wolverine-native-store-batch` in `producer`: it commits on its own connection, so it is not an outbox save alongside business data;
 - `endtoend` at batch 1 against `Wolverine-native`, `Wolverine-native-asynccommit` and `Wolverine-native-confirmed`: the process that saved the rows sends them without reading or claiming them, and `Wolverine-native` also without confirms. Only an in-memory handoff would match that, and it was removed because its P95 was worse.
 
-The targets are `Wolverine` (in `producer`, `read` and `complete`), `Wolverine-store` (inbox), `Wolverine-native-pass` (`endtoend`), and `Wolverine-native-publish` and `Wolverine-native-publish-batched` (`producer`). `benchmarks/Outbox.Gates` judges each target against the default Princz row, round by round: `PrinczArray` in `producer`, `Princz` in `read` and `complete`, `PrinczDispatcher-p16` in `endtoend` and `Princz-repository` in the inbox lanes. This report does not.
+The targets are `Wolverine` (in `producer`, `read` and `complete`), `Wolverine-store` (inbox), `Wolverine-native-pass` (`endtoend`), and `Wolverine-native-publish` and `Wolverine-native-publish-batched` (`producer`). `benchmarks/Outbox.Gates` judges each target against the default Princz row, round by round: `PrinczArray` in `producer`, `Princz` in `read`, `Princz-delete` (`DeleteMessage`) in `complete`, `PrinczDispatcher-p16-delete` (the shipped defaults) in `endtoend` and `Princz-repository` in the inbox lanes. Since 2026-12-02 the `MarkProcessed` rows `Princz` (complete) and `PrinczDispatcher-p16` are supporting checks there. This report does not.
 
 `PrinczDispatcher-*` rows are called directly, so they have no wake-up delay. `*OneTrip` rows set `OutboxOptions.CommitWithInsert`, whose cost is described in [the options page](../../docs/performance/options.md).
 
