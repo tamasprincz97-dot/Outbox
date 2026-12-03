@@ -30,7 +30,9 @@ public static class NpgsqlOutboxDataSourceExtensions
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(concurrentBatches);
         var settings = builder.ConnectionStringBuilder;
+#pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         settings.MinPoolSize = connections == OutboxDispatchConnections.Lanes ? 0 : concurrentBatches + 1;
+#pragma warning restore CS0618
         settings.MaxPoolSize = concurrentBatches + ConnectionsBesideFreshLanes;
         settings.NoResetOnClose = true;
         settings.Enlist = false;

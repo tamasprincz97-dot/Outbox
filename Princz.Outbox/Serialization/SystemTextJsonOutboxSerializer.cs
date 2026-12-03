@@ -1,6 +1,8 @@
 ﻿using System.Buffers;
 using CommunityToolkit.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 
 namespace Princz.Outbox;
 
@@ -9,6 +11,33 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
     public const string ContentType = OutboxContentTypes.Json;
     public OutboxContentFormat Format => OutboxContentFormat.Json;
 
+    /// <summary>Creates a JSON serializer using one or more generated contexts supplied at startup.</summary>
+    /// <remarks>
+    /// Contexts are checked in order before the input options' resolver. If no resolver was supplied, reflection handles
+    /// unlisted types when the application enables it. The contexts must generate metadata for deserialization.
+    /// </remarks>
+    public static SystemTextJsonOutboxSerializer CreateSourceGenerated(JsonSerializerOptions options,
+        params JsonSerializerContext[] contexts)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(contexts);
+        if (contexts.Length == 0)
+            throw new ArgumentException("Supply at least one source-generated JSON context.", nameof(contexts));
+
+        var configured = new JsonSerializerOptions(options);
+        if (configured.TypeInfoResolver is null && JsonSerializer.IsReflectionEnabledByDefault)
+            configured.TypeInfoResolver = new DefaultJsonTypeInfoResolver();
+
+        for (var index = contexts.Length - 1; index >= 0; index--)
+        {
+            var context = contexts[index];
+            ArgumentNullException.ThrowIfNull(context, nameof(contexts));
+            configured.TypeInfoResolverChain.Insert(0, context);
+        }
+
+        configured.MakeReadOnly();
+        return new SystemTextJsonOutboxSerializer(configured);
+    }
 
     private readonly JsonSerializerOptions _options = jsonSerializerOptions;
 

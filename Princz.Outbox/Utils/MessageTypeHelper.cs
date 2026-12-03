@@ -15,6 +15,25 @@ public static class MessageTypeHelper
     /// <summary>Whether this process has an id registered for <paramref name="type"/>.</summary>
     internal static bool IsRegistered(Type type) => _typeToIdCache.ContainsKey(type);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void EnsureExactType<T>(T message) where T : IOutboxEvent
+    {
+        // A value-type T cannot hold an instance of a different type, and calling GetType would box it.
+        if (!typeof(T).IsValueType) EnsureExactType(typeof(T), message);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void EnsureExactType(Type declaredType, object message)
+    {
+        ArgumentNullException.ThrowIfNull(message);
+        var actualType = message.GetType();
+        if (declaredType != actualType) ThrowTypeMismatch(declaredType, actualType);
+    }
+
+    private static void ThrowTypeMismatch(Type declaredType, Type actualType) =>
+        ThrowHelper.ThrowArgumentException("message",
+            $"The declared outbox message type '{declaredType}' must match its runtime type '{actualType}'. Pass the event as '{actualType}'.");
+
     // The id in the low 32 bits; bit 32 is set once it is cached, because 0 is a valid id and the field starts at 0.
     private static class IdOf<T>
     {

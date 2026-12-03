@@ -11,6 +11,8 @@ using Xunit;
 using static Princz.Outbox.Test.TestUtils.Polling;
 using static Princz.Outbox.Test.TestUtils.TestBatches;
 
+#pragma warning disable CS0618 // Verify compatibility with existing ZeroCopyBody configurations.
+
 namespace Princz.Outbox.Test.TestCases;
 
 /// <summary>

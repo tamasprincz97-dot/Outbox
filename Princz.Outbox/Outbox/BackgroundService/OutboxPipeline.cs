@@ -10,8 +10,7 @@ namespace Princz.Outbox;
 
 /// <summary>
 /// Overlaps up to <see cref="OutboxOptions.ConcurrentBatches"/> read/publish/save cycles, each with its own transaction.
-/// A singleton dispatcher serves every cycle; only a dispatcher registered per batch (scoped MassTransit publishing) gets a
-/// DI scope for each cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
+/// A singleton dispatcher serves every cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
 public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider = null)
@@ -36,9 +35,15 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     // PublicationOnly: a failed resolve (a publisher that cannot reach the broker yet) is retried on the next batch, not cached.
     private readonly Lazy<OutboxDispatcher> _dispatcher = new(() =>
     {
+        // Compare two scopes once so a scoped or transient override is rejected even with scope validation disabled.
         using var scope = scopeFactory.CreateScope();
-        // The dispatcher is a singleton owned by the root provider, so it outlives this scope.
-        return scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        var dispatcher = scope.ServiceProvider.GetRequiredService<OutboxDispatcher>();
+        using var otherScope = scopeFactory.CreateScope();
+        if (!ReferenceEquals(dispatcher, otherScope.ServiceProvider.GetRequiredService<OutboxDispatcher>()))
+        {
+            throw new InvalidOperationException("OutboxDispatcher must be registered as a singleton. Use AddOutboxDispatcher or register a singleton dispatcher.");
+        }
+        return dispatcher;
     }, LazyThreadSafetyMode.PublicationOnly);
     // The worker drains one at a time, so a drain's state waits here for the next; an overlapping drain makes its own.
     private Drain? _idleDrain;

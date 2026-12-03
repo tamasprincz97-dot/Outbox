@@ -55,21 +55,25 @@ public static class OutboxInstrumentation
     public static readonly Histogram<double> MessageAgeAtPublish =
         Meter.CreateHistogram<double>("outbox.message_age_at_publish", unit: "s", description: "Time from enqueue to completed publish.");
 
-    private static long s_deadLetters;
+    private const long UnknownDeadLetterCount = -1;
+    private static long s_deadLetters = UnknownDeadLetterCount;
 
-    /// <summary>The cached value the dead-letter gauge reports; the worker refreshes it with the oldest-pending age.</summary>
-    internal static long DeadLetterCount
+    internal static void RecordDeadLetterCount(long? count) =>
+        Volatile.Write(ref s_deadLetters, count ?? UnknownDeadLetterCount);
+
+    private static IEnumerable<Measurement<long>> ReadDeadLetters()
     {
-        get => Volatile.Read(ref s_deadLetters);
-        set => Volatile.Write(ref s_deadLetters, value);
+        var count = Volatile.Read(ref s_deadLetters);
+        return count == UnknownDeadLetterCount ? [] : [new Measurement<long>(count)];
     }
 
     /// <summary>
     /// Dead letters currently stored (rows with failed_permanently_on_utc set), refreshed with
-    /// <see cref="OldestPendingAge"/> at most every 5 seconds. Instrument name: <c>outbox.dead_letters</c>.
+    /// <see cref="OldestPendingAge"/> at most every 5 seconds. No sample is emitted when the count is unavailable.
+    /// Instrument name: <c>outbox.dead_letters</c>.
     /// </summary>
     public static readonly ObservableGauge<long> DeadLetters =
-        Meter.CreateObservableGauge("outbox.dead_letters", static () => DeadLetterCount, unit: MessagesUnit,
+        Meter.CreateObservableGauge("outbox.dead_letters", static () => ReadDeadLetters(), unit: MessagesUnit,
             description: "Dead-lettered outbox messages still stored, from a value the worker caches.");
 
     private static double s_partitionHeadroomSeconds = double.NaN;
@@ -104,13 +108,21 @@ public static class OutboxInstrumentation
     /// <summary>How long one batch held its connection and row locks, from before the connection was opened until it was returned.</summary>
     public static readonly Histogram<double> OutboxTransactionDuration = Meter.CreateHistogram<double>("outbox.transaction_duration", "ms");
 
-    private static double s_oldestPendingAgeSeconds;
+    private sealed record OldestPending(DateTime Written, TimeProvider Clock);
 
-    /// <summary>The cached value the gauge reports. The worker refreshes it; the gauge never queries the database.</summary>
+    private static OldestPending? s_oldestPending;
+
+    internal static void RecordOldestPending(DateTime? written, TimeProvider clock) =>
+        Volatile.Write(ref s_oldestPending, written is { } time ? new OldestPending(time, clock) : null);
+
+    /// <summary>Computes age from the last successful observation, without querying the database.</summary>
     internal static double OldestPendingAgeSeconds
     {
-        get => Volatile.Read(ref s_oldestPendingAgeSeconds);
-        set => Volatile.Write(ref s_oldestPendingAgeSeconds, value);
+        get
+        {
+            var pending = Volatile.Read(ref s_oldestPending);
+            return pending is null ? 0 : Math.Max(0, (pending.Clock.GetUtcNow().UtcDateTime - pending.Written).TotalSeconds);
+        }
     }
 
     /// <summary>

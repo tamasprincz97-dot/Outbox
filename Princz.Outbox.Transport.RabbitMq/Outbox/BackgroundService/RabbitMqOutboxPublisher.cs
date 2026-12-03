@@ -29,7 +29,10 @@ public sealed class RabbitMqOutboxPublisherOptions
     /// Needs a store whose messages carry a <see cref="OutboxStoredMessage.ContentLease"/>, which the built-in stores do; a
     /// message without one is copied as before. Off by default. Not measured: see docs/performance/options.md.
     /// </summary>
+#pragma warning disable S1133 // Removal is planned after 0.2.0.
+    [Obsolete("Leave this option unset to use the publisher's default body handling.")]
     public bool ZeroCopyBody { get; set; }
+#pragma warning restore S1133
     /// <summary>
     /// Sends the registered types to MassTransit or Wolverine consumers, each in its own format and to its own destination;
     /// a type without an entry is sent as without it. With a registry, every type id this publisher sends must be registered
@@ -119,7 +122,9 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         _routingKeyForType = options.RoutingKeyForType;
         _contentType = options.ContentType;
         _serializer = options.Serializer;
+#pragma warning disable CS0618 // Keep the configured opt-in working during deprecation.
         _zeroCopy = options.ZeroCopyBody;
+#pragma warning restore CS0618
         _wire = wire;
         _missingDelayMs = (long)Math.Ceiling(options.MissingExchangeRetryDelay.TotalMilliseconds);
     }
@@ -145,8 +150,10 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         {
             for (; created < channels.Length; created++)
             {
+#pragma warning disable CS0618 // Keep the configured opt-in working during deprecation.
                 channels[created] = new RabbitMqConfirmedChannel(
                     await connection.CreateChannelAsync(RabbitMqConfirmedChannel.Options, ct), options.ZeroCopyBody);
+#pragma warning restore CS0618
             }
 
             return new RabbitMqOutboxPublisher(connection, channels, options, wire);

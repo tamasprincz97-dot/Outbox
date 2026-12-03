@@ -40,7 +40,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>
     /// Buffers a message for the next outbox-enabled context saved in this async flow.
     /// Inherited messages are consumed once; additions in a child flow stay in that child.
-    /// Use the context-bound overload to select a particular context.
+    /// Use the context-bound overload to select a particular context. <typeparamref name="T"/> must match the runtime type.
     /// </summary>
     public static void AddPendingMessage<T>(T message) where T : IOutboxEvent =>
         AddPendingMessage(typeof(T), message);
@@ -55,6 +55,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     /// <summary>
     /// Buffers a message exclusively for <paramref name="dbContext"/>. Failed or canceled saves
     /// retain it for a retry on that same context; disposing the context abandons its pending work.
+    /// <typeparamref name="T"/> must match the runtime type.
     /// </summary>
     public static void AddPendingMessage<T>(DbContext dbContext, T message) where T : IOutboxEvent =>
         AddPendingMessage(dbContext, typeof(T), message);
@@ -81,8 +82,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         ArgumentNullException.ThrowIfNull(message);
         if (message is not IOutboxEvent outboxEvent)
             return ThrowHelper.ThrowArgumentException<Guid>(nameof(message), $"Message of type '{message.GetType().FullName}' must implement {nameof(IOutboxEvent)}.");
-        if (!messageType.IsInstanceOfType(message))
-            ThrowHelper.ThrowArgumentException(nameof(message), "The message must be assignable to its declared message type.");
+        MessageTypeHelper.EnsureExactType(messageType, message);
         return OutboxEventId.Of(outboxEvent);
     }
 

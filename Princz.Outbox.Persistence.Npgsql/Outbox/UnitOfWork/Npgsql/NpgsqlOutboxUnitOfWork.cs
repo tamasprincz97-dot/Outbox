@@ -48,6 +48,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
+        MessageTypeHelper.EnsureExactType(message);
         var id = OutboxEventId.ForEnqueue(message, timeProvider, _maxIdClockSkew, maxIdAge, ref _idUpperMs);
         var offset = bufferWriter.WrittenCount;
 

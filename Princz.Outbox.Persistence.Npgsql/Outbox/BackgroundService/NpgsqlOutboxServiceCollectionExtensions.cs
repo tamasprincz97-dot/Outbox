@@ -76,9 +76,11 @@ public static class NpgsqlOutboxServiceCollectionExtensions
         if (dispatchDataSource is not null && services.Any(service => service.ServiceType == typeof(IOutboxStore)))
             ThrowHelper.ThrowInvalidOperationException($"{nameof(dispatchDataSource)} cannot apply because an {nameof(IOutboxStore)} is already registered. Register it once, on the first call.");
         services.TryAddSingleton(TimeProvider.System);
+#pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
         services.TryAddSingleton<IOutboxStore>(sp => Configure(connections == OutboxDispatchConnections.Lanes
             ? new NpgsqlLaneOutboxStore(dispatchDataSource ?? dataSource, Lanes(sp))
             : new NpgsqlPooledOutboxStore(dispatchDataSource ?? dataSource), sp, Layout(sp)));
+#pragma warning restore CS0618
         services.TryAddSingleton<IOutboxUnitOfWorkProvider>(sp =>
         {
             var options = sp.GetRequiredService<IOptions<OutboxOptions>>().Value;

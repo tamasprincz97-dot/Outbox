@@ -12,6 +12,9 @@ public class InboxConsumerIdTests
         typeof(int[]),
         typeof(List<int>),
         typeof(List<int[]>),
+        typeof(List<KeyValuePair<string, int>[]>),
+        typeof(List<int>[,][]),
+        typeof(List<int>).MakeArrayType(1),
         typeof(List<>),
         typeof(Dictionary<string, List<KeyValuePair<Guid, int[]>>>),
         typeof(Outer<int>.Inner<string>),
@@ -29,6 +32,27 @@ public class InboxConsumerIdTests
     {
         Assert.Equal(InboxConsumerId.Of(InboxConsumerId.StableName(type)), InboxConsumerId.Hash(type));
         Assert.Equal(InboxConsumerId.Hash(type), InboxConsumerId.Of(type));
+    }
+
+    [Fact]
+    public void ConsumerId_ForArraysOfGenericTypes_UsesStableNamesAndPreservesArrayShape()
+    {
+        const string stablePair = "System.Collections.Generic.KeyValuePair`2[System.String,System.Int32]";
+        const string stableList = "System.Collections.Generic.List`1[System.Int32]";
+        var types = new (Type Type, string Name)[]
+        {
+            (typeof(List<KeyValuePair<string, int>[]>), $"System.Collections.Generic.List`1[{stablePair}[]]"),
+            (typeof(List<int>[][]), $"{stableList}[][]"),
+            (typeof(List<int>[,]), $"{stableList}[,]"),
+            (typeof(List<int>).MakeArrayType(1), $"{stableList}[*]"),
+            (typeof(int[]), "System.Int32[]"),
+        };
+
+        foreach (var (type, name) in types)
+        {
+            Assert.Equal(name, InboxConsumerId.StableName(type));
+            Assert.Equal(InboxConsumerId.Of(name), InboxConsumerId.Of(type));
+        }
     }
 
     [Fact]

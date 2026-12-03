@@ -43,17 +43,35 @@ public static class InboxConsumerId
     internal static int Hash(Type type) => unchecked((int)Append(FnvOffsetBasis, type));
 
     /// <summary>
-    /// The full name, except that a closed generic type spells its arguments by their stable names: its own full name
-    /// embeds each argument's assembly-qualified name, so bumping that assembly's version would change the id.
+    /// The full name, except that closed generic types and arrays spell their arguments or elements by their stable names.
+    /// Reflection's full name can embed assembly-qualified generic arguments whose versions may change.
     /// <see cref="Hash"/> must hash exactly these characters.
     /// </summary>
-    internal static string StableName(Type type) =>
-        type.IsConstructedGenericType
+    internal static string StableName(Type type)
+    {
+        if (type.IsArray && type.GetElementType() is { } element)
+        {
+            var rank = type.GetArrayRank();
+            var dimensions = rank == 1 && !type.IsSZArray ? "*" : new string(',', rank - 1);
+            return $"{StableName(element)}[{dimensions}]";
+        }
+
+        return type.IsConstructedGenericType
             ? $"{type.GetGenericTypeDefinition().FullName}[{string.Join(',', type.GenericTypeArguments.Select(StableName))}]"
             : type.FullName ?? type.Name;
+    }
 
     private static uint Append(uint hash, Type type)
     {
+        if (type.IsArray && type.GetElementType() is { } element)
+        {
+            hash = Append(Append(hash, element), '[');
+            var rank = type.GetArrayRank();
+            if (rank == 1 && !type.IsSZArray) hash = Append(hash, '*');
+            for (var dimension = 1; dimension < rank; dimension++) hash = Append(hash, ',');
+            return Append(hash, ']');
+        }
+
         if (!type.IsConstructedGenericType) return Append(hash, type.FullName ?? type.Name);
         hash = Append(hash, type.GetGenericTypeDefinition().FullName);
         hash = Append(hash, '[');

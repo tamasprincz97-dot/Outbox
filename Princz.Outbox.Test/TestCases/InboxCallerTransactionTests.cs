@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
@@ -43,6 +45,94 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
     }
 
     [Fact]
+    public async Task EF_CallerOwnedProcessor_LeavesCommitToTheCaller_AndSkipsADuplicate()
+    {
+        var messageId = Guid.CreateVersion7();
+        var product = TestDataFactory.CreateRandomTestEntity();
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        await using (var transaction = await db.Database.BeginTransactionAsync())
+        {
+            await db.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '3s'");
+            Assert.True(await db.ProcessInboxInTransactionAsync(messageId, ConsumerId,
+                static (context, row, _) =>
+                {
+                    context.Add(row);
+                    return ValueTask.CompletedTask;
+                }, product, lockWaitTimeout: TimeSpan.FromMilliseconds(100)));
+            Assert.Equal(3000, await ReadLockWaitAsync((NpgsqlConnection)db.Database.GetDbConnection()));
+            Assert.Equal((0, 0), await CountAsync(messageId, product.Name));
+
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+        }
+
+        Assert.Equal((1, 1), await CountAsync(messageId, product.Name));
+        await using var duplicate = await db.Database.BeginTransactionAsync();
+        Assert.False(await db.ProcessInboxInTransactionAsync(messageId, ConsumerId,
+            static (_, _, _) => throw new InvalidOperationException("The duplicate must skip the handler."), product));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InboxClaimTimeout_ReleasesFailedAttempt_AndRedeliveryCanClaim(bool useEf)
+    {
+        var messageId = Guid.CreateVersion7();
+        await using var dataSource = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var blocker = await dataSource.OpenConnectionAsync();
+        await using var transaction = await blocker.BeginTransactionAsync();
+        Assert.True(await NpgsqlInbox.TryClaimAsync(blocker, transaction, messageId, ConsumerId));
+
+        var services = new ServiceCollection();
+        var timeout = TimeSpan.FromMilliseconds(100);
+        if (useEf)
+        {
+            services.AddSingleton<IDbContextFactory<FirstMicroserviceDbContext>>(new RetryingFactory(TestDbContextFactory));
+            services.AddInboxServices<FirstMicroserviceDbContext>(timeout);
+        }
+        else
+        {
+            services.AddNpgsqlInboxServices(dataSource, timeout);
+        }
+
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+        var repository = scope.ServiceProvider.GetRequiredService<IInboxRepository>();
+        var attempts = 0;
+        var error = await Assert.ThrowsAsync<InboxClaimTimeoutException>(async () =>
+            await InboxProcessor.ProcessAsync(repository, messageId, ConsumerId,
+                (_, _, _) =>
+                {
+                    attempts++;
+                    return ValueTask.CompletedTask;
+                }, 0, NullLogger.Instance));
+        Assert.Equal(0, attempts);
+        Assert.Equal(PostgresErrorCodes.LockNotAvailable, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+
+        await transaction.RollbackAsync();
+        await InboxProcessor.ProcessAsync(repository, messageId, ConsumerId,
+            (_, _, _) =>
+            {
+                attempts++;
+                return ValueTask.CompletedTask;
+            }, 0, NullLogger.Instance);
+        Assert.Equal(1, attempts);
+    }
+
+    private sealed class RetryingFactory(TestDbContextFactory<FirstMicroserviceDbContext> inner) : IDbContextFactory<FirstMicroserviceDbContext>
+    {
+        public FirstMicroserviceDbContext CreateDbContext() =>
+            inner.CreateDbContext(static options => options.UseNpgsql(static postgres => postgres.EnableRetryOnFailure()));
+    }
+
+    private static async Task<int> ReadLockWaitAsync(NpgsqlConnection connection)
+    {
+        await using var command = new NpgsqlCommand("SELECT setting::integer FROM pg_settings WHERE name = 'lock_timeout'", connection);
+        return Assert.IsType<int>(await command.ExecuteScalarAsync());
+    }
+
+    [Fact]
     public async Task EF_Rollback_ReleasesTheMarker_SoRedeliveryProcessesIt()
     {
         var messageId = Guid.CreateVersion7();
@@ -51,10 +141,14 @@ public class InboxCallerTransactionTests(TestDbInDockerFixture fixture) : TestDb
         await using (var db = TestDbContextFactory.CreateDbContext())
         {
             await using var transaction = await db.Database.BeginTransactionAsync();
-            Assert.True(await db.TryClaimInboxAsync(messageId, ConsumerId));
-            db.Products.Add(product);
-            await db.SaveChangesAsync();
-            await transaction.RollbackAsync(); // the handler failed
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await db.ProcessInboxInTransactionAsync(messageId, ConsumerId, static async (context, row, ct) =>
+                {
+                    context.Add(row);
+                    await context.SaveChangesAsync(ct);
+                    throw new InvalidOperationException("The handler failed after saving.");
+                }, product));
+            await transaction.RollbackAsync();
         }
 
         Assert.Equal((0, 0), await CountAsync(messageId, product.Name));

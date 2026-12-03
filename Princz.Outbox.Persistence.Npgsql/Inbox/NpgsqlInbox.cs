@@ -21,7 +21,11 @@ public static class NpgsqlInbox
     /// <param name="ct">Cancels the claim.</param>
     /// <exception cref="ArgumentException">The message id is empty or the active transaction does not belong to the supplied connection.</exception>
     public static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        TryClaimAsync(connection, transaction, messageId, consumerId, null, ct);
+
+    internal static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
+        int? lockWaitMilliseconds, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
@@ -36,6 +40,6 @@ public static class NpgsqlInbox
         if (!ReferenceEquals(transaction.Connection, connection))
             ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
 
-        return NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, ct);
+        return NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct);
     }
 }

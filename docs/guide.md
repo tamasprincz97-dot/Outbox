@@ -343,19 +343,41 @@ await strategy.ExecuteAsync(async ct =>
 {
     await using var db = await factory.CreateDbContextAsync(ct);
     await using var transaction = await db.Database.BeginTransactionAsync(ct);
-    if (!await db.TryClaimInboxAsync(message.OutboxMessageId, InboxConsumerId.Of(typeof(ShipOrderHandler)), ct))
-        return;                                                     // processed before
-    db.Shipments.Add(new Shipment(message.OrderId));
+    await db.ProcessInboxInTransactionAsync(message.OutboxMessageId, InboxConsumerId.Of(typeof(ShipOrderHandler)),
+        static (context, orderId, _) =>
+        {
+            context.Add(new Shipment(orderId));
+            return ValueTask.CompletedTask;
+        }, message.OrderId, ct: ct);
     await db.SaveChangesAsync(ct);
     await transaction.CommitAsync(ct);
 }, ct);
+// Acknowledge the delivery here, after the transaction commits.
 ```
+
+`ProcessInboxInTransactionAsync` runs the handler only when it inserts a marker. Its result tells you whether
+the handler ran. **Acknowledge only after the caller's transaction commits**, even when the helper returns false,
+because the marker may have been inserted earlier in that same transaction. On any failure, roll back or dispose
+the transaction, discard the failed context, and allow redelivery.
 
 Under a retrying execution strategy, run the claim and the handler as one retried unit, as above: a retry rolls back the
 marker with the business writes and claims again. If the first commit succeeded before its acknowledgment was lost,
 the retried claim finds the committed marker and skips the handler. If the first transaction rolled back, the retry
 claims the message and runs the handler. Keep the same message and consumer IDs across attempts. The retention rules
 above apply.
+
+### Limiting inbox claim lock waits
+
+Concurrent deliveries of the same key can each occupy a connection while they wait for the first transaction.
+Opt in with `AddNpgsqlInboxServices(dataSource, lockWaitTimeout: TimeSpan.FromSeconds(2))` or
+`AddInboxServices<TContext>(lockWaitTimeout: TimeSpan.FromSeconds(2))`. The caller-owned EF helper also accepts
+`lockWaitTimeout` per invocation. The option only limits the marker's PostgreSQL lock wait, preserves a stricter
+database setting and restores the original setting after a successful claim. When the option is omitted, the
+database's settings apply without additional queries.
+
+A timed-out claim throws `InboxClaimTimeoutException` before the handler runs. The repository rolls back and
+disposes its transaction. With a caller-owned transaction, roll it back yourself. Treat the delivery as failed
+and allow the broker to redeliver it. For Kafka, do not advance the partition offset past the failed message.
 
 ### Consumers on other transports
 
@@ -468,14 +490,12 @@ an application name. Pass the
 same value as `ConcurrentBatches` and the same `connections` mode as the registration, and use
 it only on a data source the dispatcher owns.
 
-Pass `connections: OutboxDispatchConnections.Lanes` (to `AddNpgsqlOutboxServices` or
-`AddOutboxServices<T>`) to keep one open connection per lane, `ConcurrentBatches` + 1 of them
-(the retry lane keeps one too), each with its statements prepared once (`NpgsqlLaneOutboxStore`). E10 measured no
-end-to-end read or throughput difference against the default `Pooled` mode (`NpgsqlPooledOutboxStore`, a pooled
-connection per batch on the settings above) at any database round trip from 0.3 ms to 10.5 ms, with
-`ConcurrentBatches` 1 and 4 (one sweep on one workstation; larger round trips and more batches are not measured).
-Keep `Pooled` unless your own measurement shows otherwise; it also suits places where idle connections are scarce, for
-example behind a pooler.
+Use the default `OutboxDispatchConnections.Pooled` for `AddNpgsqlOutboxServices` or
+`AddOutboxServices<T>`. It rents one pooled connection per batch. If you use the obsolete
+`OutboxDispatchConnections.Lanes` option, switch both the service registration and
+`UseOutboxDispatchSettings` to `Pooled`. `Lanes` holds `ConcurrentBatches` + 1 connections, including one for
+retries, with statements prepared once per connection. E10 measured comparable read time and throughput
+at database round trips from 0.3 ms to 10.5 ms with `ConcurrentBatches` 1 and 4, on one workstation.
 With `Lanes`, `UseOutboxDispatchSettings(..., OutboxDispatchConnections.Lanes)` sets
 `Minimum Pool Size=0`, since the lanes already are the warm connections, and its keepalive
 notices a dead idle lane early.
@@ -603,9 +623,10 @@ and binds the type's exchange to it. Without the exclusion the first publish cre
 binds every event's exchange to it, so all events of the host flow into one exchange that nothing should consume. The
 `Billing.Service` sample shows the lines.
 
-`RabbitMqOutboxPublisherOptions.ZeroCopyBody` (off by default, not measured) lets RabbitMQ.Client 7.3 send each payload
-from the batch's own memory instead of copying it into a buffer of its own first. The publisher still returns at the publish
-deadline; a payload the client has not written yet keeps its memory through the message's `ContentLease`.
+`RabbitMqOutboxPublisherOptions.ZeroCopyBody` is obsolete. Leave it unset to use the default copy path. An existing opt-in
+lets RabbitMQ.Client 7.3 send each payload from the batch's own memory instead of copying it into a buffer of its own
+first. The publisher still returns at the publish deadline. If the client is still writing a payload, the message's
+`ContentLease` keeps its memory valid.
 [Zero-copy publish body](performance/options.md#zero-copy-publish-body-rabbitmqclient-73) for what it needs and costs.
 
 ### Publishing through a Wolverine bus
@@ -921,3 +942,30 @@ owners can fit fixed worker slots; variable-length async batches need explicit m
 ownership. Stack memory cannot back an outstanding async publish. No unmanaged
 allocator is introduced into the production payload path. See the
 [buffer experiments](../benchmarks/Outbox.Buffers/README.md).
+
+### Source-generated JSON contracts
+
+Generate metadata for your event classes and structs in the application that owns them. Pass the contexts at startup,
+in lookup order. Outbox copies the supplied JSON options and uses the contexts before any existing resolver.
+
+```csharp
+var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+services.AddSystemTextJsonSerializer(json, OrdersJsonContext.Default, CustomEventsJsonContext.Default);
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(OrderPlaced))]
+[JsonSerializable(typeof(StockAdjusted))]
+internal partial class CustomEventsJsonContext : JsonSerializerContext;
+```
+
+Use the default source generation mode so the contexts include metadata for reads. The supplied options still determine
+the wire settings, such as naming and casing. Types absent from the contexts go to the supplied options' resolver, or
+to the standard reflection resolver if the application enables reflection and supplied no explicit resolver.
+
+For MessagePack, supply the generated JSON serializer as the legacy reader of existing JSON rows.
+
+```csharp
+var legacyJson = SystemTextJsonOutboxSerializer.CreateSourceGenerated(json,
+    OrdersJsonContext.Default, CustomEventsJsonContext.Default);
+services.AddRabbitMqOutboxSerializer(legacySerializer: legacyJson);
+```

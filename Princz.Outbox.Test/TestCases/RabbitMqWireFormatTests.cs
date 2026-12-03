@@ -236,7 +236,9 @@ namespace Princz.Outbox.Test.TestCases
             var queue = await QueueAsync(reader);
             await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions
             {
+#pragma warning disable CS0618 // Cover both configurations of the legacy option.
                 ZeroCopyBody = zeroCopy, ChannelCount = 2,
+#pragma warning restore CS0618
                 WireFormats = new OutboxWireFormats().MassTransit<WireEnveloped>(m => m.SendToQueue(queue)),
             });
             var lease = new RetainCounter();

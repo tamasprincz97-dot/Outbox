@@ -8,9 +8,9 @@ public interface IOutboxContentLease
 {
     /// <summary>
     /// Adds one hold on the batch's payload memory and returns its owner. Dispose the owner exactly once, when nothing reads
-    /// the content any more; a second dispose can free memory that another hold still reads. Call it only while the batch
-    /// is live, which a publisher's call always is. The built-in batch returns one shared object, so a hold allocates only the first time, and the first time after a batch that ended with a hold outstanding.
+    /// the content any more; a second dispose can free memory that another hold still reads. Acquire the hold before the
+    /// publish call returns, while the message's original batch is live. A pooled lease may be reused for a later batch,
+    /// so a late call can succeed without keeping the original payload valid.
     /// </summary>
-    /// <exception cref="ObjectDisposedException">The batch has already ended.</exception>
     IDisposable Retain();
 }

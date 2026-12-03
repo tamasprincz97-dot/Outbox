@@ -12,5 +12,8 @@ public enum OutboxDispatchConnections
     /// fast: the first broken lane drops all idle ones, so one dispatch tick fails, not one per lane (experiment E10). That also
     /// clears the data source's pool, so use a dedicated dispatch data source, not the one business writes use.
     /// </summary>
+#pragma warning disable S1133 // Removal is planned after 0.2.0.
+    [Obsolete("Use OutboxDispatchConnections.Pooled for new configurations.")]
     Lanes,
+#pragma warning restore S1133
 }

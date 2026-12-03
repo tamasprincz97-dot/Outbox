@@ -44,7 +44,9 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
 
     [Theory]
     [InlineData(OutboxDispatchConnections.Pooled, 5)]
+#pragma warning disable CS0618 // Verify compatibility with existing Lanes configurations.
     [InlineData(OutboxDispatchConnections.Lanes, 0)]
+#pragma warning restore CS0618
     public void UseOutboxDispatchSettings_SizesThePoolToTheLanes_AndSkipsResetAndEnlistment(OutboxDispatchConnections connections, int minPoolSize)
     {
         var builder = new NpgsqlDataSourceBuilder("Host=unused;No Reset On Close=false;Enlist=true")
