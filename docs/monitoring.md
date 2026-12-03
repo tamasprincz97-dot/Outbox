@@ -13,7 +13,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - `outbox.publish_duration` (histogram, milliseconds): the time one batch spent publishing, including messages it had to publish again alone.
 - `outbox.message_age_at_publish` (histogram, seconds): from enqueue (the time in the id) to the saved completion, per message. It includes the producer's clock offset, at most `MaxIdClockSkew`.
 - `outbox.messages_purged` (counter, tagged `kind` = processed, failed or inbox): what retention removed. Flat while the tables grow means cleanup has stalled.
-- Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage`, the default, no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
+- Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` (opt-in since 0.1.1) no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
 - Tracing: with a listener on the `Princz.Outbox` ActivitySource, each batch is one `outbox.dispatch` span linking the traceparents stored with its messages. Messages enqueued under a recorded Activity carry its traceparent to the broker (`traceparent` header).
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
 - Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
@@ -85,7 +85,7 @@ FROM pg_stat_user_tables
 WHERE schemaname = 'outbox';
 ```
 
-The outbox table churns: every message is inserted and deleted when published (`OutboxCompletion.DeleteMessage`, the default), or updated and later deleted by cleanup (`MarkProcessed`). The schema already sets the churn table (`outbox_messages`, or `outbox_message_state` under Split) to `vacuum_truncate = off` and autovacuum by row count (scale factors 0, thresholds 1000, no cost delay; see [storage-layouts.md](storage-layouts.md#physical-schema-both-layouts)). If `n_dead_tup` still keeps climbing between autovacuum runs, tune it for this table only, for example:
+The outbox table churns: every message is inserted, updated when published and later deleted by cleanup (`MarkProcessed`, the default), or deleted when published (`OutboxCompletion.DeleteMessage`). The schema already sets the churn table (`outbox_messages`, or `outbox_message_state` under Split) to `vacuum_truncate = off` and autovacuum by row count (scale factors 0, thresholds 1000, no cost delay; see [storage-layouts.md](storage-layouts.md#physical-schema-both-layouts)). If `n_dead_tup` still keeps climbing between autovacuum runs, tune it for this table only, for example:
 
 ```sql
 ALTER TABLE outbox.outbox_messages SET (

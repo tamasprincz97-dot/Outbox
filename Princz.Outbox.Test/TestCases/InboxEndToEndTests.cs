@@ -71,9 +71,11 @@ public class InboxEndToEndTests(TestDbInDockerFixture fixture) : InboxDurableTes
             }
             Assert.Equal(3, receivedCount);
 
-            // The default completion (DeleteMessage) deleted the 3 outbox rows ...
+            // The default completion (MarkProcessed) marked the 3 outbox rows ...
             using var assertContext = dbFactory.CreateDbContext();
-            Assert.Empty(await assertContext.OutboxMessages.ToListAsync());
+            var outboxRows = await assertContext.OutboxMessages.ToListAsync();
+            Assert.Equal(3, outboxRows.Count);
+            Assert.All(outboxRows, m => Assert.NotNull(m.ProcessedOnUtc));
 
             // ... and the inbox keeps its 3 dedup rows: deduplication does not depend on outbox rows
             var inboxRows = await assertContext.InboxMessages.ToListAsync();

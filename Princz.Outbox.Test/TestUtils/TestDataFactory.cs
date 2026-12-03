@@ -126,7 +126,7 @@ public static class TestDataFactory
         Action<OutboxOptions>? configure = null, OutboxCompletion? completion = null)
     {
         var serviceCollection = new ServiceCollection();
-        // Null takes the registration's default (DeleteMessage).
+        // Null takes the registration's default (MarkProcessed).
         if (completion is { } chosen) serviceCollection.AddOutboxCompletion(chosen);
 
         // First microservice config

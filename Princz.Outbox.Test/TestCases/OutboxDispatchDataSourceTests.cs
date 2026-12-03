@@ -73,6 +73,8 @@ public abstract class OutboxDispatchDataSourceTests(LayoutDatabases databases, O
         services.AddLogging();
         services.AddNpgsqlOutboxServices(main, dispatchDataSource: dispatch);
         services.AddOutboxStorageLayout(Layout);
+        // Pinned: the audit trigger's expected writes are the deletes, which shows the source of each save most plainly.
+        services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
         services.AddSystemTextJsonSerializer(TestDataFactory.OutboxJsonSerializerOptions);
         if (publisher is not null) services.AddSingleton(publisher);
         return services.BuildServiceProvider();

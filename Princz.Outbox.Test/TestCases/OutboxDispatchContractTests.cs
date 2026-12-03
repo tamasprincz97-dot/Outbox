@@ -127,9 +127,11 @@ public abstract class OutboxDispatchContractTests(LayoutDatabases databases, Out
             var publishedCount = harness.Published.Count();
             Assert.Equal(20, publishedCount);
 
-            // The default completion (DeleteMessage) deleted every published row, under both dispatchers.
+            // The default completion (MarkProcessed) marked every published row, under both dispatchers.
             using var verifyContext = dbFactory.CreateDbContext();
-            Assert.Empty(await verifyContext.OutboxMessages.ToListAsync(ct));
+            var rows = await verifyContext.OutboxMessages.ToListAsync(ct);
+            Assert.Equal(20, rows.Count);
+            Assert.All(rows, m => Assert.NotNull(m.ProcessedOnUtc));
         }
         finally
         {

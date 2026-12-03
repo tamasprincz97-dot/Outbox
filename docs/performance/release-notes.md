@@ -2,6 +2,15 @@
 
 Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
 
+- Changed (behaviour, outbox completion): the default completion is `OutboxCompletion.MarkProcessed` again, the default
+  before 0.1.0. The library targets 4-8 KB messages (a MassTransit envelope around a domain message), where marking
+  completed a batch of 100 at 8 KB in 1.765 ms against 2.635 ms for deleting (quiet KVM, pr10), because a delete also
+  removes the payload's TOAST chunks. Published rows now stay, with `processed_on_utc` set, until
+  `ProcessedRetentionDuration` (7 days) and the cleanup service deletes them: register `AddOutboxCleanupService()`, or
+  the table grows. `AddOutboxCompletion(OutboxCompletion.DeleteMessage)` keeps the 0.1.0 behaviour: about 1.7x faster at
+  512 B and 38-47% less WAL below 64 KiB (E12), no history. `NpgsqlOutboxStore.Completion` defaults to `MarkProcessed`
+  too. The enum's numbers are unchanged. The benchmark gates judge the `MarkProcessed` rows again.
+
 - Changed (failure text, no change to any stored text): `OutboxErrorText.ForStorage` looks only at the first 2,048
   characters and removes NULs and repairs lone surrogate halves in one pass, instead of `Replace("\0", ...)` over the
   whole text first: a long text with a NUL costs one 4,120 B string instead of 10,144 B. A test pins it to the 0.1.0
