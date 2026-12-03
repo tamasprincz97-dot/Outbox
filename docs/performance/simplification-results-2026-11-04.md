@@ -1,5 +1,9 @@
 # Dispatcher simplification and row-lock pilot — 2026-11-04
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. The renewal timer and the leases it
+renewed are gone, and row locking is no longer experimental: since `b1c94aa` (2026-11-05) the row-lock dispatcher is
+the only one.
+
 Working tree based on PR #4, `codex/performance-options` at `8b9207cdc38301286f482aa431f00e6fb58b3705`. These measurements cover the local changes described here, not an unchanged build of that commit. Defaults remain unchanged.
 
 ## Implemented production changes

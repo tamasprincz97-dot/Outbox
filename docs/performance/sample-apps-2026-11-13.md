@@ -5,7 +5,7 @@ harness `benchmarks/Outbox.SampleApps`. Then the owner's question: can the app a
 go faster?
 
 Every number here is a **lead from one host**, not a finding. The host is small and everything shares it; no gate can
-be decided from it (`.claude/rules/benchmarks.md`).
+be decided from it ([benchmark-rules.md](benchmark-rules.md); then the earlier benchmark rules file, deleted in `c685dd8`).
 
 ## Setup
 

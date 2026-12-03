@@ -1,0 +1,24 @@
+Hardware counters of this machine (ETW profile sources), --pmc NAME[:INTERVAL], INTERVAL = counter events between two samples:
+
+  Name                                Default      Min         Max
+  TotalIssues                         1000000     4096  2147483647
+  BranchInstructions                  1000000     4096  2147483647
+  DcacheMisses                          65536     4096  2147483647
+  IcacheMisses                          65536     4096  2147483647
+  CacheMisses                           65536     4096  2147483647
+  BranchMispredictions                  65536     4096  2147483647
+  TotalCycles                         1000000     4096  2147483647
+  IcacheIssues                        1000000     4096  2147483647
+  DcacheAccesses                      1000000     4096  2147483647
+  InstructionRetired                  1000000     4096  2147483647
+  ICFetch                             1000000     4096  2147483647
+  ICMiss                                65536     4096  2147483647
+  FRRetiredx86Instructions            1000000     4096  2147483647
+  FRRetiredBranches                   1000000     4096  2147483647
+  FRRetiredBranchesMispredicted         65536     4096  2147483647
+  DCAccess                            1000000     4096  2147483647
+
+Linux names accepted: cycles = TotalCycles, cpu-cycles = TotalCycles, instructions = InstructionRetired, branches = BranchInstructions, branch-instructions = BranchInstructions, branch-misses = BranchMispredictions, cache-misses = CacheMisses, L1-dcache-load-misses = DcacheMisses, L1-dcache-loads = DcacheAccesses, L1-icache-load-misses = IcacheMisses
+The CPU counts a few sources at once (AMD and Intel cores: 4 to 6); the session fails to start with more.
+Counters not listed here (L2, TLB, ...) need a vendor tool (AMD uProf, Intel VTune) or Linux.
+

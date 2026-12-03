@@ -1,5 +1,7 @@
 # What PR #10 leaves unmeasured (2026-11-12)
 
+Status (2026-12-02): a dated record; the rows below are unchanged. CI runs on GitHub Actions again since `b5c11e0` (tests, `benchmarks-dry`, package publish). The Decision gates workflow with the stall comparison is `.latchkey/workflows/gates.yml`, started by the commit marker `[benchmark-experiments]` rather than a label, and Latchkey cannot run jobs since `8c232e9`, so that comparison has still not run; it is measurement plan A3. On 2026-11-27 the dispatcher session (Windows workstation, ten paired rounds, BenchmarkDotNet, both sides after B1) allocated about 15.4 KB per batch of 100 on the asynchronous path, base and head within 49 B ([unmeasured-items-results-2026-11-27.md](unmeasured-items-results-2026-11-27.md), section 4.4). That is other code on another host, so the 1.5x question is not settled.
+
 The items of the 2026-11-11 plan were measured and
 decided on 2026-11-12. This is the list of what those measurements did not cover, with what each would take. The
 results are in [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) (one quiet host) and

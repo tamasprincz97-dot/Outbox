@@ -166,7 +166,8 @@ wakes every `RetryPollInterval` (default 1 s) and dispatches the retries whose t
 first (`IX_outbox_messages_due` or `IX_outbox_message_state_due`), one batch at a time until a batch comes back short. Both use the
 same dispatcher, retry accounting and outage backoff, so a backlog of waiting retries no
 longer slows fresh dispatch and a retry burst no longer starves fresh rows (experiment E1:
-200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 20-30k). A
+200k waiting retries cut the single-stream claim to 3.2k msg/s; two lanes kept 20-30k; host,
+repetitions and date of those figures were not recorded, so they are a lead). A
 retry is sent up to `RetryPollInterval` after its delay. A replayed dead letter rejoins the
 fresh lane.
 

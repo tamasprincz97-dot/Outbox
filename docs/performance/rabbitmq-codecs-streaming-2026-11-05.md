@@ -1,5 +1,11 @@
 # RabbitMQ codecs and incremental Npgsql reading — 2026-11-05
 
+Status (2026-12-02): a dated record; the measurements below are unchanged. The RabbitMQ default is plain
+MessagePack, with LZ4 opt-in, and the versioned envelope is gone (REVISION 5): the format and compression are in the
+row's `content_format` and `content_encoding`. `RabbitMqOutboxPublisherOptions.Serializer` is needed only for custom
+formats. The streaming runner (`StreamingComparison`) was deleted in `03021df`, and the pooled codec arm now measures
+plain MessagePack. The legacy JSON fallback still holds.
+
 ## Selected changes
 
 New direct RabbitMQ setups use `AddRabbitMqOutboxSerializer()` or `MessagePackOutboxSerializer.CreateRabbitMqDefault()`: versioned MessagePack/LZ4, public POCO support, untrusted-data decoding and legacy JSON fallback. Explicit JSON and MemoryPack registrations remain available. The first DI serializer registration wins. Existing registrations and MassTransit's transport envelope keep their behavior.
