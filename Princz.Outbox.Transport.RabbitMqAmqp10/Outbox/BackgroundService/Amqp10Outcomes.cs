@@ -93,7 +93,7 @@ internal static class Amqp10Outcomes
     internal static OutboxPublishResult Classify(Exception error, bool open) =>
         // The client throws this while it reconnects, sometimes before the states say so.
         error is AmqpNotOpenException || !open
-            ? OutboxPublishResult.Outage(OutboxErrorText.NameOf(error))
+            ? OutboxPublishResult.Outage(OutboxErrorText.Describe(error))
             : OutboxPublishResult.Failed(OutboxErrorText.Describe(error));
 
     /// <summary>Whether the code says that the link's target does not exist, or is closed to this user.</summary>

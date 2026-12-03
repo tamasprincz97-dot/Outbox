@@ -32,7 +32,7 @@ internal static class OutboxErrorText
 
     /// <summary>
     /// What a result that is not stored carries: the exception's type name, which the runtime already holds, so building the
-    /// result allocates nothing. The dispatcher drops the text of an outage, and of an interruption not republished alone.
+    /// result allocates nothing. The dispatcher drops the text of an interruption not republished alone, which can occur once per message in flight.
     /// </summary>
     internal static string NameOf(Exception error) => error.GetType().FullName ?? error.GetType().Name;
 

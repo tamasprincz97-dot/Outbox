@@ -630,7 +630,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
         // No message can be sent, whatever succeeded earlier, so this must not charge one.
         if (!_connection.IsOpen)
         {
-            result = OutboxPublishResult.Outage(OutboxErrorText.NameOf(ex));
+            result = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
             return true;
         }
         switch (ex)
@@ -640,7 +640,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // Alone, the message just sent is the one the 404 is about: a channel closes at once on a 404, so an earlier message
             // cannot cause it, even when a waiter whose sender stopped waiting is still counted in flight.
             case RabbitMqFormatDestinationException when alone && wire?.ExchangeName is not { Length: > 0 }:
-                result = OutboxPublishResult.Outage(OutboxErrorText.NameOf(ex));
+                result = OutboxPublishResult.Outage(OutboxErrorText.Describe(ex));
                 return true;
             case RabbitMqFormatDestinationException { OwnMessage: var own } when (own || alone) && wire?.ExchangeName is { Length: > 0 } exchange:
                 MarkMissing(exchange);
@@ -658,7 +658,7 @@ public sealed class RabbitMqOutboxPublisher : IOutboxBatchPublisher, IAsyncDispo
             // The publisher's own exchange is fixed, so these two replies mean no message can be sent.
             case OperationInterruptedException interrupted:
                 result = interrupted.ShutdownReason?.ReplyCode is Constants.NotFound or Constants.AccessRefused
-                    ? OutboxPublishResult.Outage(OutboxErrorText.NameOf(ex))
+                    ? OutboxPublishResult.Outage(OutboxErrorText.Describe(ex))
                     : OutboxPublishResult.Interrupted(alone ? OutboxErrorText.Describe(ex) : OutboxErrorText.NameOf(ex));
                 return true;
             // The exchange and routing key are fixed, so a missing binding returns every message. Reported as unavailable,
