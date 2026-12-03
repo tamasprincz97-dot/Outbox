@@ -39,6 +39,22 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
         return await context.OutboxMessages.AnyAsync(m => m.Id == id);
     }
 
+    // A copy is a second event: sharing the id would make the inbox drop it as a duplicate of the original.
+    [Fact]
+    public void CopiedEvent_GetsANewId_UnlessTheCopySetsOne()
+    {
+        var original = Message(OutboxMessageIds.New());
+
+        var copy = original with { Name = "copy" };
+        var kept = original with { OutboxMessageId = original.OutboxMessageId };
+
+        Assert.NotEqual(original.OutboxMessageId, copy.OutboxMessageId);
+        Assert.NotEqual(Guid.Empty, copy.OutboxMessageId);
+        Assert.Equal("copy", copy.Name);
+        Assert.Equal(original.CreationDate, copy.CreationDate);
+        Assert.Equal(original, kept);
+    }
+
     [Theory]
     [MemberData(nameof(Writers))]
     public async Task Writer_RejectsAnEventWithoutAnId(string writer)
