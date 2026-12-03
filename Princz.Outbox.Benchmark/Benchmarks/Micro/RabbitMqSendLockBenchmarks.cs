@@ -9,7 +9,8 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// <c>TrySend</c> fast path and the send run of <c>RabbitMqOutboxPublisher</c>). <c>Control</c> is the DotNext
 /// <see cref="AsyncExclusiveLock"/> the channel used until D1. <c>Semaphore</c> is <see cref="SemaphoreSlim"/> with a count of
 /// one, which the channel uses since D1 (the transport no longer depends on DotNext.Threading). <c>Own</c> is option C,
-/// <see cref="OwnSendLock"/>: a minimal lock of the library's own, here only, not in the library. One operation is
+/// <see cref="OwnSendLock"/>, a benchmark-only lock. <c>PortedProtoPromise</c> measures the benchmark's FIFO port against
+/// the same cancellation token, contention and fast-path conditions. One operation is
 /// <see cref="MicroBenchmark.Rows"/> acquire and release pairs spread over <see cref="Tasks"/> concurrent loops; every arm
 /// passes a cancelable token to its async acquire, as the publisher does.
 /// </summary>
@@ -36,6 +37,7 @@ public class N26_RabbitMqSendLock : MicroBenchmark
     private readonly AsyncExclusiveLock _dotNext = new();
     private readonly SemaphoreSlim _semaphore = new(1, 1);
     private readonly OwnSendLock _own = new();
+    private readonly PortedProtoPromiseLock _port = new();
     private readonly CancellationTokenSource _cts = new();
     private Task[] _loops = [];
 
@@ -64,6 +66,20 @@ public class N26_RabbitMqSendLock : MicroBenchmark
 
     [Benchmark]
     public Task Own() => Run(OwnLoop);
+
+    [Benchmark]
+    public Task PortedProtoPromise() => Run(PortLoop);
+
+    private async Task PortLoop(int count)
+    {
+        var ct = _cts.Token;
+        for (var i = 0; i < count; i++)
+        {
+            if (Hold != HoldMode.Try || !_port.TryAcquire()) await _port.AcquireAsync(ct);
+            try { if (Hold == HoldMode.Yield) await Task.Yield(); }
+            finally { _port.Release(); }
+        }
+    }
 
     private Task Run(Func<int, Task> loop)
     {

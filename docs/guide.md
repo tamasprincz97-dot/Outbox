@@ -921,3 +921,30 @@ owners can fit fixed worker slots; variable-length async batches need explicit m
 ownership. Stack memory cannot back an outstanding async publish. No unmanaged
 allocator is introduced into the production payload path. See the
 [buffer experiments](../benchmarks/Outbox.Buffers/README.md).
+
+### Source-generated JSON contracts
+
+Generate metadata for your event classes and structs in the application that owns them. Pass the contexts at startup,
+in lookup order. Outbox copies the supplied JSON options and uses the contexts before any existing resolver.
+
+```csharp
+var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+services.AddSystemTextJsonSerializer(json, OrdersJsonContext.Default, CustomEventsJsonContext.Default);
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web)]
+[JsonSerializable(typeof(OrderPlaced))]
+[JsonSerializable(typeof(StockAdjusted))]
+internal partial class CustomEventsJsonContext : JsonSerializerContext;
+```
+
+Use the default source generation mode so the contexts include metadata for reads. The supplied options still determine
+the wire settings, such as naming and casing. Types absent from the contexts go to the supplied options' resolver, or
+to the standard reflection resolver if the application enables reflection and supplied no explicit resolver.
+
+For MessagePack, supply the generated JSON serializer as the legacy reader of existing JSON rows.
+
+```csharp
+var legacyJson = SystemTextJsonOutboxSerializer.CreateSourceGenerated(json,
+    OrdersJsonContext.Default, CustomEventsJsonContext.Default);
+services.AddRabbitMqOutboxSerializer(legacySerializer: legacyJson);
+```

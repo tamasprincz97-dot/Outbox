@@ -552,9 +552,11 @@ public class P06_SendLock : MicroBenchmark
     private const int Handoffs = 16;
     private readonly AsyncExclusiveLock _dotNext = new();
     private readonly ProtoAsyncLock _proto = new();
+    private readonly PortedProtoPromiseLock _ported = new();
     private readonly SemaphoreSlim _semaphore = new(1, 1);
     private readonly ValueTask[] _dotNextWaits = new ValueTask[Handoffs];
     private readonly Promise<ProtoAsyncLock.Key>[] _protoWaits = new Promise<ProtoAsyncLock.Key>[Handoffs];
+    private readonly ValueTask[] _portedWaits = new ValueTask[Handoffs];
     private readonly Task[] _semaphoreWaits = new Task[Handoffs];
 
     [Params(0, 15)]
@@ -597,6 +599,23 @@ public class P06_SendLock : MicroBenchmark
                 await _dotNextWaits[i];
                 acquired++;
                 _dotNext.Release();
+            }
+        }
+        return acquired;
+    }
+
+    [Benchmark(OperationsPerInvoke = Repeats)]
+    public async Task<int> PortedProtoPromise()
+    {
+        var acquired = 0;
+        for (var r = 0; r < Repeats; r++)
+        {
+            for (var i = 0; i <= Waiters; i++) _portedWaits[i] = _ported.AcquireAsync(CancellationToken.None);
+            for (var i = 0; i <= Waiters; i++)
+            {
+                await _portedWaits[i];
+                acquired++;
+                _ported.Release();
             }
         }
         return acquired;

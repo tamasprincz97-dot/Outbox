@@ -1,0 +1,17 @@
+# Outbox to inbox benchmark
+
+Run the two baseline scenarios against the disposable benchmark services from the repository root.
+
+```powershell
+docker compose -f benchmarks/compose.yml up -d pg rabbit kafka
+dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq --bytes 8192 --publish-parallelism 16
+dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker kafka --bytes 4096 --publish-parallelism 16
+```
+
+The RabbitMQ baseline uses source-generated JSON, publisher confirms and one durable queue. The Kafka baseline uses MessagePack, `acks=all`, idempotent publishing and one partition with replication factor one and the broker's default flush policy. Each run uses one serial inbox consumer. After the inbox and business write commit together, the RabbitMQ receiver records consumer acknowledgement submission and the Kafka receiver records the offset commit reply.
+
+`--bytes` sets the exact encoded event length before broker headers or framing. Use `512`, `1024`, `2048`, `4096`, `8192`, `12288` and `16384` for a size sweep. The event body contains deterministic base64url text and a unique ULID. `--codec json|messagepack` lets the same broker run both codecs. Defaults are 100 warmup messages, 1,000 measured messages, producer batches of 100 and publish parallelism 16. Use `--help` for the full options and `--output out.json` for per-message results.
+
+Insert-to-business-commit latency starts before opening the producer transaction for each batch and ends when `InboxProcessor` returns after committing. The runner reports p50, p95 and p99 latency and throughput to producer commit, business commit and the broker acknowledgement boundary. Duplicate counts cover measured deliveries through the last first-time acknowledgement. A run verifies every expected ID against the processed outbox row, inbox marker and business row in PostgreSQL. Warmup finishes and is verified before the timed cohort starts.
+
+The runner creates and drops its own database and queue or Kafka topic and consumer group. The defaults use the ports and credentials in `benchmarks/compose.yml`. Override them with `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP` or `OUTBOX_COMPARISON_KAFKA`. The PostgreSQL role needs database creation rights. Measurements require `fsync=on` and `synchronous_commit=on` on the benchmark connection. The producer and consumer share a PostgreSQL server, and the producer uses the in-process dispatcher wakeup. These settings describe the local benchmark workload.

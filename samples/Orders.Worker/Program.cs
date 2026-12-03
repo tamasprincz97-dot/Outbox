@@ -44,7 +44,8 @@ await using (var channel = await connection.CreateChannelAsync())
 }
 
 // One serializer instance for the store and the publisher, so each row is sent with the content type of its format.
-var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+var serializer = SystemTextJsonOutboxSerializer.CreateSourceGenerated(
+    new JsonSerializerOptions(JsonSerializerDefaults.Web), SampleOutboxJsonContext.Default);
 builder.Services.AddSingleton<IOutboxSerializer>(serializer);
 
 // Created at asynchronous startup, registered before the outbox helpers. RoutingKeyForType routes each type id to its own

@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Princz.Outbox;
 
@@ -47,6 +48,14 @@ public static class OutboxServiceCollectionExtensions
     {
         var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
         services.TryAddSingleton<IOutboxSerializer>(serializer);
+        return services;
+    }
+
+    /// <summary>Registers a JSON serializer with source-generated contexts. The first serializer registration wins.</summary>
+    public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions,
+        params JsonSerializerContext[] contexts)
+    {
+        services.TryAddSingleton<IOutboxSerializer>(SystemTextJsonOutboxSerializer.CreateSourceGenerated(jsonSerializerOptions, contexts));
         return services;
     }
 

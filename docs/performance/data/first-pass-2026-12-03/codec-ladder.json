@@ -1,0 +1,591 @@
+{
+  "startedUtc": "2026-12-03T22:16:12.296807+00:00",
+  "mode": "micro",
+  "sizeAxis": "json-bytes",
+  "samples": 1,
+  "seed": 99017,
+  "concurrency": 32,
+  "minimumMilliseconds": 25,
+  "binaries": {
+    "ByteAether.Ulid.dll": "fc4f3d99e88023ffbd37eea2941ddd81f604611fc967fedb116a4daaf9ae4590",
+    "CommunityToolkit.Diagnostics.dll": "614bca8503390d42347fb3b87dc4f7140956e0ccec10eb03d72da5c0e3b90354",
+    "MemoryPack.Core.dll": "6dc7785eea92dc72b9ea4d9d9b08c585ce87c11ec6b8388d00a179af694cf6be",
+    "MessagePack.Annotations.dll": "1e51e087987bc857e55863eb4e986c2f2f0bf17230eb2c243e5dc25c34e7cf86",
+    "MessagePack.dll": "a7f8d30a8e6f4a1b445bf6752621a4a7b1f4ff11f5d4dc62dba0d8d7d6995e36",
+    "Microsoft.Extensions.Configuration.Abstractions.dll": "5def68e1c7d9c1fcf56153bb669e00d84c1ae17b35fb09c5a8ccf93e9b934d3e",
+    "Microsoft.Extensions.DependencyInjection.Abstractions.dll": "7c97c4463fe0fc11d1f22f4d160b2bd2288981adf1de2717a6ff3fb993ddf294",
+    "Microsoft.Extensions.DependencyInjection.dll": "d646a5cca5e8116ae46b43715297083fa8a38db636eab60e66eeef350d74cd5d",
+    "Microsoft.Extensions.Diagnostics.Abstractions.dll": "9702b8737009bb5f6c943cf7a3ba5c0991c7e4eb58a9e952d54835bb596fe563",
+    "Microsoft.Extensions.FileProviders.Abstractions.dll": "7ee935aadd8afe2f731d655ef54479ed6206e6d2aa52bfd1889cdf170b0f9399",
+    "Microsoft.Extensions.Hosting.Abstractions.dll": "89a4428a5d0feedde5aa0565509b9f4c6189efdcaf888cd1c2c3f979e32ccd7c",
+    "Microsoft.Extensions.Logging.Abstractions.dll": "a76a735b63e6ef3b0bf41ff92423cbd16103b8952e8306140a9bd650346034dc",
+    "Microsoft.Extensions.ObjectPool.dll": "2c368fd17f75c6b8496a854bfe7c602ef6b4abd2a4b23e501a93d8e614511d3d",
+    "Microsoft.Extensions.Options.dll": "58048d710cf2a88d3dea7c933d0b1408464d5aa4245ef736d3d47e6df6ba4db3",
+    "Microsoft.Extensions.Primitives.dll": "6aaf929343fd02415d6cb5d903816c2f1c831b194bfe7a15789879093d0fa6b7",
+    "Microsoft.NET.StringTools.dll": "e51c8678fd602a21c249b369e833966019935132476f9434da896bef808ba3b1",
+    "Outbox.CodecComparison.dll": "933255d2ffb66338653c39b37d5e11e9fe38b59749fa02ceb986645315b4df37",
+    "Princz.Outbox.Abstractions.dll": "a489960d03c0cfa279658421e123da80d320266773977f97fe108b538b6049ce",
+    "Princz.Outbox.dll": "30061dbbb73de4cf39cad22563e2390c0cfc595be0a6a61c7640a1d146e74826",
+    "Princz.Outbox.Serialization.MemoryPack.dll": "267eb735ed959aed77105c177143925abbfefbd3b6b932ad3bdceceb1ffbe58b",
+    "Princz.Outbox.Serialization.MessagePack.dll": "b836d86e704a375a2a0c3250a8bbcf6889ced5b98b54bcd7815f28eee6bcaa2d",
+    "Princz.Outbox.Transport.RabbitMq.dll": "dfc9fa938877859b0bd19801a0a9ede8c8ad5e1d19c2a17195f4903674ce7c27",
+    "RabbitMQ.Client.dll": "f541badee5b06d008eafcecffa229547b6aaa5cc1fff2525b442090e1a819aa4",
+    "System.Threading.RateLimiting.dll": "95b7e590ae833a7842bb8c0453032661e4110678248b0e43d26c39b2cc00716d"
+  },
+  "sources": {
+    "Outbox.CodecComparison.csproj": "df7fd5c4e57af718336fd26444ff179dd65db5708de95b37c45cbba9b09fb63b",
+    "Program.cs": "f7f1583f6ede9c511be59821f0cf2d32ea49d5a8b705f740b922633108e225f6",
+    "run-comparison.py": "6ab6ff51b8756e0ceba4d765e63ee8ec5e218856f419fd9590735e7e5b0f4ced"
+  },
+  "summary": [
+    {
+      "codec": "json",
+      "size": 512,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 512,
+      "payloadBytes": 512,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 453.56756756756755,
+        "min": 453.56756756756755,
+        "max": 453.56756756756755
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 718.8114285714286,
+        "min": 718.8114285714286,
+        "max": 718.8114285714286
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 960,
+        "min": 960,
+        "max": 960
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 1197.5619047619048,
+        "min": 1197.5619047619048,
+        "max": 1197.5619047619048
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 960,
+        "min": 960,
+        "max": 960
+      }
+    },
+    {
+      "codec": "json",
+      "size": 1024,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 1024,
+      "payloadBytes": 1024,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 681.9243243243243,
+        "min": 681.9243243243243,
+        "max": 681.9243243243243
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 880.6105263157895,
+        "min": 880.6105263157895,
+        "max": 880.6105263157895
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 1984,
+        "min": 1984,
+        "max": 1984
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 1536.8969696969698,
+        "min": 1536.8969696969698,
+        "max": 1536.8969696969698
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 1984,
+        "min": 1984,
+        "max": 1984
+      }
+    },
+    {
+      "codec": "json",
+      "size": 2048,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 2048,
+      "payloadBytes": 2048,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 1061.3375,
+        "min": 1061.3375,
+        "max": 1061.3375
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 1276.93,
+        "min": 1276.93,
+        "max": 1276.93
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 4032,
+        "min": 4032,
+        "max": 4032
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 2332.109090909091,
+        "min": 2332.109090909091,
+        "max": 2332.109090909091
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 4032,
+        "min": 4032,
+        "max": 4032
+      }
+    },
+    {
+      "codec": "json",
+      "size": 4096,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 4096,
+      "payloadBytes": 4096,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 1768.2344827586207,
+        "min": 1768.2344827586207,
+        "max": 1768.2344827586207
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 2020.552,
+        "min": 2020.552,
+        "max": 2020.552
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 8128,
+        "min": 8128,
+        "max": 8128
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 3979.0153846153844,
+        "min": 3979.0153846153844,
+        "max": 3979.0153846153844
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 8128,
+        "min": 8128,
+        "max": 8128
+      }
+    },
+    {
+      "codec": "json",
+      "size": 8192,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 8192,
+      "payloadBytes": 8192,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 3091,
+        "min": 3091,
+        "max": 3091
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 3259.6625,
+        "min": 3259.6625,
+        "max": 3259.6625
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 16320,
+        "min": 16320,
+        "max": 16320
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 6571.775,
+        "min": 6571.775,
+        "max": 6571.775
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 16320,
+        "min": 16320,
+        "max": 16320
+      }
+    },
+    {
+      "codec": "json",
+      "size": 12288,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 12288,
+      "payloadBytes": 12288,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 4968.327272727272,
+        "min": 4968.327272727272,
+        "max": 4968.327272727272
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 4460.216666666666,
+        "min": 4460.216666666666,
+        "max": 4460.216666666666
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 24512,
+        "min": 24512,
+        "max": 24512
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 9344.733333333334,
+        "min": 9344.733333333334,
+        "max": 9344.733333333334
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 24512,
+        "min": 24512,
+        "max": 24512
+      }
+    },
+    {
+      "codec": "json",
+      "size": 16384,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 16384,
+      "payloadBytes": 16384,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 7104.45,
+        "min": 7104.45,
+        "max": 7104.45
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 5669.933333333333,
+        "min": 5669.933333333333,
+        "max": 5669.933333333333
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 32704,
+        "min": 32704,
+        "max": 32704
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 12623.2,
+        "min": 12623.2,
+        "max": 12623.2
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 32704,
+        "min": 32704,
+        "max": 32704
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 512,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 512,
+      "payloadBytes": 512,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 371.1125925925926,
+        "min": 371.1125925925926,
+        "max": 371.1125925925926
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 735.3823529411765,
+        "min": 735.3823529411765,
+        "max": 735.3823529411765
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 960,
+        "min": 960,
+        "max": 960
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 1042.3541666666667,
+        "min": 1042.3541666666667,
+        "max": 1042.3541666666667
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 960,
+        "min": 960,
+        "max": 960
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 1024,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 1024,
+      "payloadBytes": 1024,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 546.2739130434783,
+        "min": 546.2739130434783,
+        "max": 546.2739130434783
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 903.5535714285714,
+        "min": 903.5535714285714,
+        "max": 903.5535714285714
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 1984,
+        "min": 1984,
+        "max": 1984
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 1466.4171428571428,
+        "min": 1466.4171428571428,
+        "max": 1466.4171428571428
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 1984,
+        "min": 1984,
+        "max": 1984
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 2048,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 2048,
+      "payloadBytes": 2048,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 947.7094339622641,
+        "min": 947.7094339622641,
+        "max": 947.7094339622641
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 1344.457894736842,
+        "min": 1344.457894736842,
+        "max": 1344.457894736842
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 4032,
+        "min": 4032,
+        "max": 4032
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 3056.470588235294,
+        "min": 3056.470588235294,
+        "max": 3056.470588235294
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 4032,
+        "min": 4032,
+        "max": 4032
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 4096,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 4096,
+      "payloadBytes": 4096,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 1980.9615384615386,
+        "min": 1980.9615384615386,
+        "max": 1980.9615384615386
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 2073.928,
+        "min": 2073.928,
+        "max": 2073.928
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 8128,
+        "min": 8128,
+        "max": 8128
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 3912.369230769231,
+        "min": 3912.369230769231,
+        "max": 3912.369230769231
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 8128,
+        "min": 8128,
+        "max": 8128
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 8192,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 8192,
+      "payloadBytes": 8192,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 3143.3375,
+        "min": 3143.3375,
+        "max": 3143.3375
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 3278.075,
+        "min": 3278.075,
+        "max": 3278.075
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 16320,
+        "min": 16320,
+        "max": 16320
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 6586.025,
+        "min": 6586.025,
+        "max": 6586.025
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 16320,
+        "min": 16320,
+        "max": 16320
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 12288,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 12288,
+      "payloadBytes": 12288,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 4662.254545454545,
+        "min": 4662.254545454545,
+        "max": 4662.254545454545
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 4739.418181818181,
+        "min": 4739.418181818181,
+        "max": 4739.418181818181
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 24512,
+        "min": 24512,
+        "max": 24512
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 9590.533333333333,
+        "min": 9590.533333333333,
+        "max": 9590.533333333333
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 24512,
+        "min": 24512,
+        "max": 24512
+      }
+    },
+    {
+      "codec": "json-generated",
+      "size": 16384,
+      "entropy": true,
+      "samples": 1,
+      "jsonBytes": 16384,
+      "payloadBytes": 16384,
+      "encoding": "None",
+      "encode_nanosecondsPerMessage": {
+        "median": 10346.44,
+        "min": 10346.44,
+        "max": 10346.44
+      },
+      "encode_allocatedBytesPerMessage": {
+        "median": 0,
+        "min": 0,
+        "max": 0
+      },
+      "decode_nanosecondsPerMessage": {
+        "median": 5771.355555555556,
+        "min": 5771.355555555556,
+        "max": 5771.355555555556
+      },
+      "decode_allocatedBytesPerMessage": {
+        "median": 32704,
+        "min": 32704,
+        "max": 32704
+      },
+      "roundtrip_nanosecondsPerMessage": {
+        "median": 19088.933333333334,
+        "min": 19088.933333333334,
+        "max": 19088.933333333334
+      },
+      "roundtrip_allocatedBytesPerMessage": {
+        "median": 32704,
+        "min": 32704,
+        "max": 32704
+      }
+    }
+  ],
+  "completed": true,
+  "scope": "Fresh process per codec/payload/sample, shuffled within repetition. No concurrent builds/tests/experiments. Process samples are independent measurement units; no pooled quantile or cross-repetition allocation trimming.",
+  "completedUtc": "2026-12-03T22:16:18.916798+00:00"
+}

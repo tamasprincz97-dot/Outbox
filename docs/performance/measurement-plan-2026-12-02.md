@@ -1,5 +1,7 @@
 # Measurement plan (2026-12-02)
 
+**Update (2026-12-03).** Use the [512 B to 16 KiB benchmark plan](benchmark-plan-message-sizes-2026-12-03.md) for the next product-decision runs. It supersedes the older payload grids for those runs, including A12's large-message stress case. Keep the original cells below for reproducing historical comparisons.
+
 Every measurement that is still owed on 2026-12-02, planned so that each can be run by copying commands, on the right
 kind of host, and so that each ends in a decision. Sources:
 [results of 2026-11-27](unmeasured-items-results-2026-11-27.md) (sections 3, 5 and 6), [session handoff 2026-12-02](session-handoff-2026-12-02.md),
