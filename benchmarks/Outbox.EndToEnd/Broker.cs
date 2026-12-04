@@ -1,48 +1,62 @@
-using System.Text;
-using Confluent.Kafka;
-using Confluent.Kafka.Admin;
+using System.Threading.Channels;
 using Npgsql;
-using Princz.Outbox;
-using Princz.Outbox.Transport.Kafka;
 using Princz.Outbox.Transport.RabbitMq;
+using Princz.Outbox.Transport.RabbitMqAmqp10;
 using RabbitMQ.Client;
 using RabbitMQ.Client.Events;
+using Amqp10 = RabbitMQ.AMQP.Client;
 
 namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
+    private static readonly TimeSpan BrokerCleanupTimeout = TimeSpan.FromSeconds(15);
+
     private static async Task RunRabbitAsync(NpgsqlDataSource source, Workload workload, Settings settings, string queue,
         CancellationToken ct)
     {
-        var factory = new ConnectionFactory
-        {
-            Uri = new Uri(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@127.0.0.1:55672/")
-        };
+        var uri = new Uri(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@127.0.0.1:55672/");
+        var factory = new ConnectionFactory { Uri = uri };
         await using var connection = await factory.CreateConnectionAsync(ct);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: ct);
-        await channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false, cancellationToken: ct);
+        await channel.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: false,
+            arguments: new Dictionary<string, object?> { ["x-queue-type"] = settings.RabbitQueue }, cancellationToken: ct);
         try
         {
-            // RabbitMQ's flow control blocks a whole connection, so a publisher can share one with the consumer or not.
-            await using var publishing = settings.SeparateConnection ? await factory.CreateConnectionAsync(ct) : null;
-            await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(publishing ?? connection,
-                new RabbitMqOutboxPublisherOptions
-                {
-                    RoutingKey = queue, Serializer = workload.Serializer, ChannelCount = settings.Channels
-                }, ct);
-            await MeasureAsync(source, workload, settings, queue, publisher, ReceiveAsync, ct);
+            if (settings.Broker == "rabbitmq-amqp10")
+            {
+                // The AMQP 1.0 publisher owns its publishing connection and one sender link for this routing key.
+                await using var publisher = await RabbitMqAmqp10OutboxPublisher.CreateAsync(
+                    Amqp10.ConnectionSettingsBuilder.Create().Uri(uri).SaslMechanism(Amqp10.SaslMechanism.Plain)
+                        .ContainerId(queue).Build(),
+                    new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = queue, Serializer = workload.Serializer }, ct);
+                await MeasureAsync(source, workload, settings, queue, publisher, ReceiveAsync, ct);
+            }
+            else
+            {
+                // RabbitMQ's flow control blocks a whole connection, so the 0.9.1 publisher can use a separate one.
+                await using var publishing = settings.SeparateConnection ? await factory.CreateConnectionAsync(ct) : null;
+                await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(publishing ?? connection,
+                    new RabbitMqOutboxPublisherOptions
+                    {
+                        RoutingKey = queue, Serializer = workload.Serializer, ChannelCount = settings.Channels
+                    }, ct);
+                await MeasureAsync(source, workload, settings, queue, publisher, ReceiveAsync, ct);
+            }
         }
         finally
         {
-            await channel.QueueDeleteAsync(queue, cancellationToken: CancellationToken.None);
+            await CleanUpBrokerAsync($"delete RabbitMQ queue {queue}",
+                async token => { await channel.QueueDeleteAsync(queue, cancellationToken: token); });
         }
 
-        async Task ReceiveAsync(IInboxRepository inbox, CancellationToken token)
+        async Task ReceiveAsync(IServiceProvider services, CancellationToken token)
         {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+            using var ackGate = settings.Consumers > 1 ? new SemaphoreSlim(1, 1) : null;
             var failure = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            // The client reuses the body after the callback, so the callback decodes it and queues the result.
-            var pending = System.Threading.Channels.Channel.CreateUnbounded<(Observation Row, ulong Tag)>();
+            // Prefetch bounds this queue. RabbitMQ reuses the body after the callback, so validate inside the callback.
+            var pending = Channel.CreateUnbounded<(Observation Row, ulong Delivery)>();
             var consumer = new AsyncEventingBasicConsumer(channel);
             consumer.ReceivedAsync += (_, delivery) =>
             {
@@ -58,117 +72,97 @@ internal static partial class Program
 
                 return Task.CompletedTask;
             };
-
-            // Each worker runs one inbox transaction at a time, over up to --inbox-batch deliveries, and acks after its commit.
-            var workers = Enumerable.Range(0, settings.Consumers).Select(_ => Task.Run(async () =>
+            consumer.ShutdownAsync += (_, reason) =>
             {
+                if (!stop.IsCancellationRequested)
+                    failure.TrySetException(new IOException($"RabbitMQ consumer channel closed: {reason}"));
+                return Task.CompletedTask;
+            };
+
+            await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: checked((ushort)settings.Prefetch), global: false,
+                cancellationToken: stop.Token);
+            var consumerTag = await channel.BasicConsumeAsync(queue, autoAck: false, consumer, cancellationToken: stop.Token);
+            var workers = StartInboxWorkers(services, workload, settings, pending.Reader, SettleAsync, failure, stop.Token);
+            try
+            {
+                await failure.Task.WaitAsync(token);
+            }
+            finally
+            {
+                await stop.CancelAsync();
+                await Task.WhenAll(workers);
+                await CleanUpBrokerAsync($"cancel RabbitMQ consumer {consumerTag}",
+                    ct => channel.BasicCancelAsync(consumerTag, cancellationToken: ct));
+            }
+
+            async ValueTask SettleAsync(ulong tag, bool replay, CancellationToken settleToken)
+            {
+                // Workers may commit out of delivery order. Serialize settlements on the shared channel.
+                if (ackGate is not null)
+                    await ackGate.WaitAsync(settleToken);
                 try
                 {
-                    var group = new List<(Observation Row, ulong Tag)>(settings.InboxBatch);
-                    while (await pending.Reader.WaitToReadAsync(token))
-                    {
-                        group.Clear();
-                        while (group.Count < settings.InboxBatch && pending.Reader.TryRead(out var item))
-                            group.Add(item);
-                        if (group.Count == 0)
-                            continue;
-
-                        await workload.HandleAsync(inbox, [.. group.Select(static item => item.Row)], token);
-                        foreach (var (row, tag) in group)
-                        {
-                            await channel.BasicAckAsync(tag, multiple: false, cancellationToken: token);
-                            workload.Acknowledged(row);
-                        }
-                    }
+                    if (replay)
+                        await channel.BasicNackAsync(tag, multiple: false, requeue: true, cancellationToken: settleToken);
+                    else
+                        await channel.BasicAckAsync(tag, multiple: false, cancellationToken: settleToken);
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-                catch (Exception ex) { failure.TrySetException(ex); }
-            }, CancellationToken.None)).ToArray();
-
-            await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: (ushort)settings.Prefetch, global: false,
-                cancellationToken: token);
-            var tag = await channel.BasicConsumeAsync(queue, autoAck: false, consumer, cancellationToken: token);
-            try { await failure.Task.WaitAsync(token); }
-            finally
-            {
-                await channel.BasicCancelAsync(tag, cancellationToken: CancellationToken.None);
-                await Task.WhenAll(workers);
+                finally
+                {
+                    ackGate?.Release();
+                }
             }
         }
     }
 
-    private static async Task RunKafkaAsync(NpgsqlDataSource source, Workload workload, Settings settings, string topic,
-        CancellationToken ct)
-    {
-        var brokers = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_KAFKA") ?? "127.0.0.1:39092";
-        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = brokers }).Build();
-        await admin.CreateTopicsAsync([new TopicSpecification { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }],
-            new CreateTopicsOptions { RequestTimeout = TimeSpan.FromSeconds(20) });
-        try
-        {
-            await using var publisher = new KafkaOutboxPublisher(
-                new ProducerConfig { BootstrapServers = brokers, Acks = Acks.All, EnableIdempotence = true },
-                new KafkaOutboxPublisherOptions { Topic = topic, Serializer = workload.Serializer });
-            await MeasureAsync(source, workload, settings, topic, publisher, ReceiveAsync, ct);
-        }
-        finally
+    private static Task[] StartInboxWorkers<TDelivery>(
+        IServiceProvider services, Workload workload, Settings settings,
+        ChannelReader<(Observation Row, TDelivery Delivery)> pending,
+        Func<TDelivery, bool, CancellationToken, ValueTask> settle, TaskCompletionSource failure, CancellationToken token) =>
+        Enumerable.Range(0, settings.Consumers).Select(_ => Task.Run(async () =>
         {
             try
             {
-                await admin.DeleteGroupsAsync([topic], new DeleteGroupsOptions { RequestTimeout = TimeSpan.FromSeconds(20) });
-            }
-            catch (DeleteGroupsException ex) when (ex.Results.All(static result => result.Error.Code == ErrorCode.GroupIdNotFound))
-            {
-                // A failed startup may leave no consumer group to delete.
-            }
-            finally
-            {
-                await admin.DeleteTopicsAsync([topic], new DeleteTopicsOptions { RequestTimeout = TimeSpan.FromSeconds(20) });
-            }
-        }
-
-        Task ReceiveAsync(IInboxRepository inbox, CancellationToken token) => Task.Run(async () =>
-        {
-            using var consumer = new ConsumerBuilder<Ignore, byte[]>(new ConsumerConfig
-            {
-                BootstrapServers = brokers,
-                GroupId = topic,
-                EnableAutoCommit = false,
-                EnableAutoOffsetStore = false
-            }).Build();
-            consumer.Assign(new TopicPartitionOffset(topic, new Partition(0), Offset.Beginning));
-            try
-            {
-                // Up to --consumers transactions of --inbox-batch deliveries run at once; one offset commit covers them.
-                var size = settings.Consumers * settings.InboxBatch;
-                var group = new List<(Observation Row, ConsumeResult<Ignore, byte[]> Delivery)>(size);
-                while (true)
+                var group = new List<Observation>(settings.InboxBatch);
+                var deliveries = new List<TDelivery>(settings.InboxBatch);
+                while (await pending.WaitToReadAsync(token))
                 {
                     group.Clear();
-                    var delivery = consumer.Consume(token);
-                    while (true)
+                    deliveries.Clear();
+                    while (group.Count < settings.InboxBatch && pending.TryRead(out var item))
                     {
-                        var id = Header(delivery.Message.Headers, KafkaOutboxHeaders.MessageId);
-                        if (!Guid.TryParse(id, out var messageId))
-                            throw new InvalidDataException("Kafka delivery did not carry an outbox message id.");
-
-                        group.Add((workload.Validate(messageId, Header(delivery.Message.Headers, KafkaOutboxHeaders.ContentType),
-                            delivery.Message.Value), delivery));
-                        if (group.Count == size || (delivery = consumer.Consume(TimeSpan.Zero)) is null)
-                            break;
+                        group.Add(item.Row);
+                        deliveries.Add(item.Delivery);
                     }
 
-                    await Task.WhenAll(group.Chunk(settings.InboxBatch).Select(chunk =>
-                        workload.HandleAsync(inbox, [.. chunk.Select(static item => item.Row)], token)));
-                    consumer.Commit(group[^1].Delivery);
-                    foreach (var (row, _) in group)
-                        workload.Acknowledged(row);
+                    if (group.Count == 0)
+                        continue;
+
+                    await workload.HandleAsync(services, group, token);
+                    for (var index = 0; index < group.Count; index++)
+                    {
+                        var row = group[index];
+                        var replay = settings.ProbeBrokerRedelivery && workload.TryRequestBrokerReplay(row);
+                        await settle(deliveries[index], replay, token);
+                        if (!replay)
+                            workload.Acknowledged(row);
+                    }
                 }
             }
-            finally { consumer.Close(); }
-        }, CancellationToken.None);
-    }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { failure.TrySetException(ex); }
+        }, CancellationToken.None)).ToArray();
 
-    private static string? Header(Confluent.Kafka.Headers headers, string key) =>
-        headers.TryGetLastBytes(key, out var value) && value is not null ? Encoding.UTF8.GetString(value) : null;
+    private static async Task CleanUpBrokerAsync(string operation, Func<CancellationToken, Task> cleanup)
+    {
+        using var limit = new CancellationTokenSource(BrokerCleanupTimeout);
+        try
+        {
+            await cleanup(limit.Token);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Could not {operation}: {ex.Message}");
+        }
+    }
 }

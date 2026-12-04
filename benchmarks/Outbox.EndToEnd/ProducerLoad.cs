@@ -1,0 +1,228 @@
+using System.Diagnostics;
+using System.Threading.Channels;
+using Npgsql;
+using NpgsqlTypes;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.Npgsql;
+
+namespace Outbox.EndToEnd;
+
+internal static partial class Program
+{
+    private sealed record ProducerRun(int AdmittedMessages, long OfferWindowEnd);
+
+    private static async Task ProduceWarmupAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
+        CancellationToken ct)
+    {
+        await ProduceClosedAsync(provider, workload.Warmup, settings, ct);
+        await DrainAsync(workload.WarmupDone.Task, workload.Warmup, settings, ct);
+    }
+
+    private static async Task<ProducerRun> ProduceMeasuredAsync(IOutboxUnitOfWorkProvider provider, Workload workload,
+        Settings settings, long startedAt, CancellationToken ct)
+    {
+        int admitted;
+        long offerWindowEnd;
+        if (settings.OfferedRate == 0)
+        {
+            admitted = workload.Measured.Length;
+            workload.ExpectMeasuredAcks(admitted);
+            await ProduceClosedAsync(provider, workload.Measured, settings, ct);
+            offerWindowEnd = Stopwatch.GetTimestamp();
+        }
+        else
+        {
+            admitted = await ProducePacedAsync(provider, workload, settings, startedAt, ct);
+            offerWindowEnd = startedAt + (long)Math.Ceiling((double)settings.Messages * Stopwatch.Frequency / settings.OfferedRate);
+        }
+
+        if (admitted == 0)
+            throw new InvalidOperationException("The producer queue admitted no messages.");
+        await DrainAsync(workload.MeasuredDone.Task, workload.Measured, settings, ct);
+        return new ProducerRun(admitted, offerWindowEnd);
+    }
+
+    private static Task ProduceClosedAsync(IOutboxUnitOfWorkProvider provider, Observation[] rows, Settings settings,
+        CancellationToken ct) =>
+        Parallel.ForEachAsync(rows.Chunk(settings.ProducerBatch),
+            new ParallelOptions { MaxDegreeOfParallelism = settings.Producers, CancellationToken = ct },
+            async (group, token) => await CommitGroupAsync(provider, group, token));
+
+    private static async Task<int> ProducePacedAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
+        long startedAt, CancellationToken ct)
+    {
+        using var phase = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var queue = Channel.CreateBounded<Observation[]>(new BoundedChannelOptions(settings.ProducerQueue)
+        {
+            SingleWriter = true,
+            SingleReader = settings.Producers == 1,
+            FullMode = BoundedChannelFullMode.Wait
+        });
+        var workers = Enumerable.Range(0, settings.Producers).Select(_ => ConsumeAsync()).ToArray();
+        var schedule = OfferAsync();
+        await Task.WhenAll(workers.Append(schedule));
+        return await schedule;
+
+        async Task ConsumeAsync()
+        {
+            try
+            {
+                await foreach (var group in queue.Reader.ReadAllAsync(phase.Token))
+                    await CommitGroupAsync(provider, group, phase.Token);
+            }
+            catch
+            {
+                await phase.CancelAsync();
+                throw;
+            }
+        }
+
+        async Task<int> OfferAsync()
+        {
+            var offered = 0;
+            var admitted = 0;
+            try
+            {
+                foreach (var group in workload.Measured.Chunk(settings.ProducerBatch))
+                {
+                    var due = startedAt + (long)Math.Ceiling((double)offered * Stopwatch.Frequency / settings.OfferedRate);
+                    var remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), due);
+                    while (remaining > TimeSpan.Zero)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, remaining.TotalMilliseconds)), phase.Token);
+                        remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), due);
+                    }
+
+                    phase.Token.ThrowIfCancellationRequested();
+                    var offeredAt = Stopwatch.GetTimestamp();
+                    foreach (var row in group)
+                    {
+                        row.ScheduledAt = due;
+                        row.OfferedAt = offeredAt;
+                        row.ProducerAdmittedAt = offeredAt;
+                    }
+
+                    // A saturated producer queue drops an offered group. It never stretches the schedule to accept it.
+                    if (queue.Writer.TryWrite(group))
+                        admitted += group.Length;
+                    else
+                    {
+                        foreach (var row in group)
+                            row.ProducerAdmittedAt = 0;
+                    }
+                    offered += group.Length;
+                }
+
+                workload.ExpectMeasuredAcks(admitted);
+                return admitted;
+            }
+            finally
+            {
+                queue.Writer.TryComplete();
+            }
+        }
+    }
+
+    private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group, CancellationToken ct)
+    {
+        var started = Stopwatch.GetTimestamp();
+        await using var unit = await provider.CreateUnitOfWorkAsync(ct);
+        var events = new BenchmarkEvent[group.Length];
+        for (var index = 0; index < group.Length; index++)
+        {
+            var row = group[index];
+            row.InsertStartedAt = started;
+            if (row.ProducerAdmittedAt == 0)
+                row.ProducerAdmittedAt = started;
+            events[index] = row.Message;
+            unit.AddOutboxMessage(row.Message);
+        }
+
+        await WriteProducerBusinessAsync(unit, events, ct);
+        await unit.CommitAsync(ct);
+        var committed = Stopwatch.GetTimestamp();
+        foreach (var row in group)
+            row.ProducerCommitAt = committed;
+    }
+
+    private static async Task DrainAsync(Task completion, Observation[] rows, Settings settings, CancellationToken ct)
+    {
+        try
+        {
+            await completion.WaitAsync(TimeSpan.FromSeconds(settings.DrainTimeoutSeconds), ct);
+        }
+        catch (TimeoutException ex)
+        {
+            var pending = rows.Count(static row => row.ProducerCommitAt != 0 && Interlocked.Read(ref row.AcknowledgedAt) == 0);
+            throw new TimeoutException($"Inbox drain timed out with {pending} committed messages awaiting settlement.", ex);
+        }
+    }
+
+    private static async Task ProbeProducerRollbackAsync(NpgsqlDataSource source, IOutboxUnitOfWorkProvider provider,
+        string messageText, Settings settings, CancellationToken ct)
+    {
+        var message = new BenchmarkEvent(OutboxMessageIds.New(), messageText);
+        const string constraint = "bench_rollback_probe_unique";
+        await using (var setup = source.CreateCommand($"""
+            CREATE TABLE bench_rollback_probe (
+                id integer NOT NULL,
+                CONSTRAINT {constraint} UNIQUE (id) DEFERRABLE INITIALLY DEFERRED
+            )
+            """))
+            await setup.ExecuteNonQueryAsync(ct);
+
+        await using (var unit = await provider.CreateUnitOfWorkAsync(ct))
+        {
+            unit.AddOutboxMessage(message);
+            await WriteProducerBusinessAsync(unit, [message], ct);
+            var npgsql = (INpgsqlOutboxUnitOfWork)unit;
+            await using var violateAtCommit = new NpgsqlCommand(
+                "INSERT INTO bench_rollback_probe (id) VALUES (1), (1)", npgsql.Connection, npgsql.Transaction);
+            await violateAtCommit.ExecuteNonQueryAsync(ct);
+            try
+            {
+                await unit.CommitAsync(ct);
+                throw new InvalidOperationException("The deferred producer failure did not prevent commit.");
+            }
+            catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation
+                && ex.ConstraintName == constraint)
+            {
+                // PostgreSQL failed COMMIT after the transactional writes had reached the server.
+            }
+        }
+
+        var table = settings.OutboxLayout == "split" ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        await using var check = source.CreateCommand($"""
+            SELECT EXISTS (SELECT 1 FROM bench_producer WHERE message_id = $1)
+                OR EXISTS (SELECT 1 FROM {table} WHERE id = $1)
+            """);
+        check.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
+        if (await check.ExecuteScalarAsync(ct) is not false)
+            throw new InvalidOperationException("An aborted producer left a business or outbox row visible.");
+    }
+
+    private static async Task ProbeInboxReplayAsync(NpgsqlDataSource source, IServiceProvider services, Workload workload,
+        CancellationToken ct)
+    {
+        var row = workload.Measured.First(static row => row.ProducerCommitAt != 0);
+        var attempts = row.HandlerAttempts;
+        var businessCommit = row.BusinessCommitAt;
+        await workload.ReplayAsync(services, row, ct);
+        if (attempts == 0 || businessCommit == 0 || row.HandlerAttempts != attempts || row.BusinessCommitAt != businessCommit)
+            throw new InvalidOperationException("An already committed inbox delivery re-entered the business handler.");
+
+        var duplicate = new Observation(new BenchmarkEvent(OutboxMessageIds.New(), row.Message.Text), measured: false);
+        await workload.ProbeDuplicateGroupAsync(services, duplicate, ct);
+        if (duplicate.HandlerAttempts != 1 || duplicate.BusinessCommitAt == 0)
+            throw new InvalidOperationException("Two occurrences of a fresh inbox ID in one group did not produce exactly one handler entry.");
+
+        await using var cleanup = source.CreateCommand("""
+            WITH business AS (DELETE FROM bench_business WHERE message_id = $1 RETURNING 1),
+                 inbox AS (DELETE FROM outbox.inbox_messages WHERE message_id = $1 RETURNING 1)
+            SELECT (SELECT count(*) FROM business) + (SELECT count(*) FROM inbox)
+            """);
+        cleanup.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = duplicate.Message.OutboxMessageId });
+        if (await cleanup.ExecuteScalarAsync(ct) is not 2L)
+            throw new InvalidOperationException("The same-group replay probe did not leave exactly one business row and one inbox marker.");
+    }
+}

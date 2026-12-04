@@ -1,7 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
-using System.Runtime;
-using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
@@ -24,10 +21,7 @@ internal static partial class Program
     {
         if (args is ["--help"])
         {
-            Console.WriteLine("Outbox.EndToEnd [--broker rabbitmq|kafka] [--codec json|messagepack] [--bytes 512..16384] "
-                + "[--messages 1000] [--warmup 100] [--producer-batch 100] [--publish-parallelism 16] [--consumers 1] "
-                + "[--inbox-batch 1] [--prefetch n] [--concurrent-batches 1] [--batch-size 100] [--batch-publish 0|1] "
-                + "[--claim-with-save 0|1] [--producers 1] [--channels 4] [--separate-connection 0|1] [--output path]");
+            Console.WriteLine(Settings.Help);
             return 0;
         }
 
@@ -46,7 +40,7 @@ internal static partial class Program
         var admin = new NpgsqlConnectionStringBuilder(target.ConnectionString) { Database = "postgres", Pooling = false };
         target.Database = databaseName;
         await using var control = new NpgsqlConnection(admin.ConnectionString);
-        using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(settings.RunTimeoutSeconds));
 
         await control.OpenAsync(limit.Token);
         await ExecuteAsync(control, $"CREATE DATABASE {databaseName}", limit.Token);
@@ -54,17 +48,30 @@ internal static partial class Program
         {
             await using var source = NpgsqlDataSource.Create(target.ConnectionString);
             await VerifySynchronousPostgresAsync(source, limit.Token);
-            var ddl = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "outbox.sql"), limit.Token);
-            await using (var setup = source.CreateCommand(ddl + "\n"
-                + "CREATE TABLE bench_business (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);"))
+            var schema = settings.OutboxLayout == "split" ? "outbox-split.sql" : "outbox.sql";
+            var ddl = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, schema), limit.Token);
+            await using (var setup = source.CreateCommand(ddl + """
+
+                CREATE TABLE bench_producer (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);
+                CREATE TABLE bench_business (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);
+                """))
                 await setup.ExecuteNonQueryAsync(limit.Token);
 
-            var workload = new Workload(serializer, settings.Bytes, text, settings.Warmup, settings.Messages,
-                settings.InboxBatch);
-            if (settings.Broker == "rabbitmq")
-                await RunRabbitAsync(source, workload, settings, databaseName, limit.Token);
-            else
-                await RunKafkaAsync(source, workload, settings, databaseName, limit.Token);
+            var workload = new Workload(serializer, text, settings);
+            try
+            {
+                await (settings.Broker switch
+                {
+                    "rabbitmq" or "rabbitmq-amqp10" => RunRabbitAsync(source, workload, settings, databaseName, limit.Token),
+                    "jetstream" => RunJetStreamAsync(source, workload, settings, databaseName, limit.Token),
+                    _ => RunKafkaAsync(source, workload, settings, databaseName, limit.Token)
+                });
+            }
+            catch (Exception ex) when (settings.Output is not null)
+            {
+                await SaveIncompleteReportAsync(workload, settings, databaseName, ex);
+                throw;
+            }
         }
         finally
         {
@@ -108,15 +115,16 @@ internal static partial class Program
     }
 
     private static async Task MeasureAsync(NpgsqlDataSource source, Workload workload, Settings settings, string resourceName,
-        IOutboxPublisher publisher, Func<IInboxRepository, CancellationToken, Task> receive, CancellationToken ct)
+        IOutboxPublisher publisher, Func<IServiceProvider, CancellationToken, Task> receive, CancellationToken ct)
     {
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Logging.AddSimpleConsole();
         builder.Services.AddSingleton(workload.Serializer);
         builder.Services.AddSingleton(publisher);
-        builder.Services.AddNpgsqlInboxServices(source);
-        builder.Services.AddNpgsqlOutboxServices(source);
+        ConfigureInbox(builder.Services, source, settings);
+        builder.Services.AddOutboxStorageLayout(settings.OutboxLayout == "split" ? OutboxStorageLayout.Split : OutboxStorageLayout.SingleTable);
+        builder.Services.AddNpgsqlOutboxServices(source, writerMode: settings.OutboxWriter);
         builder.Services.AddOutboxProcessorBackgroundService();
         builder.Services.Configure<OutboxOptions>(options =>
         {
@@ -131,26 +139,31 @@ internal static partial class Program
         using var host = builder.Build();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         await host.StartAsync(stop.Token);
-        var receiver = receive(host.Services.GetRequiredService<IInboxRepository>(), stop.Token);
-        long startedAt, lastBusinessCommit, lastAck, lastProducerCommit;
+        var receiver = receive(host.Services, stop.Token);
+        long startedAt;
+        ProducerRun producerRun;
         try
         {
             var producer = host.Services.GetRequiredService<IOutboxUnitOfWorkProvider>();
+            if (settings.ProbeProducerRollback)
+                await ProbeProducerRollbackAsync(source, producer, workload.All[0].Message.Text, settings, stop.Token);
+
             if (settings.Warmup > 0)
             {
-                await WaitOrThrowAsync(ProduceAndDrainAsync(producer, workload.Warmup, workload.WarmupDone.Task,
-                    settings.ProducerBatch, settings.Producers, stop.Token), receiver, stop);
-                await CheckDatabaseAsync(source, workload.Warmup, settings.Warmup, stop.Token);
+                await WaitOrThrowAsync(ProduceWarmupAsync(producer, workload, settings, stop.Token), receiver, stop);
+                await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
             }
 
             startedAt = Stopwatch.GetTimestamp();
-            await WaitOrThrowAsync(ProduceAndDrainAsync(producer, workload.Measured, workload.MeasuredDone.Task,
-                settings.ProducerBatch, settings.Producers, stop.Token), receiver, stop);
-            lastBusinessCommit = workload.Measured.Max(static row => row.BusinessCommitAt);
-            lastAck = workload.Measured.Max(static row => row.AcknowledgedAt);
-            lastProducerCommit = workload.Measured.Max(static row => row.ProducerCommitAt);
-
-            await CheckDatabaseAsync(source, workload.All, workload.All.Length, stop.Token);
+            var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
+            await WaitOrThrowAsync(measured, receiver, stop);
+            producerRun = await measured;
+            await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
+                settings, stop.Token);
+            if (settings.ProbeInboxReplay)
+                await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
+            if (settings.ProbeBrokerRedelivery)
+                workload.VerifyBrokerReplay();
         }
         finally
         {
@@ -164,51 +177,7 @@ internal static partial class Program
             }
         }
 
-        var results = workload.Measured.Select(static row => new
-        {
-            messageId = row.Message.OutboxMessageId,
-            insertToBusinessCommitMs = Elapsed(row.InsertStartedAt, row.BusinessCommitAt),
-            producerTransactionMs = Elapsed(row.InsertStartedAt, row.ProducerCommitAt),
-            insertToAckMs = Elapsed(row.InsertStartedAt, row.AcknowledgedAt)
-        }).ToArray();
-        var latency = results.Select(static row => row.insertToBusinessCommitMs).Order().ToArray();
-        var report = new
-        {
-            resourceName,
-            broker = settings.Broker,
-            codec = settings.Codec,
-            encodedBodyBytes = settings.Bytes,
-            payloadProfile = "deterministic base64url text with a distinct ULID per message",
-            messages = settings.Messages,
-            warmup = settings.Warmup,
-            producerBatch = settings.ProducerBatch,
-            publishParallelism = settings.PublishParallelism,
-            consumers = settings.Consumers,
-            inboxBatch = settings.InboxBatch,
-            prefetch = settings.Prefetch,
-            concurrentBatches = settings.ConcurrentBatches,
-            batchSize = settings.BatchSize,
-            batchPublish = settings.BatchPublish,
-            claimWithSave = settings.ClaimWithSave,
-            producers = settings.Producers,
-            channels = settings.Channels,
-            separateConnection = settings.SeparateConnection,
-            runtime = RuntimeInformation.FrameworkDescription,
-            os = RuntimeInformation.OSDescription,
-            serverGc = GCSettings.IsServerGC,
-            postgresFsync = "on",
-            postgresSynchronousCommit = "on",
-            businessCommitted = results.Length,
-            producerMessagesPerSecond = settings.Messages / Stopwatch.GetElapsedTime(startedAt, lastProducerCommit).TotalSeconds,
-            businessCommittedMessagesPerSecond = settings.Messages / Stopwatch.GetElapsedTime(startedAt, lastBusinessCommit).TotalSeconds,
-            ackBoundary = settings.Broker == "rabbitmq" ? "consumer ack submission" : "offset commit reply",
-            acknowledgedMessagesPerSecond = settings.Messages / Stopwatch.GetElapsedTime(startedAt, lastAck).TotalSeconds,
-            insertToBusinessCommitMs = new { p50 = Percentile(latency, .50), p95 = Percentile(latency, .95), p99 = Percentile(latency, .99) },
-            duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck
-        };
-        Console.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
-        if (settings.Output is { } path)
-            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new { report, results }), ct);
+        await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, ct);
     }
 
     private static async Task WaitOrThrowAsync(Task producer, Task receiver, CancellationTokenSource stop)
@@ -226,40 +195,19 @@ internal static partial class Program
         throw new InvalidOperationException("The consumer stopped before receiving the expected messages.");
     }
 
-    private static async Task ProduceAndDrainAsync(IOutboxUnitOfWorkProvider provider, Observation[] rows,
-        Task drained, int batchSize, int producers, CancellationToken ct)
-    {
-        // Closed loop: each of the producers commits its next unit of work as soon as the previous one returns.
-        await Parallel.ForEachAsync(rows.Chunk(batchSize),
-            new ParallelOptions { MaxDegreeOfParallelism = producers, CancellationToken = ct }, async (group, token) =>
-            {
-                var started = Stopwatch.GetTimestamp();
-                await using var unit = await provider.CreateUnitOfWorkAsync(token);
-                foreach (var row in group)
-                {
-                    row.InsertStartedAt = started;
-                    unit.AddOutboxMessage(row.Message);
-                }
-
-                await unit.CommitAsync(token);
-                var committed = Stopwatch.GetTimestamp();
-                foreach (var row in group)
-                    row.ProducerCommitAt = committed;
-            });
-
-        await drained.WaitAsync(ct);
-    }
-
-    private static async Task CheckDatabaseAsync(NpgsqlDataSource source, Observation[] rows, int expected, CancellationToken ct)
+    private static async Task CheckDatabaseAsync(NpgsqlDataSource source, Observation[] rows, Settings settings, CancellationToken ct)
     {
         var ids = rows.Select(static row => row.Message.OutboxMessageId).ToArray();
         // Wait for the worker's own MarkProcessed save after the last broker delivery. Outside the measured path.
-        await using var check = source.CreateCommand("""
-            SELECT (SELECT count(*) FROM bench_business),
+        var stateTable = settings.OutboxLayout == "split" ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        await using var check = source.CreateCommand($"""
+            SELECT (SELECT count(*) FROM bench_producer),
+                   (SELECT count(*) FROM bench_business),
                    (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
                    (SELECT count(*) FROM bench_business b
+                    JOIN bench_producer p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
                     JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
-                    JOIN outbox.outbox_messages o ON o.id = b.message_id
+                    JOIN {stateTable} o ON o.id = b.message_id
                     WHERE b.message_id = ANY($1) AND o.processed_on_utc IS NOT NULL)
             """);
         check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
@@ -268,9 +216,10 @@ internal static partial class Program
         {
             await using (var reader = await check.ExecuteReaderAsync(ct))
             {
-                if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expected || reader.GetInt64(1) != expected)
-                    throw new InvalidOperationException("The durable inbox and business row counts did not match the benchmark input.");
-                if (reader.GetInt64(2) == expected)
+                if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != rows.Length
+                    || reader.GetInt64(1) != rows.Length || reader.GetInt64(2) != rows.Length)
+                    throw new InvalidOperationException("The producer, inbox and business row counts did not match the committed cohort.");
+                if (reader.GetInt64(3) == rows.Length)
                     return;
             }
 
@@ -286,169 +235,196 @@ internal static partial class Program
     {
         public BenchmarkEvent Message { get; } = message;
         public bool Measured { get; } = measured;
+        public long ScheduledAt;
+        public long OfferedAt;
+        public long ProducerAdmittedAt;
         public long InsertStartedAt;
         public long ProducerCommitAt;
+        public long BrokerReceivedAt;
+        public long DecodeFinishedAt;
+        public long FirstHandlerAt;
         public long BusinessCommitAt;
         public long AcknowledgedAt;
+        public int HandlerAttempts;
+
+        public void EnterHandler()
+        {
+            Interlocked.CompareExchange(ref FirstHandlerAt, Stopwatch.GetTimestamp(), 0);
+            Interlocked.Increment(ref HandlerAttempts);
+        }
     }
 
     private sealed class Workload
     {
         private readonly Dictionary<Guid, Observation> _expected;
-        private readonly int _inboxBatch;
+        private readonly Settings _settings;
         private readonly Lock _ackLock = new();
         private int _warmupAcks;
         private int _measuredAcks;
         private int _measuredDeliveries;
+        private int _expectedMeasuredAcks = -1;
+        private Observation? _brokerReplayRow;
+        private int _brokerReplayHandlerAttempts;
+        private int _brokerReplayObserved;
         public IOutboxSerializer Serializer { get; }
         public string ContentType => Serializer.GetContentType(Serializer.Format);
-        public int Bytes { get; }
+        public int Bytes => _settings.Bytes;
         public Observation[] Warmup { get; }
         public Observation[] Measured { get; }
         public Observation[] All { get; }
+        public int[] InboxGroupSizes { get; }
         public TaskCompletionSource WarmupDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource MeasuredDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int DuplicateDeliveriesObservedThroughLastAck { get; private set; }
 
-        public Workload(IOutboxSerializer serializer, int bytes, string text, int warmup, int measured, int inboxBatch)
+        public Workload(IOutboxSerializer serializer, string messageText, Settings settings)
         {
-            _inboxBatch = inboxBatch;
+            _settings = settings;
             Serializer = serializer;
-            Bytes = bytes;
-            All = [.. Enumerable.Range(0, warmup + measured)
-                .Select(index => new Observation(new BenchmarkEvent(OutboxMessageIds.New(), text), index >= warmup))];
-            Warmup = All[..warmup];
-            Measured = All[warmup..];
+            InboxGroupSizes = new int[settings.InboxBatch + 1];
+            All = [.. Enumerable.Range(0, settings.Warmup + settings.Messages).Select(index =>
+                new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), index >= settings.Warmup))];
+            Warmup = All[..settings.Warmup];
+            Measured = All[settings.Warmup..];
             _expected = All.ToDictionary(static row => row.Message.OutboxMessageId);
         }
 
-        /// <summary>Decodes and checks one delivery. Not timed apart: it runs on the receiving thread.</summary>
         public Observation Validate(Guid transportId, string? contentType, ReadOnlyMemory<byte> body)
         {
+            var received = Stopwatch.GetTimestamp();
             if (!_expected.TryGetValue(transportId, out var row) || contentType != ContentType || body.Length != Bytes)
                 throw new InvalidDataException($"Unexpected broker delivery {transportId} ({contentType}, {body.Length} bytes).");
             if (Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None)
                 is not BenchmarkEvent message || message != row.Message)
                 throw new InvalidDataException($"Delivered payload does not match the event {transportId}.");
+            if (row.Measured)
+                Interlocked.Increment(ref _measuredDeliveries);
+            if (Interlocked.CompareExchange(ref row.BrokerReceivedAt, received, 0) == 0)
+                row.DecodeFinishedAt = Stopwatch.GetTimestamp();
+            else if (ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
+                Interlocked.Increment(ref _brokerReplayObserved);
             return row;
         }
 
-        /// <summary>One inbox transaction for the group: the library path for --inbox-batch 1, the batch prototype above it.</summary>
-        public Task HandleAsync(IInboxRepository inbox, IReadOnlyList<Observation> group, CancellationToken ct) =>
-            _inboxBatch == 1 ? ProcessAsync(inbox, group[0], ct) : ProcessBatchAsync(inbox, group, ct);
-
-        private static NpgsqlCommand BusinessInsert(NpgsqlTransaction transaction, BenchmarkEvent message)
+        public bool TryRequestBrokerReplay(Observation row)
         {
-            var insert = new NpgsqlCommand(
-                "INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)", transaction.Connection, transaction);
-            insert.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
-            insert.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = message.Text.Length });
-            return insert;
+            if (!_settings.ProbeBrokerRedelivery || !row.Measured
+                || Interlocked.CompareExchange(ref _brokerReplayRow, row, null) is not null)
+                return false;
+            _brokerReplayHandlerAttempts = Volatile.Read(ref row.HandlerAttempts);
+            return true;
         }
+
+        public void VerifyBrokerReplay()
+        {
+            var row = Volatile.Read(ref _brokerReplayRow);
+            if (row is null || _brokerReplayObserved == 0 || row.HandlerAttempts != _brokerReplayHandlerAttempts)
+                throw new InvalidOperationException("The broker redelivery probe failed to replay a committed delivery without re-entering the handler.");
+        }
+
+        public Task HandleAsync(IServiceProvider services, IReadOnlyList<Observation> group, CancellationToken ct)
+        {
+            if (group[0].Measured)
+                Interlocked.Increment(ref InboxGroupSizes[group.Count]);
+            return _settings.Inbox == "npgsql"
+                ? HandleGroupAsync(services.GetRequiredService<IInboxRepository>(), group, ct)
+                : HandleScopedAsync(services, group, ct);
+        }
+
+        public Task ReplayAsync(IServiceProvider services, Observation row, CancellationToken ct) =>
+            _settings.Inbox == "npgsql"
+                ? HandleGroupAsync(services.GetRequiredService<IInboxRepository>(), [row], ct)
+                : HandleScopedAsync(services, [row], ct);
+
+        public async Task ProbeDuplicateGroupAsync(IServiceProvider services, Observation row, CancellationToken ct)
+        {
+            await using var scope = services.CreateAsyncScope();
+            await ProcessBatchAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), [row, row], ct);
+        }
+
+        private async Task HandleScopedAsync(IServiceProvider services, IReadOnlyList<Observation> group, CancellationToken ct)
+        {
+            await using var scope = services.CreateAsyncScope();
+            await HandleGroupAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), group, ct);
+        }
+
+        private Task HandleGroupAsync(IInboxRepository inbox, IReadOnlyList<Observation> group, CancellationToken ct) =>
+            _settings.InboxBatch == 1 ? ProcessAsync(inbox, group[0], ct) : ProcessBatchAsync(inbox, group, ct);
 
         private async Task ProcessAsync(IInboxRepository inbox, Observation row, CancellationToken ct)
         {
-            // This business insert enlists on the inbox transaction. Its durability is checked separately.
+            var handled = false;
             await InboxProcessor.ProcessAsync(inbox, row.Message.OutboxMessageId, ConsumerId,
-                static async (eventMessage, session, token) =>
+                (observation, session, token) =>
                 {
-                    await using var insert = BusinessInsert((NpgsqlTransaction)session.Transaction, eventMessage);
-                    await insert.ExecuteNonQueryAsync(token);
-                }, row.Message, NullLogger.Instance, ct);
-            if (row.BusinessCommitAt == 0)
-                row.BusinessCommitAt = Stopwatch.GetTimestamp();
+                    observation.EnterHandler();
+                    handled = true;
+                    return WriteInboxBusinessAsync(session, observation.Message, _settings.Inbox, token);
+                }, row, NullLogger.Instance, ct);
+            if (handled)
+                Interlocked.CompareExchange(ref row.BusinessCommitAt, Stopwatch.GetTimestamp(), 0);
         }
 
-        // The batch inbox: one statement claims every marker of the group, the business code runs once per new message
-        // (one round trip each), and one commit covers the group.
         private async Task ProcessBatchAsync(IInboxRepository inbox, IReadOnlyList<Observation> group, CancellationToken ct)
         {
+            IReadOnlySet<Guid>? handled = null;
             await InboxProcessor.ProcessBatchAsync(inbox, [.. group.Select(static row => row.Message.OutboxMessageId)], ConsumerId,
-                static async (rows, session, token) =>
+                async (rows, session, token) =>
                 {
+                    handled = session.NewMessageIds;
+                    var remaining = handled.Count < rows.Count ? new HashSet<Guid>(handled) : null;
                     foreach (var row in rows)
                     {
-                        if (!session.NewMessageIds.Contains(row.Message.OutboxMessageId))
+                        var id = row.Message.OutboxMessageId;
+                        if (remaining is null ? !handled.Contains(id) : !remaining.Remove(id))
                             continue;
-                        await using var insert = BusinessInsert((NpgsqlTransaction)session.Transaction, row.Message);
-                        await insert.ExecuteNonQueryAsync(token);
+                        row.EnterHandler();
+                        await WriteInboxBusinessAsync(session, row.Message, _settings.Inbox, token);
                     }
                 }, group, ct);
+            if (handled is null)
+                return;
+
             var committed = Stopwatch.GetTimestamp();
             foreach (var row in group)
             {
-                if (row.BusinessCommitAt == 0)
-                    row.BusinessCommitAt = committed;
+                if (handled.Contains(row.Message.OutboxMessageId))
+                    Interlocked.CompareExchange(ref row.BusinessCommitAt, committed, 0);
+            }
+        }
+
+        public void ExpectMeasuredAcks(int admitted)
+        {
+            lock (_ackLock)
+            {
+                _expectedMeasuredAcks = admitted;
+                FinishMeasuredIfReady();
             }
         }
 
         public void Acknowledged(Observation row)
         {
-            using var held = _ackLock.EnterScope();
-            if (row.Measured)
-                _measuredDeliveries++;
-            if (row.AcknowledgedAt != 0)
-                return;
-
-            row.AcknowledgedAt = Stopwatch.GetTimestamp();
-            if (row.Measured)
+            lock (_ackLock)
             {
-                if (++_measuredAcks == Measured.Length)
+                if (row.AcknowledgedAt != 0)
+                    return;
+                row.AcknowledgedAt = Stopwatch.GetTimestamp();
+                if (row.Measured)
                 {
-                    DuplicateDeliveriesObservedThroughLastAck = _measuredDeliveries - _measuredAcks;
-                    MeasuredDone.TrySetResult();
+                    _measuredAcks++;
+                    FinishMeasuredIfReady();
                 }
-            }
-            else if (++_warmupAcks == Warmup.Length)
-            {
-                WarmupDone.TrySetResult();
+                else if (++_warmupAcks == Warmup.Length)
+                    WarmupDone.TrySetResult();
             }
         }
-    }
 
-    private sealed record Settings(string Broker, string Codec, int Bytes, int Messages, int Warmup, int ProducerBatch,
-        int PublishParallelism, int Consumers, int InboxBatch, int Prefetch, int ConcurrentBatches, int BatchSize,
-        bool BatchPublish, bool ClaimWithSave, int Producers, int Channels, bool SeparateConnection, string? Output)
-    {
-        public static Settings Parse(string[] args)
+        private void FinishMeasuredIfReady()
         {
-            var names = new HashSet<string>(StringComparer.Ordinal)
-                {
-                    "--broker", "--codec", "--bytes", "--messages", "--warmup", "--producer-batch", "--publish-parallelism",
-                    "--consumers", "--inbox-batch", "--prefetch", "--concurrent-batches", "--batch-size", "--batch-publish",
-                    "--claim-with-save", "--producers", "--channels", "--separate-connection", "--output"
-                };
-            var values = new Dictionary<string, string>(StringComparer.Ordinal);
-            for (var i = 0; i < args.Length; i += 2)
-            {
-                if (i + 1 == args.Length || !names.Contains(args[i]) || !values.TryAdd(args[i], args[i + 1]))
-                    throw new ArgumentException($"Missing, unknown or repeated option near {args[i]}. Use --help.");
-            }
-
-            int Number(string name, int fallback, int minimum, int maximum)
-            {
-                if (!values.TryGetValue(name, out var raw))
-                    return fallback;
-                if (!int.TryParse(raw, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || value < minimum || value > maximum)
-                    throw new ArgumentException($"{name} must be a whole number from {minimum} to {maximum}.");
-                return value;
-            }
-
-            var broker = values.GetValueOrDefault("--broker", "rabbitmq");
-            var codec = values.GetValueOrDefault("--codec", broker == "kafka" ? "messagepack" : "json");
-            if (broker is not ("rabbitmq" or "kafka") || codec is not ("json" or "messagepack"))
-                throw new ArgumentException("Choose rabbitmq or kafka and json or messagepack. Use --help.");
-
-            var consumers = Number("--consumers", 1, 1, 256);
-            var inboxBatch = Number("--inbox-batch", 1, 1, 1000);
-            return new Settings(broker, codec, Number("--bytes", broker == "kafka" ? 4096 : 8192, 512, 16_384),
-                Number("--messages", 1000, 1, 1_000_000), Number("--warmup", 100, 0, 10_000),
-                Number("--producer-batch", 100, 1, 1000), Number("--publish-parallelism", 16, 1, 256),
-                consumers, inboxBatch, Number("--prefetch", Math.Max(100, 2 * consumers * inboxBatch), 1, 65_535),
-                Number("--concurrent-batches", 1, 1, 64), Number("--batch-size", 100, 1, 10_000),
-                Number("--batch-publish", 0, 0, 1) == 1, Number("--claim-with-save", 0, 0, 1) == 1,
-                Number("--producers", 1, 1, 256), Number("--channels", 4, 1, 64), Number("--separate-connection", 0, 0, 1) == 1,
-                values.GetValueOrDefault("--output"));
+            if (_measuredAcks != _expectedMeasuredAcks)
+                return;
+            DuplicateDeliveriesObservedThroughLastAck = Volatile.Read(ref _measuredDeliveries) - _measuredAcks;
+            MeasuredDone.TrySetResult();
         }
     }
 }

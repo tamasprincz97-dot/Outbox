@@ -12,10 +12,15 @@
     <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="RabbitMQ.Client" />
+    <ProjectReference Include="../../Princz.Outbox.Persistence.EFCore/Princz.Outbox.Persistence.EFCore.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Persistence.Npgsql/Princz.Outbox.Persistence.Npgsql.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.Kafka/Princz.Outbox.Transport.Kafka.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.KafkaDekaf/Princz.Outbox.Transport.KafkaDekaf.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.Nats/Princz.Outbox.Transport.Nats.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMqAmqp10/Princz.Outbox.Transport.RabbitMqAmqp10.csproj" />
     <Content Include="../../Princz.Outbox.Persistence.Npgsql/outbox.sql" Link="outbox.sql" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../Princz.Outbox.Persistence.Npgsql/outbox-split.sql" Link="outbox-split.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

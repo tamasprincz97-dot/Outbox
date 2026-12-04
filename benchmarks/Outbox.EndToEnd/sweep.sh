@@ -6,11 +6,15 @@
 #   bash benchmarks/Outbox.EndToEnd/sweep.sh [rounds, default 2]
 #
 # The output is also written to benchmarks/Outbox.EndToEnd/bin/sweep-<time>.txt.
-set -u
+set -euo pipefail
 cd "$(dirname "$0")/../.."
 rounds=${1:-2}
+if [[ ! $rounds =~ ^[1-9][0-9]*$ ]]; then
+    echo "Round count must be a positive integer." >&2
+    exit 1
+fi
 
-if tasklist 2>/dev/null | grep -q -i "testhost.exe"; then
+if tasklist 2>/dev/null | grep -i "testhost.exe" >/dev/null; then
     echo "A test host is running. Wait until it ends, then start the sweep again." >&2
     exit 1
 fi
@@ -33,7 +37,7 @@ label, text = sys.argv[1], sys.stdin.read()
 found = re.search(r"\{\s*\"resourceName\".*\}", text, re.S)
 if not found:
     print(label, "FAILED", text[-400:].replace("\n", " | "))
-    sys.exit()
+    sys.exit(1)
 r = json.loads(found.group(0))
 latency = r["insertToBusinessCommitMs"]
 producer, business = r["producerMessagesPerSecond"], r["businessCommittedMessagesPerSecond"]
