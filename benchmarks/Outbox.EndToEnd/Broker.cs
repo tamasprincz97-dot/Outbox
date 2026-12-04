@@ -1,5 +1,4 @@
 using System.Threading.Channels;
-using Npgsql;
 using Princz.Outbox.Transport.RabbitMq;
 using Princz.Outbox.Transport.RabbitMqAmqp10;
 using RabbitMQ.Client;
@@ -12,7 +11,7 @@ internal static partial class Program
 {
     private static readonly TimeSpan BrokerCleanupTimeout = TimeSpan.FromSeconds(15);
 
-    private static async Task RunRabbitAsync(NpgsqlDataSource source, Workload workload, Settings settings, string queue,
+    private static async Task RunRabbitAsync(BenchmarkDatabase database, Workload workload, Settings settings, string queue,
         CancellationToken ct)
     {
         var uri = new Uri(Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_AMQP") ?? "amqp://compare:compare@127.0.0.1:55672/");
@@ -30,7 +29,7 @@ internal static partial class Program
                     Amqp10.ConnectionSettingsBuilder.Create().Uri(uri).SaslMechanism(Amqp10.SaslMechanism.Plain)
                         .ContainerId(queue).Build(),
                     new RabbitMqAmqp10OutboxPublisherOptions { RoutingKey = queue, Serializer = workload.Serializer }, ct);
-                await MeasureAsync(source, workload, settings, queue, publisher, ReceiveAsync, ct);
+                await MeasureAsync(database, workload, settings, queue, publisher, ReceiveAsync, ct);
             }
             else
             {
@@ -41,7 +40,7 @@ internal static partial class Program
                     {
                         RoutingKey = queue, Serializer = workload.Serializer, ChannelCount = settings.Channels
                     }, ct);
-                await MeasureAsync(source, workload, settings, queue, publisher, ReceiveAsync, ct);
+                await MeasureAsync(database, workload, settings, queue, publisher, ReceiveAsync, ct);
             }
         }
         finally

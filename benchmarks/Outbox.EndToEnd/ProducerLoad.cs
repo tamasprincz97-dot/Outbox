@@ -46,7 +46,7 @@ internal static partial class Program
         CancellationToken ct) =>
         Parallel.ForEachAsync(rows.Chunk(settings.ProducerBatch),
             new ParallelOptions { MaxDegreeOfParallelism = settings.Producers, CancellationToken = ct },
-            async (group, token) => await CommitGroupAsync(provider, group, token));
+            async (group, token) => await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, token));
 
     private static async Task<int> ProducePacedAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
         long startedAt, CancellationToken ct)
@@ -68,7 +68,7 @@ internal static partial class Program
             try
             {
                 await foreach (var group in queue.Reader.ReadAllAsync(phase.Token))
-                    await CommitGroupAsync(provider, group, phase.Token);
+                    await CommitGroupAsync(provider, group, settings.OneBusinessWritePerTransaction, phase.Token);
             }
             catch
             {
@@ -123,22 +123,25 @@ internal static partial class Program
         }
     }
 
-    private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group, CancellationToken ct)
+    private static async Task CommitGroupAsync(IOutboxUnitOfWorkProvider provider, Observation[] group,
+        bool oneBusinessWritePerTransaction, CancellationToken ct)
     {
         var started = Stopwatch.GetTimestamp();
         await using var unit = await provider.CreateUnitOfWorkAsync(ct);
         var events = new BenchmarkEvent[group.Length];
+        var operationId = oneBusinessWritePerTransaction ? group[0].Message.OutboxMessageId : Guid.Empty;
         for (var index = 0; index < group.Length; index++)
         {
             var row = group[index];
             row.InsertStartedAt = started;
+            row.ProducerOperationId = operationId;
             if (row.ProducerAdmittedAt == 0)
                 row.ProducerAdmittedAt = started;
             events[index] = row.Message;
             unit.AddOutboxMessage(row.Message);
         }
 
-        await WriteProducerBusinessAsync(unit, events, ct);
+        await WriteProducerBusinessAsync(unit, events, oneBusinessWritePerTransaction, ct);
         await unit.CommitAsync(ct);
         var committed = Stopwatch.GetTimestamp();
         foreach (var row in group)
@@ -161,7 +164,8 @@ internal static partial class Program
     private static async Task ProbeProducerRollbackAsync(NpgsqlDataSource source, IOutboxUnitOfWorkProvider provider,
         string messageText, Settings settings, CancellationToken ct)
     {
-        var message = new BenchmarkEvent(OutboxMessageIds.New(), messageText);
+        var eventCount = settings.OneBusinessWritePerTransaction ? settings.ProducerBatch : 1;
+        var messages = Enumerable.Range(0, eventCount).Select(_ => new BenchmarkEvent(OutboxMessageIds.New(), messageText)).ToArray();
         const string constraint = "bench_rollback_probe_unique";
         await using (var setup = source.CreateCommand($"""
             CREATE TABLE bench_rollback_probe (
@@ -173,8 +177,9 @@ internal static partial class Program
 
         await using (var unit = await provider.CreateUnitOfWorkAsync(ct))
         {
-            unit.AddOutboxMessage(message);
-            await WriteProducerBusinessAsync(unit, [message], ct);
+            foreach (var message in messages)
+                unit.AddOutboxMessage(message);
+            await WriteProducerBusinessAsync(unit, messages, settings.OneBusinessWritePerTransaction, ct);
             var npgsql = (INpgsqlOutboxUnitOfWork)unit;
             await using var violateAtCommit = new NpgsqlCommand(
                 "INSERT INTO bench_rollback_probe (id) VALUES (1), (1)", npgsql.Connection, npgsql.Transaction);
@@ -192,11 +197,13 @@ internal static partial class Program
         }
 
         var table = settings.OutboxLayout == "split" ? "outbox.outbox_message_records" : "outbox.outbox_messages";
+        var producerKey = settings.OneBusinessWritePerTransaction ? "operation_id" : "message_id";
         await using var check = source.CreateCommand($"""
-            SELECT EXISTS (SELECT 1 FROM bench_producer WHERE message_id = $1)
-                OR EXISTS (SELECT 1 FROM {table} WHERE id = $1)
+            SELECT EXISTS (SELECT 1 FROM bench_producer WHERE {producerKey} = ANY($1))
+                OR EXISTS (SELECT 1 FROM {table} WHERE id = ANY($1))
             """);
-        check.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
+        check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid,
+            TypedValue = messages.Select(static message => message.OutboxMessageId).ToArray() });
         if (await check.ExecuteScalarAsync(ct) is not false)
             throw new InvalidOperationException("An aborted producer left a business or outbox row visible.");
     }

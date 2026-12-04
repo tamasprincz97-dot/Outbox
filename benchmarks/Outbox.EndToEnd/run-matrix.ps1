@@ -8,14 +8,16 @@ pwsh -File benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile Smoke
 ./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile Rabbit -OfferedRate 1500,3000
 .EXAMPLE
 ./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile Full -Stage Brokers -PlanOnly
+.EXAMPLE
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 3000,4500 -InboxCap 4,8 -DispatcherBatches 1,4 -Rounds 5 -P99BudgetMs 100
 .NOTES
-Use a quiet Linux host for timing profiles. Smoke is a functional check. Use PowerShell call syntax
+Use the same quiet host for all arms of a timing comparison. Smoke is a functional check. Use PowerShell call syntax
 as in the second example for an array of offered rates. A supplied rate adds a paced block after the
 burst controls. The benchmark services use the repository's fixed loopback ports and stay running.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Smoke', 'Rabbit', 'Kafka', 'Full')]
+    [ValidateSet('Smoke', 'Rabbit', 'RabbitBatching', 'Kafka', 'Full')]
     [string] $Profile = 'Smoke',
     [ValidateSet('All', 'Brokers', 'Storage', 'Producer')]
     [string] $Stage = 'All',
@@ -28,47 +30,112 @@ param(
     [int] $P99BudgetMs,
     [ValidateRange(1, 1000000)]
     [int] $Messages,
+    [ValidateRange(1, 86400)]
+    [int] $WindowSeconds,
+    [ValidateRange(1, 1000)]
+    [int[]] $InboxCap,
+    [ValidateRange(1, 256)]
+    [int[]] $InboxWorkers,
+    # Match OutboxOptions.MaxConcurrentBatches, also enforced by the benchmark binary.
+    [ValidateRange(1, 16)]
+    [int[]] $DispatcherBatches,
+    [ValidateSet('npgsql', 'ef', 'ef-pooled', 'ef-raw')]
+    [string[]] $Inbox,
+    [ValidateSet(1, 3, 5, 10)]
+    [int[]] $ProducerBatch,
+    [ValidateSet('single', 'split')]
+    [string[]] $OutboxLayout,
+    [ValidateSet('array', 'batch', 'copy')]
+    [string[]] $OutboxWriter,
+    [ValidateSet('mark-processed', 'delete-message', 'delete-inline')]
+    [string[]] $OutboxCompletion,
+    [ValidateSet('dispatch-source', 'no-reset-on-close', 'async-dispatch-commit', 'commit-with-insert',
+        'claim-with-save', 'batch-publish', 'wake-mode', 'publisher-connection', 'publish-parallelism')]
+    [string[]] $CompareOption,
+    [ValidateRange(1, 60000)]
+    [int] $PollMs,
     [ValidateRange(0, 10000)]
     [int] $Warmup,
     [string] $OutputRoot = (Join-Path $PSScriptRoot 'bin/matrix'),
     [switch] $IncludeTuned,
+    [switch] $IncludeBurst,
     [switch] $PlanOnly,
-    [switch] $NoBuild
+    [switch] $NoBuild,
+    [string] $BinaryDirectory,
+    [string[]] $ResumeFrom
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
+if ($BinaryDirectory -and -not $NoBuild) { throw '-BinaryDirectory requires -NoBuild.' }
 if ($Stage -ne 'All' -and $Profile -ne 'Full') { throw '-Stage requires -Profile Full.' }
 if ($IncludeTuned -and ($Profile -ne 'Full' -or $Stage -notin 'All', 'Brokers')) {
     throw '-IncludeTuned requires the Full broker screen.'
 }
 if ($Profile -eq 'Smoke' -and $OfferedRate) { throw 'Smoke has its own paced case. Use another profile to supply rates.' }
+$batching = $Profile -eq 'RabbitBatching'
+if ($batching) {
+    if ($Messages -and -not $IncludeBurst) { throw '-Messages sets the burst cohort and requires -IncludeBurst with RabbitBatching.' }
+    if ($IncludeBurst -and -not $Messages) { $Messages = 60000 }
+    if (-not $OfferedRate) { $OfferedRate = 1500, 3000, 4500, 6000 }
+    if (-not $WindowSeconds) { $WindowSeconds = 60 }
+    if (-not $InboxCap) { $InboxCap = 1, 4, 8, 16 }
+    if (-not $DispatcherBatches) { $DispatcherBatches = 1, 2, 4 }
+    if (-not $Inbox) { $Inbox = 'npgsql' }
+    if (-not $ProducerBatch) { $ProducerBatch = 5 }
+    if (-not $OutboxLayout) { $OutboxLayout = 'single' }
+    if (-not $OutboxWriter) { $OutboxWriter = 'array' }
+    if (-not $OutboxCompletion) { $OutboxCompletion = 'mark-processed' }
+    if ('commit-with-insert' -in $CompareOption -and 'copy' -in $OutboxWriter) {
+        throw 'CommitWithInsert requires the Array or Batch writer.'
+    }
+    foreach ($rate in $OfferedRate) {
+        $cohort = [long] $rate * $WindowSeconds
+        if ($cohort -gt 1000000) { throw "The $rate/s cohort exceeds the harness limit of 1,000,000 messages." }
+    }
+}
+elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -or $Inbox -or $ProducerBatch -or
+    $OutboxLayout -or $OutboxWriter -or $OutboxCompletion -or $CompareOption -or $PollMs -or $IncludeBurst) {
+    throw 'Window, inbox, dispatcher, producer batch and storage selectors require -Profile RabbitBatching.'
+}
 if ($P99BudgetMs -and -not $OfferedRate -and $Profile -ne 'Smoke') { throw '-P99BudgetMs requires a paced arm.' }
+$isWsl = $IsLinux -and ($env:WSL_DISTRO_NAME -or [Runtime.InteropServices.RuntimeInformation]::OSDescription -match 'WSL')
 $executionEvidence = if ($Profile -eq 'Smoke') { 'functional-smoke' }
+    elseif ($isWsl) { 'wsl-screen' }
     elseif ($IsLinux) { 'linux-timing-run' }
     elseif ($IsWindows) { 'windows-screen' }
     else { 'host-screen' }
-if (-not $PlanOnly -and -not $IsLinux -and $Profile -ne 'Smoke') {
-    Write-Warning 'This run records screening evidence. Use a quiet Linux run to decide timing gates.'
+if (-not $PlanOnly -and $executionEvidence -in 'windows-screen', 'wsl-screen', 'host-screen') {
+    Write-Warning 'This is a local timing screen. Compare repeated arms with the same host, runtime, and service placement.'
 }
 
 $defaults = switch ($Profile) {
     'Smoke' { @{ rounds = 1; messages = 32; warmup = 8 } }
     'Rabbit' { @{ rounds = 5; messages = 20000; warmup = 500 } }
+    'RabbitBatching' { @{ rounds = 1; warmup = 500 } }
     'Kafka' { @{ rounds = 5; messages = 5000; warmup = 500 } }
     'Full' { @{ rounds = 3; messages = 8000; warmup = 500 } }
 }
 if (-not $PSBoundParameters.ContainsKey('Rounds')) { $Rounds = $defaults.rounds }
-if (-not $PSBoundParameters.ContainsKey('Messages')) { $Messages = $defaults.messages }
+if (-not $batching -and -not $PSBoundParameters.ContainsKey('Messages')) { $Messages = $defaults.messages }
 if (-not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = $defaults.warmup }
 
 function New-Arm($Name, $Lane, $Options) {
     [pscustomobject] @{ name = $Name; lane = $Lane; options = $Options }
 }
 
+function New-TuningPair($Lane, $Option, $Control, $Candidate, $Shared = @{}) {
+    New-Arm 'control' $Lane ($Shared + @{ $Option = $Control })
+    New-Arm 'candidate' $Lane ($Shared + @{ $Option = $Candidate })
+}
+
 $brokers = 'rabbitmq', 'rabbitmq-amqp10', 'kafka', 'kafka-dekaf', 'jetstream'
+$rabbitControl = @{
+    broker = 'rabbitmq'; codec = 'json'; bytes = 8192; consumers = 8; prefetch = 256
+    producers = 4; 'publish-parallelism' = 16; 'batch-size' = 100
+}
 $arms = @(
     switch ($Profile) {
         'Smoke' {
@@ -83,10 +150,7 @@ $arms = @(
             }
         }
         'Rabbit' {
-            $control = @{
-                broker = 'rabbitmq'; codec = 'json'; bytes = 8192; consumers = 8; prefetch = 256
-                producers = 4; 'producer-batch' = 100; 'publish-parallelism' = 16; 'batch-size' = 100
-            }
+            $control = $rabbitControl + @{ 'producer-batch' = 100 }
             foreach ($batches in 1, 4) {
                 foreach ($cap in 1, 16) {
                     New-Arm "rabbit-cb$batches-cap$cap" 'rabbit-interaction' ($control + @{
@@ -99,6 +163,65 @@ $arms = @(
             New-Arm 'rabbit-one-channel' 'rabbit-publisher' ($tuned + @{ channels = 1 })
             New-Arm 'rabbit-separate-connection' 'rabbit-publisher' ($tuned + @{ 'separate-connection' = 1 })
             New-Arm 'rabbit-quorum' 'rabbit-publisher' ($tuned + @{ 'rabbit-queue' = 'quorum' })
+        }
+        'RabbitBatching' {
+            $comparisonLanes = if ($CompareOption) { $CompareOption | ForEach-Object ToLowerInvariant | Select-Object -Unique }
+            $workerCounts = if ($InboxWorkers) { $InboxWorkers | Select-Object -Unique } else { $rabbitControl.consumers }
+            $variants = @(
+                if (-not $comparisonLanes) { New-Arm '' 'rabbit-batching' @{} }
+                foreach ($option in $comparisonLanes) {
+                    switch ($option) {
+                        'dispatch-source' { New-TuningPair $option 'dispatch-data-source' 'shared' 'dedicated' }
+                        'no-reset-on-close' { New-TuningPair $option 'dispatch-no-reset' 0 1 @{ 'dispatch-data-source' = 'dedicated' } }
+                        'async-dispatch-commit' { New-TuningPair $option $option 0 1 @{ 'dispatch-data-source' = 'dedicated' } }
+                        'publisher-connection' { New-TuningPair $option 'separate-connection' 0 1 }
+                        'publish-parallelism' { New-TuningPair $option $option 16 64 }
+                        'wake-mode' {
+                            foreach ($mode in 'in-process', 'poll', 'listen-notify', 'wal') {
+                                New-Arm $mode $option @{ 'wake-mode' = $mode }
+                            }
+                        }
+                        default { New-TuningPair $option $option 0 1 }
+                    }
+                }
+            )
+            $storageOptions = @(
+                foreach ($layout in $OutboxLayout | ForEach-Object ToLowerInvariant | Select-Object -Unique) {
+                    foreach ($writer in $OutboxWriter | ForEach-Object ToLowerInvariant | Select-Object -Unique) {
+                        foreach ($completion in $OutboxCompletion | ForEach-Object ToLowerInvariant | Select-Object -Unique) {
+                            @{ 'outbox-layout' = $layout; 'outbox-writer' = $writer; 'outbox-completion' = $completion }
+                        }
+                    }
+                }
+            )
+            foreach ($provider in $Inbox | ForEach-Object ToLowerInvariant | Select-Object -Unique) {
+                foreach ($batches in $DispatcherBatches | Select-Object -Unique) {
+                    foreach ($cap in $InboxCap | Select-Object -Unique) {
+                        foreach ($eventsPerOperation in $ProducerBatch | Select-Object -Unique) {
+                            foreach ($storage in $storageOptions) {
+                                $suffix = "$($storage['outbox-layout'])-$($storage['outbox-writer'])-$($storage['outbox-completion'])"
+                                $control = $rabbitControl + $storage + @{
+                                    inbox = $provider; 'producer-batch' = $eventsPerOperation; 'producer-business-mode' = 'per-operation'
+                                    'concurrent-batches' = $batches; 'inbox-batch' = $cap
+                                }
+                                if ($PollMs) { $control['poll-ms'] = $PollMs }
+                                foreach ($workers in $workerCounts) {
+                                    $armName = "rabbit-$provider-cb$batches-cap$cap-events$eventsPerOperation-$suffix"
+                                    if ($workers -ne $rabbitControl.consumers) { $armName += "-workers$workers" }
+                                    foreach ($variant in $variants) {
+                                        $options = $control.Clone()
+                                        $options.consumers = $workers
+                                        foreach ($key in $variant.options.Keys) { $options[$key] = $variant.options[$key] }
+                                        $name = $armName
+                                        if ($variant.name) { $name += "-$($variant.name)" }
+                                        New-Arm $name $variant.lane $options
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         'Kafka' {
             $control = @{
@@ -175,7 +298,9 @@ $stamp = [DateTimeOffset]::UtcNow.ToString('yyyyMMddTHHmmssZ')
 $outputDir = [IO.Directory]::CreateDirectory((Join-Path $outputParent "$stamp-$($Profile.ToLowerInvariant())-$([guid]::NewGuid().ToString('N'))")).FullName
 $composeFile = Join-Path $root 'benchmarks/compose.yml'
 $projectFile = Join-Path $PSScriptRoot 'Outbox.EndToEnd.csproj'
-$dll = Join-Path $PSScriptRoot 'bin/Release/net10.0/Outbox.EndToEnd.dll'
+$binaryRoot = if ($BinaryDirectory) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinaryDirectory) }
+    else { Join-Path $PSScriptRoot 'bin/Release/net10.0' }
+$dll = Join-Path $binaryRoot 'Outbox.EndToEnd.dll'
 $manifestPath = Join-Path $outputDir 'manifest.json'
 $csvPath = Join-Path $outputDir 'summary.csv'
 $buildArgs = @('build', $projectFile, '-c', 'Release', '--nologo')
@@ -186,8 +311,9 @@ $brokerServices = @{
 }
 
 $random = [Random]::new($Seed)
+$rates = @(if (-not $batching -or $IncludeBurst) { 0 }) + @($OfferedRate | Select-Object -Unique)
 $plan = @(
-    foreach ($rate in @(0) + @($OfferedRate | Select-Object -Unique)) {
+    foreach ($rate in $rates) {
         foreach ($lane in $arms.lane | Select-Object -Unique) {
             for ($round = 1; $round -le $Rounds; $round++) {
                 $shuffled = @($arms | Where-Object lane -CEQ $lane)
@@ -196,14 +322,28 @@ $plan = @(
                     $shuffled[$i], $shuffled[$j] = $shuffled[$j], $shuffled[$i]
                 }
                 foreach ($arm in $shuffled) {
-                    $options = @{ messages = $Messages; warmup = $Warmup } + $arm.options
+                    $cohort = if ($batching -and $rate -gt 0) { $rate * $WindowSeconds } else { $Messages }
+                    $options = @{ messages = $cohort; warmup = $Warmup } + $arm.options
                     if ($rate -gt 0) { $options['offered-rate'] = $rate }
                     $actualRate = if ($options.ContainsKey('offered-rate')) { $options['offered-rate'] } else { 0 }
                     if ($actualRate -gt 0) {
-                        $runLimit = [math]::Max(180, [math]::Ceiling($Messages / $actualRate) + 120)
+                        $runLimit = [math]::Max(180, [math]::Ceiling($cohort / $actualRate) + 120)
+                        if ($batching) {
+                            $drainLimit = [math]::Max(60, [math]::Ceiling($cohort / 1500))
+                            $options['drain-timeout-seconds'] = [int] $drainLimit
+                            $runLimit = [math]::Max($runLimit, $WindowSeconds + $drainLimit + 60)
+                        }
                         if ($runLimit -gt 86400) { throw 'The paced cohort exceeds the supported run duration.' }
                         $options['run-timeout-seconds'] = [int] $runLimit
                         if ($P99BudgetMs) { $options['p99-budget-ms'] = $P99BudgetMs }
+                    }
+                    elseif ($Messages -gt 6000) {
+                        # A burst commits every message before the receiver catches up. The drain limit allows a serial
+                        # receiver at 100 messages per second; the harness default of 60 seconds failed the one-worker
+                        # Kafka arms at 30,000 messages.
+                        $drainLimit = [int] [math]::Ceiling($Messages / 100)
+                        $options['drain-timeout-seconds'] = $drainLimit
+                        $options['run-timeout-seconds'] = $drainLimit + 120
                     }
                     $name = "$($arm.lane)-r${round}-rate${actualRate}-$($arm.name)"
                     $raw = Join-Path $outputDir "$name.json"
@@ -225,6 +365,49 @@ $plan = @(
     }
 )
 
+$resumedRuns = @()
+if ($ResumeFrom) {
+    $plannedCases = @{}
+    foreach ($case in $plan) { $plannedCases.Add($case.raw, $case) }
+    $passedCases = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in $ResumeFrom) {
+        $priorDirectory = (Resolve-Path -LiteralPath $path).ProviderPath
+        $prior = Get-Content -LiteralPath (Join-Path $priorDirectory 'manifest.json') -Raw | ConvertFrom-Json -AsHashtable
+        if ($prior.version -ne 1 -or $prior.planOnly -or $prior.profile -ne $Profile) {
+            throw "Resume source does not contain a compatible $Profile run at $priorDirectory"
+        }
+        $priorPasses = @{}
+        foreach ($row in Import-Csv -LiteralPath (Join-Path $priorDirectory 'summary.csv')) {
+            if ($row.status -eq 'passed') { $priorPasses[$row.raw] = $true }
+        }
+        $skipped = 0
+        foreach ($case in $prior.cases) {
+            if ($case.status -ne 'passed' -or $case.exitCode -ne 0 -or -not $priorPasses.ContainsKey($case.raw) -or
+                -not $plannedCases.ContainsKey($case.raw) -or $passedCases.Contains($case.raw)) { continue }
+            # The time limits only bound a run, so a passed arm stays valid when they change.
+            $limits = 'run-timeout-seconds', 'drain-timeout-seconds'
+            $expected = $plannedCases[$case.raw].options
+            $expectedKeys = @($expected.Keys | Where-Object { $_ -notin $limits })
+            if (@($case.options.Keys | Where-Object { $_ -notin $limits }).Count -ne $expectedKeys.Count -or @($expectedKeys | Where-Object {
+                -not $case.options.ContainsKey($_) -or $case.options[$_] -cne $expected[$_]
+            }).Count -gt 0) { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $priorDirectory $case.raw) -PathType Leaf)) { continue }
+            $null = $passedCases.Add($case.raw)
+            $skipped++
+        }
+        if ($skipped) {
+            $resumedRuns += @{
+                directory = $priorDirectory; skipped = $skipped; binarySha256 = $prior.binary.sha256
+                dependenciesSha256 = $prior.binary.dependenciesSha256; runtimeConfigSha256 = $prior.binary.runtimeConfigSha256
+                composeSha256 = $prior.source.composeSha256
+            }
+        }
+    }
+    $plan = @($plan | Where-Object { -not $passedCases.Contains($_.raw) })
+    Write-Host "$Profile has $($passedCases.Count) passed and $($plan.Count) remaining."
+    if ($plan.Count -eq 0) { return }
+}
+
 $serviceNames = @('pg') + @($plan.options.broker | ForEach-Object { $brokerServices[$_] } | Select-Object -Unique)
 $upArgs = $composeArgs + @('up', '-d', '--no-recreate', '--wait', '--wait-timeout', '120') + $serviceNames
 $manifest = [ordered] @{
@@ -235,7 +418,7 @@ $manifest = [ordered] @{
     workingDirectory = $root; outputDirectory = $outputDir
     build = @{ command = 'dotnet'; arguments = $buildArgs; log = 'build.log' }
     services = @{ command = 'docker'; arguments = $upArgs; log = 'compose-up.log' }
-    source = $null; binary = $null; environment = $null; containers = @(); cases = $plan
+    resumedRuns = $resumedRuns; source = $null; binary = $null; environment = $null; containers = @(); cases = $plan
 }
 
 function Save-Manifest {
@@ -274,6 +457,11 @@ function Read-Metric($Record, $Key, [switch] $Signed) {
     $value
 }
 
+function Read-HalfP99($Window) {
+    $cohort = $Window['entryLatencyByCommitCohort']
+    if ($null -ne $cohort) { Read-Metric $cohort 'p99' -Signed }
+}
+
 function Read-Result($Case) {
     $path = Join-Path $outputDir $Case.raw
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing raw JSON $($Case.raw)." }
@@ -286,12 +474,17 @@ function Read-Result($Case) {
         codec = 'codec'; bytes = 'encodedBodyBytes'; consumers = 'consumers'; prefetch = 'prefetch'
         'inbox-batch' = 'inboxBatch'; 'concurrent-batches' = 'concurrentBatches'
         'producer-batch' = 'producerBatch'; producers = 'producers'; 'publish-parallelism' = 'publishParallelism'
+        'producer-business-mode' = 'producerBusinessMode'
         'batch-size' = 'batchSize'; channels = 'channels'; 'offered-rate' = 'offeredMessagesPerSecond'
         'rabbit-queue' = 'rabbitQueue'; 'separate-connection' = 'separateConnection'
         'kafka-partitions' = 'kafkaPartitions'; 'kafka-replicas' = 'kafkaReplicas'; 'kafka-ordered' = 'kafkaOrdered'
         'kafka-commit-every' = 'kafkaCommitEvery'; 'kafka-commit-ms' = 'kafkaCommitMs'; 'kafka-linger-ms' = 'kafkaLingerMs'
         'p99-budget-ms' = 'p99BudgetMs'
         'outbox-layout' = 'outboxLayout'; 'probe-producer-rollback' = 'producerRollbackProbePassed'
+        'outbox-completion' = 'outboxCompletion'
+        'dispatch-data-source' = 'dispatchDataSource'; 'dispatch-no-reset' = 'dispatchNoReset'
+        'async-dispatch-commit' = 'asyncDispatchCommit'; 'commit-with-insert' = 'commitWithInsert'
+        'claim-with-save' = 'claimWithSave'; 'batch-publish' = 'batchPublish'; 'wake-mode' = 'wakeMode'; 'poll-ms' = 'pollMs'
         'probe-inbox-replay' = 'inboxReplayProbePassed'; 'probe-broker-redelivery' = 'brokerRedeliveryProbePassed'
     }
     if ($Case.options.ContainsKey('outbox-writer') -and $report['outboxWriter'] -ne $Case.options['outbox-writer']) {
@@ -303,6 +496,10 @@ function Read-Result($Case) {
     if ([string]::IsNullOrWhiteSpace($report['codec']) -or [string]::IsNullOrWhiteSpace($report['ackBoundary']) -or
         $report['postgresFsync'] -cne 'on' -or $report['postgresSynchronousCommit'] -cne 'on') {
         throw 'The report is missing its codec, settlement boundary or PostgreSQL durability settings.'
+    }
+    $dispatchSync = if ($Case.options['async-dispatch-commit'] -eq 1) { 'off' } else { 'on' }
+    if ($report.Contains('dispatchSynchronousCommit') -and $report['dispatchSynchronousCommit'] -cne $dispatchSync) {
+        throw 'Reported dispatcher synchronous commit differs from the planned arm.'
     }
     foreach ($option in $reportFields.Keys) {
         if ($Case.options.ContainsKey($option) -and $report[$reportFields[$option]] -cne $Case.options[$option]) {
@@ -319,7 +516,7 @@ function Read-Result($Case) {
     if ($Case.options['probe-broker-redelivery'] -eq 1 -and $duplicates -lt 1) {
         throw 'The requested broker redelivery probe did not observe a duplicate.'
     }
-    if ($offered -ne $Messages -or $offered -ne ($admitted + $dropped) -or $admitted -lt 1 -or
+    if ($offered -ne $Case.options.messages -or $offered -ne ($admitted + $dropped) -or $admitted -lt 1 -or
         $admitted -ne $handlers -or $admitted -ne $committed -or $admitted -ne $raw['results'].Length) {
         throw 'Offered, admitted, dropped, handled and committed counts do not reconcile with raw results.'
     }
@@ -339,6 +536,9 @@ function Read-Result($Case) {
     $measurementSeconds = $null
     $windowEntries = $null
     $offersInWindow = $null
+    $commitsInWindow = $null
+    $firstHalfP99 = $null
+    $secondHalfP99 = $null
     $firstBacklogPerSecond = $null
     $backlogPerSecond = $null
     if ($Case.offeredRate -gt 0) {
@@ -346,6 +546,11 @@ function Read-Result($Case) {
         if ($measurementSeconds -le 0) { throw 'The measurement window is empty.' }
         $windowEntries = Read-Metric $report 'handlerEntriesInMeasurementWindow'
         $offersInWindow = Read-Metric $report 'offersInMeasurementWindow'
+        $firstHalf = $report['measuredFirstHalf']
+        $secondHalf = $report['measuredSecondHalf']
+        $commitsInWindow = (Read-Metric $firstHalf 'producerCommitted') + (Read-Metric $secondHalf 'producerCommitted')
+        $firstHalfP99 = Read-HalfP99 $firstHalf
+        $secondHalfP99 = Read-HalfP99 $secondHalf
         $firstBacklogPerSecond = Read-Metric $report 'committedToEntryBacklogSlopeInFirstHalf' -Signed
         $backlogPerSecond = Read-Metric $report 'committedToEntryBacklogSlopeInSecondHalf' -Signed
         if ($windowEntries -gt $handlers) { throw 'In-window handler entries exceed cohort handler entries.' }
@@ -362,12 +567,32 @@ function Read-Result($Case) {
     if ($Case.offeredRate -gt 0 -or $null -ne $report['firstBusinessHandlerMessagesPerSecond']) {
         $entryRate = Read-Metric $report 'firstBusinessHandlerMessagesPerSecond'
     }
+    $groups = 0L
+    $groupMessages = 0L
+    foreach ($bucket in $report['inboxGroupHistogram']) {
+        $count = Read-Metric $bucket 'count'
+        $size = Read-Metric $bucket 'size'
+        $groups += $count
+        $groupMessages += $size * $count
+    }
     @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
         inboxBatch = (Read-Metric $report 'inboxBatch'); dispatcherBatches = (Read-Metric $report 'concurrentBatches')
+        producerBatch = (Read-Metric $report 'producerBatch')
+        producerBusinessMode = $report['producerBusinessMode']
+        outboxLayout = $report['outboxLayout']; outboxWriter = $report['outboxWriter']; outboxCompletion = $report['outboxCompletion']
+        dispatchDataSource = $report['dispatchDataSource']; dispatchNoReset = $report['dispatchNoReset']
+        asyncDispatchCommit = $report['asyncDispatchCommit']; dispatchSynchronousCommit = $report['dispatchSynchronousCommit']
+        commitWithInsert = $report['commitWithInsert']
+        claimWithSave = $report['claimWithSave']; batchPublish = $report['batchPublish']; publishParallelism = $report['publishParallelism']
+        wakeMode = $report['wakeMode']; pollMs = $report['pollMs']; separateConnection = $report['separateConnection']
+        producerTransactions = $(if ($report.Contains('producerTransactions')) { Read-Metric $report 'producerTransactions' })
+        producerBusinessRows = $(if ($report.Contains('producerBusinessRows')) { Read-Metric $report 'producerBusinessRows' })
+        meanInboxGroupSize = $(if ($groups -gt 0) { $groupMessages / $groups })
         offered = $offered; admitted = $admitted; dropped = $dropped; firstHandlerEntries = $handlers
         measurementSeconds = $measurementSeconds; handlerEntriesInWindow = $windowEntries; offersInWindow = $offersInWindow
+        producerMessagesCommittedInWindow = $commitsInWindow; firstHalfP99Ms = $firstHalfP99; secondHalfP99Ms = $secondHalfP99
         firstHalfBacklogPerSecond = $firstBacklogPerSecond; secondHalfBacklogPerSecond = $backlogPerSecond
         sustainableScreen = $report['sustainableScreen']; budgetVerdict = $budgetVerdict
         producerPerSecond = (Read-Metric $report 'producerMessagesPerSecond')
@@ -376,11 +601,51 @@ function Read-Result($Case) {
         acknowledgedPerSecond = (Read-Metric $report 'acknowledgedMessagesPerSecond')
         firstHandlerP95Ms = (Read-Metric $report['producerCommitToFirstHandlerMs'] 'p95' -Signed)
         firstHandlerP99Ms = (Read-Metric $report['producerCommitToFirstHandlerMs'] 'p99' -Signed)
+        insertToFirstHandlerP99Ms = $(if ($report.Contains('insertToFirstHandlerMs')) {
+            Read-Metric $report['insertToFirstHandlerMs'] 'p99'
+        })
         businessP95Ms = (Read-Metric $report['insertToBusinessCommitMs'] 'p95')
         businessP99Ms = (Read-Metric $report['insertToBusinessCommitMs'] 'p99')
+        settlementP99Ms = $(if ($report.Contains('businessCommitToAcknowledgementMs')) {
+            Read-Metric $report['businessCommitToAcknowledgementMs'] 'p99'
+        })
         duplicates = $duplicates
         ackBoundary = $report['ackBoundary']; runtime = $report['runtime']
     }
+}
+
+function Save-TuningPairs($Rows) {
+    $byArm = @{}
+    foreach ($row in $Rows) { $byArm["$($row.lane)|$($row.round)|$($row.offeredRate)|$($row.arm)"] = $row }
+    $pairs = @(
+        foreach ($candidate in $Rows) {
+            $candidateSuffix = if ($candidate.lane -eq 'wake-mode') { '-(poll|listen-notify|wal)$' } else { '-candidate$' }
+            if ($candidate.arm -notmatch $candidateSuffix) { continue }
+            $controlSuffix = if ($candidate.lane -eq 'wake-mode') { '-in-process' } else { '-control' }
+            $controlArm = $candidate.arm -replace $candidateSuffix, $controlSuffix
+            $control = $byArm["$($candidate.lane)|$($candidate.round)|$($candidate.offeredRate)|$controlArm"]
+            if ($null -eq $control) { continue }
+            $matched = $candidate.status -eq 'passed' -and $control.status -eq 'passed'
+            [pscustomobject] [ordered] @{
+                option = $candidate.lane; round = $candidate.round; offeredRate = $candidate.offeredRate
+                control = $control.arm; candidate = $candidate.arm; controlStatus = $control.status; candidateStatus = $candidate.status
+                controlEntriesPerSecond = $control.firstHandlerPerSecond; candidateEntriesPerSecond = $candidate.firstHandlerPerSecond
+                entryRateDelta = $(if ($matched -and $null -ne $control.firstHandlerPerSecond -and $null -ne $candidate.firstHandlerPerSecond) {
+                    $candidate.firstHandlerPerSecond - $control.firstHandlerPerSecond
+                })
+                controlP99Ms = $control.firstHandlerP99Ms; candidateP99Ms = $candidate.firstHandlerP99Ms
+                entryP99DeltaMs = $(if ($matched) { $candidate.firstHandlerP99Ms - $control.firstHandlerP99Ms })
+                controlInsertToEntryP99Ms = $control.insertToFirstHandlerP99Ms; candidateInsertToEntryP99Ms = $candidate.insertToFirstHandlerP99Ms
+                insertToEntryP99DeltaMs = $(if ($matched -and $null -ne $control.insertToFirstHandlerP99Ms -and $null -ne $candidate.insertToFirstHandlerP99Ms) {
+                    $candidate.insertToFirstHandlerP99Ms - $control.insertToFirstHandlerP99Ms
+                })
+                controlSettlementP99Ms = $control.settlementP99Ms; candidateSettlementP99Ms = $candidate.settlementP99Ms
+                controlBudget = $control.budgetVerdict; candidateBudget = $candidate.budgetVerdict
+                controlDrops = $control.dropped; candidateDrops = $candidate.dropped
+            }
+        }
+    )
+    if ($pairs.Count) { $pairs | Export-Csv -LiteralPath (Join-Path $outputDir 'tuning-pairs.csv') -Encoding utf8 }
 }
 
 Save-Manifest
@@ -393,18 +658,28 @@ $rows = @(
             status = 'pending'; executionEvidence = $executionEvidence; lane = $case.lane; round = $case.round; arm = $case.arm
             broker = $case.options.broker; inbox = $null; codec = $null; bytes = $null
             workers = $null; inboxBatch = $null; dispatcherBatches = $null; offeredRate = $case.offeredRate
+            producerBatch = $null; producerBusinessMode = $null; producerTransactions = $null; producerBusinessRows = $null
+            outboxLayout = $null; outboxWriter = $null; outboxCompletion = $null
+            dispatchDataSource = $null; dispatchNoReset = $null; asyncDispatchCommit = $null
+            dispatchSynchronousCommit = $null; commitWithInsert = $null
+            claimWithSave = $null; batchPublish = $null; publishParallelism = $null
+            wakeMode = $null; pollMs = $null; separateConnection = $null
+            meanInboxGroupSize = $null
             offered = $null; admitted = $null; dropped = $null; firstHandlerEntries = $null
             measurementSeconds = $null; handlerEntriesInWindow = $null; offersInWindow = $null
+            producerMessagesCommittedInWindow = $null; firstHalfP99Ms = $null; secondHalfP99Ms = $null
             firstHalfBacklogPerSecond = $null; secondHalfBacklogPerSecond = $null
             sustainableScreen = $null; budgetVerdict = $null; producerPerSecond = $null; firstHandlerPerSecond = $null
             committedPerSecond = $null; acknowledgedPerSecond = $null
-            firstHandlerP95Ms = $null; firstHandlerP99Ms = $null; businessP95Ms = $null; businessP99Ms = $null
+            firstHandlerP95Ms = $null; firstHandlerP99Ms = $null; insertToFirstHandlerP99Ms = $null
+            businessP95Ms = $null; businessP99Ms = $null
+            settlementP99Ms = $null
             duplicates = $null; ackBoundary = $null; runtime = $null; raw = $case.raw; incompleteReport = $null
             log = $case.log; error = $null
         }
     }
 )
-$rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
+$rows | Export-Csv -LiteralPath $csvPath -Encoding utf8
 
 $previousSourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT
 Push-Location -LiteralPath $root
@@ -464,7 +739,6 @@ try {
     if (-not $NoBuild) { $null = Invoke-Checked dotnet $buildArgs 'build.log' }
     $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if (-not $NoBuild) { $commit }
     if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Benchmark binary missing at $dll." }
-    $binaryRoot = Split-Path -Parent $dll
     $manifest.binary = @{
         path = $dll; sha256 = (Get-FileHash -LiteralPath $dll).Hash
         runtimeConfigSha256 = (Get-FileHash -LiteralPath ([IO.Path]::ChangeExtension($dll, '.runtimeconfig.json'))).Hash
@@ -474,6 +748,12 @@ try {
                 @{ path = [IO.Path]::GetRelativePath($binaryRoot, $_.FullName); sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash }
             }
         )
+    }
+    foreach ($prior in $resumedRuns) {
+        if ($prior.binarySha256 -ne $manifest.binary.sha256 -or $prior.dependenciesSha256 -ne $manifest.binary.dependenciesSha256 -or
+            $prior.runtimeConfigSha256 -ne $manifest.binary.runtimeConfigSha256 -or $prior.composeSha256 -ne $manifest.source.composeSha256) {
+            throw "Resume binary or Compose configuration differs from $($prior.directory)."
+        }
     }
     Save-Manifest
 
@@ -530,8 +810,9 @@ try {
         }
         $case.completedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         Save-Manifest
-        $rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding utf8
+        $rows | Export-Csv -LiteralPath $csvPath -Encoding utf8
     }
+    if ($CompareOption) { Save-TuningPairs $rows }
     $failed = @($plan | Where-Object status -ne 'passed').Count
     if ($failed) { throw "$failed of $($plan.Count) arms failed. See $csvPath." }
     $manifest.status = 'passed'

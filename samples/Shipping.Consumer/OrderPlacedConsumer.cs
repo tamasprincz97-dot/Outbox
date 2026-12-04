@@ -34,6 +34,44 @@ public sealed class OrderPlacedConsumer(IInboxRepository inbox, ILogger<InboxCon
     }
 }
 
+public sealed class OrderPlacedBatchConsumer(IInboxRepository inbox) : InboxBatchConsumer<OrderPlaced>(inbox)
+{
+    // Both handlers serve the same queue and business operation. Keep deduplication across a configuration change.
+    private static readonly int OrderPlacedConsumerId = InboxConsumerId.Of(typeof(OrderPlacedConsumer));
+
+    protected override int ConsumerId => OrderPlacedConsumerId;
+
+    protected override Task ConsumeMessages(IReadOnlyList<OrderPlaced> messages, IInboxBatchProcessingSession session,
+        CancellationToken ct)
+    {
+        var orderIds = new Guid[messages.Count];
+        var messageIds = new Guid[messages.Count];
+        var customers = new string[messages.Count];
+        var versions = new int[messages.Count];
+        for (var index = 0; index < messages.Count; index++)
+        {
+            var message = messages[index];
+            orderIds[index] = message.OrderId;
+            messageIds[index] = message.OutboxMessageId;
+            customers[index] = message.Customer;
+            versions[index] = message.Version;
+        }
+
+        // Keep the first delivery per order and insert in order ID order so overlapping batches take locks consistently.
+        var db = (ShippingDbContext)session.DbContext!;
+        return db.Database.ExecuteSqlAsync($"""
+            INSERT INTO shipments (order_id, message_id, customer, created_at, status, order_version)
+            SELECT DISTINCT ON (delivery.order_id)
+                   delivery.order_id, delivery.message_id, delivery.customer, {DateTimeOffset.UtcNow},
+                   {ShipmentStatus.Pending}, delivery.order_version
+            FROM unnest({orderIds}::uuid[], {messageIds}::uuid[], {customers}::text[], {versions}::integer[])
+                 WITH ORDINALITY AS delivery(order_id, message_id, customer, order_version, position)
+            ORDER BY delivery.order_id, delivery.position
+            ON CONFLICT (order_id) DO NOTHING
+            """, ct);
+    }
+}
+
 /// <summary>
 /// Cancels the shipment. A cancellation that overtakes its OrderPlaced records the cancelled shipment first, and the late
 /// OrderPlaced then finds it and changes nothing. A stale event (version at or below the stored one) changes nothing.

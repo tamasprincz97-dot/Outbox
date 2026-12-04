@@ -12,7 +12,7 @@ internal static partial class Program
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
-        ProducerRun producerRun, CancellationToken ct)
+        ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, CancellationToken ct)
     {
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
@@ -22,6 +22,7 @@ internal static partial class Program
         var results = admitted.Select(row => new
         {
             messageId = row.Message.OutboxMessageId,
+            producerOperationId = row.ProducerOperationId == Guid.Empty ? (Guid?)null : row.ProducerOperationId,
             scheduledAtMs = row.ScheduledAt == 0 ? (double?)null : Elapsed(startedAt, row.ScheduledAt),
             offeredAtMs = row.OfferedAt == 0 ? (double?)null : Elapsed(startedAt, row.OfferedAt),
             producerCommitAtMs = Elapsed(startedAt, row.ProducerCommitAt),
@@ -35,7 +36,9 @@ internal static partial class Program
             producerTransactionMs = Elapsed(row.InsertStartedAt, row.ProducerCommitAt),
             scheduledToProducerCommitMs = row.ScheduledAt == 0 ? (double?)null : Elapsed(row.ScheduledAt, row.ProducerCommitAt),
             producerCommitToFirstHandlerMs = Elapsed(row.ProducerCommitAt, row.FirstHandlerAt),
+            insertToFirstHandlerMs = Elapsed(row.InsertStartedAt, row.FirstHandlerAt),
             handlerEntryToBusinessCommitMs = Elapsed(row.FirstHandlerAt, row.BusinessCommitAt),
+            businessCommitToAcknowledgementMs = Elapsed(row.BusinessCommitAt, row.AcknowledgedAt),
             insertToAckMs = Elapsed(row.InsertStartedAt, row.AcknowledgedAt)
         }).ToArray();
 
@@ -55,6 +58,8 @@ internal static partial class Program
         var backlogSlopeFirstHalf = (backlogAtMidpoint - backlogAtStart) / Stopwatch.GetElapsedTime(startedAt, midpoint).TotalSeconds;
         var backlogSlope = (backlogAtEnd - backlogAtMidpoint) / Stopwatch.GetElapsedTime(midpoint, end).TotalSeconds;
         var dropped = workload.Measured.Length - admitted.Length;
+        // The schedule drops entire groups. At most the final group of the measured cohort is partial.
+        var producerTransactions = (admitted.Length + settings.ProducerBatch - 1) / settings.ProducerBatch;
         var firstCommit = admitted.Min(static row => row.ProducerCommitAt);
         var lastHandler = admitted.Max(static row => row.FirstHandlerAt);
         var lastProducerCommit = admitted.Max(static row => row.ProducerCommitAt);
@@ -80,11 +85,18 @@ internal static partial class Program
             codec = settings.Codec,
             inbox = settings.Inbox,
             outboxLayout = settings.OutboxLayout,
+            outboxCompletion = settings.OutboxCompletionMode,
             outboxWriter = settings.OutboxWriter.ToString(),
             includedProducerBusinessWrite = true,
+            producerBusinessMode = settings.ProducerBusinessMode,
+            producerTransactions,
+            producerBusinessRows = settings.OneBusinessWritePerTransaction ? producerTransactions : admitted.Length,
             encodedBodyBytes = settings.Bytes,
-            payloadProfile = "deterministic base64url text with a distinct ULID per message",
-            payloadSeed = 0xBEEF,
+            payloadProfile = workload.FixtureSha256 is null
+                ? "deterministic base64url text with a distinct ULID per message"
+                : "fixed business fixture text with a distinct ULID per message",
+            payloadSeed = workload.FixtureSha256 is null ? 0xBEEF : (int?)null,
+            payloadFixtureSha256 = workload.FixtureSha256,
             messages = settings.Messages,
             warmup = settings.Warmup,
             producerBatch = settings.ProducerBatch,
@@ -98,6 +110,13 @@ internal static partial class Program
             batchSize = settings.BatchSize,
             batchPublish = settings.BatchPublish,
             claimWithSave = settings.ClaimWithSave,
+            settings.CommitWithInsert,
+            settings.DispatchDataSource,
+            settings.DispatchNoReset,
+            settings.AsyncDispatchCommit,
+            dispatchSynchronousCommit,
+            settings.WakeMode,
+            pollMs = settings.PollMilliseconds,
             producers = settings.Producers,
             producerQueueGroups = settings.ProducerQueue,
             channels = settings.Channels,
@@ -145,6 +164,7 @@ internal static partial class Program
             firstBusinessHandlerMessagesPerSecond = paced ? windowEntries / seconds : cohortEntryRate,
             firstBusinessHandlerCohortMessagesPerSecond = cohortEntryRate,
             producerCommitToFirstHandlerMs = Summarize(results.Select(static row => row.producerCommitToFirstHandlerMs)),
+            insertToFirstHandlerMs = Summarize(results.Select(static row => row.insertToFirstHandlerMs)),
             negativeProducerCommitToFirstHandlerCount = results.Count(static row => row.producerCommitToFirstHandlerMs < 0),
             handlerEntryToBusinessCommitMs = Summarize(results.Select(static row => row.handlerEntryToBusinessCommitMs)),
             handlerAttempts = results.Sum(static row => row.handlerAttempts),
@@ -163,7 +183,16 @@ internal static partial class Program
             },
             acknowledgedMessagesPerSecond = results.Length / Stopwatch.GetElapsedTime(startedAt, lastAck).TotalSeconds,
             insertToBusinessCommitMs = Summarize(results.Select(static row => row.insertToBusinessCommitMs)),
-            duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck
+            businessCommitToAcknowledgementMs = Summarize(results.Select(static row => row.businessCommitToAcknowledgementMs)),
+            duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck,
+            dispatchTrace = dispatchTrace is null ? null : new
+            {
+                dispatchTrace.SampleEvery,
+                dispatchTrace.DispatchBatchesObserved,
+                dispatchTrace.WorkerWakesObserved,
+                batchesCaptured = dispatchTrace.Batches.Length,
+                workerWakesCaptured = dispatchTrace.WorkerWakeAtMs.Length
+            }
         };
 
         var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -171,7 +200,7 @@ internal static partial class Program
         {
             // The runner only treats a run as successful once the raw report is available.
             await using var output = File.Create(path);
-            await JsonSerializer.SerializeAsync(output, new { report, results }, options, ct);
+            await JsonSerializer.SerializeAsync(output, new { report, results, dispatchTrace }, options, ct);
         }
 
         options = new JsonSerializerOptions(options) { WriteIndented = true };

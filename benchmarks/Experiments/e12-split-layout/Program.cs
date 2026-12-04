@@ -248,6 +248,7 @@ internal static class Program
     private static async Task<RunResult> RunCell(Settings s, NpgsqlDataSource root, Cell c, int rep, int order)
     {
         var arm = c.Arm;
+        var cleanupInterval = TimeSpan.FromSeconds(s.Smoke ? 5 : arm.Partitioned ? 10 : 30);
         var run = $"rep{rep}-{c.Key.Replace('|', '-')}";
         var m = new Dictionary<string, double>();
         var rec = new Rec();
@@ -352,7 +353,7 @@ internal static class Program
         var statements = false;
         try
         {
-            dispatcher = Build(c, producer, dispatch, publisher, rec, format);
+            dispatcher = Build(c, producer, dispatch, publisher, rec, format, cleanupInterval);
             var units = dispatcher.GetRequiredService<IOutboxUnitOfWorkProvider>();
             var options = dispatcher.GetRequiredService<IOptions<OutboxOptions>>().Value; // validates the arm's options
             production = new Producer(units, ledger, rec, bodies, c.Rate, s.PerCommit, maxInFlight: 32);
@@ -362,10 +363,9 @@ internal static class Program
 
             // Retention as design §7 / 4.12: PurgeAsync every 30 s (10 s partitioned; 5 s in the smoke), 60 s processed retention.
             var retention = dispatcher.GetRequiredService<IOutboxRetention>();
-            var every = TimeSpan.FromSeconds(s.Smoke ? 5 : arm.Partitioned ? 10 : 30);
             purgeLoop = Task.Run(async () =>
             {
-                using var timer = new PeriodicTimer(every);
+                using var timer = new PeriodicTimer(options.CleanupInterval);
                 try
                 {
                     while (await timer.WaitForNextTickAsync(stopPurge.Token))
@@ -483,14 +483,20 @@ internal static class Program
             {
                 // 4.12 rule 5: expired partitions still attached at the end (kept by a dead letter or a pending row) vs dropped.
                 var parent = arm.Split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
-                m["partitions_expired_kept"] = double.Parse((await Scalar(admin,
-                    $"SELECT count(*)::float8 FROM outbox.partition_tables('{parent}') t WHERE t.attached AND outbox.message_time(t.hi) <= now() - interval '60 seconds'"))!, CultureInfo.InvariantCulture);
+                // Materialize the eligible bounds before a caller predicate can reach unrelated CHECK constraints.
+                m["partitions_expired_kept"] = double.Parse((await Scalar(admin, $"""
+                    WITH partition_bounds AS MATERIALIZED (
+                        SELECT t.hi FROM outbox.partition_tables('{parent}') t WHERE t.attached
+                    )
+                    SELECT count(*)::float8 FROM partition_bounds
+                    WHERE outbox.message_time(hi) <= now() - interval '60 seconds'
+                    """))!, CultureInfo.InvariantCulture);
             }
             await StopAsync(dispatcher);
 
             // ---- drain: a backlog written with the dispatcher stopped, then a fresh dispatcher started on it.
             phase = "drain";
-            drainer = Build(c, producer, dispatch, publisher, rec, format);
+            drainer = Build(c, producer, dispatch, publisher, rec, format, cleanupInterval);
             var drainUnits = drainer.GetRequiredService<IOutboxUnitOfWorkProvider>();
             var drainIds = new List<Guid>(s.Drain);
             for (var written = 0; written < s.Drain;)
@@ -585,7 +591,8 @@ internal static class Program
     }
 
     /// <summary>The real registrations for one cell; the store they build is wrapped in the timing decorator.</summary>
-    private static ServiceProvider Build(Cell c, NpgsqlDataSource producer, NpgsqlDataSource dispatch, FakePublisher publisher, Rec rec, OutboxContentFormat format)
+    private static ServiceProvider Build(Cell c, NpgsqlDataSource producer, NpgsqlDataSource dispatch, FakePublisher publisher,
+        Rec rec, OutboxContentFormat format, TimeSpan cleanupInterval)
     {
         var arm = c.Arm;
         var services = new ServiceCollection();
@@ -610,6 +617,8 @@ internal static class Program
             o.BatchSize = 100;
             o.ConcurrentBatches = c.Cb;
             o.PollInterval = TimeSpan.FromSeconds(1);
+            // The partition validator needs the cadence of the harness's manual purge loop.
+            o.CleanupInterval = cleanupInterval;
             // design §7: RetryIntervals [1 s]; 4.12 -DL: [1 s] with MaxRetries 2, FailedRetention 300 s.
             o.RetryIntervals = arm.DeadLetters ? [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1)] : [TimeSpan.FromSeconds(1)];
             o.ProcessedRetentionDuration = Settings.ProcessedRetention;

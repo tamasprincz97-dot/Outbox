@@ -2,14 +2,13 @@ using System.Threading.Channels;
 using NATS.Client.Core;
 using NATS.Client.JetStream;
 using NATS.Client.JetStream.Models;
-using Npgsql;
 using Princz.Outbox.Transport.Nats;
 
 namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
-    private static async Task RunJetStreamAsync(NpgsqlDataSource source, Workload workload, Settings settings, string stream,
+    private static async Task RunJetStreamAsync(BenchmarkDatabase database, Workload workload, Settings settings, string stream,
         CancellationToken ct)
     {
         var url = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_NATS") ?? "nats://127.0.0.1:44222";
@@ -33,7 +32,7 @@ internal static partial class Program
             {
                 Subject = subject, Serializer = workload.Serializer, AckTimeout = TimeSpan.FromSeconds(30)
             });
-            await MeasureAsync(source, workload, settings, stream, publisher, ReceiveAsync, ct);
+            await MeasureAsync(database, workload, settings, stream, publisher, ReceiveAsync, ct);
 
             async Task ReceiveAsync(IServiceProvider services, CancellationToken token)
             {

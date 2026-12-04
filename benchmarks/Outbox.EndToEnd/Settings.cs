@@ -12,18 +12,23 @@ internal static partial class Program
             Outbox.EndToEnd
               --broker rabbitmq|rabbitmq-amqp10|kafka|kafka-dekaf|jetstream
               --inbox npgsql|ef|ef-pooled|ef-raw --inbox-lock-timeout-ms N
-              --codec json|messagepack --bytes 512..16384 --messages 1000 --warmup 100
-              --producer-batch 100 --producers 1 --offered-rate 0 --producer-queue 256
+              --codec json|messagepack [--bytes 512..16384 | --payload-file path] --messages 1000 --warmup 100
+              --producer-batch 100 --producer-business-mode per-message|per-operation
+              --producers 1 --offered-rate 0 --producer-queue 256
               --p99-budget-ms 0 --run-timeout-seconds 180 --drain-timeout-seconds 60
               --outbox-layout single|split --outbox-writer array|batch|copy
+              --outbox-completion mark-processed|delete-message|delete-inline
               --publish-parallelism 16 --concurrent-batches 1 --batch-size 100
-              --batch-publish 0|1 --claim-with-save 0|1
+              --batch-publish 0|1 --claim-with-save 0|1 --commit-with-insert 0|1
+              --dispatch-data-source shared|dedicated --dispatch-no-reset 0|1 --async-dispatch-commit 0|1
+              --wake-mode in-process|poll|listen-notify|wal --poll-ms 5000
               --consumers 1 --inbox-batch 1 --prefetch N
               --rabbit-queue classic|quorum --channels 4 --separate-connection 0|1
               --kafka-partitions 1 --kafka-replicas 1 --kafka-ordered 0|1 --kafka-linger-ms 0
               --kafka-commit-every 0 --kafka-commit-ms 100 --kafka-flush 0|1
               --jetstream-replicas 1 --probe-producer-rollback 0|1 --probe-inbox-replay 0|1
               --probe-broker-redelivery 0|1
+              --dispatch-trace-every N  (0 disables dispatch phase sampling)
               --output path
             """;
 
@@ -32,8 +37,20 @@ internal static partial class Program
         public required string Inbox { get; init; }
         public required string RabbitQueue { get; init; }
         public required string OutboxLayout { get; init; }
+        public required string OutboxCompletionMode { get; init; }
+        public OutboxCompletion Completion => OutboxCompletionMode switch
+        {
+            "delete-message" => OutboxCompletion.DeleteMessage,
+            "delete-inline" => OutboxCompletion.DeleteInline,
+            _ => OutboxCompletion.MarkProcessed
+        };
+        public required string ProducerBusinessMode { get; init; }
+        public required string DispatchDataSource { get; init; }
+        public required string WakeMode { get; init; }
+        public bool OneBusinessWritePerTransaction => ProducerBusinessMode == "per-operation";
         public OutboxWriterMode OutboxWriter { get; init; }
         public int Bytes { get; init; }
+        public string? PayloadFile { get; init; }
         public int Messages { get; init; }
         public int Warmup { get; init; }
         public int ProducerBatch { get; init; }
@@ -57,8 +74,13 @@ internal static partial class Program
         public int KafkaCommitMilliseconds { get; init; }
         public int KafkaLingerMilliseconds { get; init; }
         public int JetStreamReplicas { get; init; }
+        public int DispatchTraceEvery { get; init; }
+        public int PollMilliseconds { get; init; }
         public bool BatchPublish { get; init; }
         public bool ClaimWithSave { get; init; }
+        public bool CommitWithInsert { get; init; }
+        public bool DispatchNoReset { get; init; }
+        public bool AsyncDispatchCommit { get; init; }
         public bool SeparateConnection { get; init; }
         public bool KafkaFlush { get; init; }
         public bool KafkaOrdered { get; init; }
@@ -99,6 +121,9 @@ internal static partial class Program
             var consumers = Number("--consumers", 1, 1, 256);
             var inboxBatch = Number("--inbox-batch", 1, 1, 1000);
             var writer = Choice("--outbox-writer", "array", "array", "batch", "copy");
+            var payloadFile = values.Remove("--payload-file", out var pathToFixture) ? pathToFixture : null;
+            if (payloadFile is not null && values.ContainsKey("--bytes"))
+                throw new ArgumentException("Choose either --bytes or --payload-file.");
             var settings = new Settings
             {
                 Broker = broker,
@@ -106,11 +131,16 @@ internal static partial class Program
                 Inbox = Choice("--inbox", "npgsql", "npgsql", "ef", "ef-pooled", "ef-raw"),
                 RabbitQueue = Choice("--rabbit-queue", "classic", "classic", "quorum"),
                 OutboxLayout = Choice("--outbox-layout", "single", "single", "split"),
+                OutboxCompletionMode = Choice("--outbox-completion", "mark-processed", "mark-processed", "delete-message", "delete-inline"),
                 OutboxWriter = writer switch { "batch" => OutboxWriterMode.Batch, "copy" => OutboxWriterMode.Copy, _ => OutboxWriterMode.Array },
-                Bytes = Number("--bytes", kafka ? 4096 : 8192, 512, 16_384),
+                Bytes = Number("--bytes", kafka ? 4096 : 8192, MinBodyBytes, MaxBodyBytes),
+                PayloadFile = payloadFile,
                 Messages = Number("--messages", 1000, 1, 1_000_000),
                 Warmup = Number("--warmup", 100, 0, 10_000),
                 ProducerBatch = Number("--producer-batch", 100, 1, 1000),
+                ProducerBusinessMode = Choice("--producer-business-mode", "per-message", "per-message", "per-operation"),
+                DispatchDataSource = Choice("--dispatch-data-source", "shared", "shared", "dedicated"),
+                WakeMode = Choice("--wake-mode", "in-process", "in-process", "poll", "listen-notify", "wal"),
                 Producers = Number("--producers", 1, 1, 256),
                 OfferedRate = Number("--offered-rate", 0, 0, 1_000_000),
                 ProducerQueue = Number("--producer-queue", 256, 1, 10_000),
@@ -118,7 +148,7 @@ internal static partial class Program
                 RunTimeoutSeconds = Number("--run-timeout-seconds", 180, 1, 86_400),
                 DrainTimeoutSeconds = Number("--drain-timeout-seconds", 60, 1, 86_400),
                 PublishParallelism = Number("--publish-parallelism", 16, 1, 256),
-                ConcurrentBatches = Number("--concurrent-batches", 1, 1, 64),
+                ConcurrentBatches = Number("--concurrent-batches", 1, 1, OutboxOptions.MaxConcurrentBatches),
                 BatchSize = Number("--batch-size", 100, 1, OutboxOptions.MaxBatchSize),
                 Consumers = consumers,
                 InboxBatch = inboxBatch,
@@ -131,8 +161,13 @@ internal static partial class Program
                 KafkaCommitMilliseconds = Number("--kafka-commit-ms", 100, 1, 60_000),
                 KafkaLingerMilliseconds = Number("--kafka-linger-ms", 0, 0, 1_000),
                 JetStreamReplicas = Number("--jetstream-replicas", 1, 1, 5),
+                DispatchTraceEvery = Number("--dispatch-trace-every", 0, 0, 1_000_000),
+                PollMilliseconds = Number("--poll-ms", 5000, 1, int.MaxValue),
                 BatchPublish = Number("--batch-publish", 0, 0, 1) == 1,
                 ClaimWithSave = Number("--claim-with-save", 0, 0, 1) == 1,
+                CommitWithInsert = Number("--commit-with-insert", 0, 0, 1) == 1,
+                DispatchNoReset = Number("--dispatch-no-reset", 0, 0, 1) == 1,
+                AsyncDispatchCommit = Number("--async-dispatch-commit", 0, 0, 1) == 1,
                 SeparateConnection = Number("--separate-connection", 0, 0, 1) == 1,
                 KafkaOrdered = Number("--kafka-ordered", 0, 0, 1) == 1,
                 KafkaFlush = Number("--kafka-flush", 0, 0, 1) == 1,
@@ -148,6 +183,10 @@ internal static partial class Program
                 throw new ArgumentException("The paced measurement window must fit inside the run timeout.");
             if (settings.P99BudgetMilliseconds > 0 && settings.OfferedRate == 0)
                 throw new ArgumentException("A p99 budget requires a paced run.");
+            if ((settings.DispatchNoReset || settings.AsyncDispatchCommit) && settings.DispatchDataSource != "dedicated")
+                throw new ArgumentException("--dispatch-no-reset 1 and --async-dispatch-commit 1 require --dispatch-data-source dedicated.");
+            if (settings.CommitWithInsert && settings.OutboxWriter == OutboxWriterMode.Copy)
+                throw new ArgumentException("--commit-with-insert 1 requires --outbox-writer array or batch.");
             return settings;
         }
     }

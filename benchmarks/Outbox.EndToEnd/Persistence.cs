@@ -55,8 +55,22 @@ internal static partial class Program
     }
 
     private static async ValueTask WriteProducerBusinessAsync(IOutboxUnitOfWork unit, BenchmarkEvent[] messages,
-        CancellationToken ct)
+        bool oneBusinessWritePerTransaction, CancellationToken ct)
     {
+        var postgres = (INpgsqlOutboxUnitOfWork)unit;
+        if (oneBusinessWritePerTransaction)
+        {
+            // The first event's ID identifies the operation in this fixture. All its events have the same payload size.
+            await using var operation = new NpgsqlCommand("""
+                INSERT INTO bench_producer (operation_id, event_count, payload_length) VALUES ($1, $2, $3)
+                """, postgres.Connection, postgres.Transaction);
+            operation.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = messages[0].OutboxMessageId });
+            operation.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = messages.Length });
+            operation.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = messages[0].Text.Length });
+            await operation.ExecuteNonQueryAsync(ct);
+            return;
+        }
+
         var ids = new Guid[messages.Length];
         var payloadLengths = new int[messages.Length];
         for (var index = 0; index < messages.Length; index++)
@@ -65,7 +79,6 @@ internal static partial class Program
             payloadLengths[index] = messages[index].Text.Length;
         }
 
-        var postgres = (INpgsqlOutboxUnitOfWork)unit;
         await using var insert = new NpgsqlCommand("""
             INSERT INTO bench_producer (message_id, payload_length)
             SELECT message_id, payload_length
