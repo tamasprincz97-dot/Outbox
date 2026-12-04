@@ -1,0 +1,112 @@
+[
+  {
+    "raw": "smoke-r1-rate0-kafka-ef-pooled.json",
+    "lane": "smoke",
+    "arm": "kafka-ef-pooled",
+    "round": 1,
+    "offeredRate": 0,
+    "options": {
+      "broker": "kafka",
+      "messages": 32,
+      "probe-broker-redelivery": 1,
+      "inbox": "ef-pooled",
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:34.9159351+00:00",
+    "completedUtc": "2026-12-04T01:09:37.5543520+00:00"
+  },
+  {
+    "raw": "smoke-r1-rate0-jetstream-batch.json",
+    "lane": "smoke",
+    "arm": "jetstream-batch",
+    "round": 1,
+    "offeredRate": 0,
+    "options": {
+      "messages": 32,
+      "inbox-batch": 4,
+      "probe-broker-redelivery": 1,
+      "broker": "jetstream",
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:37.5569556+00:00",
+    "completedUtc": "2026-12-04T01:09:38.3221356+00:00"
+  },
+  {
+    "raw": "smoke-r1-rate80-rabbit-paced-rollback.json",
+    "lane": "smoke",
+    "arm": "rabbit-paced-rollback",
+    "round": 1,
+    "offeredRate": 80,
+    "options": {
+      "probe-producer-rollback": 1,
+      "messages": 32,
+      "offered-rate": 80,
+      "producer-batch": 4,
+      "broker": "rabbitmq",
+      "run-timeout-seconds": 180,
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:38.3249183+00:00",
+    "completedUtc": "2026-12-04T01:09:39.3081520+00:00"
+  },
+  {
+    "raw": "smoke-r1-rate0-rabbit-baseline.json",
+    "lane": "smoke",
+    "arm": "rabbit-baseline",
+    "round": 1,
+    "offeredRate": 0,
+    "options": {
+      "probe-inbox-replay": 1,
+      "messages": 32,
+      "probe-broker-redelivery": 1,
+      "broker": "rabbitmq",
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:39.3105455+00:00",
+    "completedUtc": "2026-12-04T01:09:40.0119231+00:00"
+  },
+  {
+    "raw": "smoke-r1-rate0-amqp10-ef.json",
+    "lane": "smoke",
+    "arm": "amqp10-ef",
+    "round": 1,
+    "offeredRate": 0,
+    "options": {
+      "broker": "rabbitmq-amqp10",
+      "messages": 32,
+      "probe-broker-redelivery": 1,
+      "inbox": "ef",
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:40.0165668+00:00",
+    "completedUtc": "2026-12-04T01:09:41.2557859+00:00"
+  },
+  {
+    "raw": "smoke-r1-rate0-dekaf-ef-raw.json",
+    "lane": "smoke",
+    "arm": "dekaf-ef-raw",
+    "round": 1,
+    "offeredRate": 0,
+    "options": {
+      "broker": "kafka-dekaf",
+      "messages": 32,
+      "probe-broker-redelivery": 1,
+      "inbox": "ef-raw",
+      "warmup": 8
+    },
+    "status": "passed",
+    "exitCode": 0,
+    "startedUtc": "2026-12-04T01:09:41.2609634+00:00",
+    "completedUtc": "2026-12-04T01:09:43.1812262+00:00"
+  }
+]
