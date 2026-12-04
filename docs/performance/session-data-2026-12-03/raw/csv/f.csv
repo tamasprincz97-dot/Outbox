@@ -1,0 +1,41 @@
+class,case,arm,block,ns,instructions,cycles,branch_misses,bytes,multiplexed
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,0,397.2656,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,0,501.6276,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,1,347.2168,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseFlowingContext,1,471.0612,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,0,122.6842,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,0,128.2645,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,1,126.4369,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseFlowingContext,1,129.2411,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,0,363.3789,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,0,340.7715,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,1,353.5156,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseFlowingContext,1,311.084,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,0,35.8491,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,0,73.0469,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,1,36.3281,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseFlowingContext,1,69.3066,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,0,425,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,0,351.1393,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,1,439.8438,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseFlowingContext,1,358.9193,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,0,31.0008,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,0,28.7849,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,1,30.9065,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseFlowingContext,1,30.3948,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,0,572.9492,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,0,557.5195,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,Control,1,641.9922,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseFlowingContext,1,470.0195,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,0,572.168,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,0,529.7852,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,Control,1,615.1367,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseFlowingContext,1,520.8984,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,0,1036.5234,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,0,1055.0781,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,1,974.5117,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseFlowingContext,1,1063.0859,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,0,448.6328,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,0,401.9531,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,1,424.2188,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PromiseFlowingContext,1,345.166,0,0,0,0,0

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using Microsoft.EntityFrameworkCore;
@@ -36,6 +37,29 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId,
+        CancellationToken ct = default)
+    {
+        EnsureOwnTransaction();
+        var transaction = await dbContext.Database.BeginTransactionAsync(ct);
+        try
+        {
+            var claimed = await NpgsqlInboxInsertMany.InsertAsync((NpgsqlConnection)dbContext.Database.GetDbConnection(),
+                (NpgsqlTransaction)transaction.GetDbTransaction(), messageIds, consumerId, lockWaitMilliseconds, ct);
+            if (claimed.Count > 0)
+                return new ProcessingSession(dbContext, transaction, claimed);
+
+            await transaction.DisposeAsync();
+            return null;
+        }
+        catch
+        {
+            await transaction.DisposeAsync();
+            throw;
+        }
+    }
+
     // A retrying strategy rejects a save inside a transaction opened outside it. After a commit whose
     // outcome is unknown, the retried insert finds the marker and reports a completed duplicate.
     public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
@@ -63,8 +87,10 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
 
     public ValueTask DisposeAsync() => ownsContext ? dbContext.DisposeAsync() : ValueTask.CompletedTask;
 
-    private sealed class ProcessingSession(T context, IDbContextTransaction transaction) : IEFCoreInboxProcessingSession
+    private sealed class ProcessingSession(T context, IDbContextTransaction transaction, IReadOnlySet<Guid>? newMessageIds = null)
+        : IEFCoreInboxProcessingSession, IInboxBatchProcessingSession
     {
+        public IReadOnlySet<Guid> NewMessageIds => newMessageIds ?? FrozenSet<Guid>.Empty;
         private bool _committed;
         private bool _disposed;
         public DbContext DbContext => context;

@@ -1,0 +1,39 @@
+{
+  "messageId": "10ad7eab-3b48-454f-bacc-bce248692ef3",
+  "requestId": null,
+  "correlationId": "6c5dc996-72c3-41c7-866e-29e6e107a37d",
+  "conversationId": "d2ebf6f6-410c-40af-b7fd-f4505a6e2f38",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://rabbit.internal/billing-service_OrderSvc_bus_abcdefgh",
+  "destinationAddress": "rabbitmq://rabbit.internal/Contracts:OrderSubmitted",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [],
+  "message": {
+    "orderId": "7a2c1fcd-92a8-4c80-ab0c-61ae920f810e",
+    "customerId": "156b0dee-cadb-463c-8c6d-76cabef283de",
+    "orderNumber": "ORD-2026-000123",
+    "currency": "EUR",
+    "total": "149.90",
+    "lineCount": 0,
+    "submittedAt": "2026-12-03T13:24:57.7107156+00:00",
+    "country": "HU",
+    "city": "Budapest",
+    "lines": []
+  },
+  "expirationTime": null,
+  "sentTime": "2026-12-03T13:24:57.7261654Z",
+  "headers": {
+    "MT-Activity-Id": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+  },
+  "host": {
+    "machineName": "vm",
+    "processName": "mtenv",
+    "processId": 21446,
+    "assembly": "mtenv",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "10.0.15",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "Unix 6.18.44.1157"
+  }
+}

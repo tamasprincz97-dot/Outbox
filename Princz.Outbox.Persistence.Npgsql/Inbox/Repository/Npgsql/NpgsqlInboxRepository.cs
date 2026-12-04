@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Data.Common;
@@ -45,6 +46,38 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId,
+        CancellationToken ct = default)
+    {
+        var connection = await _dataSource.OpenConnectionAsync(ct);
+        NpgsqlTransaction? transaction = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(ct);
+            var claimed = await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, lockWaitMilliseconds, ct);
+            if (claimed.Count > 0)
+                return new ProcessingSession(connection, transaction, claimed);
+
+            // Every delivery of the group is a duplicate: as for one duplicate, the rollback finishes in the background.
+            _ = EndDuplicateAsync(connection, transaction);
+            return null;
+        }
+        catch
+        {
+            try
+            {
+                if (transaction is not null)
+                    await transaction.DisposeAsync();
+            }
+            finally
+            {
+                await connection.DisposeAsync();
+            }
+            throw;
+        }
+    }
+
     /// <summary>The data source does not retry, so the attempt runs once.</summary>
     public ValueTask ExecuteProcessingAsync<TState>(Func<TState, CancellationToken, ValueTask> attempt, TState state,
         CancellationToken ct = default) => attempt(state, ct);
@@ -66,11 +99,13 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         }
     }
 
-    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession
+    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        IReadOnlySet<Guid>? newMessageIds = null) : IInboxBatchProcessingSession
     {
         private bool _disposed;
         private bool _committed;
         public DbTransaction Transaction => transaction;
+        public IReadOnlySet<Guid> NewMessageIds => newMessageIds ?? FrozenSet<Guid>.Empty;
 
         // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
         public ValueTask CommitAsync(CancellationToken ct = default)
