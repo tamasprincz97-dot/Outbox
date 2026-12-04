@@ -36,6 +36,7 @@
 
 	<ItemGroup>
 		<Folder Include="Benchmarks\Inbox\" />
+		<None Update="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<ItemGroup>
