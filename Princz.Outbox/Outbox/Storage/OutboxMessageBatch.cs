@@ -114,7 +114,7 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     /// for its next batch unless a batch ended with a hold outstanding. So a hold allocates the first time, and the first
     /// time after such an end.
     /// </summary>
-    /// <exception cref="ObjectDisposedException">The batch has ended, so its slab may already be someone else's.</exception>
+    /// <exception cref="ObjectDisposedException">This batch object is currently inactive.</exception>
     IDisposable IOutboxContentLease.Retain()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);

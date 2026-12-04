@@ -39,6 +39,22 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
         return await context.OutboxMessages.AnyAsync(m => m.Id == id);
     }
 
+    // A copy is a second event: sharing the id would make the inbox drop it as a duplicate of the original.
+    [Fact]
+    public void CopiedEvent_GetsANewId_UnlessTheCopySetsOne()
+    {
+        var original = Message(OutboxMessageIds.New());
+
+        var copy = original with { Name = "copy" };
+        var kept = original with { OutboxMessageId = original.OutboxMessageId };
+
+        Assert.NotEqual(original.OutboxMessageId, copy.OutboxMessageId);
+        Assert.NotEqual(Guid.Empty, copy.OutboxMessageId);
+        Assert.Equal("copy", copy.Name);
+        Assert.Equal(original.CreationDate, copy.CreationDate);
+        Assert.Equal(original, kept);
+    }
+
     [Theory]
     [MemberData(nameof(Writers))]
     public async Task Writer_RejectsAnEventWithoutAnId(string writer)
@@ -47,6 +63,41 @@ public sealed class MessageIdentityTests(TestDbInDockerFixture fixture) : TestDb
         await using var unit = await CreateUnitOfWorkAsync(writer, source);
 
         Assert.Throws<ArgumentException>(() => unit.AddOutboxMessage(Message(Guid.Empty)));
+    }
+
+    [Theory]
+    [MemberData(nameof(Writers))]
+    public async Task Writer_RejectsAnEventPassedThroughABaseTypeOrInterface(string writer)
+    {
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        await using var unit = await CreateUnitOfWorkAsync(writer, source);
+        var message = Message(Guid.CreateVersion7());
+
+        AssertTypeMismatch(() => unit.AddOutboxMessage<OutboxEvent>(message), typeof(OutboxEvent));
+        AssertTypeMismatch(() => unit.AddOutboxMessage<IOutboxEvent>(message), typeof(IOutboxEvent));
+
+        unit.AddOutboxMessage(message);
+        await unit.CommitAsync();
+        Assert.True(await RowExistsAsync(message.OutboxMessageId));
+    }
+
+    [Fact]
+    public void Interceptor_RejectsAnEventPassedThroughABaseTypeOrInterface()
+    {
+        using var context = TestDbContextFactory.CreateDbContext();
+        var message = Message(Guid.CreateVersion7());
+
+        AssertTypeMismatch(() => OutboxSaveChangesInterceptor.AddPendingMessage<OutboxEvent>(message), typeof(OutboxEvent));
+        AssertTypeMismatch(() => OutboxSaveChangesInterceptor.AddPendingMessage<IOutboxEvent>(context, message), typeof(IOutboxEvent));
+        AssertTypeMismatch(() => OutboxSaveChangesInterceptor.AddPendingMessage(typeof(IOutboxEvent), message), typeof(IOutboxEvent));
+        AssertTypeMismatch(() => OutboxSaveChangesInterceptor.AddPendingMessage(context, typeof(OutboxEvent), message), typeof(OutboxEvent));
+    }
+
+    private static void AssertTypeMismatch(Action enqueue, Type declaredType)
+    {
+        var exception = Assert.Throws<ArgumentException>("message", enqueue);
+        Assert.Contains(declaredType.FullName!, exception.Message, StringComparison.Ordinal);
+        Assert.Contains(typeof(ProductAddedEvent).FullName!, exception.Message, StringComparison.Ordinal);
     }
 
     [Theory]

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using CommunityToolkit.Diagnostics;
 using Npgsql;
 
@@ -21,7 +22,11 @@ public static class NpgsqlInbox
     /// <param name="ct">Cancels the claim.</param>
     /// <exception cref="ArgumentException">The message id is empty or the active transaction does not belong to the supplied connection.</exception>
     public static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        TryClaimAsync(connection, transaction, messageId, consumerId, null, ct);
+
+    internal static ValueTask<bool> TryClaimAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid messageId, int consumerId,
+        int? lockWaitMilliseconds, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(connection);
         ArgumentNullException.ThrowIfNull(transaction);
@@ -36,6 +41,45 @@ public static class NpgsqlInbox
         if (!ReferenceEquals(transaction.Connection, connection))
             ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
 
-        return NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, ct);
+        return NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct);
+    }
+
+    /// <summary>
+    /// Claims a group of deliveries in one statement on <paramref name="transaction"/>, so a consumer can process the group
+    /// and commit once: one round trip for the markers and one durable commit for the group instead of one per message.
+    /// Returns the ids that are new. Process only those, in the same transaction, then commit; every marker commits with the
+    /// business writes. An id that is missing from the result already has a marker (a duplicate), or was repeated in
+    /// <paramref name="messageIds"/> and is returned once. A rollback removes every new marker, so the whole group can be
+    /// claimed again on redelivery: after a handler fails, roll back and process the group one message at a time to find it.
+    /// </summary>
+    /// <remarks>
+    /// The markers are inserted in id order, so transactions that claim overlapping groups wait for each other and do not
+    /// deadlock. Acknowledge the deliveries (ack, store the offset) only after the commit. The rest is as for
+    /// <see cref="TryClaimAsync(NpgsqlConnection, NpgsqlTransaction, Guid, int, CancellationToken)"/>.
+    /// </remarks>
+    /// <param name="connection">The open connection of <paramref name="transaction"/>.</param>
+    /// <param name="transaction">The caller's transaction; the caller commits or rolls it back.</param>
+    /// <param name="messageIds">The outbox ids of the deliveries; none is <see cref="Guid.Empty"/>. Not kept after the call.</param>
+    /// <param name="consumerId">A stable id of the consumer, for example <c>InboxConsumerId.Of(typeof(MyHandler))</c>.</param>
+    /// <param name="ct">Cancels the claim.</param>
+    /// <exception cref="ArgumentException">An id is empty or the active transaction does not belong to the supplied connection.</exception>
+    public static ValueTask<IReadOnlySet<Guid>> TryClaimManyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid[] messageIds, int consumerId, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(connection);
+        ArgumentNullException.ThrowIfNull(transaction);
+        ArgumentNullException.ThrowIfNull(messageIds);
+        if (Array.IndexOf(messageIds, Guid.Empty) >= 0)
+        {
+            ThrowHelper.ThrowArgumentException(nameof(messageIds),
+                "A message id is Guid.Empty. Give every message its own id, for example Guid.CreateVersion7().");
+        }
+
+        if (!ReferenceEquals(transaction.Connection, connection))
+            ThrowHelper.ThrowArgumentException(nameof(transaction), "Pass an active transaction from the supplied connection.");
+
+        return messageIds.Length == 0
+            ? new ValueTask<IReadOnlySet<Guid>>(FrozenSet<Guid>.Empty)
+            : NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, ct);
     }
 }

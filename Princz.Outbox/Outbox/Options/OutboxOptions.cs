@@ -161,6 +161,9 @@ public sealed class OutboxOptions
     /// </summary>
     public TimeSpan InboxRetentionDuration { get; set; } = TimeSpan.FromDays(30);
 
+    /// <summary>Upper bound for the three retention durations (100 years): cleanup computes now minus each, which must stay a valid date.</summary>
+    public static readonly TimeSpan MaxRetentionDuration = TimeSpan.FromDays(36500);
+
     /// <summary>Default of <see cref="MaxIdClockSkew"/>, also used by writers built without options.</summary>
     public static readonly TimeSpan DefaultMaxIdClockSkew = TimeSpan.FromMinutes(1);
 
@@ -182,6 +185,9 @@ public sealed class OutboxOptions
 
 internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
 {
+    // PeriodicTimer truncates its period to whole milliseconds and throws below 1, inside the hosted service.
+    private static readonly TimeSpan ShortestTimer = TimeSpan.FromMilliseconds(1);
+
     public ValidateOptionsResult Validate(string? name, OutboxOptions options)
     {
         if (options.BatchSize is < 1 or > OutboxOptions.MaxBatchSize)
@@ -200,11 +206,11 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
         if (writerIdValidation.Failed)
             return writerIdValidation;
 
-        if (options.PollInterval <= TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PollInterval)} must be positive.");
+        if (options.PollInterval < ShortestTimer)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PollInterval)} must be at least 1 millisecond.");
 
-        if (options.CleanupInterval <= TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.CleanupInterval)} must be positive.");
+        if (options.CleanupInterval < ShortestTimer)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.CleanupInterval)} must be at least 1 millisecond.");
 
         if (options.PublishParallelism <= 0)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishParallelism)} must be greater than 0.");
@@ -215,11 +221,12 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
         if (options.PublishBatchTimeout <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.PublishBatchTimeout)} must be positive.");
 
-        if (options.ChargeUnavailableAfter < TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ChargeUnavailableAfter)} must be nonnegative when set.");
+        // Zero would charge a retry to every unavailable fresh batch after the first.
+        if (options.ChargeUnavailableAfter <= TimeSpan.Zero)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ChargeUnavailableAfter)} must be positive when set.");
 
-        if (options.RetryPollInterval <= TimeSpan.Zero)
-            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be positive.");
+        if (options.RetryPollInterval < ShortestTimer)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryPollInterval)} must be at least 1 millisecond.");
 
         if (options.RetryIntervals is not { Length: > 0 } || options.RetryIntervals.Any(static interval => interval < TimeSpan.Zero))
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.RetryIntervals)} must contain nonnegative retry delays.");
@@ -228,11 +235,20 @@ internal sealed class OutboxOptionsValidator : IValidateOptions<OutboxOptions>
         if (options.ProcessedRetentionDuration <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ProcessedRetentionDuration)} must be positive.");
 
+        if (options.ProcessedRetentionDuration > OutboxOptions.MaxRetentionDuration)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.ProcessedRetentionDuration)} must be at most {OutboxOptions.MaxRetentionDuration.TotalDays} days.");
+
         if (options.FailedRetentionDuration <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.FailedRetentionDuration)} must be positive.");
 
+        if (options.FailedRetentionDuration > OutboxOptions.MaxRetentionDuration)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.FailedRetentionDuration)} must be at most {OutboxOptions.MaxRetentionDuration.TotalDays} days.");
+
         if (options.InboxRetentionDuration <= TimeSpan.Zero)
             return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.InboxRetentionDuration)} must be positive.");
+
+        if (options.InboxRetentionDuration > OutboxOptions.MaxRetentionDuration)
+            return ValidateOptionsResult.Fail($"{nameof(OutboxOptions.InboxRetentionDuration)} must be at most {OutboxOptions.MaxRetentionDuration.TotalDays} days.");
 
         // A replayed dead letter must still find its inbox row, or the consumer processes it a second time.
         if (options.InboxRetentionDuration < options.FailedRetentionDuration)

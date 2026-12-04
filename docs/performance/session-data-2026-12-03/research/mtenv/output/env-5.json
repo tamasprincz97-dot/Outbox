@@ -1,0 +1,75 @@
+{
+  "messageId": "fbf7fa56-6791-4f43-b41c-193b7fff6d7c",
+  "requestId": null,
+  "correlationId": "286db091-aaca-4f7d-b7da-dbe27e997409",
+  "conversationId": "a906ea61-2ceb-48d6-a45e-ac1c22e2325f",
+  "initiatorId": null,
+  "sourceAddress": "rabbitmq://rabbit.internal/billing-service_OrderSvc_bus_abcdefgh",
+  "destinationAddress": "rabbitmq://rabbit.internal/Contracts:OrderSubmitted",
+  "responseAddress": null,
+  "faultAddress": null,
+  "messageType": [],
+  "message": {
+    "orderId": "237e7759-9088-42d3-aa08-1871ca910ab6",
+    "customerId": "7d5c2c95-82c9-4dd6-9429-746c0741e61f",
+    "orderNumber": "ORD-2026-000123",
+    "currency": "EUR",
+    "total": "149.90",
+    "lineCount": 5,
+    "submittedAt": "2026-12-03T13:24:57.8171703+00:00",
+    "country": "HU",
+    "city": "Budapest",
+    "lines": [
+      {
+        "sku": "SKU-444898",
+        "name": "Docking Station",
+        "qty": 3,
+        "price": "10.45",
+        "lineId": "8218a4e3-08ee-421d-a93c-60cd1dbeffd9"
+      },
+      {
+        "sku": "SKU-429789",
+        "name": "Desk Lamp",
+        "qty": 1,
+        "price": "190.79",
+        "lineId": "567c9d7e-c85a-4b0a-b4f5-9d101e6d43c0"
+      },
+      {
+        "sku": "SKU-859209",
+        "name": "Docking Station",
+        "qty": 2,
+        "price": "186.46",
+        "lineId": "78aae1c4-af89-484a-a56f-3910dc82d481"
+      },
+      {
+        "sku": "SKU-500334",
+        "name": "USB-C Cable 2m",
+        "qty": 4,
+        "price": "80.40",
+        "lineId": "1f6209d1-fc90-45c1-b43e-098427675113"
+      },
+      {
+        "sku": "SKU-824394",
+        "name": "27in Monitor",
+        "qty": 4,
+        "price": "5.01",
+        "lineId": "e861aee3-71e5-4b10-8704-85f5dc54c889"
+      }
+    ]
+  },
+  "expirationTime": null,
+  "sentTime": "2026-12-03T13:24:57.818561Z",
+  "headers": {
+    "MT-Activity-Id": "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+  },
+  "host": {
+    "machineName": "vm",
+    "processName": "mtenv",
+    "processId": 21446,
+    "assembly": "mtenv",
+    "assemblyVersion": "1.0.0.0",
+    "frameworkVersion": "10.0.15",
+    "massTransitVersion": "8.5.12.0",
+    "operatingSystemVersion": "Unix 6.18.44.1157"
+  }
+}

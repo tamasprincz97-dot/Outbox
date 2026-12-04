@@ -50,6 +50,7 @@ public sealed class NpgsqlArrayOutboxUnitOfWork : INpgsqlOutboxUnitOfWork
     public void AddOutboxMessage<T>(T message) where T : IOutboxEvent
     {
         _lifetime.EnsureActive();
+        MessageTypeHelper.EnsureExactType(message);
         var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
         var offset = _writer.WrittenCount;
         var serializer = _serializer.For(typeof(T));

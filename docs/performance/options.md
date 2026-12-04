@@ -50,9 +50,9 @@ A fresh batch with no successful publish and only `Unavailable` failures (publis
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * BatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 
-## Dispatch connections: Pooled or Lanes
+## Dispatch connections
 
-`OutboxDispatchConnections.Pooled` (default) rents a pooled connection per batch; `Lanes` keeps one open connection per lane with its statements prepared once. E10's latency sweep (2026-11-22, one Windows workstation, 5 runs per arm and delay) added a constant delay to every database reply. Across round trips of 0.3, 1.4, 2.4, 4.4 and 10.5 ms (`SELECT 1` p50), at `ConcurrentBatches` 1 and 4, Lanes never read faster with ranges apart, and its drain was not faster than Pooled's (in a later localhost run at `ConcurrentBatches` 4, Pooled led 5 of 5 runs, 40,310 against 38,157 msg/s, ranges overlapping; [release notes](release-notes.md)): per-run read p50 ratios were 0.96 to 1.17 on localhost and 0.97 to 1.02 from a 1.4 ms round trip on. A claim costs about one round trip plus 0.4 to 0.5 ms in both modes. Nothing was lost after a backend kill or a server restart in either mode. So there is no round trip in this range from which Lanes helps; keep `Pooled`. Not measured: `ConcurrentBatches` above 4, round trips above 10.5 ms, jitter or packet loss, a real remote server, a pooler. Measure: `benchmarks/Experiments/e10-pooled-vs-lanes -- --reps 5 --delays <list> --pg-container <name>` (write-up: `experiments-2026-11-08.md`, E10).
+`OutboxDispatchConnections.Pooled` rents a pooled connection per batch and is the default. Migrate from the obsolete `Lanes` option by using `Pooled` in both the service registration and `UseOutboxDispatchSettings`. `Lanes` keeps one open connection per lane, with its statements prepared once. E10's latency sweep (2026-11-22, one Windows workstation, 5 runs per arm and delay) added a constant delay to every database reply. Across round trips of 0.3, 1.4, 2.4, 4.4 and 10.5 ms (`SELECT 1` p50), at `ConcurrentBatches` 1 and 4, Lanes never read faster with ranges apart, and its drain was not faster than Pooled's (in a later localhost run at `ConcurrentBatches` 4, Pooled led 5 of 5 runs, 40,310 against 38,157 msg/s, ranges overlapping; [release notes](release-notes.md)): per-run read p50 ratios were 0.96 to 1.17 on localhost and 0.97 to 1.02 from a 1.4 ms round trip on. A claim costs about one round trip plus 0.4 to 0.5 ms in both modes. Nothing was lost after a backend kill or a server restart in either mode. So there is no round trip in this range from which Lanes helps; keep `Pooled`. Not measured: `ConcurrentBatches` above 4, round trips above 10.5 ms, jitter or packet loss, a real remote server, a pooler. Measure: `benchmarks/Experiments/e10-pooled-vs-lanes -- --reps 5 --delays <list> --pg-container <name>` (write-up: `experiments-2026-11-08.md`, E10).
 
 ## Batch publish path
 
@@ -64,7 +64,7 @@ Measured on 2026-11-12, and off by default since. The gate was the publisher lan
 
 ## Zero-copy publish body (RabbitMQ.Client 7.3)
 
-`RabbitMqOutboxPublisherOptions.ZeroCopyBody`, default off. With it on, the publisher passes each payload to RabbitMQ.Client 7.3's `bodyOwner` publish. The client then writes the body from the batch's own memory into its socket pipe, where it otherwise copies it into a pooled buffer of its own first. That is one copy fewer per message, not none.
+`RabbitMqOutboxPublisherOptions.ZeroCopyBody` is obsolete. Remove this setting to use the default copy path. Existing opt-ins still use the same path. With it on, the publisher passes each payload to RabbitMQ.Client 7.3's `bodyOwner` publish. The client then writes the body from the batch's own memory into its socket pipe, where it otherwise copies it into a pooled buffer of its own first. That is one copy fewer per message, not none.
 
 What it needs: a message with a `ContentLease` (`IOutboxContentLease`). `OutboxMessageBatch` is the lease of every message it hands out, so the Npgsql stores and `OutboxMessageBatch.CopyFrom` qualify. A message without a lease is copied as before.
 
@@ -124,7 +124,7 @@ Measured on 2026-11-12 and kept: with 0.5 ms added to the database's replies a d
 ## Retry lane
 
 ```csharp
-services.Configure<OutboxOptions>(options => options.RetryPollInterval = TimeSpan.FromSeconds(1)); // default; must be positive
+services.Configure<OutboxOptions>(options => options.RetryPollInterval = TimeSpan.FromSeconds(1)); // default; must be at least 1 ms
 ```
 
 Failed messages wait in their own stream. The fresh drain claims only rows with no pending retry (`IX_outbox_messages_fresh`, write order); a separate hosted service, registered by `AddOutboxProcessorBackgroundService`, wakes every `RetryPollInterval` and dispatches retries whose time has come (`IX_outbox_messages_due`, earliest first), one batch at a time until a batch comes back short. In experiment E1 a single stream filtering `next_retry_at` row by row fell to 3.2k msg/s with read p99 62 ms behind 200k waiting retries, and a retry burst starved fresh rows; two lanes held 20-30k msg/s, p99 ~1.7 ms, with neither stream starved. The cost is latency: a retry goes out up to `RetryPollInterval` after its delay (E1 retry wait p50 22-29 ms at a 50 ms poll), and the retry lane takes one more dispatch connection while it runs (see `UseOutboxDispatchSettings`). With `OutboxDispatchConnections.Lanes` it keeps its own held lane, so it never waits for a fresh lane and fresh batches never wait for it.
@@ -167,7 +167,7 @@ Which layout to pick per payload size and completion mode is E12's question (`be
 
 ## Retention
 
-`ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive. `InboxRetentionDuration` must also be at least `FailedRetentionDuration`, and its default rose from 7 to 30 days to match: `ReplayAsync` can resend any dead letter still stored, and a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, keep the consumer's inbox retention at or above the producer's failed retention by hand.
+`ProcessedRetentionDuration`, `FailedRetentionDuration` and `InboxRetentionDuration` must be positive and at most `OutboxOptions.MaxRetentionDuration` (36,500 days). `InboxRetentionDuration` must also be at least `FailedRetentionDuration`, and its default rose from 7 to 30 days to match: `ReplayAsync` can resend any dead letter still stored, and a replayed message whose inbox row cleanup already deleted is processed twice. Validation sees one service's options only, so when the producer is another service, keep the consumer's inbox retention at or above the producer's failed retention by hand.
 
 ## Direct RabbitMQ binary default and explicit codecs
 

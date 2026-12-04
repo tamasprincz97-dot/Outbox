@@ -1,0 +1,125 @@
+class,case,arm,block,ns,instructions,cycles,branch_misses,bytes,multiplexed
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseAsValueTask,0,347.7865,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,ControlAgain,0,240.4297,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,AsyncPromise,0,239.9658,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PlainTask,0,324.6094,0,0,0,152,0
+P01_PublishStateMachine,InFlight=1 Pending=True,DefaultValueTask,0,316.6992,0,0,0,152,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,0,235.3516,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,AsyncPromise,1,224.707,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,DefaultValueTask,1,312.2559,0,0,0,152,0
+P01_PublishStateMachine,InFlight=1 Pending=True,Control,1,256.9987,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PromiseAsValueTask,1,273.6979,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,ControlAgain,1,236.9466,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=True,PlainTask,1,386.3281,0,0,0,152,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseAsValueTask,0,134.2529,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,ControlAgain,0,116.7578,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,AsyncPromise,0,103.5435,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PlainTask,0,100.8572,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,DefaultValueTask,0,76.5723,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,0,69.6615,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,AsyncPromise,1,79.7433,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,DefaultValueTask,1,99.5801,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,Control,1,95.5404,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PromiseAsValueTask,1,78.6133,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,ControlAgain,1,84.0527,0,0,0,0,0
+P01_PublishStateMachine,InFlight=1 Pending=False,PlainTask,1,88.227,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseAsValueTask,0,177.417,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,ControlAgain,0,395.459,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,AsyncPromise,0,136.1816,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PlainTask,0,283.4473,0,0,0,152,0
+P01_PublishStateMachine,InFlight=16 Pending=True,DefaultValueTask,0,243.2617,0,0,0,152,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,0,267.6758,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,AsyncPromise,1,148.5352,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,DefaultValueTask,1,272.168,0,0,0,152,0
+P01_PublishStateMachine,InFlight=16 Pending=True,Control,1,263.9648,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PromiseAsValueTask,1,193.5303,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=True,ControlAgain,1,272.0703,0,0,0,133,0
+P01_PublishStateMachine,InFlight=16 Pending=True,PlainTask,1,287.2559,0,0,0,152,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseAsValueTask,0,25.0651,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,ControlAgain,0,28.748,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,AsyncPromise,0,40.2813,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PlainTask,0,35.945,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,DefaultValueTask,0,26.7636,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,0,28.3424,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,AsyncPromise,1,39.375,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,DefaultValueTask,1,28.0561,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,Control,1,33.7796,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PromiseAsValueTask,1,27.6959,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,ControlAgain,1,31.9134,0,0,0,0,0
+P01_PublishStateMachine,InFlight=16 Pending=False,PlainTask,1,38.3263,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseAsValueTask,0,148.8002,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,ControlAgain,0,133.8477,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,AsyncPromise,0,131.2256,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PlainTask,0,143.2617,0,0,0,152,0
+P01_PublishStateMachine,InFlight=64 Pending=True,DefaultValueTask,0,134.2448,0,0,0,152,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,0,138.8428,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,AsyncPromise,1,134.082,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,DefaultValueTask,1,190.8854,0,0,0,152,0
+P01_PublishStateMachine,InFlight=64 Pending=True,Control,1,204.8096,0,0,0,147.2871,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PromiseAsValueTask,1,185.7282,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=True,ControlAgain,1,210,0,0,0,147.25,0
+P01_PublishStateMachine,InFlight=64 Pending=True,PlainTask,1,201.2695,0,0,0,152,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseAsValueTask,0,35.3149,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,ControlAgain,0,33.8288,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,AsyncPromise,0,44.0046,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PlainTask,0,40.7148,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,DefaultValueTask,0,32.3449,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,0,32.7908,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,AsyncPromise,1,50.1465,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,DefaultValueTask,1,33.3304,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,Control,1,33.0259,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PromiseAsValueTask,1,30.6366,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,ControlAgain,1,32.8704,0,0,0,0,0
+P01_PublishStateMachine,InFlight=64 Pending=False,PlainTask,1,42.3828,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseInnerLayer,0,391.3574,0,0,0,210,0
+P03_PublisherLayers,LockPending=False,ControlAgain,0,421.875,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,0,420.2148,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseLayers,0,373.291,0,0,0,0,0
+P03_PublisherLayers,LockPending=False,PromiseInnerLayer,1,376.123,0,0,0,210,0
+P03_PublisherLayers,LockPending=False,ControlAgain,1,412.5,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,Control,1,422.7051,0,0,0,280,0
+P03_PublisherLayers,LockPending=False,PromiseLayers,1,360.4004,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseInnerLayer,0,479.0039,0,0,0,210,0
+P03_PublisherLayers,LockPending=True,ControlAgain,0,539.4043,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,0,502.4414,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseLayers,0,460.0586,0,0,0,0,0
+P03_PublisherLayers,LockPending=True,PromiseInnerLayer,1,426.1719,0,0,0,210,0
+P03_PublisherLayers,LockPending=True,ControlAgain,1,477.8809,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,Control,1,523.9258,0,0,0,280,0
+P03_PublisherLayers,LockPending=True,PromiseLayers,1,468.4082,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PromiseAsValueTask,0,6159.8633,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,ControlAgain,0,8098.7305,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,0,1281.0547,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,AsyncPromise,0,1019.9219,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PlainTask,0,1278.7109,0,0,0,152,0
+P04_CrossThreadCompletion,InFlight=1,PromiseAsValueTask,1,1067.9688,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,Control,1,1240.4297,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,PlainTask,1,1236.6211,0,0,0,152,0
+P04_CrossThreadCompletion,InFlight=1,ControlAgain,1,1098.4375,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=1,AsyncPromise,1,987.0117,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PromiseAsValueTask,0,404.0527,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,ControlAgain,0,310.0586,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,Control,0,749.9023,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,AsyncPromise,0,264.9414,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,PlainTask,0,316.276,0,0,0,152,0
+P04_CrossThreadCompletion,InFlight=16,PromiseAsValueTask,1,378.5645,0,0,0,0,0
+P04_CrossThreadCompletion,InFlight=16,Control,1,401.4648,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,PlainTask,1,761.1654,0,0,0,152,0
+P04_CrossThreadCompletion,InFlight=16,ControlAgain,1,1583.6914,0,0,0,133,0
+P04_CrossThreadCompletion,InFlight=16,AsyncPromise,1,281.1523,0,0,0,0,0
+P06_SendLock,Waiters=0,Semaphore,0,89.2844,0,0,0,1.125,0
+P06_SendLock,Waiters=0,ControlAgain,0,205.6332,0,0,0,1.125,0
+P06_SendLock,Waiters=0,Control,0,190.9583,0,0,0,1.125,0
+P06_SendLock,Waiters=0,ProtoPromiseAsyncLock,0,121.5909,0,0,0,1.125,0
+P06_SendLock,Waiters=0,Semaphore,1,89.8615,0,0,0,1.125,0
+P06_SendLock,Waiters=0,ControlAgain,1,194.9836,0,0,0,1.125,0
+P06_SendLock,Waiters=0,Control,1,203.4583,0,0,0,1.125,0
+P06_SendLock,Waiters=0,ProtoPromiseAsyncLock,1,120.3007,0,0,0,1.125,0
+P06_SendLock,Waiters=15,Semaphore,0,2516.4063,0,0,0,1321.125,0
+P06_SendLock,Waiters=15,ControlAgain,0,6232.8125,0,0,0,1.125,0
+P06_SendLock,Waiters=15,Control,0,5475,0,0,0,1.125,0
+P06_SendLock,Waiters=15,ProtoPromiseAsyncLock,0,2407.8125,0,0,0,1.125,0
+P06_SendLock,Waiters=15,Semaphore,1,2002.0833,0,0,0,1321.125,0
+P06_SendLock,Waiters=15,ControlAgain,1,5709.375,0,0,0,1.125,0
+P06_SendLock,Waiters=15,Control,1,6059.375,0,0,0,1.125,0
+P06_SendLock,Waiters=15,ProtoPromiseAsyncLock,1,2422.1875,0,0,0,1.125,0

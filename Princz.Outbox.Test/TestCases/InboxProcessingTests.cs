@@ -664,6 +664,34 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         Assert.Equal(1, await verification.InboxMessages.CountAsync(x => x.MessageId == id));
     }
 
+    // A shutdown that cancels the delivery just after the handler returned must not roll back finished work, or the
+    // redelivery would run the handler a second time.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessAsync_CanceledRightAfterTheHandlerSucceeded_Commits_AndTheRedeliveryIsADuplicate(bool directNpgsql)
+    {
+        var id = OutboxMessageIds.New();
+        var name = $"processor-canceled-after-{id}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        using var cancellation = new CancellationTokenSource();
+
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 27, static async (state, session, ct) =>
+        {
+            await InsertProductAsync(session, state.Name, ct);
+            await state.Cancellation.CancelAsync();
+        }, (Name: name, Cancellation: cancellation), NullLogger.Instance, cancellation.Token);
+
+        var calls = new CallCount();
+        await InboxProcessor.ProcessAsync(repository.Repository, id, 27,
+            static (count, _, _) => { count.Value++; return ValueTask.CompletedTask; }, calls, NullLogger.Instance);
+
+        Assert.Equal(0, calls.Value);
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(1, await verification.InboxMessages.CountAsync(x => x.MessageId == id));
+    }
+
     /// <summary>
     /// Collects <c>inbox.handler_duration</c> measurements recorded inside <see cref="RecordAsync"/> only: the histogram is
     /// recorded on the attempt's own async flow, so an AsyncLocal set here keeps out what other tests or hosts record.
@@ -739,6 +767,130 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
             Entries.Add((logLevel, formatter(state, exception), _scopes.Reverse().ToArray()));
         private sealed class Pop(Stack<string> scopes) : IDisposable { public void Dispose() => scopes.Pop(); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessBatchAsync_HandsOverOnlyNewIds_CommitsTheGroupOnce_AndSkipsAGroupOfDuplicates(bool directNpgsql)
+    {
+        var known = OutboxMessageIds.New();
+        var first = OutboxMessageIds.New();
+        var second = OutboxMessageIds.New();
+        var name = $"batch-{first}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+        await InboxProcessor.ProcessAsync(repository.Repository, known, 23, static (_, _, _) => ValueTask.CompletedTask, 0,
+            NullLogger.Instance);
+
+        // Out of id order, with a committed duplicate and an id repeated in the group.
+        var seen = new List<Guid[]>();
+        await InboxProcessor.ProcessBatchAsync(repository.Repository, [second, known, first, second], 23,
+            static async (state, session, ct) =>
+            {
+                state.Seen.Add([.. session.NewMessageIds.Order()]);
+                await InsertProductAsync(session, state.Name, ct);
+            }, (Seen: seen, Name: name));
+        await InboxProcessor.ProcessBatchAsync(repository.Repository, [first, second, known], 23,
+            static (state, _, _) => { state.Add([]); return ValueTask.CompletedTask; }, seen);
+        await InboxProcessor.ProcessBatchAsync(repository.Repository, [], 23,
+            static (state, _, _) => { state.Add([]); return ValueTask.CompletedTask; }, seen);
+
+        Assert.Equal([new[] { first, second }.Order().ToArray()], seen);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+        Assert.Equal(3, await observer.InboxMessages.CountAsync(x => x.ConsumerId == 23
+            && (x.MessageId == known || x.MessageId == first || x.MessageId == second)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessBatchAsync_HandlerFails_RollsBackEveryMarkerAndWrite_AndTheRedeliveryRuns(bool directNpgsql)
+    {
+        Guid[] ids = [OutboxMessageIds.New(), OutboxMessageIds.New()];
+        var name = $"batch-{ids[0]}";
+        await using var repository = await CreateRepositoryAsync(directNpgsql);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => InboxProcessor.ProcessBatchAsync(repository.Repository, ids, 24,
+            static async (name, session, ct) =>
+            {
+                await InsertProductAsync(session, name, ct);
+                throw new InvalidOperationException("handler failed");
+            }, name).AsTask());
+
+        await using (var observer = TestDbContextFactory.CreateDbContext())
+        {
+            Assert.False(await observer.Products.AnyAsync(x => x.Name == name));
+            Assert.False(await observer.InboxMessages.AnyAsync(x => ids.Contains(x.MessageId)));
+        }
+
+        var claimed = 0;
+        await InboxProcessor.ProcessBatchAsync(repository.Repository, ids, 24,
+            (name, session, ct) => { claimed = session.NewMessageIds.Count; return InsertProductAsync(session, name, ct); }, name);
+        Assert.Equal(2, claimed);
+        await Assert.ThrowsAsync<ArgumentException>(() => InboxProcessor.ProcessBatchAsync(repository.Repository,
+            [ids[0], Guid.Empty], 24, static (_, _, _) => ValueTask.CompletedTask, 0).AsTask());
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await verification.Products.CountAsync(x => x.Name == name));
+    }
+
+    [Fact]
+    public async Task BatchConsumer_HandsNewMessagesOverOnceInDeliveryOrder_AndLeavesDuplicatesOut()
+    {
+        var known = CreateMessage();
+        var first = CreateMessage();
+        var second = CreateMessage();
+        await using var repository = await CreateRepositoryAsync(directNpgsql: true);
+        var handled = new List<Guid[]>();
+        var consumer = new TestBatchConsumer(repository.Repository, messages =>
+        {
+            handled.Add([.. messages.Select(static message => message.OutboxMessageId)]);
+            return Task.CompletedTask;
+        });
+
+        await consumer.Consume(CreateBatchContext(known));
+        await consumer.Consume(CreateBatchContext(second, known, first, second));
+        await consumer.Consume(CreateBatchContext(first, second));
+
+        Assert.Equal([[known.OutboxMessageId], [second.OutboxMessageId, first.OutboxMessageId]], handled);
+    }
+
+    private static ConsumeContext<Batch<ProductAddedEvent>> CreateBatchContext(params ProductAddedEvent[] messages)
+    {
+        var batch = DispatchProxy.Create<Batch<ProductAddedEvent>, BatchProxy>();
+        ((BatchProxy)(object)batch).Messages = messages;
+        var context = DispatchProxy.Create<ConsumeContext<Batch<ProductAddedEvent>>, BatchContextProxy>();
+        ((BatchContextProxy)(object)context).Batch = batch;
+        return context;
+    }
+
+    public class BatchProxy : DispatchProxy
+    {
+        public ProductAddedEvent[] Messages { get; set; } = [];
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_Length" => Messages.Length,
+            "get_Item" => CreateContext(Messages[(int)args![0]!]),
+            _ => throw new NotSupportedException(targetMethod?.Name)
+        };
+    }
+
+    public class BatchContextProxy : DispatchProxy
+    {
+        public Batch<ProductAddedEvent> Batch { get; set; } = null!;
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_Message" => Batch,
+            "get_CancellationToken" => CancellationToken.None,
+            _ => throw new NotSupportedException(targetMethod?.Name)
+        };
+    }
+
+    private sealed class TestBatchConsumer(IInboxRepository repository, Func<IReadOnlyList<ProductAddedEvent>, Task> handler)
+        : InboxBatchConsumer<ProductAddedEvent>(repository)
+    {
+        protected override Task ConsumeMessages(IReadOnlyList<ProductAddedEvent> messages, IInboxBatchProcessingSession session,
+            CancellationToken ct) => handler(messages);
     }
 
     private Task<RepositoryLease> CreateRepositoryAsync(bool directNpgsql)

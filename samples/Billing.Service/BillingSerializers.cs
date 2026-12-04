@@ -23,16 +23,16 @@ public static class BillingSerializers
         switch (name)
         {
             case "json":
-                services.AddSystemTextJsonSerializer(json);
+                services.AddSystemTextJsonSerializer(json, SampleOutboxJsonContext.Default);
                 break;
             case "messagepack": // contractless: public POCOs need no attributes; plain MessagePack, reads JSON rows too
-                services.AddRabbitMqOutboxSerializer();
+                services.AddRabbitMqOutboxSerializer(legacySerializer: LegacyJson());
                 break;
             case "messagepack-lz4": // LZ4 per payload from 1 KiB up; worth it for repetitive text only
-                services.AddRabbitMqOutboxSerializer(useLz4: true);
+                services.AddRabbitMqOutboxSerializer(useLz4: true, legacySerializer: LegacyJson());
                 break;
             case "messagepack-native": // .NET-only layout for Guid, decimal and DateTime: smaller, not portable
-                services.AddMessagePackOutboxSerializer(resolver: MessagePackOutboxResolver.Native, legacySerializer: new SystemTextJsonOutboxSerializer(json));
+                services.AddMessagePackOutboxSerializer(resolver: MessagePackOutboxResolver.Native, legacySerializer: LegacyJson());
                 break;
             case "memorypack": // needs [MemoryPackable] contracts; members are append-only
                 services.AddMemoryPackSerializer();
@@ -44,6 +44,9 @@ public static class BillingSerializers
                 ThrowHelper.ThrowInvalidOperationException($"Billing:Serializer '{name}' is not one of json, messagepack, messagepack-lz4, messagepack-native, memorypack, zstd-memorypack.");
                 break;
         }
+
+        SystemTextJsonOutboxSerializer LegacyJson() =>
+            SystemTextJsonOutboxSerializer.CreateSourceGenerated(json, SampleOutboxJsonContext.Default);
     }
 
     private static byte[] ReadDictionary() => File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, DictionaryFile));

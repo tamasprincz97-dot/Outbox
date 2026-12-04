@@ -24,7 +24,8 @@ builder.Services.AddOutboxListenNotify(notifyDataSource);
 // The interceptor serializes pending messages at SaveChanges and adds them to the same save, so the order row and the
 // outbox row commit together or not at all. AddOutboxWriter registers the serializer and the interceptor, which takes the
 // registered notifier; UseOutbox attaches it to the context.
-builder.Services.AddOutboxWriter(o => o.Serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+builder.Services.AddOutboxWriter(o => o.Serializer = SystemTextJsonOutboxSerializer.CreateSourceGenerated(
+    new JsonSerializerOptions(JsonSerializerDefaults.Web), SampleOutboxJsonContext.Default));
 // Samples:PooledDbContextFactory picks the context factory: false (the default) AddDbContextFactory, which also registers
 // OrdersDbContext as a scoped service for the endpoints; true AddPooledDbContextFactory, which reuses context instances and
 // registers no scoped context, so the endpoints get one leased from the pool. The interceptor keys its pending messages

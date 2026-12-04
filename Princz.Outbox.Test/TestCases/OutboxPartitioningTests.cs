@@ -195,7 +195,9 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
     public async Task AddOutboxPartitioning_SetsPartitioningOnTheStoresOfBothPaths_WithDetachTimeoutFromPublishBatchTimeout()
     {
         using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+#pragma warning disable CS0618 // Verify compatibility with existing Lanes configurations.
         foreach (var connections in new[] { OutboxDispatchConnections.Pooled, OutboxDispatchConnections.Lanes })
+#pragma warning restore CS0618
         {
             var npgsql = new ServiceCollection();
             npgsql.AddLogging();

@@ -1,6 +1,50 @@
 # Unreleased
 
-Changes after the `v0.1.0` tag (`7eca285`). The packaging below is prepared for 0.1.1; nothing here is published.
+Changes after the `v0.1.1` tag (`aadb59a`).
+
+- Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
+  transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
+  commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations
+  throw `NotSupportedException` until they add it) returns an `IInboxBatchProcessingSession` whose `NewMessageIds` are
+  the deliveries to process. `InboxBatchConsumer<T>` is the MassTransit wrapper (`IConsumer<Batch<T>>`), and
+  `NpgsqlInbox.TryClaimManyAsync` claims a group on a transaction the caller owns. The group is atomic: a failing
+  handler rolls back every marker of it. Measured end to end on one Windows workstation with local Docker services
+  (2026-12-04, two runs per row, durable commits; a lead): RabbitMQ at 8 KiB went from about 470 msg/s with one serial
+  consumer to about 3,300 with 16 concurrent consumers and to about 5,750 with 8 consumers processing groups of up to
+  16, both with `ConcurrentBatches = 4`; Kafka at 4 KiB went from about 390 to about 5,500. See the
+  [guide](../guide.md#processing-deliveries-in-groups).
+- Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
+  classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
+- Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from
+  the last observed message timestamp, including during a database refresh failure.
+- Added (inbox): an explicit EF helper runs a handler in the caller's transaction. Acknowledge delivery after
+  the caller commits. Conflicting inbox provider registrations now report an error.
+- Added (inbox): opt-in PostgreSQL lock-wait timeout for claiming a marker. A timeout throws
+  `InboxClaimTimeoutException` and the delivery can be retried.
+- Fixed (worker): dispatch rejects non-singleton dispatcher registrations before using the dispatcher.
+- Fixed (outbox writers): the declared message type must match the runtime type in all built-in units of work and
+  the EF Core save interceptor. Passing a derived event through a base type or interface now throws
+  `ArgumentException` before serialization or buffering. Pass the event as its concrete type.
+- Fixed (inbox): consumer IDs now use stable names for arrays of generic types, including nested array
+  arguments. IDs for affected consumer types change on upgrade. If a deployment uses these types, existing
+  inbox markers retain their old consumer IDs and will not deduplicate redeliveries under the new IDs.
+- Fixed (inbox): once the handler has returned, the inbox commit is no longer canceled by the delivery token. A
+  shutdown that canceled right after a successful handler rolled back its finished work and ran it again on redelivery.
+- Changed (behaviour, events): a copy of an `OutboxEvent` made with `with` gets a new `OutboxMessageId`. It kept the
+  original's id, so the inbox dropped the copy as a duplicate. Set the id in the same expression to keep it:
+  `e with { OutboxMessageId = e.OutboxMessageId }`.
+- Deprecated: use `OutboxDispatchConnections.Pooled` in the store registration and dispatch data source settings.
+  Leave `RabbitMqOutboxPublisherOptions.ZeroCopyBody` unset to use the default copy path. Both legacy settings
+  remain supported through 0.2.0.
+
+- Fixed (options validation): values that passed validation and then failed inside a worker are rejected at start.
+  `PollInterval`, `CleanupInterval` and `RetryPollInterval` must be at least 1 ms (`PeriodicTimer` throws below that and
+  stopped the hosted service). The three retention durations must be at most the new
+  `OutboxOptions.MaxRetentionDuration`, 36,500 days (`TimeSpan.MaxValue` made every cleanup cycle throw, so nothing was
+  purged and partitions were not maintained). `ChargeUnavailableAfter` must be positive when set (zero charged a retry to
+  every unavailable fresh batch after the first).
+
+# 0.1.1 (2026-12-03)
 
 - Changed (behaviour, outbox completion): the default completion is `OutboxCompletion.MarkProcessed` again, the default
   before 0.1.0. The library targets 4-8 KB messages (a MassTransit envelope around a domain message), where marking

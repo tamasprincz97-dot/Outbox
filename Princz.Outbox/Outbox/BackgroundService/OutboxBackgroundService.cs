@@ -122,27 +122,33 @@ internal sealed class OutboxBackgroundService(
     }
 
     private static readonly TimeSpan OldestPendingRefreshInterval = TimeSpan.FromSeconds(5);
-    private DateTimeOffset _oldestPendingRefreshedAt = DateTimeOffset.MinValue;
+    private long? _oldestPendingRefreshTimestamp;
 
     /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask RefreshOldestPendingAgeAsync(CancellationToken ct)
     {
         if (store is null) return;
-        var now = _timeProvider.GetUtcNow();
-        if (now - _oldestPendingRefreshedAt < OldestPendingRefreshInterval) return;
-        _oldestPendingRefreshedAt = now;
+        var now = _timeProvider.GetTimestamp();
+        if (_oldestPendingRefreshTimestamp is { } last &&
+            _timeProvider.GetElapsedTime(last, now) < OldestPendingRefreshInterval)
+        {
+            return;
+        }
+        _oldestPendingRefreshTimestamp = now;
         // The poll loop waits for this query before its next wake, so a hung database may hold it up to this limit, not forever.
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(OldestPendingRefreshInterval);
         try
         {
             var (oldest, deadLetters) = await store.GetBacklogAsync(limit.Token);
-            OutboxInstrumentation.OldestPendingAgeSeconds =
-                oldest is { } written ? Math.Max(0, (now.UtcDateTime - written).TotalSeconds) : 0;
-            if (deadLetters is { } count) OutboxInstrumentation.DeadLetterCount = count;
+            OutboxInstrumentation.RecordOldestPending(oldest, _timeProvider);
+            OutboxInstrumentation.RecordDeadLetterCount(deadLetters);
         }
-        // ponytail: a failed refresh keeps the last value and is not logged; the drain hits the same database and logs it.
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
+        // Keep the last observed timestamp; the drain logs failures against the same database.
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            OutboxInstrumentation.RecordDeadLetterCount(null);
+        }
     }
 }

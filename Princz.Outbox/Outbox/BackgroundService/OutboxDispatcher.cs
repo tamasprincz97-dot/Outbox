@@ -166,12 +166,18 @@ public sealed class OutboxDispatcher(
             // unavailable would never spend a retry and, keeping its next_retry_at, would stay first and block the lane.
             // ponytail: a broker stall that the publisher reports only through publish timeouts spends one retry per due row;
             // share recent success evidence across lanes if that matters.
-            var brokerReachable = lane == OutboxReadLane.Due;
-            for (var i = 0; i < count && !brokerReachable; i++)
-                brokerReachable = outcomes[i].State == PublishState.Published;
-            if (lane == OutboxReadLane.Fresh && _options.ChargeUnavailableAfter is { } outageLimit)
-                brokerReachable = brokerReachable || FreshOutageExpired(outcomes.AsSpan(0, count), outageLimit);
-            if (lane == OutboxReadLane.Fresh && brokerReachable) Volatile.Write(ref _freshOutageSince, 0);
+            var published = false;
+            for (var i = 0; i < count && !published; i++)
+                published = outcomes[i].State == PublishState.Published;
+            var brokerReachable = lane == OutboxReadLane.Due || published;
+            if (lane == OutboxReadLane.Fresh)
+            {
+                // Only a publish ends the outage. An expired clock charges this batch and stays expired, so the batches
+                // after it are charged too instead of starting another free window.
+                if (published) Volatile.Write(ref _freshOutageSince, 0);
+                else if (_options.ChargeUnavailableAfter is { } outageLimit)
+                    brokerReachable = FreshOutageExpired(outcomes.AsSpan(0, count), outageLimit);
+            }
             var publisherUnavailable = false;
             var unknownTypes = 0;
             // Every id at once into the success array, which the loop compacts in place: successful never passes i.
@@ -422,14 +428,9 @@ public sealed class OutboxDispatcher(
             }
             // The deadline or a host stop ended the call; the results written before it stand.
             catch (OperationCanceledException) when (publishToken.IsCancellationRequested) { }
-            var abandoned = abandonToken.IsCancellationRequested;
+            // A host stop: Classify releases a send it cut short without a retry.
             for (var i = 0; i < count; i++)
-            {
-                // A host stop: a send it cut short is discarded and stays Unfinished, as in PublishAtAsync.
-                ref readonly var outcome = ref reported[i];
-                if (abandoned && outcome.Status == OutboxPublishStatus.Unavailable) continue;
-                results[i] = Classify(outcome, batch, i, alone: false, abandonToken);
-            }
+                results[i] = Classify(reported[i], batch, i, alone: false, abandonToken);
         }
         finally
         {
@@ -689,9 +690,11 @@ public sealed class OutboxDispatcher(
             case OutboxPublishStatus.Interrupted when !alone:
                 return new PublishResult(PublishState.Interrupted, null);
             // Never sent: released without a retry and not an outage. During a host stop a publisher that found itself
-            // disposed reports an outage that belongs here too.
+            // disposed reports an outage, and one whose send the stop cut short reports Unavailable: both belong here too,
+            // or a stop would spend the retries of a due row or of a batch with a published sibling.
             case OutboxPublishStatus.NotSent:
             case OutboxPublishStatus.Outage when abandonToken.IsCancellationRequested:
+            case OutboxPublishStatus.Unavailable when abandonToken.IsCancellationRequested:
                 return new PublishResult(alone ? PublishState.Interrupted : PublishState.Unfinished, null);
             // Released without spending a retry, so this text is never stored.
             case OutboxPublishStatus.Outage:

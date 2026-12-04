@@ -29,6 +29,61 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     [Fact]
+    public void InboxRegistration_AllowsTheSameConfigurationAndRejectsConflicts()
+    {
+        using var source = NpgsqlDataSource.Create(Unused);
+        using var other = NpgsqlDataSource.Create(Unused);
+
+        var direct = new ServiceCollection();
+        direct.AddNpgsqlInboxServices(source);
+        direct.AddNpgsqlInboxServices(source, lockWaitTimeout: null);
+        Assert.Single(direct, static service => service.ServiceType == typeof(IInboxRepository));
+        Assert.Throws<InvalidOperationException>(() => direct.AddNpgsqlInboxServices(other));
+        Assert.Throws<InvalidOperationException>(() => direct.AddNpgsqlInboxServices(source, TimeSpan.FromSeconds(1)));
+        Assert.Throws<InvalidOperationException>(() => direct.AddInboxServices<FirstMicroserviceDbContext>());
+
+        var ef = new ServiceCollection();
+        ef.AddInboxServices<FirstMicroserviceDbContext>();
+        ef.AddInboxServices<FirstMicroserviceDbContext>();
+        Assert.Single(ef, static service => service.ServiceType == typeof(IInboxRepository));
+        Assert.Throws<InvalidOperationException>(() => ef.AddInboxServices());
+        Assert.Throws<InvalidOperationException>(() => ef.AddNpgsqlInboxServices(source));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new ServiceCollection().AddInboxServices(TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void DispatcherRegistration_RejectsAPreexistingScopedDispatcher()
+    {
+        var services = new ServiceCollection();
+        services.AddScoped<OutboxDispatcher>();
+        var exception = Assert.Throws<InvalidOperationException>(() => services.AddOutboxDispatcher());
+        Assert.Contains("OutboxDispatcher must be registered as a singleton", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Pipeline_RejectsAScopedDispatcher_EvenWithoutContainerScopeValidation()
+    {
+        await using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IOutboxSerializer>(new SystemTextJsonOutboxSerializer(new()));
+        services.AddNpgsqlOutboxServices(source);
+        services.AddSingleton<IOutboxPublisher, UnusedPublisher>();
+        services.AddScoped<OutboxDispatcher>();
+        await using var provider = services.BuildServiceProvider();
+        var pipeline = provider.GetRequiredService<OutboxPipeline>();
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await pipeline.DispatchAsync());
+        Assert.Contains("OutboxDispatcher must be registered as a singleton", error.Message, StringComparison.Ordinal);
+    }
+
+    private sealed class UnusedPublisher : IOutboxPublisher
+    {
+        public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+    }
+
+    [Fact]
     public async Task ProducerAndStore_DefaultRegistrationDoesNotRequireExplicitOptionsConfiguration()
     {
         using var source = NpgsqlDataSource.Create("Host=localhost;Database=unused;Username=unused");
@@ -42,6 +97,7 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     // null: no AddOutboxCompletion call, so the default (MarkProcessed, since 0.1.1). DeleteMessage was the 0.1.0 default.
+#pragma warning disable CS0618 // Verify compatibility with existing Lanes configurations.
     public static TheoryData<OutboxDispatchConnections, Type, OutboxCompletion?> ConnectionsAndCompletion() => new()
     {
         { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), null },
@@ -51,6 +107,8 @@ public class OutboxRegistrationCompatibilityTests
         { OutboxDispatchConnections.Pooled, typeof(NpgsqlPooledOutboxStore), OutboxCompletion.DeleteInline },
         { OutboxDispatchConnections.Lanes, typeof(NpgsqlLaneOutboxStore), OutboxCompletion.DeleteInline },
     };
+
+#pragma warning restore CS0618
 
     [Theory]
     [MemberData(nameof(ConnectionsAndCompletion))]
@@ -110,7 +168,9 @@ public class OutboxRegistrationCompatibilityTests
 
     [Theory]
     [InlineData(OutboxDispatchConnections.Pooled)]
+#pragma warning disable CS0618 // Verify compatibility with existing Lanes configurations.
     [InlineData(OutboxDispatchConnections.Lanes)]
+#pragma warning restore CS0618
     public async Task NpgsqlPath_WithTheLayoutMarker_GivesTheStoreWriterAndRetentionTheSplitStatements(OutboxDispatchConnections connections)
     {
         using var source = NpgsqlDataSource.Create(Unused);

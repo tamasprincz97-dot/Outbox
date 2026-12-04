@@ -1,6 +1,6 @@
 ﻿using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
+using Princz.Outbox.Persistence.Npgsql;
 
 namespace Princz.Outbox.Persistence.EFCore;
 
@@ -14,24 +14,34 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// The repository shares the scope's context, so a failed attempt clears that context's change tracker, including
     /// entities the caller tracked; use <see cref="AddInboxServices{TDbContext}(IServiceCollection)"/> for a dedicated context.
     /// </summary>
-    public static IServiceCollection AddInboxServices(this IServiceCollection services)
+    public static IServiceCollection AddInboxServices(this IServiceCollection services) => AddInboxServices(services, null);
+
+    /// <summary>Registers a shared EF context inbox with an optional lock-wait timeout for claiming a marker.</summary>
+    public static IServiceCollection AddInboxServices(this IServiceCollection services, TimeSpan? lockWaitTimeout)
     {
-        services.TryAddScoped<IInboxRepository>(static sp =>
-            new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false));
-        return services;
+        var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
+        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxServiceCollectionExtensions), null, milliseconds,
+            ServiceDescriptor.Scoped<IInboxRepository>(sp =>
+                new EFCoreInboxRepository<OutboxDbContext>(sp.GetRequiredService<OutboxDbContext>(), ownsContext: false, milliseconds)));
     }
 
     /// <summary>
     /// Registers durable inbox processing through a dedicated factory-created context.
     /// </summary>
     public static IServiceCollection AddInboxServices<TDbContext>(this IServiceCollection services)
+        where TDbContext : DbContext, IOutboxDbContext =>
+        AddInboxServices<TDbContext>(services, null);
+
+    /// <summary>Registers a factory-created EF context inbox with an optional lock-wait timeout for claiming a marker.</summary>
+    public static IServiceCollection AddInboxServices<TDbContext>(this IServiceCollection services, TimeSpan? lockWaitTimeout)
         where TDbContext : DbContext, IOutboxDbContext
     {
-        services.TryAddScoped<IInboxRepository>(static sp =>
-        {
-            var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
-            return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext());
-        });
-        return services;
+        var milliseconds = NpgsqlInboxInsert.ValidateLockWaitTimeout(lockWaitTimeout);
+        return InboxRepositoryRegistration.Add(services, typeof(EFCoreInboxRepository<TDbContext>), null, milliseconds,
+            ServiceDescriptor.Scoped<IInboxRepository>(sp =>
+            {
+                var factory = sp.GetRequiredService<IDbContextFactory<TDbContext>>();
+                return new EFCoreInboxRepository<TDbContext>(factory.CreateDbContext(), lockWaitMilliseconds: milliseconds);
+            }));
     }
 }

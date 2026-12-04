@@ -27,10 +27,10 @@ builder.Services.AddBillingSerializer(billing["Serializer"] ?? "zstd-memorypack"
 // The business data source: writers and the inbox use it, so saved messages are as durable as the business transaction.
 await using var dataSource = NpgsqlDataSource.Create(connectionString);
 // The dispatcher's own data source. Its outcome commits do not wait for the disk: a crash can forget the last outcomes, so
-// a message can be published again, which at-least-once consumers handle anyway. With Lanes, one connection per lane
-// stays open with its statements prepared; the settings size the pool for ConcurrentBatches + 1 (the retry lane).
+// a message can be published again, which at-least-once consumers handle anyway. The pool keeps one warm connection
+// per concurrent fresh batch and one for the retry lane.
 const int concurrentBatches = 2;
-var dispatch = new NpgsqlDataSourceBuilder(connectionString).UseOutboxDispatchSettings(concurrentBatches, OutboxDispatchConnections.Lanes);
+var dispatch = new NpgsqlDataSourceBuilder(connectionString).UseOutboxDispatchSettings(concurrentBatches, OutboxDispatchConnections.Pooled);
 dispatch.ConnectionStringBuilder.Options = "-c synchronous_commit=off";
 await using var dispatchDataSource = dispatch.Build();
 
@@ -45,7 +45,7 @@ builder.Services.AddOutboxPartitioning();                             // must ma
 // Completion: the DeleteMessage opt-in (the library default is MarkProcessed since 0.1.1). This sample shows it: no
 // history, so read published counts from the metrics; smoke.sh checks that the billing outbox keeps no row.
 builder.Services.AddOutboxCompletion(OutboxCompletion.DeleteMessage);
-builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode, dispatchDataSource, OutboxDispatchConnections.Lanes);
+builder.Services.AddNpgsqlOutboxServices(dataSource, writerMode, dispatchDataSource, OutboxDispatchConnections.Pooled);
 builder.Services.AddNpgsqlInboxServices(dataSource);
 builder.Services.Configure<OutboxOptions>(options =>
 {

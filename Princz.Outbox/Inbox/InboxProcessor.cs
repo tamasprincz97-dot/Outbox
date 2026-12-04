@@ -70,7 +70,10 @@ public static class InboxProcessor
     /// <param name="handler">The business work; runs only in an attempt that claimed the marker. Pass a static lambda.</param>
     /// <param name="state">Passed to <paramref name="handler"/> unchanged, so the handler needs no closure.</param>
     /// <param name="logger">Receives the message-id scope and the duplicate entry, under its own category.</param>
-    /// <param name="ct">Cancels the claim, the handler and the commit; the delivery then fails.</param>
+    /// <param name="ct">
+    /// Cancels the claim and the handler; the delivery then fails. Once the handler has returned, the commit runs to completion
+    /// regardless, so a cancellation at that point does not discard finished work.
+    /// </param>
     /// <exception cref="ArgumentNullException"><paramref name="repository"/>, <paramref name="handler"/> or <paramref name="logger"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="messageId"/> is <see cref="Guid.Empty"/>.</exception>
     public static ValueTask ProcessAsync<TState>(IInboxRepository repository, Guid messageId, int consumerId,
@@ -112,7 +115,9 @@ public static class InboxProcessor
             {
                 // Session disposal rolls back the marker and enlisted writes after a failed handler or commit.
                 await attempt.Handler(attempt.State, session, ct);
-                await session.CommitAsync(ct);
+                // The handler finished its work: a cancellation from here on would roll it back and run it again on
+                // redelivery, so the commit is not cancelable.
+                await session.CommitAsync(CancellationToken.None);
             }
             finally
             {
@@ -121,6 +126,83 @@ public static class InboxProcessor
             }
         }
     }
+
+    /// <summary>
+    /// Processes a group of deliveries in one database transaction: one statement claims every dedup marker, the handler
+    /// runs once for the group, and one commit covers the markers and the handler's writes. Against one transaction and one
+    /// durable commit per delivery, a group of N costs one round trip for the markers and one commit. Acknowledge every
+    /// delivery of the group only after the returned task completes successfully.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The handler processes the deliveries whose ids are in <see cref="IInboxBatchProcessingSession.NewMessageIds"/> and
+    /// skips the others, which are duplicates. It does not run when no id is new. A redelivered or repeated id counts in
+    /// <see cref="OutboxInstrumentation.InboxDuplicatesDetected"/>; <see cref="OutboxInstrumentation.InboxHandlerDuration"/>
+    /// records one value for the group.
+    /// </para>
+    /// <para>
+    /// The group is atomic: when the claim, the handler or the commit throws, every marker and every enlisted write rolls
+    /// back and the exception propagates. Do not acknowledge any delivery of the group then. To get past one failing
+    /// message, process the group's deliveries one at a time with <see cref="ProcessAsync{TState}"/>. A group holds its
+    /// markers and row locks until the commit, so keep groups small enough to commit quickly. Retries, cancellation and
+    /// session ownership are as for <see cref="ProcessAsync{TState}"/>.
+    /// </para>
+    /// </remarks>
+    /// <typeparam name="TState">What the handler needs besides the session, such as the deliveries.</typeparam>
+    /// <param name="repository">The inbox repository of the deliveries' scope.</param>
+    /// <param name="messageIds">The outbox ids of the deliveries. None is <see cref="Guid.Empty"/>. Not kept after the call.</param>
+    /// <param name="consumerId">The consumer half of the dedup key, the same for every delivery to this consumer.</param>
+    /// <param name="handler">The business work for the new deliveries. Pass a static lambda.</param>
+    /// <param name="state">Passed to <paramref name="handler"/> unchanged.</param>
+    /// <param name="ct">Cancels the claim and the handler. Once the handler has returned, the commit runs to completion.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="repository"/>, <paramref name="messageIds"/> or <paramref name="handler"/> is null.</exception>
+    /// <exception cref="ArgumentException">An id is <see cref="Guid.Empty"/>.</exception>
+    public static ValueTask ProcessBatchAsync<TState>(IInboxRepository repository, Guid[] messageIds, int consumerId,
+        Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> handler, TState state,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(repository);
+        ArgumentNullException.ThrowIfNull(messageIds);
+        ArgumentNullException.ThrowIfNull(handler);
+        if (Array.IndexOf(messageIds, Guid.Empty) >= 0)
+        {
+            ThrowHelper.ThrowArgumentException(nameof(messageIds),
+                "A message id is Guid.Empty. Give every message its own id, for example Guid.CreateVersion7().");
+        }
+
+        return messageIds.Length == 0
+            ? ValueTask.CompletedTask
+            : repository.ExecuteProcessingAsync(static (attempt, token) => AttemptBatchAsync(attempt, token),
+                new BatchAttempt<TState>(repository, messageIds, consumerId, handler, state), ct);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private static async ValueTask AttemptBatchAsync<TState>(BatchAttempt<TState> attempt, CancellationToken ct)
+    {
+        await using var session = await attempt.Repository.BeginBatchProcessingAsync(attempt.MessageIds, attempt.ConsumerId, ct);
+        var duplicates = attempt.MessageIds.Length - (session?.NewMessageIds.Count ?? 0);
+        if (duplicates > 0)
+            OutboxInstrumentation.InboxDuplicatesDetected.Add(duplicates);
+        if (session is null)
+            return;
+
+        var histogram = OutboxInstrumentation.InboxHandlerDuration;
+        var handlerStarted = histogram.Enabled ? Stopwatch.GetTimestamp() : 0;
+        try
+        {
+            await attempt.Handler(attempt.State, session, ct);
+            // As for one delivery: the handler finished, so the commit is not cancelable.
+            await session.CommitAsync(CancellationToken.None);
+        }
+        finally
+        {
+            if (handlerStarted != 0)
+                histogram.Record(Stopwatch.GetElapsedTime(handlerStarted).TotalMilliseconds);
+        }
+    }
+
+    private readonly record struct BatchAttempt<TState>(IInboxRepository Repository, Guid[] MessageIds, int ConsumerId,
+        Func<TState, IInboxBatchProcessingSession, CancellationToken, ValueTask> Handler, TState State);
 
     private readonly record struct Attempt<TState>(IInboxRepository Repository, Guid MessageId, int ConsumerId,
         Func<TState, IInboxProcessingSession, CancellationToken, ValueTask> Handler, TState State, ILogger Logger);

@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using CommunityToolkit.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Data.Common;
@@ -10,7 +11,7 @@ namespace Princz.Outbox.Persistence.Npgsql;
 /// Npgsql's pool on disposal. A duplicate returns as soon as the insert reports the conflict; its rollback and the return
 /// of its connection finish in the background, so the connection stays busy for as long as before.
 /// </summary>
-internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource) : IInboxRepository
+internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lockWaitMilliseconds = null) : IInboxRepository
 {
     private readonly NpgsqlDataSource _dataSource = dataSource;
 
@@ -22,11 +23,43 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource) : IInbo
         try
         {
             transaction = await connection.BeginTransactionAsync(ct);
-            if (await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, ct))
+            if (await NpgsqlInboxInsert.TryInsertAsync(connection, transaction, messageId, consumerId, lockWaitMilliseconds, ct))
                 return new ProcessingSession(connection, transaction);
 
             // A duplicate wrote nothing, so the caller does not wait for the rollback. The connection goes back to its pool
             // when the rollback has finished.
+            _ = EndDuplicateAsync(connection, transaction);
+            return null;
+        }
+        catch
+        {
+            try
+            {
+                if (transaction is not null)
+                    await transaction.DisposeAsync();
+            }
+            finally
+            {
+                await connection.DisposeAsync();
+            }
+            throw;
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    public async ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId,
+        CancellationToken ct = default)
+    {
+        var connection = await _dataSource.OpenConnectionAsync(ct);
+        NpgsqlTransaction? transaction = null;
+        try
+        {
+            transaction = await connection.BeginTransactionAsync(ct);
+            var claimed = await NpgsqlInboxInsertMany.InsertAsync(connection, transaction, messageIds, consumerId, lockWaitMilliseconds, ct);
+            if (claimed.Count > 0)
+                return new ProcessingSession(connection, transaction, claimed);
+
+            // Every delivery of the group is a duplicate: as for one duplicate, the rollback finishes in the background.
             _ = EndDuplicateAsync(connection, transaction);
             return null;
         }
@@ -66,11 +99,13 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource) : IInbo
         }
     }
 
-    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction) : IInboxProcessingSession
+    private sealed class ProcessingSession(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        IReadOnlySet<Guid>? newMessageIds = null) : IInboxBatchProcessingSession
     {
         private bool _disposed;
         private bool _committed;
         public DbTransaction Transaction => transaction;
+        public IReadOnlySet<Guid> NewMessageIds => newMessageIds ?? FrozenSet<Guid>.Empty;
 
         // Not async, so a commit costs no state machine of its own. A failed commit is not retried: a second call reports it.
         public ValueTask CommitAsync(CancellationToken ct = default)

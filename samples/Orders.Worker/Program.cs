@@ -44,7 +44,8 @@ await using (var channel = await connection.CreateChannelAsync())
 }
 
 // One serializer instance for the store and the publisher, so each row is sent with the content type of its format.
-var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
+var serializer = SystemTextJsonOutboxSerializer.CreateSourceGenerated(
+    new JsonSerializerOptions(JsonSerializerDefaults.Web), SampleOutboxJsonContext.Default);
 builder.Services.AddSingleton<IOutboxSerializer>(serializer);
 
 // Created at asynchronous startup, registered before the outbox helpers. RoutingKeyForType routes each type id to its own
@@ -67,9 +68,9 @@ builder.Services.AddSingleton<IOutboxPublisher>(sp => faultInjection
 
 // The dispatcher touches only the outbox tables, so the library's own OutboxDbContext is enough here: the worker needs
 // no business types. The API's migrations created those tables (SingleTable layout, the same as OutboxDbContext's).
-// Lanes: one open connection per lane (ConcurrentBatches + 1 for the retry lane), statements prepared once.
+// Pooled dispatch rents a connection for each active batch and returns it when the batch finishes.
 builder.Services.AddDbContextFactory<OutboxDbContext>(options => options.UseNpgsql(connectionString));
-builder.Services.AddOutboxServices<OutboxDbContext>(OutboxDispatchConnections.Lanes);
+builder.Services.AddOutboxServices<OutboxDbContext>(OutboxDispatchConnections.Pooled);
 // Worker:Completion picks the completion mode: MarkProcessed, DeleteMessage or DeleteInline. Absent, empty or "Default"
 // registers none, so the library default (MarkProcessed, since 0.1.1) applies. This project's appsettings.json sets it too: the
 // sample shows processed history and its retention (below), smoke.sh waits for processed_on_utc and replays a row by

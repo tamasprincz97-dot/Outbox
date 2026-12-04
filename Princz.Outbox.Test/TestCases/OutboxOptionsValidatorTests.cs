@@ -100,7 +100,60 @@ public class OutboxOptionsValidatorTests
         var result = Validator.Validate(null, options);
 
         Assert.True(result.Failed);
-        Assert.Equal($"{option} must be positive.", result.FailureMessage);
+        Assert.Equal($"{option} must be at least 1 millisecond.", result.FailureMessage);
+    }
+
+    // PeriodicTimer truncates to whole milliseconds and throws below 1, which would kill the hosted service at start.
+    [Theory]
+    [InlineData(nameof(OutboxOptions.PollInterval))]
+    [InlineData(nameof(OutboxOptions.CleanupInterval))]
+    [InlineData(nameof(OutboxOptions.RetryPollInterval))]
+    public void IntervalBelowOneMillisecond_IsRejected_AndOneMillisecondIsAllowed(string option)
+    {
+        var property = typeof(OutboxOptions).GetProperty(option)!;
+
+        var tooShort = new OutboxOptions();
+        property.SetValue(tooShort, TimeSpan.FromTicks(5000));
+        var result = Validator.Validate(null, tooShort);
+        Assert.True(result.Failed);
+        Assert.Equal($"{option} must be at least 1 millisecond.", result.FailureMessage);
+
+        var atLimit = new OutboxOptions();
+        property.SetValue(atLimit, TimeSpan.FromMilliseconds(1));
+        Assert.True(Validator.Validate(null, atLimit).Succeeded);
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(1));
+    }
+
+    // "Keep forever" as TimeSpan.MaxValue would make the cleanup cutoff (now - retention) throw on every cycle.
+    [Theory]
+    [InlineData(nameof(OutboxOptions.ProcessedRetentionDuration))]
+    [InlineData(nameof(OutboxOptions.FailedRetentionDuration))]
+    [InlineData(nameof(OutboxOptions.InboxRetentionDuration))]
+    public void RetentionAboveTheCap_IsRejected_AndTheCapIsAllowed(string option)
+    {
+        var property = typeof(OutboxOptions).GetProperty(option)!;
+
+        var forever = new OutboxOptions { InboxRetentionDuration = TimeSpan.MaxValue };
+        property.SetValue(forever, TimeSpan.MaxValue);
+        var result = Validator.Validate(null, forever);
+        Assert.True(result.Failed);
+        Assert.Contains(option, result.FailureMessage);
+
+        var atCap = new OutboxOptions { InboxRetentionDuration = OutboxOptions.MaxRetentionDuration };
+        property.SetValue(atCap, OutboxOptions.MaxRetentionDuration);
+        Assert.True(Validator.Validate(null, atCap).Succeeded);
+        _ = DateTime.UtcNow - OutboxOptions.MaxRetentionDuration;
+    }
+
+    // Zero would charge a retry to every Unavailable fresh batch after the first, dead-lettering within minutes of a stall.
+    [Fact]
+    public void ZeroChargeUnavailableAfter_IsRejected()
+    {
+        var result = Validator.Validate(null, new OutboxOptions { ChargeUnavailableAfter = TimeSpan.Zero });
+
+        Assert.True(result.Failed);
+        Assert.Equal($"{nameof(OutboxOptions.ChargeUnavailableAfter)} must be positive when set.", result.FailureMessage);
+        Assert.True(Validator.Validate(null, new OutboxOptions { ChargeUnavailableAfter = TimeSpan.FromTicks(1) }).Succeeded);
     }
 
     [Theory]

@@ -29,9 +29,11 @@ public static class EFCoreOutboxServiceCollectionExtensions
         {
             var factory = sp.GetRequiredService<IDbContextFactory<T>>();
             var layout = ModelLayout(sp, factory);
+#pragma warning disable CS0618 // Keep existing Lanes configurations working during deprecation.
             return Configure(connections == OutboxDispatchConnections.Lanes
                 ? new NpgsqlLaneOutboxStore(EFCoreOutboxStores.ConnectionTemplate(factory.CreateDbContext), Lanes(sp))
                 : new NpgsqlPooledOutboxStore(EFCoreOutboxStores.ConnectionTemplate(factory.CreateDbContext)), sp, layout);
+#pragma warning restore CS0618
         });
         AddRetention(services);
         return services.AddOutboxDispatcher();

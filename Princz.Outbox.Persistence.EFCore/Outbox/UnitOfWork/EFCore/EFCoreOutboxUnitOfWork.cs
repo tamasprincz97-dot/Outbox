@@ -38,6 +38,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
 
     public OutboxMessageEntity CreateOutboxMessageObject<TK>(TK message) where TK : IOutboxEvent
     {
+        MessageTypeHelper.EnsureExactType(message);
         var id = OutboxEventId.ForEnqueue(message, _timeProvider, _maxIdClockSkew, _maxIdAge, ref _idUpperMs);
         var serializer = _outboxSerializer.For(typeof(TK));
         var (content, encoding) = serializer.Serialize(message);

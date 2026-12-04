@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Princz.Outbox;
 
@@ -15,6 +16,7 @@ public static class OutboxServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddOutboxProcessorBackgroundService(this IServiceCollection services)
     {
+        EnsureSingletonDispatcherIfRegistered(services);
         services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
         services.TryAddSingleton<OutboxPipeline>();
         services.AddHostedService<OutboxBackgroundService>();
@@ -30,6 +32,7 @@ public static class OutboxServiceCollectionExtensions
     /// </summary>
     public static IServiceCollection AddOutboxDispatcher(this IServiceCollection services)
     {
+        EnsureSingletonDispatcherIfRegistered(services);
         services.AddOptions<OutboxOptions>();
         services.TryAddSingleton<IOutboxNotifier, OutboxNotifier>();
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
@@ -37,6 +40,15 @@ public static class OutboxServiceCollectionExtensions
         services.TryAddSingleton<OutboxDispatcher>();
         services.TryAddSingleton<OutboxPipeline>();
         return services;
+    }
+
+    private static void EnsureSingletonDispatcherIfRegistered(IServiceCollection services)
+    {
+        var dispatcher = services.LastOrDefault(static service => service.ServiceType == typeof(OutboxDispatcher) && !service.IsKeyedService);
+        if (dispatcher is { Lifetime: not ServiceLifetime.Singleton })
+        {
+            ThrowHelper.ThrowInvalidOperationException("OutboxDispatcher must be registered as a singleton. Use AddOutboxDispatcher or register a singleton dispatcher.");
+        }
     }
 
     /// <summary>
@@ -47,6 +59,14 @@ public static class OutboxServiceCollectionExtensions
     {
         var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
         services.TryAddSingleton<IOutboxSerializer>(serializer);
+        return services;
+    }
+
+    /// <summary>Registers a JSON serializer with source-generated contexts. The first serializer registration wins.</summary>
+    public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions,
+        params JsonSerializerContext[] contexts)
+    {
+        services.TryAddSingleton<IOutboxSerializer>(SystemTextJsonOutboxSerializer.CreateSourceGenerated(jsonSerializerOptions, contexts));
         return services;
     }
 

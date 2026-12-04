@@ -1,0 +1,99 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Npgsql;
+using NpgsqlTypes;
+using Princz.Outbox;
+using Princz.Outbox.Persistence.EFCore;
+using Princz.Outbox.Persistence.Npgsql;
+
+namespace Outbox.EndToEnd;
+
+internal static partial class Program
+{
+    private static void ConfigureInbox(IServiceCollection services, NpgsqlDataSource source, Settings settings)
+    {
+        TimeSpan? lockWaitTimeout = settings.InboxLockTimeoutMilliseconds == 0
+            ? null
+            : TimeSpan.FromMilliseconds(settings.InboxLockTimeoutMilliseconds);
+
+        switch (settings.Inbox)
+        {
+            case "npgsql":
+                services.AddNpgsqlInboxServices(source, lockWaitTimeout);
+                return;
+            case "ef":
+            case "ef-raw":
+                services.AddDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
+                break;
+            case "ef-pooled":
+                services.AddPooledDbContextFactory<BenchmarkInboxDbContext>(options => options.UseNpgsql(source));
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(settings), settings.Inbox, "Unknown benchmark inbox mode.");
+        }
+
+        services.AddInboxServices<BenchmarkInboxDbContext>(lockWaitTimeout);
+    }
+
+    private static async ValueTask WriteInboxBusinessAsync(IInboxProcessingSession session, BenchmarkEvent message,
+        string inboxMode, CancellationToken ct)
+    {
+        if (inboxMode is "ef" or "ef-pooled")
+        {
+            // The EF inbox session saves the tracked writes when it commits the claimed markers.
+            var context = ((IEFCoreInboxProcessingSession)session).DbContext;
+            context.Add(new InboxBusinessRow { MessageId = message.OutboxMessageId, PayloadLength = message.Text.Length });
+            return;
+        }
+
+        var transaction = (NpgsqlTransaction)session.Transaction;
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)", transaction.Connection, transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid> { NpgsqlDbType = NpgsqlDbType.Uuid, TypedValue = message.OutboxMessageId });
+        insert.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = message.Text.Length });
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async ValueTask WriteProducerBusinessAsync(IOutboxUnitOfWork unit, BenchmarkEvent[] messages,
+        CancellationToken ct)
+    {
+        var ids = new Guid[messages.Length];
+        var payloadLengths = new int[messages.Length];
+        for (var index = 0; index < messages.Length; index++)
+        {
+            ids[index] = messages[index].OutboxMessageId;
+            payloadLengths[index] = messages[index].Text.Length;
+        }
+
+        var postgres = (INpgsqlOutboxUnitOfWork)unit;
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO bench_producer (message_id, payload_length)
+            SELECT message_id, payload_length
+            FROM unnest($1::uuid[], $2::integer[]) AS business(message_id, payload_length)
+            """, postgres.Connection, postgres.Transaction);
+        insert.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
+        insert.Parameters.Add(new NpgsqlParameter<int[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Integer, TypedValue = payloadLengths });
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+
+    private sealed class BenchmarkInboxDbContext : OutboxDbContext
+    {
+        public BenchmarkInboxDbContext(DbContextOptions<BenchmarkInboxDbContext> options) : base(options) { }
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+            var business = modelBuilder.Entity<InboxBusinessRow>();
+            business.ToTable("bench_business");
+            business.HasKey(row => row.MessageId);
+            business.Property(row => row.MessageId).HasColumnName("message_id").ValueGeneratedNever();
+            business.Property(row => row.PayloadLength).HasColumnName("payload_length");
+        }
+    }
+
+    private sealed class InboxBusinessRow
+    {
+        public Guid MessageId { get; init; }
+        public int PayloadLength { get; init; }
+    }
+}

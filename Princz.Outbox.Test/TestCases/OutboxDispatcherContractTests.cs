@@ -16,10 +16,10 @@ namespace Princz.Outbox.Test.TestCases;
 
 public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, OutboxStorageLayout layout) : LayoutDbTestBase(databases, layout)
 {
-    private async Task SeedAsync(int count)
+    private async Task SeedAsync(int count, bool truncate = true)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
+        if (truncate) await db.Database.ExecuteSqlRawAsync(Tables.Truncate);
         for (var i = 0; i < count; i++)
         {
             db.OutboxMessages.Add(new OutboxMessageEntity
@@ -287,6 +287,24 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         var charged = await dispatcher.DispatchAsync();
         Assert.False(charged.PublisherUnavailable);
         Assert.Equal(2, charged.Retried);
+
+        // The broker has not recovered, so the clock stays expired: every later batch is charged at once, without another
+        // free window.
+        for (var batch = 0; batch < 3; batch++)
+        {
+            await SeedAsync(2, truncate: false);
+            var next = await dispatcher.DispatchAsync();
+            Assert.False(next.PublisherUnavailable);
+            Assert.Equal(2, next.Retried);
+        }
+
+        // A publish ends the outage: the next hanging batch starts a new clock and is not charged.
+        outcome = OutboxPublishResult.Published;
+        await SeedAsync(1, truncate: false);
+        Assert.Equal(1, (await dispatcher.DispatchAsync()).Acknowledged);
+        outcome = OutboxPublishResult.Unavailable("hangs");
+        await SeedAsync(2, truncate: false);
+        Assert.True((await dispatcher.DispatchAsync()).PublisherUnavailable);
     }
 
     private sealed class ManualClock : TimeProvider
@@ -433,6 +451,51 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
         Assert.Equal(0, (await db.OutboxMessages.SingleAsync()).RetryCount);
     }
 
+    // A per-message publisher whose send the stop cut short reports Unavailable. With a published sibling, or on the due
+    // lane, Unavailable is normally charged; during a stop it must not be.
+    [Fact]
+    public async Task HostCancellation_UnavailableBesideAPublishedSibling_SpendsNoRetry()
+    {
+        await SeedAsync(2);
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new UnavailableOnStopPublisher(firstPublishes: true);
+        using var cancellation = new CancellationTokenSource();
+        var dispatch = Dispatcher(store, publisher).DispatchAsync(cancellation.Token).AsTask();
+        await publisher.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatch);
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.OrderBy(m => m.Id).ToListAsync();
+        Assert.NotNull(rows[0].ProcessedOnUtc);
+        Assert.Null(rows[1].ProcessedOnUtc);
+        Assert.Equal(0, rows[1].RetryCount);
+        Assert.Null(rows[1].NextRetryAt);
+    }
+
+    [Fact]
+    public async Task HostCancellation_UnavailableOnTheDueLane_SpendsNoRetry()
+    {
+        await SeedAsync(1);
+        await using (var db = TestDbContextFactory.CreateDbContext())
+        {
+            await db.Database.ExecuteSqlRawAsync(
+                $"UPDATE {Tables.State} SET retry_count = 1, next_retry_at = now() - interval '1 minute'");
+        }
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = PooledStore(source);
+        var publisher = new UnavailableOnStopPublisher(firstPublishes: false);
+        using var cancellation = new CancellationTokenSource();
+        var dispatch = Dispatcher(store, publisher).DispatchAsync(OutboxReadLane.Due, cancellation.Token).AsTask();
+        await publisher.Blocked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatch);
+        // One retry was left: charging the stop would have dead-lettered the row.
+        Assert.Empty(await store.GetDeadLettersAsync(10));
+        await using var verification = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, (await verification.OutboxMessages.SingleAsync()).RetryCount);
+    }
+
     [Fact]
     public async Task PublishDeadline_DoesNotSpendRetryBudgetOfMessagesNeverAttempted()
     {
@@ -496,6 +559,21 @@ public abstract class OutboxDispatcherContractTests(LayoutDatabases databases, O
     private sealed class DelegatePublisher(Func<OutboxStoredMessage, OutboxPublishResult> outcome) : IOutboxPublisher
     {
         public ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default) => new(outcome(message));
+    }
+
+    /// <summary>Blocks until the stop, then reports the cut-short send as Unavailable instead of throwing.</summary>
+    private sealed class UnavailableOnStopPublisher(bool firstPublishes) : IOutboxPublisher
+    {
+        private int _calls;
+        public TaskCompletionSource Blocked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
+        {
+            if (firstPublishes && Interlocked.Increment(ref _calls) == 1) return OutboxPublishResult.Published;
+            Blocked.TrySetResult();
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            catch (OperationCanceledException) { }
+            return OutboxPublishResult.Unavailable("stopping");
+        }
     }
 
     private sealed class BlockingAfterFirstPublisher : IOutboxPublisher
