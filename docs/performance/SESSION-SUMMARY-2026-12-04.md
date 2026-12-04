@@ -1,5 +1,7 @@
 # Outbox end-to-end session handoff
 
+For the later Windows measurements, runtime verification, and commit scope, continue from the [local validation compaction summary](SESSION-SUMMARY-2026-12-04-local-validation.md).
+
 December 4, 2026 · Europe/Budapest. Active checkout `C:/Users/tamas/source/repos/Outbox`, branch `core-review-fixes`. The benchmark baseline is `c1ce58e6c561f5c51662ea2663c26cc286282a7a`. This handoff is a documentation-only change. The working checkout already held local changes from several sessions. Preserve them and use explicit paths when committing.
 
 ## Requests and decisions
