@@ -119,3 +119,128 @@ Both reviewers completed on the 787-line revision. The round was not clean. Both
 | codebase_details-7-3 | Codebase Details, Nit | No post-commit handler entries could make burst drain rate undefined. | Applied. Report no observed post-producer drain and leave its rate unavailable. |
 
 Status: review paused at the compaction/commit checkpoint. Runtime validation is complete for the scoped local arms. A new review round must re-resolve the latest full file before testing for convergence.
+
+## Round 8
+
+Both reviewers completed on the 823-line revision. The round was not clean. The fixes below address the runbook. No benchmark or test was started.
+
+| Finding | Reviewer and severity | Original scope and rationale | Resolution |
+| --- | --- | --- | --- |
+| codebase_details-8-1 · implementation_readiness-8-1 | Codebase Details, Blocker. Implementation Readiness, Major. | Lines 85, 128–188 and 244 could lose an attempt before Docker readiness or binary inventory finished. | Applied. Reserve and record the attempt before preflight. Record readiness, endpoint and inventory failures on the existing attempt and preserve the original pair. |
+| codebase_details-8-2 | Codebase Details, Blocker | Line 671 described E12 as shipped retention, although E12 substitutes its own timer, cadence and retention. | Applied. State the actual 30/10-second purge cadence and 60/300-second retention values, and identify the library retention implementation separately from E12's policy. |
+| codebase_details-8-3 | Codebase Details, Major | Lines 629–669 allowed a timed invocation to reuse the preview label without validating the selected server. | Applied. Require the exact container ID, configured pinned image and mapped loopback port before either timed command. The preview has its own mode and label. |
+| codebase_details-8-4 | Codebase Details, Major | Lines 274–291 relied on a manual historical EF hash check. | Applied. The loop checks both application and EF provider hashes, file counts and the relative-path inventory outside the EF provider before timing. |
+| implementation_readiness-8-2 | Implementation Readiness, Major | Lines 248–269, 364 and 674 could build into outputs shared with another session. | Applied. Use the private variant and an isolated artifacts path for correctness commands. Label the original Shipping probe as workstation-local evidence and have a fresh reproduction reference the private variant. |
+| implementation_readiness-8-3 | Implementation Readiness, Major | Lines 272 and 295 borrowed Shipping smoke fragments from different cohorts. | Applied. Capture one bulk response, save SQL and RabbitMQ baseline evidence, resolve one exact message ID, and wait for its replay outcome before checking shipment, marker, queue and counter evidence. |
+| implementation_readiness-8-4 | Implementation Readiness, Major | Lines 293–294 did not give the current-source EF build pairing or invocation. | Applied. Specify the exact control patch, private binaries, hold cap fixed within each pair, and alternate builds across five rounds. |
+| implementation_readiness-8-5 · codebase_details-8-5 | Implementation Readiness, Major. Codebase Details, Nit. | Lines 329–359 lacked the selected-contrast confirmation schedule and the two CSVs name their join columns differently. | Applied. Define the 1,500/s confirmation and 3,000/s challenge, both mate keys, and exact CSV joins. |
+| implementation_readiness-8-6 | Implementation Readiness, Major | Lines 535–579 lacked a stable last tie-break and direct fallback and confirmation commands. | Applied. Use variant order as the final tie and one shared arm command for the 750/s fallback and alternating pair schedules. |
+| implementation_readiness-8-7 | Implementation Readiness, Major if used for staging | Lines 815–823 were an inventory without exact staging boundaries. | Applied. Point to the three existing commits for exact scope and record that the completed integration supersedes this checklist. |
+| implementation_readiness-8-8 | Implementation Readiness, Nit | Lines 504–528 rebaselined the archived fixture hash on each invocation. | Applied. Save the original on first copy and check it on subsequent invocations, including confirmation. |
+
+Static validation parsed all 31 PowerShell examples. The next fresh round must review the revised document before either clean round counts toward convergence.
+
+## Round 9
+
+Both reviewers read the 987-line revision and the full shared reading list. The round was not clean.
+
+| Finding | Reviewer and severity | Original scope and rationale | Resolution |
+| --- | --- | --- | --- |
+| codebase_details-9-1 | Codebase Details, Blocker | Lines 595–628 relied on the local codec edits for `--json-bytes`. The committed Python driver and DLL at `96b6d60` only support `--chars`. | Applied. Bind the component executable and Python driver to the same clean published `f6ce56e` revision and retain the binary inventory. Keep the current-branch E2E pair separate. |
+| implementation_readiness-9-1 · codebase_details-9-2 | Both, Major | Lines 292–338 ran the replay reset before the operator could save the baseline. A fresh process can lack the duplicate counter key. | Applied. Separate the preparation and reset commands, require saved baseline evidence, and define the missing key as zero for that fresh process. |
+| implementation_readiness-9-2 · codebase_details-9-3 | Both, Major | Lines 462–485 scheduled both storage and tuning despite instructing the operator to select one. | Applied. Validate the selected kind and run only its block. |
+| implementation_readiness-9-3 | Implementation Readiness, Major | Lines 375–398 left the source selection and runner path implicit. The runbook's original baseline lacked the savepoint patch. | Applied. Pin both variants to `96b6d60`, require an absolute runner path and verified single-method control delta. |
+| implementation_readiness-9-4 | Implementation Readiness, Major for cross-environment comparisons | Lines 531–553 did not distinguish stock PostgreSQL and the logical fixture's effective settings. | Applied. Compare wake modes within the same logical fixture and explicitly scope the stock results to their own server configuration. |
+| codebase_details-9-4 | Codebase Details, Major | Lines 734–751 varied Kafka cadence 0 and 1 with a one-record poll, in which both commit every record. | Applied. Treat those cells as an A/A offset-frequency control. |
+| codebase_details-9-5 | Codebase Details, Major | Lines 773 and 848 described E12 p99 without accounting for late receipts excluded after the pre-settlement snapshot. | Applied. Label the metric as pre-settlement observed receipts and require complete measured-cohort coverage for a whole-cohort claim. |
+
+Static validation parsed all 32 PowerShell examples on the revised document. The paired run schedules remain unexecuted.
+
+## Round 10
+
+Both reviewers read the full 1,015-line revision and the shared reading list. The round was not clean.
+
+| Finding | Reviewer and severity | Original scope and rationale | Resolution |
+| --- | --- | --- | --- |
+| codebase_details-10-1 · implementation_readiness-10-1 | Codebase Details, Blocker. Implementation Readiness, Major. | Line 801 implied a measurement-end receipt cutoff. E12 filters commit timestamps to the window and reads the live receipt ledger during early settlement, excluding receipts that arrive after that read. | Applied. Describe the observed subset, including possible post-window receipts. A complete-cohort comparison requires evidence not emitted by E12's standard artifacts. |
+| codebase_details-10-2 | Codebase Details, secondary clarification | Line 876 divided server WAL sampled across bracketing LSN reads by commits inside the measurement window. | Applied. Label the per-event measure approximate and retain matched numerator and foreign-activity requirements. |
+
+The readiness reviewer verified the corrected E12 language against the implementation. All 32 PowerShell examples passed syntax parsing. The timing recipes themselves remain unexecuted.
+
+## Round 11 and compaction checkpoint
+
+Both reviewers completed the 1,015-line revision and the full shared reading list. The round was not clean. The user requested a compaction handoff. The findings below are recorded for resolution after that checkpoint.
+
+| Finding | Reviewer and severity | Original scope and rationale | Proposed repair |
+| --- | --- | --- | --- |
+| codebase_details-11-1 | Codebase Details, Major | Lines 55–83 and 198–235 capture a build inventory and detect within-arm changes, but never compare each arm with the build inventory. The matrix runner hashes once before executing multiple arms. | Canonicalize inventories by relative path and SHA-256. Match every direct arm to its variant's build manifest. Verify the matrix binary inventory for each arm or require an isolated immutable artifact and record matching before/after hashes for each paired invocation. A mismatch invalidates the pair. |
+| implementation_readiness-11-1 | Implementation Readiness, Major | Lines 659–689 and 747–759 permit a fully reconciled pace failure to count as a valid Kafka or codec pair, without ruling out a confirmed matched-load p99 ranking. | Require both arms to pass the pace screen in each of five valid confirmation pairs before making that ranking. Record misses and their admitted-cohort latency without promoting them to confirmed same-load comparisons. |
+| implementation_readiness-11-2 | Implementation Readiness, Major for isolated partition attribution | Lines 869–876 disclose a 30-second purge cadence for plain tables versus 10 seconds for partitioned tables. The proposed outcomes can still be read as isolated partition effects. | State that these metrics compare layout and retention policy together. Reserve an isolated partition effect for a matched-cadence comparison. |
+| implementation_readiness-11-3 | Implementation Readiness, Nit | Lines 895–899 and 959–975 tell a different terminal to sample the fresh trace attempt before launch, but leave the path and directory creation to the later block. | Allocate and share the same absolute attempt directory in the controller before either process starts. Require the first timestamped PostgreSQL sample before launching the trace. |
+| codebase_details-11-2 | Codebase Details, scope-limited readiness | Line 801 correctly limits p99 to the observed receipt subset. A complete cohort needs per-ID event times beyond the aggregate E12 artifacts. | Keep the current subset boundary and defer the complete-cohort comparison until the additional capture exists. |
+
+Two successive clean rounds have yet to be established. Resume with these pending findings, re-resolve the latest full file, and use fresh reviewers. [Compaction handoff](SESSION-SUMMARY-2026-12-04-merge-review.md)
+
+### Round 11 resolutions (2026-12-06)
+
+| Finding | Resolution |
+| --- | --- |
+| codebase_details-11-1 | Applied. The build step writes a canonical `build-inventory.csv` (relative path and SHA-256) next to each snapshot and marks the snapshot read-only. `Invoke-PinnedArm` compares each arm's starting inventory with it and marks a mismatch `invalid-artifact`; only the retained EF binaries skip this with `-Historical`, because they carry their own fixed inventory check. After every matrix series, `Assert-MatrixInventories` compares each invocation's `manifest.json` inventory with the build inventory, and `Assert-BuildInventory` checks the snapshot afterwards. |
+| implementation_readiness-11-1 | Applied. A confirmed same-load p99 ranking (codec, Kafka setting, Kafka client) needs both arms to pass the pace screen in each of the five valid pairs. A pace miss stays a valid pace result with its admitted-cohort latency recorded, and the ranking steps down a rate or stays open. |
+| implementation_readiness-11-2 | Applied. Plain-versus-partitioned E12 results are reported as layout and retention policy together; the cadence is hard-coded in the harness, so an isolated partition effect needs a code change. |
+| implementation_readiness-11-3 | Applied. The controller allocates the attempt directory, publishes its absolute path in `current-pause-attempt.txt`, and waits for the first timestamped sample before the traced block runs. |
+| codebase_details-11-2 | No change. The observed-subset boundary stays; the complete-cohort comparison waits for extra capture. |
+
+All 34 PowerShell fences parse. Round 12 starts with fresh reviewers against the 1,081-line revision.
+
+## Round 12
+
+Fresh reviewers read the 1,081-line revision and the shared reading list. Both confirmed the round-11 fixes against `run-matrix.ps1` and the E12 source. The round was not clean.
+
+| Finding | Reviewer and severity | Problem | Resolution |
+| --- | --- | --- | --- |
+| codebase_details-12-1 · implementation_readiness-12-1 | Both, Major | `-PlanOnly` and early-preflight manifests have `binary = $null` and sit under the same fixed output roots as timed runs, so `Assert-MatrixInventories` would invalidate valid evidence. | Applied. Plan-only manifests are skipped; a timed manifest without `binary` is reported as `failed-preflight`, not an artifact mismatch. |
+| codebase_details-12-2 · implementation_readiness-12-2 | Both, Major / Minor | The current-source EF block puts two builds under one `$efRoot`. | Applied. The block checks each variant's directories against its own build, and the general rule requires one build per checked root. |
+| codebase_details-12-3 | Codebase Details, Major | `run-matrix.ps1` throws when an arm fails to reconcile; inside a loop this stops the mate and later rounds. The replacement-control `$LASTEXITCODE` check was dead. | Applied. `Invoke-MatrixLogged` records a failed invocation in `failed-matrix-invocations.csv` and continues; the EF and storage/tuning loops use it. The dead check is removed. |
+| implementation_readiness-12-3 | Implementation Readiness, Minor | The per-arm inventory rule did not cover E12, the codec driver or the FIFO micro builds. | Applied. The rule is scoped to E2E harness arms; the other binaries are re-hashed after their series against the inventory saved at build. |
+| implementation_readiness-12-4 | Implementation Readiness, Nit | "Proves it was not changed between arms" overclaims. | Applied. It now says the checks detect a persistent change; a change undone between arms is not observable. |
+| codebase_details-12-4 | Codebase Details, Nit | The pause diagnostic hand-rolled its inventory check without comparing path sets. | Applied. It uses `Get-PinnedArmInventory` and `Compare-Object -Property path,sha256`. |
+
+All 35 PowerShell fences parse. The new helpers were exercised on a temporary directory: plan-only and preflight manifests are skipped, a matching run passes, a changed file is detected, and a failed invocation is logged while the loop continues. Round 13 starts with fresh reviewers against the 1,112-line revision.
+
+## Round 13
+
+Fresh reviewers read the 1,112-line revision. Both confirmed the round-12 fixes against `run-matrix.ps1`, including `Invoke-MatrixLogged` scoping and the plan-only skip. The round was not clean.
+
+| Finding | Reviewer and severity | Problem | Resolution |
+| --- | --- | --- | --- |
+| implementation_readiness-13-1 · codebase_details-13-1 | Both, Minor | The E12, codec and FIFO micro inventory rule existed only as prose: E12 had no build or inventory, codec and micro never re-checked, and micro captured its inventory after the lock check ran. | Applied. New `Assert-SavedInventory`; an E12 build step saves its inventory; micro captures before the first run; the codec, E12 and micro blocks end with the check. |
+| implementation_readiness-13-2 · codebase_details-13-2 | Both, Nit / Minor | Only the EF block ran the inventory checks after a matrix series. | Applied. New `Assert-SeriesInventory <root>` for the `$base` build; every screen block, the follow-up loop and the replacement control end with it. |
+| codebase_details-13-3 | Codebase Details, possible Minor | The manifest's `startedAt` went through a JSON date round trip and could differ from Docker's nine-digit text by a tick. | Applied. The pause diagnostic compares the live text with the raw `StartedAt` in the control's `docker-<service>.json`. |
+| codebase_details-13-4 | Codebase Details, Nit | The replacement pause control is a timed call without `-PlanOnly`. | Applied. Labelled execution-only. |
+
+All 35 PowerShell fences parse. Round 14 starts with fresh reviewers against the 1,154-line revision.
+
+## Round 14
+
+Fresh reviewers read the 1,154-line revision. Both confirmed the round-13 fixes against the code (E12 build output, saved inventories, raw `StartedAt`). The round was not clean; every finding was Minor or Nit.
+
+| Finding | Reviewer and severity | Problem | Resolution |
+| --- | --- | --- | --- |
+| implementation_readiness-14-1 | Implementation Readiness, Minor | The screen blocks called the matrix directly, so a failed arm's throw skipped the next invocation and the closing inventory check. | Applied. All seven screen invocations run through `Invoke-MatrixLogged`. |
+| codebase_details-14-1 | Codebase Details, Minor | `Assert-MatrixInventories` passed silently on a root holding only previews or failed preflights; the preview-only `05-wakeup` was in a post-execution check. | Applied. The check throws when no executed invocation was compared; `05-wakeup` is dropped from the post-execution check. |
+| implementation_readiness-14-2 | Implementation Readiness, Minor | The E12 build named no revision and had no clean-checkout guard. | Applied. Pinned to `96b6d60` with the same `rev-parse`/`status --porcelain` guard as the codec block. E12 sources are unchanged between `96b6d60` and the working tree. |
+| implementation_readiness-14-3 · codebase_details-14-2 | Both, Nit | The micro inventory is captured before the first run, not at build. | Applied. The text says so and asks to keep the build output untouched until the capture. |
+
+All 35 PowerShell fences parse. Round 15 starts with fresh reviewers against the 1,175-line revision.
+
+## Round 15
+
+Fresh reviewers read the 1,175-line revision. Both confirmed the round-14 fixes (`Invoke-MatrixLogged` scoping and the seven wrapped invocations, the E12 pin and guard, the micro wording). Both raised the same regression that the round-14 zero-compared throw introduced. No Blocker or Major.
+
+| Finding | Reviewer and severity | Problem | Resolution |
+| --- | --- | --- | --- |
+| implementation_readiness-15-1 · codebase_details-15-1 | Both, Minor | One failed-preflight root stopped the closing check, so later roots and the snapshot went unchecked. | Applied. `Test-MatrixInventories` returns a status per manifest without throwing. `Assert-SeriesInventory` takes several roots, warns about each `failed-preflight`, always checks the snapshot, and throws once at the end for any `invalid-artifact`, a changed snapshot, or no executed invocation. The EF block checks both variants and then throws once. |
+| implementation_readiness-15-2 · codebase_details-15-1 | Both, Minor | The closing checks threw on preview-only roots, although the runbook says to keep `-PlanOnly` during preparation. | Applied. A setup flag `$executing = $false` guards every closing check; the operator sets it to `$true` together with removing `-PlanOnly`. The "skipped" wording is corrected. |
+
+All 35 PowerShell fences parse. The new check was exercised on a temporary directory: a failed preflight in one root still checks the next root, a preview-only series fails, and a mismatched run fails with its path. Two consecutive clean rounds are not yet established; the findings of rounds 13 to 15 were Minor or Nit and mostly concerned the inventory guard added in round 11.
