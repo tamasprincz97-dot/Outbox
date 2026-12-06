@@ -24,6 +24,14 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Added (inbox): opt-in PostgreSQL lock-wait timeout for claiming a marker. A timeout throws
   `InboxClaimTimeoutException` and the delivery can be retried.
 - Fixed (worker): dispatch rejects non-singleton dispatcher registrations before using the dispatcher.
+- Fixed (worker): a save of publish outcomes that passes its 30-second limit throws `TimeoutException` that names
+  the limit, as a blocked read already did. It was an `OperationCanceledException`, which ranked below every other
+  batch's failure. A save cut short by a host stop is still a cancellation.
+- Fixed (worker): the dispatcher cuts a failed publish's error text to 2,048 characters and removes NUL characters and
+  unpaired surrogates before the store saves it. Only the built-in PostgreSQL store did this, so a custom
+  `IOutboxStore` could receive text its database rejects.
+- Fixed (cleanup): `AddOutboxCleanupService` registers options validation. A process that only runs cleanup accepted
+  a zero or negative retention, which deletes rows the moment they finish; it now fails at startup.
 - Fixed (outbox writers): the declared message type must match the runtime type in all built-in units of work and
   the EF Core save interceptor. Passing a derived event through a base type or interface now throws
   `ArgumentException` before serialization or buffering. Pass the event as its concrete type.

@@ -213,6 +213,19 @@ public class OutboxRegistrationCompatibilityTests
     }
 
     [Fact]
+    public async Task CleanupService_RegisteredAlone_ValidatesItsOptions()
+    {
+        var services = new ServiceCollection();
+        services.AddOutboxCleanupService();
+        services.Configure<OutboxOptions>(static options => options.ProcessedRetentionDuration = TimeSpan.Zero);
+        await using var provider = services.BuildServiceProvider();
+
+        var error = Assert.Throws<OptionsValidationException>(() => provider.GetRequiredService<IOptions<OutboxOptions>>().Value);
+
+        Assert.Contains(nameof(OutboxOptions.ProcessedRetentionDuration), error.Message);
+    }
+
+    [Fact]
     public async Task CustomStoreAndRetention_RegisteredFirst_Win()
     {
         using var source = NpgsqlDataSource.Create(Unused);

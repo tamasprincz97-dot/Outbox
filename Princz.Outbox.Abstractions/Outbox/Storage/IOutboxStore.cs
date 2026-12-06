@@ -90,7 +90,8 @@ public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, in
 /// save (null when none was claimed).</summary>
 public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
-/// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
+/// sets retry_count to it + 1 and stores <paramref name="Error"/>, which the dispatcher has cut to 2,048 characters and
+/// cleared of NUL characters and unpaired surrogates. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter)

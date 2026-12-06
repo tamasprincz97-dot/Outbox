@@ -97,6 +97,10 @@ public static class OutboxServiceCollectionExtensions
         // registration (e.g. a fake clock in tests) wins because of TryAdd semantics.
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(new OutboxCleanupMarker());
+        // A process that only cleans up registers no dispatcher, so the validator is added here too: an unchecked zero
+        // retention would delete rows the moment they finish.
+        services.AddOptions<OutboxOptions>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         services.AddHostedService<OutboxCleanupService>();
         return services;
     }

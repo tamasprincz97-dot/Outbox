@@ -206,8 +206,9 @@ public sealed class OutboxDispatcher(
                         TimeSpan? retryAfter = publishOutcome.State == PublishState.Rejected ? null
                             : RetryAfter(message.RetryCount, _options.RetryIntervals) is { } delay
                                 ? (publishOutcome.RetryAfter is { } hint && hint >= TimeSpan.Zero ? hint : delay) : null;
+                        // Capped and repaired here, so every store gets text it can save, whatever publisher wrote it.
                         // ! A failed, rejected or unavailable outcome always carries its error text.
-                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount, publishOutcome.Error!, retryAfter);
+                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount, OutboxErrorText.ForStorage(publishOutcome.Error!), retryAfter);
                         if (retryAfter is null) deadLettered++;
                         break;
                     }
@@ -253,6 +254,14 @@ public sealed class OutboxDispatcher(
                 {
                     outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
                 }
+            }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                // No stop was asked for, so the save passed its limit. Left as a cancellation it would rank below every other
+                // batch's failure and read as a shutdown.
+                ThrowHelper.ThrowTimeoutException(
+                    $"Saving the outcomes of an outbox batch took longer than {SaveTimeout.TotalSeconds:0} seconds. The batch rolls back, so its published messages are sent again.", ex);
+                throw;
             }
             finally
             {
