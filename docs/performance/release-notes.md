@@ -13,6 +13,8 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   consumer to about 3,300 with 16 concurrent consumers and to about 5,750 with 8 consumers processing groups of up to
   16, both with `ConcurrentBatches = 4`; Kafka at 4 KiB went from about 390 to about 5,500. See the
   [guide](../guide.md#processing-deliveries-in-groups).
+- Changed (EF Core inbox): skip the automatic savepoint around the session's terminal save. A failed save rolls back
+  the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.
 - Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
   classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
 - Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from

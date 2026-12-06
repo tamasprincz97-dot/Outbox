@@ -34,6 +34,7 @@ internal sealed class OutboxWakeRelay(IOutboxNotifier notifier) : IValueTaskSour
             while (true)
             {
                 await notifier.WaitAsync(ct);
+                OutboxDispatchTracing.RecordWorkerWake();
                 lock (_lock)
                 {
                     if (_sink is not null) _sink.OnWake();

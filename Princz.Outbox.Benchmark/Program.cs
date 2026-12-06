@@ -13,6 +13,12 @@ internal static class Program
         // Linux only: hardware counters with the arms interleaved in one process (Benchmarks/Micro/CounterRunner.cs).
         if (args.Length > 0 && args[0] == "counters") return Micro.CounterRunner.Run(args[1..]);
 
+        if (args.Length == 1 && args[0] == "async-lock-check")
+        {
+            Micro.PooledFifoAsyncLock.CheckAsync().GetAwaiter().GetResult();
+            return 0;
+        }
+
         BenchmarkRun.Read(args);
         var debug = args.Contains("--debug-in-process");
         IConfig baseConfig = debug ? new DebugInProcessConfig() : DefaultConfig.Instance;

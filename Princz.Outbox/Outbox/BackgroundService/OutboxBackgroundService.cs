@@ -41,7 +41,11 @@ internal sealed class OutboxBackgroundService(
         {
             while (true)
             {
-                if (relay is null) await notifier.WaitAsync(stoppingToken);
+                if (relay is null)
+                {
+                    await notifier.WaitAsync(stoppingToken);
+                    OutboxDispatchTracing.RecordWorkerWake();
+                }
                 else await relay.WaitAsync();
                 try
                 {

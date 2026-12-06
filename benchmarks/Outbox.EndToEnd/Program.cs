@@ -1,10 +1,13 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using Npgsql;
 using NpgsqlTypes;
 using Princz.Outbox;
@@ -16,6 +19,8 @@ namespace Outbox.EndToEnd;
 internal static partial class Program
 {
     private const int ConsumerId = 1;
+    private const int MinBodyBytes = 512;
+    private const int MaxBodyBytes = 16_384;
 
     public static async Task<int> Main(string[] args)
     {
@@ -31,14 +36,31 @@ internal static partial class Program
                 BenchmarkJsonContext.Default)
             : MessagePackOutboxSerializer.CreateRabbitMqDefault();
 
-        // The size target is the complete, encoded event. A fixed seed keeps the payload reproducible.
-        var text = MakeText(serializer, settings.Bytes);
+        string text;
+        string? fixtureSha256 = null;
+        if (settings.PayloadFile is { } fixture)
+        {
+            if (new FileInfo(fixture).Length > MaxBodyBytes)
+                throw new ArgumentException($"The payload fixture file must be {MaxBodyBytes} bytes or smaller.");
+            text = await File.ReadAllTextAsync(fixture);
+            var encodedBytes = serializer.Serialize(new BenchmarkEvent(OutboxMessageIds.New(), text)).Content.Length;
+            if (encodedBytes is < MinBodyBytes or > MaxBodyBytes)
+                throw new ArgumentException($"The fixture encoded to {encodedBytes} bytes. Supported sizes are {MinBodyBytes} to {MaxBodyBytes}.");
+            settings = settings with { Bytes = encodedBytes };
+            fixtureSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        }
+        else
+        {
+            // The size target is the complete, encoded event. A fixed seed keeps the payload reproducible.
+            text = MakeText(serializer, settings.Bytes);
+        }
         var databaseName = "outbox_e2e_" + Guid.NewGuid().ToString("N");
         var target = new NpgsqlConnectionStringBuilder(
             Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION")
             ?? "Host=127.0.0.1;Port=55432;Username=postgres;Password=outbox_compare");
         var admin = new NpgsqlConnectionStringBuilder(target.ConnectionString) { Database = "postgres", Pooling = false };
         target.Database = databaseName;
+        target.NoResetOnClose = false;
         await using var control = new NpgsqlConnection(admin.ConnectionString);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(settings.RunTimeoutSeconds));
 
@@ -47,24 +69,45 @@ internal static partial class Program
         try
         {
             await using var source = NpgsqlDataSource.Create(target.ConnectionString);
-            await VerifySynchronousPostgresAsync(source, limit.Token);
-            var schema = settings.OutboxLayout == "split" ? "outbox-split.sql" : "outbox.sql";
+            var producerCommit = await VerifyPostgresCommitAsync(source, "on", "producer and inbox", limit.Token);
+            await using var dispatchSource = settings.DispatchDataSource == "dedicated" ? CreateDispatchDataSource(target, settings) : null;
+            var dispatchCommit = dispatchSource is null ? producerCommit
+                : await VerifyPostgresCommitAsync(dispatchSource, settings.AsyncDispatchCommit ? "off" : "on", "dispatcher", limit.Token);
+            if (settings.WakeMode == "wal") await VerifyWalWakeAsync(source, limit.Token);
+            var layout = settings.OutboxLayout == "split" ? OutboxStorageLayout.Split : OutboxStorageLayout.SingleTable;
+            var schema = layout == OutboxStorageLayout.Split ? "outbox-split.sql" : "outbox.sql";
             var ddl = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, schema), limit.Token);
-            await using (var setup = source.CreateCommand(ddl + """
+            var producerSchema = settings.OneBusinessWritePerTransaction
+                ? "CREATE TABLE bench_producer (operation_id uuid PRIMARY KEY, event_count integer NOT NULL, payload_length integer NOT NULL);"
+                : "CREATE TABLE bench_producer (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);";
+            await using (var setup = source.CreateCommand($"""
+                {ddl}
+                {producerSchema}
 
-                CREATE TABLE bench_producer (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);
                 CREATE TABLE bench_business (message_id uuid PRIMARY KEY, payload_length integer NOT NULL);
                 """))
                 await setup.ExecuteNonQueryAsync(limit.Token);
 
-            var workload = new Workload(serializer, text, settings);
+            using var wakeLogs = settings.WakeMode is "listen-notify" or "wal"
+                ? LoggerFactory.Create(logging => logging.AddSimpleConsole().SetMinimumLevel(LogLevel.Warning)) : null;
+            await using var notifyProducer = settings.WakeMode == "listen-notify"
+                ? new NpgsqlOutboxNotifier(source, logger: wakeLogs?.CreateLogger<NpgsqlOutboxNotifier>()) : null;
+            await using var listenWorker = settings.WakeMode == "listen-notify"
+                ? new NpgsqlOutboxNotifier(source, logger: wakeLogs?.CreateLogger<NpgsqlOutboxNotifier>()) : null;
+            await using var walWorker = settings.WakeMode == "wal"
+                ? new NpgsqlWalOutboxNotifier(target.ConnectionString, layout, logger: wakeLogs?.CreateLogger<NpgsqlWalOutboxNotifier>()) : null;
+            var workerWake = (IOutboxNotifier?)listenWorker ?? walWorker;
+            // Let the bus establish its listener or replication slot before starting the dispatcher. It still polls during reconnects.
+            if (workerWake is not null) await workerWake.WaitAsync(limit.Token);
+            var database = new BenchmarkDatabase(source, dispatchSource, workerWake, notifyProducer, layout, dispatchCommit);
+            var workload = new Workload(serializer, text, fixtureSha256, settings);
             try
             {
                 await (settings.Broker switch
                 {
-                    "rabbitmq" or "rabbitmq-amqp10" => RunRabbitAsync(source, workload, settings, databaseName, limit.Token),
-                    "jetstream" => RunJetStreamAsync(source, workload, settings, databaseName, limit.Token),
-                    _ => RunKafkaAsync(source, workload, settings, databaseName, limit.Token)
+                    "rabbitmq" or "rabbitmq-amqp10" => RunRabbitAsync(database, workload, settings, databaseName, limit.Token),
+                    "jetstream" => RunJetStreamAsync(database, workload, settings, databaseName, limit.Token),
+                    _ => RunKafkaAsync(database, workload, settings, databaseName, limit.Token)
                 });
             }
             catch (Exception ex) when (settings.Output is not null)
@@ -82,12 +125,34 @@ internal static partial class Program
         return 0;
     }
 
-    private static async Task VerifySynchronousPostgresAsync(NpgsqlDataSource source, CancellationToken ct)
+    private static NpgsqlDataSource CreateDispatchDataSource(NpgsqlConnectionStringBuilder target, Settings settings)
+    {
+        var dispatch = new NpgsqlConnectionStringBuilder(target.ConnectionString) { NoResetOnClose = settings.DispatchNoReset };
+        if (settings.AsyncDispatchCommit)
+            dispatch.Options = $"{dispatch.Options} -c synchronous_commit=off".TrimStart();
+        return NpgsqlDataSource.Create(dispatch.ConnectionString);
+    }
+
+    private static async Task<string> VerifyPostgresCommitAsync(NpgsqlDataSource source, string expected, string role, CancellationToken ct)
     {
         await using var command = source.CreateCommand("SELECT current_setting('fsync'), current_setting('synchronous_commit')");
         await using var result = await command.ExecuteReaderAsync(ct);
-        if (!await result.ReadAsync(ct) || result.GetString(0) != "on" || result.GetString(1) != "on")
-            throw new InvalidOperationException("The end-to-end benchmark requires PostgreSQL fsync=on and synchronous_commit=on.");
+        if (!await result.ReadAsync(ct) || result.GetString(0) != "on" || result.GetString(1) != expected)
+            throw new InvalidOperationException($"The benchmark requires PostgreSQL fsync=on and synchronous_commit={expected} for the {role} connection.");
+        return result.GetString(1);
+    }
+
+    private static async Task VerifyWalWakeAsync(NpgsqlDataSource source, CancellationToken ct)
+    {
+        await using var command = source.CreateCommand("""
+            SELECT current_setting('wal_level') = 'logical'
+                AND current_setting('max_wal_senders')::int > 0
+                AND current_setting('max_replication_slots')::int > 0
+                AND (rolreplication OR rolsuper)
+            FROM pg_roles WHERE rolname = current_user
+            """);
+        if (await command.ExecuteScalarAsync(ct) is not true)
+            throw new InvalidOperationException("--wake-mode wal requires wal_level=logical, configured WAL senders and replication slots, and a role with replication access.");
     }
 
     private static async Task ExecuteAsync(NpgsqlConnection connection, string sql, CancellationToken ct)
@@ -114,17 +179,23 @@ internal static partial class Program
         throw new InvalidOperationException($"Could not create an encoded event of exactly {targetBytes} bytes.");
     }
 
-    private static async Task MeasureAsync(NpgsqlDataSource source, Workload workload, Settings settings, string resourceName,
+    private sealed record BenchmarkDatabase(NpgsqlDataSource Business, NpgsqlDataSource? Dispatcher, IOutboxNotifier? WorkerWake,
+        IOutboxNotifier? ProducerWake, OutboxStorageLayout Layout, string DispatchSynchronousCommit);
+
+    private static async Task MeasureAsync(BenchmarkDatabase database, Workload workload, Settings settings, string resourceName,
         IOutboxPublisher publisher, Func<IServiceProvider, CancellationToken, Task> receive, CancellationToken ct)
     {
+        var source = database.Business;
         var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings { DisableDefaults = true });
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Logging.AddSimpleConsole();
         builder.Services.AddSingleton(workload.Serializer);
         builder.Services.AddSingleton(publisher);
         ConfigureInbox(builder.Services, source, settings);
-        builder.Services.AddOutboxStorageLayout(settings.OutboxLayout == "split" ? OutboxStorageLayout.Split : OutboxStorageLayout.SingleTable);
-        builder.Services.AddNpgsqlOutboxServices(source, writerMode: settings.OutboxWriter);
+        if (database.WorkerWake is { } workerWake) builder.Services.AddSingleton(workerWake);
+        builder.Services.AddOutboxStorageLayout(database.Layout);
+        builder.Services.AddOutboxCompletion(settings.Completion);
+        builder.Services.AddNpgsqlOutboxServices(source, writerMode: settings.OutboxWriter, dispatchDataSource: database.Dispatcher);
         builder.Services.AddOutboxProcessorBackgroundService();
         builder.Services.Configure<OutboxOptions>(options =>
         {
@@ -133,18 +204,26 @@ internal static partial class Program
             options.BatchSize = settings.BatchSize;
             options.BatchPublish = settings.BatchPublish;
             options.ClaimWithSave = settings.ClaimWithSave;
+            options.CommitWithInsert = settings.CommitWithInsert;
+            options.PollInterval = TimeSpan.FromMilliseconds(settings.PollMilliseconds);
         });
         MessageTypeHelper.Add(1, typeof(BenchmarkEvent));
 
         using var host = builder.Build();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var dispatchTrace = settings.DispatchTraceEvery > 0 ? new DispatchTrace(settings.DispatchTraceEvery) : null;
         await host.StartAsync(stop.Token);
         var receiver = receive(host.Services, stop.Token);
         long startedAt;
         ProducerRun producerRun;
         try
         {
-            var producer = host.Services.GetRequiredService<IOutboxUnitOfWorkProvider>();
+            // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
+            var options = host.Services.GetRequiredService<IOptions<OutboxOptions>>().Value;
+            var producer = settings.WakeMode == "in-process" ? host.Services.GetRequiredService<IOutboxUnitOfWorkProvider>()
+                : new NpgsqlOutboxUnitOfWorkProvider(source, workload.Serializer, host.Services.GetRequiredService<TimeProvider>(),
+                    database.ProducerWake, settings.OutboxWriter, options.CommitWithInsert, database.Layout,
+                    options.MaxIdClockSkew, options.MaxIdAge);
             if (settings.ProbeProducerRollback)
                 await ProbeProducerRollbackAsync(source, producer, workload.All[0].Message.Text, settings, stop.Token);
 
@@ -155,6 +234,7 @@ internal static partial class Program
             }
 
             startedAt = Stopwatch.GetTimestamp();
+            dispatchTrace?.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
             await WaitOrThrowAsync(measured, receiver, stop);
             producerRun = await measured;
@@ -177,7 +257,8 @@ internal static partial class Program
             }
         }
 
-        await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, ct);
+        await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
+            dispatchTrace?.Capture(startedAt), ct);
     }
 
     private static async Task WaitOrThrowAsync(Task producer, Task receiver, CancellationTokenSource stop)
@@ -198,25 +279,49 @@ internal static partial class Program
     private static async Task CheckDatabaseAsync(NpgsqlDataSource source, Observation[] rows, Settings settings, CancellationToken ct)
     {
         var ids = rows.Select(static row => row.Message.OutboxMessageId).ToArray();
-        // Wait for the worker's own MarkProcessed save after the last broker delivery. Outside the measured path.
-        var stateTable = settings.OutboxLayout == "split" ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var operationIds = settings.OneBusinessWritePerTransaction ? rows.Select(static row => row.ProducerOperationId).ToArray() : null;
+        var expectedProducerRows = operationIds?.Distinct().Count() ?? rows.Length;
+        var producerEvents = settings.OneBusinessWritePerTransaction ? """
+            SELECT e.message_id, p.payload_length
+            FROM (SELECT message_id, operation_id, count(*) OVER (PARTITION BY operation_id) AS event_count
+                  FROM unnest($1::uuid[], $3::uuid[]) AS expected(message_id, operation_id)) e
+            JOIN bench_producer p ON p.operation_id = e.operation_id AND p.event_count = e.event_count
+            """ : "SELECT message_id, payload_length FROM bench_producer";
+        // Wait for the worker's outcome save after the last delivery. These checks are outside the measured path.
+        var split = settings.OutboxLayout == "split";
+        var stateTable = split ? "outbox.outbox_message_state" : "outbox.outbox_messages";
+        var records = split ? "outbox.outbox_message_records" : stateTable;
+        var deleted = $"NOT EXISTS (SELECT 1 FROM {stateTable} o WHERE o.id = b.message_id)";
+        if (split) deleted += $" AND NOT EXISTS (SELECT 1 FROM {records} r WHERE r.id = b.message_id)";
+        var marked = $"EXISTS (SELECT 1 FROM {stateTable} o WHERE o.id = b.message_id AND o.processed_on_utc IS NOT NULL)";
+        var completion = settings.Completion switch
+        {
+            OutboxCompletion.DeleteMessage => deleted,
+            OutboxCompletion.DeleteInline => $"""
+                ({deleted}) OR ({marked} AND EXISTS
+                    (SELECT 1 FROM {records} r WHERE r.id = b.message_id AND pg_column_size(r.content) > 2000))
+                """,
+            _ when split => $"{marked} AND EXISTS (SELECT 1 FROM {records} r WHERE r.id = b.message_id)",
+            _ => marked
+        };
         await using var check = source.CreateCommand($"""
             SELECT (SELECT count(*) FROM bench_producer),
                    (SELECT count(*) FROM bench_business),
                    (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
                    (SELECT count(*) FROM bench_business b
-                    JOIN bench_producer p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
+                    JOIN ({producerEvents}) p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
                     JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
-                    JOIN {stateTable} o ON o.id = b.message_id
-                    WHERE b.message_id = ANY($1) AND o.processed_on_utc IS NOT NULL)
+                    WHERE b.message_id = ANY($1) AND ({completion}))
             """);
         check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = ids });
         check.Parameters.Add(new NpgsqlParameter<int> { NpgsqlDbType = NpgsqlDbType.Integer, TypedValue = ConsumerId });
+        if (operationIds is not null)
+            check.Parameters.Add(new NpgsqlParameter<Guid[]> { NpgsqlDbType = NpgsqlDbType.Array | NpgsqlDbType.Uuid, TypedValue = operationIds });
         while (true)
         {
             await using (var reader = await check.ExecuteReaderAsync(ct))
             {
-                if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != rows.Length
+                if (!await reader.ReadAsync(ct) || reader.GetInt64(0) != expectedProducerRows
                     || reader.GetInt64(1) != rows.Length || reader.GetInt64(2) != rows.Length)
                     throw new InvalidOperationException("The producer, inbox and business row counts did not match the committed cohort.");
                 if (reader.GetInt64(3) == rows.Length)
@@ -240,6 +345,7 @@ internal static partial class Program
         public long ProducerAdmittedAt;
         public long InsertStartedAt;
         public long ProducerCommitAt;
+        public Guid ProducerOperationId;
         public long BrokerReceivedAt;
         public long DecodeFinishedAt;
         public long FirstHandlerAt;
@@ -267,6 +373,7 @@ internal static partial class Program
         private int _brokerReplayHandlerAttempts;
         private int _brokerReplayObserved;
         public IOutboxSerializer Serializer { get; }
+        public string? FixtureSha256 { get; }
         public string ContentType => Serializer.GetContentType(Serializer.Format);
         public int Bytes => _settings.Bytes;
         public Observation[] Warmup { get; }
@@ -277,10 +384,11 @@ internal static partial class Program
         public TaskCompletionSource MeasuredDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int DuplicateDeliveriesObservedThroughLastAck { get; private set; }
 
-        public Workload(IOutboxSerializer serializer, string messageText, Settings settings)
+        public Workload(IOutboxSerializer serializer, string messageText, string? fixtureSha256, Settings settings)
         {
             _settings = settings;
             Serializer = serializer;
+            FixtureSha256 = fixtureSha256;
             InboxGroupSizes = new int[settings.InboxBatch + 1];
             All = [.. Enumerable.Range(0, settings.Warmup + settings.Messages).Select(index =>
                 new Observation(new BenchmarkEvent(OutboxMessageIds.New(), messageText), index >= settings.Warmup))];

@@ -8,8 +8,8 @@ using Samples.Shipping.Consumer;
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSampleTelemetry(); // the inbox's duplicate counter and handler duration
 
-// The inbox: a dedicated context per delivery, created by the factory, holds the marker and the business writes.
-// Samples:PooledDbContextFactory (default false) uses AddPooledDbContextFactory instead, so each delivery leases a reused
+// The inbox: a dedicated context per transaction holds the marker and the business writes.
+// Samples:PooledDbContextFactory (default false) uses AddPooledDbContextFactory instead, so each transaction leases a reused
 // context instance. The inbox needs only the factory either way.
 var shippingConnection = builder.Configuration.GetConnectionString("Shipping");
 if (builder.Configuration.GetValue("Samples:PooledDbContextFactory", false))
@@ -19,9 +19,20 @@ else
 builder.Services.AddInboxServices<ShippingDbContext>();
 
 var rabbit = builder.Configuration.GetSection("RabbitMq");
+var orderPlacedInboxBatch = builder.Configuration.GetValue("Samples:OrderPlacedInboxBatch", 1);
+if (orderPlacedInboxBatch is < 1 or > ushort.MaxValue)
+    throw new InvalidOperationException("Samples:OrderPlacedInboxBatch must be between 1 and 65535.");
+
 builder.Services.AddMassTransit(bus =>
 {
-    bus.AddConsumer<OrderPlacedConsumer>();
+    if (orderPlacedInboxBatch == 1)
+        bus.AddConsumer<OrderPlacedConsumer>();
+    else
+        bus.AddConsumer<OrderPlacedBatchConsumer>(consumer => consumer.Options<BatchOptions>(options => options
+            .SetMessageLimit(orderPlacedInboxBatch)
+            .SetTimeLimit(TimeSpan.FromMilliseconds(10))
+            .SetTimeLimitStart(BatchTimeLimitStart.FromFirst)));
+
     bus.AddConsumer<OrderCancelledConsumer>();
     bus.AddConsumer<PaymentCapturedConsumer>();
     bus.UsingRabbitMq((context, cfg) =>
@@ -47,7 +58,16 @@ builder.Services.AddMassTransit(bus =>
                 });
                 consumer(endpoint);
             });
-        FromOrders(OrderTopology.ShippingOrderPlacedQueue, OrderTopology.OrderPlacedRoutingKey, e => e.ConfigureConsumer<OrderPlacedConsumer>(context));
+        FromOrders(OrderTopology.ShippingOrderPlacedQueue, OrderTopology.OrderPlacedRoutingKey, endpoint =>
+        {
+            if (orderPlacedInboxBatch == 1)
+                endpoint.ConfigureConsumer<OrderPlacedConsumer>(context);
+            else
+            {
+                endpoint.PrefetchCount = Math.Max(endpoint.PrefetchCount, orderPlacedInboxBatch);
+                endpoint.ConfigureConsumer<OrderPlacedBatchConsumer>(context);
+            }
+        });
         FromOrders(OrderTopology.ShippingOrderCancelledQueue, OrderTopology.OrderCancelledRoutingKey, e => e.ConfigureConsumer<OrderCancelledConsumer>(context));
 
         // MassTransitOutboxPublisher (billing) publishes in MassTransit's envelope to its per-type exchange: default topology.

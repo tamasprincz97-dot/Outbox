@@ -102,7 +102,19 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_committed)
                 ThrowHelper.ThrowInvalidOperationException("The inbox session has already committed.");
-            await context.SaveChangesAsync(ct);
+            // This save is followed by the commit. If it fails, session disposal rolls back the transaction.
+            // Handler-initiated saves keep the context's own savepoint policy.
+            var database = context.Database;
+            var savepoints = database.AutoSavepointsEnabled;
+            database.AutoSavepointsEnabled = false;
+            try
+            {
+                await context.SaveChangesAsync(ct);
+            }
+            finally
+            {
+                database.AutoSavepointsEnabled = savepoints;
+            }
             await transaction.CommitAsync(ct);
             _committed = true;
         }

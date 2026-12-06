@@ -8,4 +8,6 @@ namespace Princz.Outbox;
 internal sealed class OutboxChainedRead
 {
     internal IOutboxReadBatch? Next;
+    internal long ClaimStarted;
+    internal long ClaimCompleted;
 }

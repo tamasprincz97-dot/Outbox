@@ -2,6 +2,9 @@
 
 The producer writes a business row and an outbox event in one PostgreSQL transaction. The receiver deduplicates the delivery, enters the business handler, and commits its business row before settling the delivery. Each run reconciles the producer row, processed outbox row, inbox marker, and business effect by ID.
 
+See the [overnight matrix results](../../docs/performance/e2e-matrix-results-2026-12-04.md) and [fixed-rate batching follow-up](../../docs/performance/e2e-paced-batching-follow-up-2026-12-04.md) for the RabbitMQ comparisons and completed Kafka retry.
+The [local validation plan](../../docs/performance/e2e-local-validation-2026-12-04.md) gives Windows commands and separate confirmation criteria for throughput and latency. The [8 KiB results and chart](../../docs/performance/e2e-local-results-and-decisions-2026-12-04.md) compare the available historical runs.
+
 ## Run locally
 
 Use PowerShell 7.2 or newer and disposable benchmark services. The matrix runner starts the required Compose services on the repository's fixed loopback ports, builds once, records the source commit and worktree state, and writes the plan, per-arm raw JSON and logs, and a summary CSV. A failed arm makes the runner exit with a failure status.
@@ -18,10 +21,58 @@ Use PowerShell 7.2 or newer and disposable benchmark services. The matrix runner
 | --- | --- |
 | `Smoke` | Five broker routes and four inbox modes, plus paced load, producer rollback, committed-message replay, and durable reconciliation. |
 | `Rabbit` | Four controlled combinations of dispatcher batches (1 and 4) and inbox cap (1 and 16), then publisher one-channel, separate-connection, and quorum variants. |
+| `RabbitBatching` | Paced RabbitMQ AMQP 0.9.1 with caps 1/4/8/16 and dispatcher batch counts 1/2/4 at 1,500/3,000/4,500/6,000 offered messages/s. Defaults to eight inbox workers, direct Npgsql, one round, and 60 s of offers in each arm. |
 | `Kafka` | Offset cadence with one worker and inbox cap 1, plus ordered partition-scaling variants. |
 | `Full` | Four body sizes and worker anchors across brokers, an inbox provider grid, and the PostgreSQL layout and writer grid. `-Stage` limits the work. `-IncludeTuned` adds batch inbox candidates to the broker screen. |
 
-Use a quiet dedicated Linux host and at least five interleaved pairs for timing decisions. Windows results provide a screen. Run without suites, other benchmarks, or overlapping workloads using the same Docker services. Use `-PlanOnly` to inspect arm settings and run order without starting a service. `-NoBuild` reuses a Release binary and records its hash. Timing and provenance files live under `bin/matrix` unless `-OutputRoot` is specified.
+Use the same quiet host for all arms, with at least five interleaved pairs to confirm timing differences. Treat Windows and WSL results as separate local screens, even on the same machine. Run without suites, other benchmarks, or overlapping workloads using the same Docker services. Use `-PlanOnly` to inspect arm settings and run order without starting a service. `-NoBuild` reuses a Release binary and records its hash. With `-NoBuild -BinaryDirectory <path>`, you can select a complete copy of the Release output independently of rebuilds in that checkout. Timing and provenance files live under `bin/matrix` unless `-OutputRoot` is specified.
+
+### Compare inbox batching at fixed load
+
+Each `RabbitBatching` arm offers `rate × window seconds` events. It uses 8 KiB JSON events, four producer workers, and a classic queue. Change the inbox worker count with `-InboxWorkers`, for example `-InboxWorkers 4,8,16`. Each producer transaction writes one business operation and its outbox events atomically. Use `-ProducerBatch 1,3,5,10` to compare event counts per operation. The default is five. The historical `Rabbit` profile keeps its 100-event producer groups and one business row per event. The dispatcher can claim up to 100 outbox rows accumulated across several transactions. Supply `-Inbox` to compare providers with matched settings. Within each rate and round the runner shuffles the selected arms with a recorded seed.
+
+```powershell
+# Inspect the full four-rate screen
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -PlanOnly
+
+# Compare one operation emitting 1, 3, 5, or 10 events at the same event rate
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 1500 `
+  -ProducerBatch 1,3,5,10 -InboxCap 16 -DispatcherBatches 1 -WindowSeconds 60 -PlanOnly
+
+# Compare layout and completion while keeping Array and five events per operation fixed
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 1500 `
+  -InboxCap 16 -DispatcherBatches 1 -OutboxLayout single,split `
+  -OutboxCompletion mark-processed,delete-message,delete-inline -PlanOnly
+
+# Example matched repeats with a 100 ms screening budget
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 3000,4500 `
+  -InboxCap 4,8 -DispatcherBatches 1,4 -Rounds 5 -WindowSeconds 60 -P99BudgetMs 100
+
+# Match raw business SQL and vary the inbox unit of work
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -OfferedRate 3000 `
+  -Inbox npgsql,ef-raw -InboxCap 1,4,16 -DispatcherBatches 1 -ProducerBatch 3 `
+  -Rounds 5 -WindowSeconds 60 -P99BudgetMs 100
+```
+
+Use the workload's first-entry p99 budget. Compare both half-window commit-cohort p99 values, in-window committed events and entries, both backlog slopes, drops and actual mean group size in the CSV. The report distinguishes producer transactions, business rows, and events. At a fixed event rate, changing events per operation changes the operation rate. A passing arm reconciles durable delivery. Its separate budget verdict tells you whether the paced screen criteria held.
+
+### Compare one tuning option at a time
+
+`-CompareOption` pairs each setting with its control within the selected rate, workload, and round. `no-reset-on-close` and `async-dispatch-commit` keep the dedicated PostgreSQL dispatch pool on both sides. `dispatch-source` separately compares that pool with the shared pool. The valid comparison names also include `commit-with-insert`, `claim-with-save`, `batch-publish`, `publisher-connection`, `publish-parallelism`, and `wake-mode`.
+
+```powershell
+# Fixed-rate comparison using five events from one business operation
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -ProducerBatch 5 `
+  -InboxCap 16 -DispatcherBatches 1 -OfferedRate 1500,3000 -WindowSeconds 60 `
+  -P99BudgetMs 100 -Rounds 5 -CompareOption no-reset-on-close,async-dispatch-commit,commit-with-insert -PlanOnly
+
+# Add paired burst controls with the same business transaction shape
+./benchmarks/Outbox.EndToEnd/run-matrix.ps1 -Profile RabbitBatching -ProducerBatch 5 `
+  -InboxCap 16 -DispatcherBatches 4 -OfferedRate 4500 -IncludeBurst -Messages 60000 `
+  -P99BudgetMs 100 -Rounds 5 -CompareOption claim-with-save,batch-publish,publisher-connection -PlanOnly
+```
+
+For maximum sustainable throughput, compare the highest offered rate that meets the same tail budget, drops, backlog, and durable reconciliation criteria in the repeated runs. Use burst throughput to measure how quickly a configuration clears a backlog. For minimum latency, compare p99 at the same offered rate and distinguish producer-side latency, observed commit to first entry, and business commit to settlement. When both arms run in the same invocation, `tuning-pairs.csv` records the candidate-minus-control entry rate and p99 for each matched round.
 
 ## Run a single arm
 
@@ -35,14 +86,21 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--broker rabbitmq\|rabbitmq-amqp10\|kafka\|kafka-dekaf\|jetstream` | RabbitMQ 0.9.1 and AMQP 1.0 share the RabbitMQ receiver. Confluent and Dekaf pair with the same Confluent Kafka receiver. JetStream uses a file stream, a durable pull consumer, and an explicit acknowledgement reply after inbox commit. |
 | `--rabbit-queue classic\|quorum`, `--channels N`, `--separate-connection 0\|1`, `--prefetch N` | Queue and flow-control settings. Channel count and shared publisher connection apply to the 0.9.1 sender. One-node classic and quorum are screening configurations. |
 | `--kafka-partitions N`, `--kafka-replicas N`, `--kafka-ordered 0\|1`, `--kafka-linger-ms N`, `--kafka-flush 0\|1` | Kafka producer and consumer settings. Ordered mode processes one partition's deliveries serially across inbox transactions. The harness directly assigns the isolated topic's partitions. |
-| `--kafka-commit-every N`, `--kafka-commit-ms N` | With a positive count, persist a completed offset frontier by count or elapsed time. The default count of zero commits each successful polled group. |
+| `--kafka-commit-every N`, `--kafka-commit-ms N` | With a positive count, commit the safe offset frontier when the count is met or its oldest durable inbox commit reaches the age threshold. A poll can advance only after its inbox work succeeds. The age threshold governs when to send the commit, and broker confirmation can take longer. The default count of zero commits each successful polled group. |
 | `--jetstream-replicas N` | Number of file-stream replicas. Use a cluster with enough JetStream servers for values above one. |
 | `--inbox npgsql\|ef\|ef-pooled\|ef-raw` | Direct Npgsql raw SQL, a factory EF scope, a pooled EF scope, or a factory EF scope with the same raw business SQL as direct Npgsql. EF uses a separate scope per delivery group. |
 | `--inbox-lock-timeout-ms N`, `--inbox-batch N`, `--consumers N` | Inbox claim timeout, transaction cap, and worker count. Kafka worker count also bounds poll-group width. |
-| `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. |
+| `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. The `RabbitBatching` profile accepts arrays of the same options through `-OutboxLayout` and `-OutboxWriter`. |
+| `--outbox-completion mark-processed\|delete-message\|delete-inline` | Retain processed rows, delete completed rows, or delete rows whose stored payload is at most 2,000 bytes. The `RabbitBatching` profile can cross all three with `-OutboxCompletion`. The report records the selected mode and reconciles the final outbox outcome. |
 | `--codec json\|messagepack`, `--bytes N` | Exact encoded event length with fixed-seed payload text, measured before transport headers. Supported range is 512 B through 16 KiB. |
+| `--payload-file path` | Reuse the same representative text across codec arms. The harness wraps it in its usual event envelope, validates the selected codec's encoded length, and records the actual length and fixture SHA-256. Supply either `--bytes` or `--payload-file`. |
 | `--offered-rate N`, `--producer-queue N`, `--producer-batch N`, `--producers N` | Positive offered rate schedules producer transactions independently of commit completion. The queue is bounded in transactions and drops a complete offered group when full. Rate zero is a closed-loop burst. |
+| `--producer-business-mode per-message\|per-operation` | `per-message` writes a producer business row per event. `per-operation` writes one business row for the transaction and commits it with all events in that transaction. |
 | `--publish-parallelism N`, `--concurrent-batches N`, `--batch-size N`, `--batch-publish 0\|1`, `--claim-with-save 0\|1` | Dispatcher settings. |
+| `--dispatch-data-source shared\|dedicated`, `--dispatch-no-reset 0\|1`, `--async-dispatch-commit 0\|1` | The default shares the PostgreSQL data source and keeps all commits synchronous. No Reset On Close and asynchronous outcome commits require the dedicated dispatcher pool. The report records its verified `synchronous_commit` value. Producer and inbox commits remain synchronous in every mode. |
+| `--commit-with-insert 0\|1` | Combine the producer outbox insert and commit on the Array or Batch writer. COPY is incompatible. |
+| `--wake-mode in-process\|poll\|listen-notify\|wal`, `--poll-ms N` | Default `in-process` and 5,000 ms fallback. The LISTEN/NOTIFY producer and dispatcher use separate notifiers. WAL and poll modes leave the writer without a notifier. WAL requires a disposable PostgreSQL instance running with `wal_level=logical`, configured senders and slots, and a role with replication permission. |
+| `--dispatch-trace-every N` | Sample dispatcher wakeups and batch phases using the existing activity source. Zero disables tracing. Positive values capture the first event and every Nth event in each stream, with at most 512 samples per stream. Use a separate diagnostic run. |
 | `--p99-budget-ms N`, `--drain-timeout-seconds N`, `--run-timeout-seconds N` | Optional paced screen budget and bounded run and settlement drain. |
 | `--probe-producer-rollback 1`, `--probe-inbox-replay 1`, `--probe-broker-redelivery 1` | Deferred PostgreSQL commit failure rolls back both producer writes. Direct inbox probes cover a committed duplicate and a repeated fresh ID in one batch. The transport probe re-delivers completed work before its first settlement. Use probe runs for correctness. |
 
@@ -51,7 +109,11 @@ The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`. A direct 
 ## Interpret the results
 
 - `producerCommitToFirstHandlerMs` starts when the producer observes commit completion and ends when the corresponding business handler first enters after the inbox claim. Negative deltas can occur if the handler observes the database commit before the producer receives its reply. The report counts them and retains them in the distribution.
+- `insertToFirstHandlerMs` starts just before the producer opens its unit of work. Use it alongside commit-to-entry latency when comparing a producer-side change such as `CommitWithInsert`. Both clocks stop at first handler entry.
 - `handlerEntryToBusinessCommitMs` includes the handler, the inbox transaction commit, and any remaining members of the group. `insertToBusinessCommitMs` and the earlier producer, business, and settlement rates remain available for comparing historical results.
+- `businessCommitToAcknowledgementMs` measures the time from the durable inbox commit to the transport's settlement boundary. The CSV exposes its p99 as `settlementP99Ms`. On Kafka the boundary is the offset commit reply, on JetStream it is the consumer acknowledgement reply, and on RabbitMQ it is acknowledgement submission.
+- `dispatchTrace` records wake times and, for sampled batches, claim start and completion, publish start and completion, and the associated message IDs. Join on those IDs to compare publisher completion with per-message broker receipt. Publish completion is a batch boundary. A chained claim includes the preceding batch's outcome save.
+- A traced run records `dispatchTrace.measurementStartedUtc` and its clock sampling interval. `analyze-pauses.ps1 -ReportPath <raw-json>` lists long gaps between handler entries with overlapping activity. Kafka also writes a `*.kafka-trace.json` sidecar with sampled receipt partitions and offsets and publisher success timing. The sidecar labels batch return separately from single-record confirmation.
 - For paced runs, `firstBusinessHandlerMessagesPerSecond` counts first entries inside the scheduled offer window divided by its duration. Closed-loop runs report the cohort rate from first producer commit to last handler entry. The raw JSON includes scheduled starts, observed commit, broker receive and decode, handler entry, business commit, and settlement per admitted message.
 - `sustainableScreen` is evaluated when a positive paced p99 budget is supplied. It requires no queue drops, at least 98% of scheduled offers and admitted commits inside the offer window, at least 98% as many first entries as commits within that window, backlog growth at most 1% of the offered rate in both halves, and p99 inside budget in both commit cohorts. Backlog counts distinct outstanding committed IDs at each cutoff. The screen verdict appears separately from execution status in the CSV.
 - Failed or timed-out arms retain a nonzero exit status. With `--output`, a separate `.incomplete.json` contains observed entry latency and pending producer, handler, business commit, and settlement counts when the workload had started.
@@ -62,3 +124,5 @@ The historical fixed-order `sweep.sh` remains available for burst checks and Pos
 ```bash
 bash benchmarks/Outbox.EndToEnd/sweep.sh 2
 ```
+
+`run-remaining.ps1` continues the five-round `Full`, `Rabbit` and `Kafka` matrices of 4 December 2026: it runs the arms that have no passed result under `bin/matrix` and reuses the Release binary, so start it before a rebuild. `-PlanOnly` prints what is left. The results of those matrices are in [docs/performance/e2e-matrix-results-2026-12-04.md](../../docs/performance/e2e-matrix-results-2026-12-04.md).

@@ -88,7 +88,7 @@ builder.Services.Configure<OutboxOptions>(options =>
 {
     options.PollInterval = TimeSpan.FromSeconds(5); // LISTEN/NOTIFY wakes it; the poll recovers a missed signal
     options.BatchSize = 100;
-    options.ConcurrentBatches = 2;                  // two batches in flight, each its own transaction
+    options.ConcurrentBatches = builder.Configuration.GetValue("Worker:ConcurrentBatches", options.ConcurrentBatches);
     options.ClaimWithSave = true;                   // under a backlog, the save of one batch also claims the next
     options.BatchPublish = true;                    // RabbitMqOutboxPublisher gets each batch in one PublishBatchAsync
     options.PublishParallelism = 16;

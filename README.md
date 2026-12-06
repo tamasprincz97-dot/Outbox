@@ -286,6 +286,34 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
 | [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 1 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
 
+### End-to-end benchmark timing
+
+The benchmark measures latency from the producer's observed PostgreSQL commit to the first entry into the inbox business handler. The run also checks that the business effect commits and the delivery settles. Publisher confirmation and consumer delivery can overlap.
+
+```mermaid
+sequenceDiagram
+    participant P as Producer
+    participant DB as PostgreSQL
+    participant D as Outbox dispatcher
+    participant B as Broker
+    participant I as Inbox consumer
+    P->>DB: Commit business write and outbox row
+    DB-->>P: Commit observed (start)
+    D->>DB: Claim committed outbox rows
+    D->>B: Publish
+    par Publisher confirmation
+        B-->>D: Confirm publish
+    and Consumer delivery
+        B-->>I: Deliver
+        I->>DB: Claim inbox marker
+        Note over I: First business handler entry (stop)
+        I->>DB: Commit inbox marker and business write
+        I->>B: Settle delivery
+    end
+```
+
+Measure dispatcher and inbox batching together at a fixed offered rate. The [benchmark guide](benchmarks/Outbox.EndToEnd/README.md) shows how to compare entry latency, backlog growth, and durable delivery under the same settings. The [benchmark diagrams](docs/performance/e2e-batching-diagrams-2026-12-04.md) show the 8 KiB ranking, the RabbitMQ batching and publisher comparisons, and Kafka offset settlement.
+
 ### What a 4-8 KB message looks like to the outbox
 
 The outbox stores the bare message, not the MassTransit envelope: `MassTransitOutboxPublisher` publishes the row through the bus, and a wire format (`.MassTransit<T>()`) writes the envelope around the stored JSON at send time. Measured on 2026-12-03 with MassTransit 8.5.12's System.Text.Json serializer and an `OrderSubmitted` record with order lines:

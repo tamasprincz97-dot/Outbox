@@ -84,8 +84,10 @@ public sealed class OutboxDispatcher(
         IOutboxReadBatch owned;
         // Five clock readings per batch: each phase ends where the next one starts.
         var readEnded = transactionStarted;
+        var chainedRead = false;
         if (chain?.Next is { } claimed)
         {
+            chainedRead = true;
             chain.Next = null;
             owned = claimed;
         }
@@ -124,12 +126,15 @@ public sealed class OutboxDispatcher(
         {
             // The batch span becomes Activity.Current and the finally stops it. It is not kept in a local, so the untraced path
             // allocates nothing for it, not even a larger state machine.
-            if (OutboxInstrumentation.ActivitySource.HasListeners()) StartBatchActivity(batch, lane);
+            if (OutboxInstrumentation.ActivitySource.HasListeners())
+                StartBatchActivity(batch, lane, chainedRead ? chain!.ClaimStarted : transactionStarted,
+                    chainedRead ? chain!.ClaimCompleted : readEnded, chainedRead);
             OutboxInstrumentation.MessagesAcquired.Add(count);
             // Inside the try, so the batch is still disposed if the observer throws.
             if (count >= _options.BatchSize) fullRead?.OnFullRead();
             // publishToken fires on the deadline or a host stop; ct alone tells them apart (a stop releases, a deadline fails).
             var publishToken = deadline.Start(_options.PublishBatchTimeout, ct);
+            RecordBatchPhase("outbox.publish.started");
             if (count == 1 || _options.PublishParallelism == 1)
             {
                 for (var index = 0; index < count; index++)
@@ -153,6 +158,7 @@ public sealed class OutboxDispatcher(
                 if (outcomes[i].State is PublishState.Unavailable or PublishState.Outage) break;
             }
             var publishEnded = Stopwatch.GetTimestamp();
+            RecordBatchPhase("outbox.publisher.completed", publishEnded);
             OutboxInstrumentation.OutboxPublishDuration.Record(Stopwatch.GetElapsedTime(readEnded, publishEnded).TotalMilliseconds);
 
             var successful = 0;
@@ -232,10 +238,16 @@ public sealed class OutboxDispatcher(
                 if (chain is not null && count >= _options.BatchSize && successful + failedCount > 0 && !publisherUnavailable
                     && !ct.IsCancellationRequested)
                 {
+                    var claimStarted = OutboxInstrumentation.ActivitySource.HasListeners() ? Stopwatch.GetTimestamp() : 0;
                     var chained = await owned.SaveAndReadNextAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount),
                         _options.BatchSize, saveToken);
                     outcome = chained.Saved;
                     chain.Next = chained.Next;
+                    if (chained.Next is not null)
+                    {
+                        chain.ClaimStarted = claimStarted;
+                        chain.ClaimCompleted = claimStarted != 0 ? Stopwatch.GetTimestamp() : 0;
+                    }
                 }
                 else
                 {
@@ -319,9 +331,10 @@ public sealed class OutboxDispatcher(
 
     /// <summary>
     /// The batch span: one per dispatched batch, linked to every stored traceparent (links are fixed at creation, so samplers
-    /// see them). It covers publishing and saving.
+    /// see them). The span begins before publishing and carries events for the preceding claim.
     /// </summary>
-    private static void StartBatchActivity(IReadOnlyList<OutboxStoredMessage> batch, OutboxReadLane lane)
+    private static void StartBatchActivity(IReadOnlyList<OutboxStoredMessage> batch, OutboxReadLane lane,
+        long claimStarted, long claimCompleted, bool chainedRead)
     {
         // A synchronous activity listener can dispatch another batch on this thread.
         var links = t_links ?? [];
@@ -348,6 +361,27 @@ public sealed class OutboxDispatcher(
         {
             activity.SetTag("messaging.batch.message_count", batch.Count);
             activity.SetTag("outbox.lane", lane == OutboxReadLane.Due ? "due" : "fresh");
+            activity.SetTag("outbox.claim.mode", chainedRead ? "save_and_read" : "read");
+            if (claimStarted != 0)
+            {
+                OutboxDispatchTracing.AddPhase(activity, "outbox.claim.started", claimStarted);
+                OutboxDispatchTracing.AddPhase(activity, "outbox.claim.completed", claimCompleted);
+            }
+            if (OutboxDispatchTracing.CaptureLocalTimings(activity))
+            {
+                var ids = new Guid[batch.Count];
+                for (var i = 0; i < ids.Length; i++) ids[i] = batch[i].Id;
+                activity.SetCustomProperty("outbox.dispatch.message_ids", ids);
+            }
+        }
+    }
+
+    private static void RecordBatchPhase(string name, long timestamp = 0)
+    {
+        if (OutboxInstrumentation.ActivitySource.HasListeners() && Activity.Current is { IsAllDataRequested: true, OperationName: BatchSpanName } activity
+            && ReferenceEquals(activity.Source, OutboxInstrumentation.ActivitySource))
+        {
+            OutboxDispatchTracing.AddPhase(activity, name, timestamp != 0 ? timestamp : Stopwatch.GetTimestamp());
         }
     }
 

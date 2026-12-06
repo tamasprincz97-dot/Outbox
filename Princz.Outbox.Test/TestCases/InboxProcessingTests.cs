@@ -430,6 +430,79 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
     private FirstMicroserviceDbContext CreateRetryingContext() => new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
         .UseNpgsql(TestDbContextFactory.ConnectionString, npgsql => npgsql.EnableRetryOnFailure()).Options);
 
+    private sealed class SavepointCounter : Microsoft.EntityFrameworkCore.Diagnostics.DbTransactionInterceptor
+    {
+        public int Count;
+
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult> CreatingSavepointAsync(
+            System.Data.Common.DbTransaction transaction, Microsoft.EntityFrameworkCore.Diagnostics.TransactionEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult result, CancellationToken cancellationToken = default)
+        {
+            Count++;
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Fact]
+    public async Task Commit_SavesTrackedChangesWithoutSavepoint()
+    {
+        var message = CreateMessage();
+        var name = $"no-savepoint-{message.OutboxMessageId}";
+        var savepoints = new SavepointCounter();
+        var context = new FirstMicroserviceDbContext(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
+            .UseNpgsql(TestDbContextFactory.ConnectionString).AddInterceptors(savepoints).Options);
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(context);
+        var consumer = new SessionConsumer(repository, session =>
+        {
+            Assert.IsType<FirstMicroserviceDbContext>(session.DbContext).Products.Add(new Product { Name = name });
+            return Task.CompletedTask;
+        });
+
+        await consumer.Consume(CreateContext(message));
+
+        Assert.Equal(0, savepoints.Count);
+        Assert.True(context.Database.AutoSavepointsEnabled);
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == name));
+    }
+
+    [Fact]
+    public async Task Commit_WhenTrackedSaveFails_RollsBackTheMarkerAndBusinessWritesBeforeRedelivery()
+    {
+        var message = CreateMessage();
+        var rolledBackName = $"rolled-back-{message.OutboxMessageId}";
+        var replayedName = $"replayed-save-{message.OutboxMessageId}";
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        var existing = new Product { Name = $"existing-{message.OutboxMessageId}" };
+        observer.Products.Add(existing);
+        await observer.SaveChangesAsync();
+
+        await using var context = TestDbContextFactory.CreateDbContext();
+        await using var repository = new EFCoreInboxRepository<FirstMicroserviceDbContext>(context, ownsContext: false);
+        var failing = new SessionConsumer(repository, async session =>
+        {
+            await InsertProductAsync(session, rolledBackName, CancellationToken.None);
+            context.Products.Add(new Product { Id = existing.Id, Name = rolledBackName });
+        });
+
+        var error = await Assert.ThrowsAsync<DbUpdateException>(() => failing.Consume(CreateContext(message)));
+        Assert.Equal(PostgresErrorCodes.UniqueViolation, Assert.IsType<PostgresException>(error.InnerException).SqlState);
+        Assert.True(context.Database.AutoSavepointsEnabled);
+        Assert.Null(context.Database.CurrentTransaction);
+        Assert.False(await observer.Products.AnyAsync(x => x.Name == rolledBackName));
+        Assert.False(await observer.InboxMessages.AnyAsync(x => x.MessageId == message.OutboxMessageId));
+
+        var replay = new SessionConsumer(repository, _ =>
+        {
+            context.Products.Add(new Product { Name = replayedName });
+            return Task.CompletedTask;
+        });
+        await replay.Consume(CreateContext(message));
+
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == replayedName));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == message.OutboxMessageId));
+    }
+
     [Fact]
     public async Task RetryingStrategy_CommitsTrackedBusinessChangesAndMarker()
     {
