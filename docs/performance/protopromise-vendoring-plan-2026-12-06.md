@@ -2,12 +2,11 @@
 
 The owner decided on 2026-12-06 to copy and optimize ProtoPromise code into the library instead of referencing the
 NuGet package, and that runs on WSL2 Ubuntu count as Linux. This replaces D4's "wait for a Linux end-to-end run" in
-[the 2026-12-02 results](protopromise-results-2026-12-02.md) with: adopt as internal code, measured on WSL2. Option D of
-that page ("vendor as internal source, 239 files, not tried") is the chosen direction; this plan keeps the copy far
-smaller than 239 files.
+[the 2026-12-02 results](protopromise-results-2026-12-02.md) with a WSL2 allocation screen of the shipped publishers.
+If the screen establishes a useful allocation target, proceed with a small internal copy under option D.
 
-Revised on 2026-12-07 after [the review](protopromise-vendoring-plan-review-2026-12-06.md); section 8 lists what changed
-and why.
+Section 8 records the first [review](protopromise-vendoring-plan-review-2026-12-06.md). The [follow-up change record](protopromise-vendoring-plan-changes-2026-12-06.md)
+explains the corrections to the run procedure and decision gates.
 
 ## 1. What the repository already has
 
@@ -40,21 +39,30 @@ the fast path. Step 0 measures this before any code is written.
 
 ## 3. Step 0: measure the shipped path's misses (no new library code)
 
-On WSL2, with the shipped RabbitMQ publisher through `Outbox.EndToEnd` (or the publisher lane's `-raw-p16` row), take
-an allocation profile and count, per builder-annotated method, how often it suspends and how many boxes it allocates
-per message. Do the same for NATS, AMQP 1.0 and Dekaf at their default settings.
+The owner profiles the shipped RabbitMQ 0.9.1, RabbitMQ AMQP 1.0, Confluent Kafka, Dekaf, and NATS JetStream publishers
+through `Outbox.EndToEnd` on WSL2. Use the default dispatcher and publisher settings first and record the workload used.
+The corresponding `-raw-p16` publisher-lane rows can help attribute an allocation to a shipped publisher.
 
-- If no shipped path allocates state-machine boxes per message at the default settings, **stop**: record that stage 1
-  is not needed and go to the cleanup (section 7, step 6). The copy decision then has nothing to copy.
-- Otherwise the methods that miss form the **allowlist** for stage 1. No method gets the new builder without a
-  measured miss.
+Before collecting results, record the smallest useful saving in **managed state-machine box bytes per completed message**
+and the workload volume needed to resolve it. Use P01's pending `Control` as a positive control for identifying boxed
+state machines. Attribute sampled box bytes to their builder-annotated methods in the warmed-up workload, and normalize
+by the completed messages in that same window. Measure suspension frequency separately if it would change the decision.
+Use the [Step 0 procedure in the guide](protopromise-benchmarks-guide.md#step-0-profile-the-shipped-publishers-on-wsl2)
+to check sensitivity and keep the raw evidence.
+
+- **Proceed to Stage 1** when a covered workload has a repeatable, actionable box allocation rate. Build the allowlist
+  from the methods attributed to those misses.
+- **Close the copy work for the covered workloads** when the evidence puts box allocation below the recorded minimum
+  in every measured configuration. Record the scope and the detection limit, then proceed to the cleanup in section 7.
+- **Record an inconclusive result** when the profiler or workload cannot resolve the minimum. A trace with no box
+  samples is a non-detection. Extend or refine the measurement before making the stop decision.
 
 ## 4. Stage 1: a bounded pooled `ValueTask` builder
 
 **What:** an internal `AsyncMethodBuilder` for `ValueTask` and `ValueTask<T>`, adapted from the .NET 10
 `PoolingAsyncValueTaskMethodBuilder` (box, reset and consumption paths, continuation registration) with its pool
-replaced by a shared per-type pool modeled on ProtoPromise's `PoolInternal.cs`. Execution context always flows, as in
-the BCL builder, so there is no switch.
+replaced by a shared per-type pool modeled on ProtoPromise's `PoolInternal.cs`. Follow the BCL's execution-context
+semantics, including caller-suppressed flow.
 
 **Pool rules:**
 
@@ -77,7 +85,7 @@ ProtoPromise MIT notice and the .NET Foundation notice.
 | Kafka | `PublishWhenRoomAsync` and `WaitForRoomAsync` (local backpressure only) |
 | Dekaf | `PublishAsync`, and `AppendedAsync` if pending appends are common |
 | NATS, AMQP 1.0 | `NatsOutboxPublisher.SendAsync`, `RabbitMqAmqp10OutboxPublisher.PublishCoreAsync` |
-| MassTransit, Wolverine, persistence | not unless step 0 shows misses |
+| MassTransit, Wolverine, persistence | Require their own measured workloads before entering the allowlist. The five default profiles do not establish coverage for these paths. |
 
 Where a wrapper has no classification, cleanup or other work after its await, return the inner waiter's `ValueTask`
 directly instead, as RabbitMQ's fast path does; that needs no builder at all.
@@ -86,9 +94,11 @@ directly instead, as RabbitMQ's fast path does; that needs no builder at all.
 
 **Correctness (unit tests, deterministic):**
 
-- For `ValueTask` and `ValueTask<T>`: an incomplete await that resumes on another thread still sees the original
-  `Activity.Current` and logger scope; also under `ConfigureAwait(false)` and with execution-context flow suppressed by
-  the caller.
+- For `ValueTask` and `ValueTask<T>`, force an incomplete await that resumes on another thread. With normal flow,
+  assert that the initiating `Activity.Current` and logger scope are visible after resumption. Repeat with
+  `ConfigureAwait(false)`.
+- For suppressed flow, suppress around the invocation and restore flow on the initiating thread before awaiting the
+  result. Resume on a worker with clean ambient state and assert that the initiating activity and scope are absent.
 - Concurrent operations with distinct ambient values stay isolated across box reuse.
 - Synchronous completion, success, fault, cancellation, and a completed result consumed later.
 - A burst above 256 followed by idle leaves at most 256 retained boxes per type.
@@ -105,21 +115,25 @@ directly instead, as RabbitMQ's fast path does; that needs no builder at all.
   counts cover the benchmark thread only, so P04 is judged on time and allocation. If WSL2 does not expose a hardware
   counter, the instruction column is marked unavailable.
 
-**Shipped path (WSL2, `Outbox.EndToEnd`, shipped publisher):**
+**Shipped path on WSL2:**
 
-- Baseline build against candidate build, same broker, workload and offered rate, five pairs, an A/A pair first.
-- Metrics: first business handler entries per second, commit-to-first-handler p99, managed bytes per message (the
-  publisher lane reports bytes per operation; divide by the batch size).
-- Adopt when bytes per message drop on the allowlisted transports and throughput and p99 do not get worse than the A/A
-  spread. The margins are written into the run script before the run.
-- The layered `-layers-p16` row stays as a diagnostic for the builder in isolation, not as the verdict.
+- **Throughput and latency.** Compare five baseline/candidate `Outbox.EndToEnd` pairs with the shipped publisher,
+  using the same broker, workload and offered rate. Run an A/A pair first. Read
+  `firstBusinessHandlerMessagesPerSecond` and `producerCommitToFirstHandlerMs.p99` from the reconciled runs.
+- **Managed allocation.** Compare the same two builds in the publisher lane's matching shipped `-raw-p16` rows, with
+  their own A/A and five pairs. Read `AllocatedBytesPerOperation / BatchSize` from `samples.json` for each matching
+  cell. This is process-wide managed allocation within the publisher lane's dispatch-to-consumer boundary.
+- Adopt when the allocation comparison shows a repeatable drop on the allowlisted transports and the end-to-end
+  comparison clears the throughput and p99 regression margins. Set the margins and paired verdict rules in the
+  run script before the runs. The layered `-layers-p16` row diagnoses the builder in isolation.
 
 ## 6. Stage 2: a minimal `async Promise`, only on separate evidence
 
-Stage 1's result against `PromiseFlowingContext` is evidence for stage 2, not a trigger. Stage 2 opens only when a
+Stage 1's result against `PromiseFlowingContext` informs the separate Stage 2 decision. Stage 2 opens only when a
 flowing-context prototype **with the real public `ValueTask` bridge** shows a material, repeatable gain over stage 1 on
-the shipped-path run, with the minimum useful gain set before that run. P03's `PromiseInnerLayer` arm (inner layer a
-promise, awaited directly from a `ValueTask` method) prices the bridge.
+the shipped-path run, with the minimum useful gain set before that run. P03's `PromiseFlowingContext` runs both
+promise layers and converts the outer promise with `AsValueTask()`. `PromiseInnerLayer` measures a direct await of the
+inner promise inside the outer `ValueTask` method.
 
 If it opens: copy the `async Promise` and `Promise<T>` builders, the promise box, its pool, and awaiting `Task`,
 `ValueTask` and `Promise` inside an `async Promise` method, with execution-context flow hard-wired on. Leave out
@@ -129,11 +143,12 @@ Unity support. A promise never leaves the library's own code.
 ## 7. Order of work
 
 1. Owner: finish the Ubuntu first-start setup in WSL2, install the .NET 10 SDK, clone inside the Linux filesystem.
-2. WSL2 smoke: `counters --filter P06` to see whether hardware counts work in WSL2.
-3. Step 0 on WSL2 (owner runs). Stop here if nothing misses.
-4. Stage 1 code, pool counters and correctness tests; the benchmark changes of section 5 (implementation by a
-   delegated agent, no runs).
-5. Owner's WSL2 runs: micro gates, then the shipped-path pairs.
+2. Owner runs Step 0 on WSL2 and records its decision. Resolve an inconclusive result before proceeding.
+3. If Step 0 identifies an allocation target, implement the Stage 1 builder, pool counters, correctness tests, and
+   benchmark changes in section 5.
+4. Owner runs the WSL2 micro gates, then both shipped-path comparisons. The optional `counters --filter P06` smoke
+   checks hardware counts for the instruction report.
+5. Apply the separate Stage 2 decision in section 6.
 6. Cleanup once the decisions are recorded: remove or replace the ProtoPromise arms in P01, P03, P04 and P06, the
    comparison's `-promise` row and its environment metadata, both package references and the central version entry.
    Keep `PooledFifoAsyncLock.cs` and its notice. Update D4 in the results page and the release notes.

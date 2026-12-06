@@ -1,9 +1,12 @@
 # Running the ProtoPromise benchmarks on another machine
 
 How to measure items P01, P03, P04 and P06 (ProtoPromise against `Task` and `ValueTask`) on a quiet machine, and how to read what
-comes out. For the owner's Windows desktop, [the short path](#the-short-path-on-the-windows-desktop) below lists the
-runs that are still owed and their commands. The evaluation they serve, with its hazards and the leads so far, is
+comes out. [The Windows desktop section](#the-short-path-on-the-windows-desktop) records the historical run sequence.
+The evaluation they serve, with its hazards and the leads so far, is
 [protopromise-evaluation-2026-11-22.md](protopromise-evaluation-2026-11-22.md).
+
+For the [internal-copy plan](protopromise-vendoring-plan-2026-12-06.md), start with [Step 0 on WSL2](#step-0-profile-the-shipped-publishers-on-wsl2).
+The Windows short path and micro commands below describe the earlier ProtoPromise evaluation.
 
 P02 (phase deadline) and P05 (inbox delivery) were dropped on 2026-12-02 by decisions D2 and D5 of
 [protopromise-results-2026-12-02.md](protopromise-results-2026-12-02.md); their classes are removed and the
@@ -13,6 +16,116 @@ The items are ordinary micro A/B classes (`Princz.Outbox.Benchmark/Benchmarks/Mi
 everything in [benchmarks/Outbox.Micro/README.md](../../benchmarks/Outbox.Micro/README.md) applies: one class per item,
 `Control` is the library's code today, every other method is a candidate, `ControlAgain` is the A/A arm, rounds are the
 repetitions and `micro.py` judges the per-round ratios. This guide adds what is particular to these four items.
+
+## Step 0 profile the shipped publishers on WSL2
+
+The owner starts these runs. Finish Ubuntu's first-start setup, install the .NET 10 SDK and
+[`dotnet-trace`](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-trace), and check out
+`docs/protopromise-vendoring-plan` in the Ubuntu filesystem. Before building, check for active `dotnet` processes
+running `Outbox.EndToEnd`, `testhost`, or `Outbox.Benchmark`. Use the local disposable benchmark services.
+
+### Set the detection limit
+
+Record the commit, SDK and runtime, GC mode, broker, payload, offered rate, and dispatcher settings. Choose the smallest
+allocation saving that would justify Stage 1, expressed in **box bytes per completed message**, before profiling.
+Start with the five default publisher and dispatcher configurations below. If a distinct production configuration
+matters to the decision, record and measure it as a separate cell.
+
+Calibrate allocation tracing with P01's pending `Control` at 16 in flight. Its boxed `PooledAt` state machine should
+appear with a resolved type and a managed allocation stack. For a profiler smoke pass, the built benchmark can run
+in one process using this command from the repo root after a Release build. The runner visits several P01 cases and
+arms, including the pending `Control`. Identify its box type so that allocations from the other arms stay out of the
+positive control.
+
+```bash
+mkdir -p artifacts
+pp_results=$(mktemp -d "$PWD/artifacts/step0.XXXXXX")
+dotnet build Princz.Outbox.Benchmark -c Release -p:RunAnalyzers=false
+dotnet-trace collect --profile gc-verbose --output "$pp_results/p01.nettrace" --show-child-io -- \
+  dotnet Princz.Outbox.Benchmark/bin/Release/net10.0/Princz.Outbox.Benchmark.dll \
+  counters --filter P01 --time-only --blocks 3 --block-ms 40
+```
+
+`gc-verbose` uses sampled allocation events. The [E15 profile](experiments-2026-11-11-e15.md#what-is-left-and-why)
+sampled roughly every 100 kB. Use the sampling scale on the current tool and runtime to size each workload. For example,
+a threshold of 10 B/message over 200,000 completed messages represents about 2 MB of box allocations, or about twenty
+100 kB intervals as a sizing check. Establish sensitivity at the chosen scale with a known allocation signal in the
+same capture setup and comparable background allocation, or a direct type-specific allocation measurement. A strong
+P01 signal confirms the type is visible. Detection at a much smaller rate needs its own evidence.
+
+### Capture and read the allocation profiles
+
+From the Ubuntu checkout, start the services and build the end-to-end harness in Release. The following example
+uses the `pp_results` directory created above. Set the message count and timeout to the planned workload size and
+duration before collecting. Each invocation writes its own trace and report.
+
+```bash
+docker compose -f benchmarks/compose.yml up -d --wait pg rabbit kafka nats
+dotnet build benchmarks/Outbox.EndToEnd -c Release
+pp_e2e_dll="$PWD/benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll"
+pp_messages=200000
+pp_timeout=1800
+
+for pp_broker in rabbitmq rabbitmq-amqp10 kafka kafka-dekaf jetstream; do
+  dotnet-trace collect --profile gc-verbose --output "$pp_results/$pp_broker.nettrace" --show-child-io -- \
+    dotnet "$pp_e2e_dll" --broker "$pp_broker" --messages "$pp_messages" --warmup 500 \
+    --publish-parallelism 16 --batch-size 100 --batch-publish 0 --offered-rate 0 \
+    --dispatch-trace-every 1000000 --run-timeout-seconds "$pp_timeout" \
+    --output "$pp_results/$pp_broker.json" || break
+done
+```
+
+This example uses one concurrent dispatch batch and the harness's closed-loop workload. Change the workload explicitly
+if the owner is screening a different operating point. The sparse dispatcher trace provides the UTC measurement start
+after warm-up. In the report use `dispatchTrace.measurementStartedUtc` and the measured cohort's final
+`results[].acknowledgedAtMs` to delimit the main allocation window. Check reconciliation and trace health, including
+dropped events and stack resolution. Examine allocations around the end of the window separately if sends extend into
+drain. Collect performance verdicts in the unprofiled pairs.
+
+For each covered cell, save the raw trace and report. The `.nettrace` files can be opened in
+[PerfView](https://github.com/microsoft/perfview) on Windows. Use the allocated box type and its allocation stack to map
+the generated state machine to the production builder-annotated method. Record sampled hits, estimated box bytes by
+method, and their sum per completed message using `report.firstBusinessHandlerEntries` from the matched, reconciled
+cohort. Keep startup, warm-up, and shutdown out of the estimate. The profile samples cache misses. If the decision
+needs a suspension rate that includes box reuse, measure incomplete awaits separately with benchmark-only diagnostic
+instrumentation.
+
+Treat a trace with no hits as a non-detection. Record the demonstrated detection limit and classify the cell as
+inconclusive if the limit or measurement uncertainty leaves the chosen minimum unresolved. Increase the volume or
+use a direct measurement before closing the copy work. A repeatable allocation at or above the chosen minimum
+identifies a workload for Stage 1. List the methods responsible for its box allocations in the allowlist. The result
+applies to the measured configurations of the five publishers. [Plan and decision rules](protopromise-vendoring-plan-2026-12-06.md#3-step-0-measure-the-shipped-paths-misses-no-new-library-code) ·
+[End-to-end harness](../../benchmarks/Outbox.EndToEnd/README.md#interpret-the-results)
+
+## Stage 1 measure the shipped-path pairs
+
+After the correctness and micro gates, the owner runs the same baseline and candidate builds through two comparisons
+on WSL2. Start each comparison with an A/A pair, then run five baseline/candidate pairs with alternating order.
+Set the per-cell margins and paired verdict rules before running. Use the same broker, workload and runtime settings
+for both builds.
+
+| Metric | Run and output |
+| --- | --- |
+| First business handler entries per second and commit-to-first-handler p99 | Run the actual publisher through `Outbox.EndToEnd`, with profiling off. Read `report.firstBusinessHandlerMessagesPerSecond` and `report.producerCommitToFirstHandlerMs.p99` from reconciled reports at matched offered rates. Use the harness's offered-rate screen if comparing maximum sustainable throughput. |
+| Managed bytes per message | Run the shipped publisher through the matching `Outbox.Comparisons --publishers` row. Divide `AllocatedBytesPerOperation` by `BatchSize` in each `samples.json` cell and compare matched payloads and batch sizes. The allocation boundary includes managed work on both publisher and consumer threads. |
+
+Use the following publisher row names in `OUTBOX_COMPARISON_PUBLISHERS`, one row per invocation, with the
+`--samples 5 --iterations 20 --output <fresh-directory>` pairing recipe. Keep the layered RabbitMQ row for diagnosis.
+
+| `Outbox.EndToEnd --broker` | `OUTBOX_COMPARISON_PUBLISHERS` |
+| --- | --- |
+| `rabbitmq` | `RabbitMQ.Client-confirmed-raw-p16` |
+| `rabbitmq-amqp10` | `RabbitMQ.AMQP.Client-confirmed-raw-p16` |
+| `kafka` | `Confluent.Kafka-confirmed-raw-p16` |
+| `kafka-dekaf` | `Dekaf-confirmed-raw-p16` |
+| `jetstream` | `NATS.JetStream-confirmed-raw-p16` |
+
+Hardware counters are optional and serve the later instruction report. On WSL2, `counters --filter P06` can check whether
+the host exposes them. For the Stage 1 comparison, the planned runner change puts `PooledBox`, `PromiseFlowingContext`,
+`Control` and `ControlAgain` together in flowing mode. The unmodified runner currently selects only `Control` and
+`PromiseFlowingContext` in that mode. Report unavailable PMU counts as unavailable and judge P04 on time and allocation.
+[Publisher lane](../../benchmarks/Outbox.Comparisons/README.md#the-protopromise-pair-decision-d4) ·
+[End-to-end metrics](../../benchmarks/Outbox.EndToEnd/README.md#interpret-the-results)
 
 ## The short path on the Windows desktop
 
@@ -95,18 +208,21 @@ case instead of winning it.
 
 What the arm names mean:
 
-- `AsyncPromise`, `PromiseLayers`: ProtoPromise used inside the library only, awaited by the library's own code.
+- `AsyncPromise`: an internal promise awaited directly.
+- `PromiseLayers` (P03): both publisher layers are promises and the outer promise is converted with `AsValueTask()`.
 - `PromiseAsValueTask`: the public-API use. A public interface (`IOutboxPublisher`) still returns
   `ValueTask`, and the promise is handed out through `AsValueTask()`. A pending promise then takes a second pooled object.
 - `PromiseFlowingContext`: the same as the promise arm, with `Promise.Config.AsyncFlowExecutionContextEnabled` on. The
   library would need that switch, because `Activity.Current` and logger scopes are AsyncLocals. **This is the arm that
   stands for a real adoption**; the arm without the switch is a lower bound that the library could not ship.
-- `PromiseInnerLayer` (P03): only the internal channel layer is a promise; the publisher stays a pooled `ValueTask`.
+- `PromiseInnerLayer` (P03): the pooled `ValueTask` publisher directly awaits the channel promise. Use P03's
+  `PromiseFlowingContext` to measure the two promise layers with flow enabled and the public bridge in place.
 
 Why P04 exists: the BCL's pooling builder caches one box per thread and one per core, with no setting to enlarge it
 (checked in `PoolingAsyncValueTaskMethodBuilderT.cs` of dotnet/runtime on 2026-11-22). A box is returned on the thread
 that reads its result. P01 completes everything on one thread, which is kind to that cache; P04 shows what it does when
-completions arrive on another thread, as they do in production.
+  completions arrive on another thread, as they do in production. P04 consumes the results on the initiating thread,
+  which returns the boxes to that thread's cache.
 
 Case count: P01 42, P03 10, P04 12, P06 8, so **72 cases per round**.
 
@@ -300,8 +416,8 @@ The decision is the owner's. These are the questions each item answers, and what
   `Control`'s 133 B or so, and lose nothing at `InFlight` 1? `AsyncPromise` without the switch only shows the ceiling.
 - **P03**: does `PromiseLayers` (flowing or not) beat two pooled layers when the lock is pending, despite its
   `AsValueTask()` per message? `PromiseInnerLayer` shows whether promises are worth it where no public boundary is crossed.
-- **P04**: does `Control` allocate more here than in P01 (the cache on the wrong thread)? If it does and the promise arms
-  stay at 0 B, this is ProtoPromise's strongest case.
+- **P04**: does cross-thread completion change the time or allocation comparison at matched in-flight counts?
+  The initiating thread consumes the completed results in both P01 and P04.
 - **P06**: is `ProtoPromiseAsyncLock` faster than DotNext's lock uncontended (`Waiters` 0, the usual case) and when
   sixteen queue (`Waiters` 15)? Read `Waiters` 15 per acquire (divide by 16), and read it beside N26
   (`RabbitMqSendLockBenchmarks`, `Hold=Yield`), which holds the lock across an await: there `SemaphoreSlim` was slower
