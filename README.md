@@ -314,6 +314,27 @@ sequenceDiagram
 
 Measure dispatcher and inbox batching together at a fixed offered rate. The [benchmark guide](benchmarks/Outbox.EndToEnd/README.md) shows how to compare entry latency, backlog growth, and durable delivery under the same settings. The [benchmark diagrams](docs/performance/e2e-batching-diagrams-2026-12-04.md) show the 8 KiB ranking, the RabbitMQ batching and publisher comparisons, and Kafka offset settlement.
 
+### What limits end-to-end throughput
+
+Measured on 2026-12-04 on a Windows workstation with every service in Docker, so read it as a screen: RabbitMQ, 8 KiB JSON, messages per second that reach the inbox handler. The workload is a burst: the producers commit every message as fast as they can, 100 events per producer transaction, and the rate is how fast the pipeline drains that backlog. One inbox worker pays one durable commit per message. Processing up to 16 deliveries in one inbox transaction (`InboxProcessor.ProcessBatchAsync`) is the largest single gain, and `ConcurrentBatches` 4 helps only once the inbox uses such groups.
+
+```mermaid
+xychart-beta
+    title "Burst, 100 events per producer transaction, RabbitMQ, 8 KiB: messages per second into the inbox handler"
+    x-axis ["1 worker", "8 workers", "16 workers", "8 workers, groups of 16"]
+    y-axis "messages per second" 0 --> 8000
+    bar [531, 2671, 3970, 7554]
+```
+
+The chart's runs use `ConcurrentBatches` 4 and 8,000 messages. The table's burst runs use 60,000 messages.
+
+| 8 workers, 8 KiB, burst | `ConcurrentBatches` 1 | `ConcurrentBatches` 4 |
+|---|---:|---:|
+| One delivery per inbox transaction | 2,723 msg/s | 2,754 msg/s |
+| Up to 16 deliveries per inbox transaction | 4,023 msg/s | 6,459 msg/s |
+
+Latency comes from separate paced runs of the same four table settings on 2026-12-04, at 1,500 msg/s offered, a rate every setting held. There, p99 from commit to handler was 25-41 ms, except 349 ms with `ConcurrentBatches` 4 and no groups. In those paced runs, 75-80% of the commit-to-handler time passed before the broker received the message. All brokers, the EF Core inbox, Kafka offsets and partitions, and the open questions are in [the results of 2026-12-04](docs/performance/e2e-matrix-results-2026-12-04.md). The 100-event producer transaction is recorded in [the local results](docs/performance/e2e-local-results-and-decisions-2026-12-04.md).
+
 ### What a 4-8 KB message looks like to the outbox
 
 The outbox stores the bare message, not the MassTransit envelope: `MassTransitOutboxPublisher` publishes the row through the bus, and a wire format (`.MassTransit<T>()`) writes the envelope around the stored JSON at send time. Measured on 2026-12-03 with MassTransit 8.5.12's System.Text.Json serializer and an `OrderSubmitted` record with order lines:
