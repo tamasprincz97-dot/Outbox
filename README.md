@@ -333,7 +333,7 @@ The chart's runs use `ConcurrentBatches` 4 and 8,000 messages. The table's burst
 | One delivery per inbox transaction | 2,723 msg/s | 2,754 msg/s |
 | Up to 16 deliveries per inbox transaction | 4,023 msg/s | 6,459 msg/s |
 
-Latency comes from separate paced runs of the same four table settings on 2026-12-04, at 1,500 msg/s offered, a rate every setting held. There, p99 from commit to handler was 25-41 ms, except 349 ms with `ConcurrentBatches` 4 and no groups. In those paced runs, 75-80% of the commit-to-handler time passed before the broker received the message. All brokers, the EF Core inbox, Kafka offsets and partitions, and the open questions are in [the results of 2026-12-04](docs/performance/e2e-matrix-results-2026-12-04.md). The 100-event producer transaction is recorded in [the local results](docs/performance/e2e-local-results-and-decisions-2026-12-04.md).
+Latency comes from separate paced runs of the same four table settings on 2026-12-04, at 1,500 msg/s offered, a rate every setting held. There, p99 from commit to handler was 25-41 ms, except 349 ms with `ConcurrentBatches` 4 and no groups. In the one paced measurement the results document breaks down (16.3 / 22.5 / 24.7 ms at p50 / p95 / p99 from commit to handler), 75-80% of the time passed before the broker received the message. All brokers, the EF Core inbox, Kafka offsets and partitions, and the open questions are in [the results of 2026-12-04](docs/performance/e2e-matrix-results-2026-12-04.md). The 100-event producer transaction is recorded in [the local results](docs/performance/e2e-local-results-and-decisions-2026-12-04.md).
 
 ### What a 4-8 KB message looks like to the outbox
 
