@@ -17,6 +17,8 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.
 - Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
   classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
+- Changed (benchmark CI): the manual GitHub Actions allocation comparison replaces the Latchkey counters workflow.
+  The report evaluates allocation regressions and keeps hosted-runner timings diagnostic.
 - Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from
   the last observed message timestamp, including during a database refresh failure.
 - Added (inbox): an explicit EF helper runs a handler in the caller's transaction. Acknowledge delivery after
@@ -391,13 +393,12 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 - Benchmarks (micro workflow), not measured on CI yet: the job runs on the `large` runner (8 vCPU) instead of `small`
   (2 vCPU), with 8 warm-up and 16 measured iterations of 200 ms instead of 6 and 12 of 250 ms (six rounds fit Latchkey's
   180-minute limit on a job, ten no longer do). This changes the default before the comparison that the methodology review's fix 11 asked
-  for (the entry on `MICRO_WARMUP`, `MICRO_ITERATIONS` and `MICRO_ITERATION_TIME` below); that comparison is still not run. P04 and N25's `Threads=2` case, which need three or more cores, can now be
-  judged there. Beside the rounds, a second job (`ci/micro-interleaved.sh`, its own `large` runner) runs every micro class through the counter runner, every arm of a
+  for (the entry on `MICRO_WARMUP`, `MICRO_ITERATIONS` and `MICRO_ITERATION_TIME` below); that comparison is still pending. P04 and N25's `Threads=2` case need three or more cores. Beside the rounds, the archived Latchkey job (`ci/micro-interleaved.sh`, its own `large` runner) ran every micro class through the counter runner, every arm of a
   case in one process in shuffled blocks, so a process's speed mode, which the 2026-11-22 noise investigation found
   neither pinning, more launches nor `DOTNET_TieredPGO=0` removes, falls on every arm alike. The runner gained
   `--time-only` for hosts without a CPU PMU (every Latchkey runner) and handles every return type the micro classes use;
   `counters.py` gained a time verdict against the threshold and the A/A arm, and its tests (`test_counters.py`). A
-  `counters.yml` workflow probes the `xlarge` runner for a PMU and counts instructions of P01 to P06 if it has one.
+  `counters.yml` workflow defined a PMU probe for the `xlarge` runner and was retired with the move to GitHub Actions. Run timing and PMU probes on an owner benchmark host.
   Checked in a 4-vCPU cloud container: the time-only pass runs all 61 items; on P06 its A/A arm read 1.002 and 1.003 and
   `ProtoPromiseAsyncLock` 0.57 to 0.58, ahead in every block.
   Since then (not run on Latchkey yet): the pass opens the runner's counters once before using them and times alone when that fails (a visible PMU can still refuse `perf_event_open`); a failed case or launch now fails the job after the CSVs, logs and report are kept, and `counters.py report` exits 1 on CSVs with no row.
