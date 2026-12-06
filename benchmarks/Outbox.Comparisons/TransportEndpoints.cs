@@ -29,7 +29,7 @@ internal interface IComparisonEndpoint : IAsyncDisposable
 /// <paramref name="dekaf"/> the publisher is the one of <c>Princz.Outbox.Transport.KafkaDekaf</c>; the topic and the
 /// consumer (Confluent's) are the same for both, so the rows differ in the producing client only.</summary>
 internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> received, ExpectedData expected, double? lingerMs = null, bool fsync = false,
-    bool dekaf = false)
+    bool dekaf = false, IOutboxSerializer? serializer = null)
     : IComparisonEndpoint
 {
     internal static string Bootstrap => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_KAFKA") ?? "127.0.0.1:39092";
@@ -64,7 +64,16 @@ internal sealed class KafkaEndpoint(string name, ChannelWriter<Delivery> receive
             try
             {
                 while (true)
-                    received.TryWrite(Delivery.Read(consumer.Consume(stop).Message.Value, expected));
+                {
+                    var body = consumer.Consume(stop).Message.Value;
+                    if (serializer is null)
+                        received.TryWrite(Delivery.Read(body, expected));
+                    else
+                    {
+                        var message = (ComparisonMessage)serializer.DeserializeMemory(body, typeof(ComparisonMessage), serializer.Format, OutboxContentEncoding.None)!;
+                        received.TryWrite(new Delivery(message.OutboxMessageId, expected.Matches(message.Data)));
+                    }
+                }
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception ex) { received.TryComplete(ex); }

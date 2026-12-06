@@ -27,6 +27,7 @@ using Wolverine.Runtime;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
+using Princz.Outbox.Serialization.MessagePack;
 using EricksonMessage = EricksonLopez.Outbox.OutboxMessage;
 
 namespace Outbox.Comparisons;
@@ -34,6 +35,8 @@ namespace Outbox.Comparisons;
 internal static class Program
 {
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal static readonly SystemTextJsonOutboxSerializer JsonCodec = new(Json);
+    internal static readonly MessagePackOutboxSerializer MessagePackCodec = MessagePackOutboxSerializer.CreateRabbitMqDefault();
     internal static string ConnectionString => Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_CONNECTION") ?? "Host=127.0.0.1;Port=55432;Database=outbox_compare;Username=postgres;Password=outbox_compare";
     /// <summary>For dispatch writes only. Everything that saves a message stays on a durable source.</summary>
     internal static NpgsqlDataSource CreateAsyncCommitSource()
@@ -55,11 +58,16 @@ internal static class Program
         Assert(await Scalar(source, "show synchronous_commit") == (asyncCommit ? "off" : "on"), $"the dispatch source must have synchronous_commit={(asyncCommit ? "off" : "on")}");
         return source;
     }
+    internal static async Task AssertDurable(NpgsqlDataSource db)
+    {
+        Assert(await Scalar(db, "show fsync") == "on", "fsync must be on");
+        Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
+    }
+
     /// <summary>A dropped option would make the async rows silently measure durable commits, and a tuned server would make every row meaningless.</summary>
     internal static async Task AssertCommitModes(NpgsqlDataSource durable, NpgsqlDataSource asynchronous)
     {
-        Assert(await Scalar(durable, "show fsync") == "on", "fsync must be on");
-        Assert(await Scalar(durable, "show synchronous_commit") == "on", "synchronous_commit must be on");
+        await AssertDurable(durable);
         Assert(await Scalar(asynchronous, "show synchronous_commit") == "off", "the async-commit source must have synchronous_commit=off");
     }
     public static async Task Main(string[] args)
@@ -69,22 +77,43 @@ internal static class Program
         var iterations = int.Parse(Arg("--iterations", "40"));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(samples); ArgumentOutOfRangeException.ThrowIfNegativeOrZero(iterations);
         var output = Path.GetFullPath(Arg("--output", "benchmarks/Outbox.Comparisons/results"));
-        if (args.Contains("--publishers", StringComparer.Ordinal)) { await PublisherComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--publishers", StringComparer.Ordinal) || args.Contains("--publisher-messagepack", StringComparer.Ordinal))
+        {
+            await PublisherComparison.Run(samples, iterations, output, args.Contains("--publisher-messagepack", StringComparer.Ordinal));
+            return;
+        }
         if (args.Contains("--broker", StringComparer.Ordinal)) { await BrokerComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--storage", StringComparer.Ordinal)) { await StorageComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--process", StringComparer.Ordinal)) { await ProcessComparison.Run(samples, iterations, output); return; }
         if (args.Contains("--inbox", StringComparer.Ordinal)) { await InboxComparison.Run(samples, iterations, output); return; }
-        if (args.Contains("--serialization", StringComparer.Ordinal)) { await SerializationComparison.Run(samples, iterations, output); return; }
+        if (args.Contains("--serialization", StringComparer.Ordinal) || args.Contains("--db-rabbitmq-lz4", StringComparer.Ordinal))
+        {
+            await SerializationComparison.Run(samples, iterations, output, args.Contains("--db-rabbitmq-lz4", StringComparer.Ordinal));
+            return;
+        }
         if (args.Contains("--crash", StringComparer.Ordinal)) { await CrashComparison.Run(Arg("--postgres-container", "") is { Length: > 0 } container ? container : ThrowHelper.ThrowArgumentException<string>("--crash requires --postgres-container"), int.Parse(Arg("--rounds", "5")), output); return; }
+        var messagePack = args.Contains("--producer-messagepack", StringComparer.Ordinal);
+        var payloads = ReadSizes("OUTBOX_COMPARISON_PRODUCER_PAYLOADS", messagePack ? [4096] : [512, 8192], 512, 16384);
+        var batchSizes = ReadSizes("OUTBOX_COMPARISON_PRODUCER_BATCH_SIZES", [1, 100], 1, OutboxOptions.MaxBatchSize);
         Directory.CreateDirectory(output);
-        await using var db = NpgsqlDataSource.Create(ConnectionString);
-        Assert(await Scalar(db, "show synchronous_commit") == "on", "synchronous_commit must be on");
-        Assert(await Scalar(db, "show fsync") == "on", "fsync must be on");
+        await using var database = await ComparisonDatabase.Open(messagePack);
+        var db = database.Source;
+        await AssertDurable(db);
         Adapter[] adapters = [new PrinczAdapter(db), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true), new PrinczAdapter(db, commitWithInsert: true, name: "PrinczOneTrip"), new PrinczAdapter(db, array: true, commitWithInsert: true, name: "PrinczArrayOneTrip"), new EricksonAdapter(db), new SlimAdapter(db), new CapAdapter(db), new WolverineAdapter(db), new MassTransitAdapter(db),
             new WolverineNativeAdapter(db, WolverineNativeMode.Publish, "Wolverine-native-publish"), new WolverineNativeAdapter(db, WolverineNativeMode.PublishThenEnlist, "Wolverine-native-publish-batched"), new WolverineNativeAdapter(db, WolverineNativeMode.StoreBatch, "Wolverine-native-store-batch")];
 #if COMMAND_POOL_CANDIDATE
         adapters=[..adapters,new CommandPoolAdapter(db)];
 #endif
+        if (messagePack)
+        {
+            adapters =
+            [
+                new PrinczAdapter(db), new PrinczAdapter(db, array: true), new PrinczAdapter(db, copy: true),
+                new PrinczAdapter(db, name: "Princz-messagepack", serializer: MessagePackCodec),
+                new PrinczAdapter(db, array: true, name: "PrinczArray-messagepack", serializer: MessagePackCodec),
+                new PrinczAdapter(db, copy: true, name: "PrinczCopy-messagepack", serializer: MessagePackCodec),
+            ];
+        }
         adapters = FilterAdapters(adapters);
         if (args.Contains("--retained", StringComparer.Ordinal)) { Assert(adapters.Length == 1, "Retained-memory runs require exactly one selected library per process"); await RetainedMemoryComparison.Run(adapters[0], iterations, output); return; }
         var raw = new List<Sample>();
@@ -96,10 +125,12 @@ internal static class Program
             Console.WriteLine($"Initializing {a.Name}"); await a.Initialize();
             try
             {
-                foreach (var payloadBytes in new[] { 512, 8192 })
-                    foreach (var batchSize in new[] { 1, 100 })
+                foreach (var payloadBytes in payloads)
+                    foreach (var batchSize in batchSizes)
                     {
-                        var input = CreateMessages(batchSize, payloadBytes);
+                        var input = CreateMessages(batchSize, payloadBytes, messagePack ? MessagePackCodec : null);
+                        var serializedPayloadBytes = messagePack && a is PrinczAdapter rowAdapter
+                            ? rowAdapter.SerializedBytes(input[0]) : payloadBytes;
                         await a.Reset(); await a.Write(input, false); await a.Verify(input, 0);
                         await a.Write(input, true); await a.Verify(input, batchSize);
                         checks.Add(new { a.Name, payloadBytes, batchSize, rollback = a.HasCallerTransaction, rowCount = true, payload = true });
@@ -119,7 +150,7 @@ internal static class Program
                             var elapsed = Stopwatch.GetElapsedTime(start).TotalSeconds;
                             var allocated = GC.GetTotalAllocatedBytes(true) - before;
                             await a.Verify(input, iterations * batchSize); Array.Sort(times);
-                            var row = new Sample(a.Name, "producer-transaction", payloadBytes, batchSize, sample, iterations, elapsed, iterations * batchSize / elapsed, elapsed * 1000 / iterations, times[(int)Math.Ceiling(iterations * .95) - 1], (double)allocated / iterations, times);
+                            var row = new Sample(a.Name, "producer-transaction", payloadBytes, serializedPayloadBytes, batchSize, sample, iterations, elapsed, iterations * batchSize / elapsed, elapsed * 1000 / iterations, times[(int)Math.Ceiling(iterations * .95) - 1], (double)allocated / iterations, times);
                             raw.Add(row); Console.WriteLine($"{a.Name,-16} payload={payloadBytes,4} batch={batchSize,3} sample={sample} {row.MessagesPerSecond,9:N0} msg/s {row.MeanMilliseconds,7:N3} ms/op {row.AllocatedBytesPerOperation,12:N0} B/op");
                             await Save(output, "samples.json", raw);
                         }
@@ -127,8 +158,8 @@ internal static class Program
             }
             finally { await a.DisposeAsync(); }
         }
-        await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, serverGC = System.Runtime.GCSettings.IsServerGC, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers, one row's adapter alive at a time", correctness = checks, limitations = ProducerLimitations, packages = new { MassTransit = "8.5.12", WolverineFxPostgresql = "6.59.1", WolverineFxRabbitMQ = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
-        await Save(output, "summary.json", raw.GroupBy(x => (x.Library, x.PayloadBytes, x.BatchSize)).Select(g => new { g.Key.Library, g.Key.PayloadBytes, g.Key.BatchSize, MedianMessagesPerSecond = Median(g.Select(x => x.MessagesPerSecond)), MedianMeanMilliseconds = Median(g.Select(x => x.MeanMilliseconds)), MedianP95Milliseconds = Median(g.Select(x => x.P95Milliseconds)), MedianAllocatedBytesPerOperation = Median(g.Select(x => x.AllocatedBytesPerOperation)), MinMessagesPerSecond = g.Min(x => x.MessagesPerSecond), MaxMessagesPerSecond = g.Max(x => x.MessagesPerSecond) }));
+        await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription, processorCount = Environment.ProcessorCount, serverGC = System.Runtime.GCSettings.IsServerGC, machine = Environment.MachineName, postgres = await Scalar(db, "select version()"), synchronousCommit = await Scalar(db, "show synchronous_commit"), fsync = await Scalar(db, "show fsync"), samples, iterations, payloads, batchSizes, payloadBasis = messagePack ? "MessagePack-encoded bytes; JSON controls use the same event shape and data" : "JSON-encoded bytes", allocationMethod = "GC.GetTotalAllocatedBytes(precise:true) around sequential async operation loops; includes runtime/driver allocations on all threads; no forced GC, no background dispatchers, one row's adapter alive at a time", correctness = checks, limitations = ProducerLimitations, packages = new { MassTransit = "8.5.12", WolverineFxPostgresql = "6.59.1", WolverineFxRabbitMQ = "6.59.1", SlimMessageBusHostOutboxPostgreSql = "3.5.0", EricksonLopezOutboxStoragePostgreSql = "3.0.0" } });
+        await Save(output, "summary.json", raw.GroupBy(x => (x.Library, x.PayloadBytes, x.SerializedPayloadBytes, x.BatchSize)).Select(g => new { g.Key.Library, g.Key.PayloadBytes, g.Key.SerializedPayloadBytes, g.Key.BatchSize, MedianMessagesPerSecond = Median(g.Select(x => x.MessagesPerSecond)), MedianMeanMilliseconds = Median(g.Select(x => x.MeanMilliseconds)), MedianP95Milliseconds = Median(g.Select(x => x.P95Milliseconds)), MedianAllocatedBytesPerOperation = Median(g.Select(x => x.AllocatedBytesPerOperation)), MinMessagesPerSecond = g.Min(x => x.MessagesPerSecond), MaxMessagesPerSecond = g.Max(x => x.MessagesPerSecond) }));
     }
     private const string ProducerLimitations = "Each row is initialized, measured over every cell and disposed before the next starts, in a fixed order after a correctness check and 50 warm-up writes per cell, so no other row's host runs during its samples. PrinczArray is the library's default writer (OutboxWriterMode.Array); the row named Princz is the Batch writer, and PrinczCopy the binary COPY writer. The rows differ in what they do for a batch. Wolverine: envelopes built by the harness, no routing, one command of one insert statement per row through StoreOutgoingAsync(tx, rows). Wolverine-native-publish: the real MessageContext enlisted in the caller's transaction first, so routing, System.Text.Json and one insert round trip per message, committed with no flush so nothing is sent. Wolverine-native-publish-batched: publishes buffer in the context and enlisting then writes them in that same StoreOutgoingAsync(tx, rows), which a handler gets when it publishes before enrolling its transaction. Wolverine-native-store-batch: IMessageOutbox.StoreOutgoingAsync(rows, owner), one UNNEST round trip on its own connection and implicit transaction. It cannot share a caller's transaction, so it is not an outbox save alongside business data and the rollback check does not apply to it. Wolverine-native-* hosts hold a RabbitMQ connection and send nothing. MassTransit additionally builds its transport envelope and outbox state. *OneTrip: the same writer with OutboxOptions.CommitWithInsert, so COMMIT goes in the insert's round trip.";
     private static Task Save(string directory, string name, object value) => File.WriteAllTextAsync(Path.Combine(directory, name), JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
@@ -141,7 +172,7 @@ internal static class Program
         var names = filter.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries); var result = adapters.Where(x => names.Contains(x.Name, StringComparer.OrdinalIgnoreCase)).ToArray();
         Assert(result.Length == names.Length, "Unknown or duplicated library filter"); return result;
     }
-    private static async Task<string> Scalar(NpgsqlDataSource db, string sql) { await using var cmd = db.CreateCommand(sql); return (string)(await cmd.ExecuteScalarAsync())!; }
+    internal static async Task<string> Scalar(NpgsqlDataSource db, string sql) { await using var cmd = db.CreateCommand(sql); return (string)(await cmd.ExecuteScalarAsync())!; }
     /// <summary>Warm-ups of the whole run that reached their cap.</summary>
     internal static int WarmUpCapsReached;
 
@@ -173,14 +204,77 @@ internal static class Program
     }
 
     internal static double Median(IEnumerable<double> values) { var a = values.Order().ToArray(); return a.Length % 2 == 1 ? a[a.Length / 2] : (a[a.Length / 2 - 1] + a[a.Length / 2]) / 2; }
-    internal static ComparisonMessage[] CreateMessages(int count, int bytes)
+    internal static int[] ReadSizes(string variable, int[] defaults, int minimum, int maximum)
     {
-        var empty = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, ""), Json).Length; var random = new Random(17893 + bytes);
-        var text = new string(Enumerable.Range(0, bytes - empty).Select(_ => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[random.Next(62)]).ToArray());
-        var messages = Enumerable.Range(0, count).Select(_ => new ComparisonMessage(Guid.NewGuid(), text)).ToArray();
-        Assert(JsonSerializer.SerializeToUtf8Bytes(messages[0], Json).Length == bytes, "Payload size mismatch"); return messages;
+        var setting = Environment.GetEnvironmentVariable(variable);
+        if (setting is null) return defaults;
+        var cells = setting.Split(',', StringSplitOptions.TrimEntries);
+        var sizes = new int[cells.Length];
+        for (var i = 0; i < cells.Length; i++)
+        {
+            if (!int.TryParse(cells[i], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out sizes[i]) || sizes[i] < minimum || sizes[i] > maximum)
+                throw new ArgumentException($"{variable} must be a comma-separated list of integers from {minimum} to {maximum}.");
+        }
+        if (sizes.Distinct().Count() != sizes.Length)
+            throw new ArgumentException($"{variable} contains duplicate sizes.");
+        return sizes;
     }
-    private sealed record Sample(string Library, string Boundary, int PayloadBytes, int BatchSize, int SampleNumber, int Iterations, double ElapsedSeconds, double MessagesPerSecond, double MeanMilliseconds, double P95Milliseconds, double AllocatedBytesPerOperation, double[] SortedLatencyMilliseconds);
+
+    internal static ComparisonMessage[] CreateMessages(int count, int bytes, IOutboxSerializer? sizingCodec = null)
+    {
+        // Above 255 ASCII bytes, the MessagePack string header is constant throughout the 512 B to 16 KiB sweep.
+        var probeText = sizingCodec is null ? "" : new string('x', 256);
+        var overhead = BodySize(new ComparisonMessage(Guid.Empty, probeText)) - probeText.Length;
+        var random = new Random(17893 + bytes);
+        var text = new string(Enumerable.Range(0, bytes - overhead).Select(_ => "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"[random.Next(62)]).ToArray());
+        var messages = Enumerable.Range(0, count).Select(_ => new ComparisonMessage(Guid.NewGuid(), text)).ToArray();
+        Assert(BodySize(messages[0]) == bytes, "Payload size mismatch");
+        return messages;
+
+        int BodySize(ComparisonMessage message) => sizingCodec is null
+            ? JsonSerializer.SerializeToUtf8Bytes(message, Json).Length
+            : sizingCodec.Serialize(message).Content.Length;
+    }
+    private sealed record Sample(string Library, string Boundary, int PayloadBytes, int SerializedPayloadBytes, int BatchSize, int SampleNumber, int Iterations, double ElapsedSeconds, double MessagesPerSecond, double MeanMilliseconds, double P95Milliseconds, double AllocatedBytesPerOperation, double[] SortedLatencyMilliseconds);
+}
+
+internal sealed class ComparisonDatabase(NpgsqlDataSource source, NpgsqlDataSource? admin = null, string? name = null) : IAsyncDisposable
+{
+    internal NpgsqlDataSource Source { get; } = source;
+
+    internal static async Task<ComparisonDatabase> Open(bool isolated)
+    {
+        if (!isolated) return new(NpgsqlDataSource.Create(Program.ConnectionString));
+
+        var databaseName = $"outbox_comparison_{Guid.NewGuid():N}";
+        var settings = new NpgsqlConnectionStringBuilder(Program.ConnectionString);
+        var administration = NpgsqlDataSource.Create(settings.ConnectionString);
+        settings.Database = databaseName;
+        NpgsqlDataSource? scratch = null;
+        try
+        {
+            scratch = NpgsqlDataSource.Create(settings.ConnectionString);
+            // The name is generated here and contains only lower-case letters, underscores and hex digits.
+            await using var create = administration.CreateCommand($"create database {databaseName}");
+            await create.ExecuteNonQueryAsync();
+            return new(scratch, administration, databaseName);
+        }
+        catch
+        {
+            if (scratch is not null) await scratch.DisposeAsync();
+            await administration.DisposeAsync();
+            throw;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await Source.DisposeAsync();
+        if (admin is null) return;
+        await using var administration = admin;
+        await using var drop = administration.CreateCommand($"drop database {name}");
+        await drop.ExecuteNonQueryAsync();
+    }
 }
 
 public sealed record ComparisonMessage(Guid OutboxMessageId, string Data) : IOutboxEvent
@@ -219,19 +313,30 @@ internal abstract class Adapter(NpgsqlDataSource db) : IAsyncDisposable
         await using var payloadCmd = Db.CreateCommand(PayloadSelect.Replace(" limit 1", "", StringComparison.Ordinal)); await using var reader = await payloadCmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
         {
-            var payload = reader.GetValue(0); var text = payload is byte[] bytes ? Encoding.UTF8.GetString(bytes) : payload as string;
-            Program.Assert(text != null && text.Contains(messages[0].Data, StringComparison.Ordinal), $"{Name}: payload differs");
+            Program.Assert(MatchesPayload(reader.GetValue(0), messages[0].Data), $"{Name}: payload differs");
         }
     }
+    protected virtual bool MatchesPayload(object payload, string expected)
+    {
+        var text = payload is byte[] bytes ? Encoding.UTF8.GetString(bytes) : payload as string;
+        return text is not null && text.Contains(expected, StringComparison.Ordinal);
+    }
+
     public virtual ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }
 
 /// <param name="endpoint">A Kafka or NATS broker with its consumer, started in <see cref="Initialize"/> and disposed with the row.</param>
-internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable, IComparisonEndpoint? endpoint = null, string? brokerBoundary = null) : Adapter(db)
+internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, bool copy = false, IOutboxStore? customStore = null, string? name = null, Func<IOutboxStore, int, OutboxDispatcher>? dispatcher = null, bool commitWithInsert = false, OutboxStorageLayout layout = OutboxStorageLayout.SingleTable, IComparisonEndpoint? endpoint = null, string? brokerBoundary = null, IOutboxSerializer? serializer = null) : Adapter(db)
 {
     private NpgsqlOutboxUnitOfWorkProvider _provider = null!;
     private IOutboxStore _store = null!;
-    private readonly SystemTextJsonOutboxSerializer _serializer = new(Program.Json);
+    private readonly IOutboxSerializer _serializer = serializer ?? Program.JsonCodec;
+
+    internal int SerializedBytes(ComparisonMessage message) => _serializer.Serialize(message).Content.Length;
+
+    protected override bool MatchesPayload(object payload, string expected) =>
+        payload is byte[] body && _serializer.DeserializeMemory(body, typeof(ComparisonMessage), _serializer.Format, OutboxContentEncoding.None) is ComparisonMessage message
+        && message.Data == expected;
     private bool Split => layout == OutboxStorageLayout.Split;
     public override string Name => name ?? (copy ? "PrinczCopy" : array ? "PrinczArray" : "Princz");
     public override string BrokerBoundary => brokerBoundary ?? base.BrokerBoundary;
