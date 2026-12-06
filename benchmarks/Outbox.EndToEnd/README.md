@@ -74,6 +74,18 @@ Use the workload's first-entry p99 budget. Compare both half-window commit-cohor
 
 For maximum sustainable throughput, compare the highest offered rate that meets the same tail budget, drops, backlog, and durable reconciliation criteria in the repeated runs. Use burst throughput to measure how quickly a configuration clears a backlog. For minimum latency, compare p99 at the same offered rate and distinguish producer-side latency, observed commit to first entry, and business commit to settlement. When both arms run in the same invocation, `tuning-pairs.csv` records the candidate-minus-control entry rate and p99 for each matched round.
 
+## Running on WSL2
+
+A tuned WSL2 Ubuntu 24.04 distro on the workstation serves as the Linux host for timing sessions.
+
+1. Install the distro from Windows with `wsl --install -d Ubuntu-24.04` and create the Linux user.
+2. Clone the repository inside the Linux file system, for example under `~/Outbox`. A clone under `/mnt/c` sends every file access through the Windows file system and does not give Linux results.
+3. From the clone, run `bash benchmarks/Outbox.EndToEnd/setup-wsl.sh` to see the state of each item, then `bash benchmarks/Outbox.EndToEnd/setup-wsl.sh --yes`. The script enables systemd, removes the Windows PATH from the distro, installs Docker Engine with the compose plugin, the .NET SDK and PowerShell 7, and disables the timers that can fire during a long session. After a change to `/etc/wsl.conf`, run `wsl --shutdown` in Windows, open the distro again and run the script once more. Log in again after the script adds the user to the `docker` group.
+4. Quit Docker Desktop for the whole session. Its own distro runs in the same virtual machine as the Ubuntu distro and competes for its CPUs, memory and disk. Turn off sleep on the Windows side as well, because the session script cannot hold Windows awake from inside WSL.
+5. Run `pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -PlanOnly` to check the plan, then the same command without `-PlanOnly`.
+
+Results land in `~/.local/share/OutboxExperiments/quiet-<UTC time>/`: `session-summary.txt`, `session-arms.csv`, the per-arm results under `results/`, and `preflight.txt`, which records the kernel, clock source, pressure, Docker engine, file system and `pg_test_fsync` figures of the session. Keep `preflight.txt` with any result taken from the session.
+
 ## Run a single arm
 
 ```powershell

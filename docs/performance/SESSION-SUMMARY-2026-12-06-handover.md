@@ -74,7 +74,7 @@ These were already dirty before this session. They are not from this session.
    - live Shipping broker replay.
 5. **Older open decisions.**
    - `ConcurrentBatches` default stays 1 until runs on a Linux host. Production is Linux.
-   - ProtoPromise D1 (replace the RabbitMQ send lock with SemaphoreSlim) awaits the owner's go. D4 is reopened. See the `protopromise-results-2026-12-02.md` doc.
+   - ProtoPromise D1 is done: the RabbitMQ send lock is a `SemaphoreSlim` since 2026-12-02 (`RabbitMqConfirmedChannel`), and the transport no longer references DotNext.Threading. D4 is reopened and waits for a Linux run. See the `protopromise-results-2026-12-02.md` doc.
    - Core review: the F8 strict-retain opt-in, and a recheck of F9 and F14–F19. The full finding text lives in a claude.ai cloud session that needs sign-in.
 
 ## Rules and pitfalls on this machine

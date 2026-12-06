@@ -398,11 +398,24 @@ With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`)
 receives only the new messages. On a transaction of your own, `NpgsqlInbox.TryClaimManyAsync(connection, transaction, ids,
 consumerId, ct)` returns the new ids.
 
-Groups and concurrent consumers add up. On one Windows workstation with local Docker services and durable commits
-(2026-12-04, two runs per row, a lead, not a Linux number), 8 KiB JSON through RabbitMQ reached about 470 messages per
-second from the producer's commit to the consumer's business commit with one serial consumer, about 3,300 with 16
-concurrent consumers and `ConcurrentBatches = 4`, and about 5,750 with 8 consumers that each process groups of up to 16.
-4 KiB MessagePack through Kafka went from about 390 to about 5,500. Commands:
+Use groups when one consumer service has to keep up with more than about 2,500 messages per second. The default stays
+one delivery per transaction, because a group fails as a whole: one failing message holds back the other deliveries of
+its group until it is processed alone.
+
+The numbers behind that advice come from one Windows workstation with local Docker services and durable commits
+(2026-12-04, medians of five rounds, a screen and not a Linux number). They count messages per second from the
+producer's commit to the first entry into the consumer's business code, for 8 KiB JSON:
+
+| Consumer setup | RabbitMQ | Kafka (Confluent) | NATS JetStream |
+| --- | ---: | ---: | ---: |
+| 1 consumer, one delivery per transaction | 531 | 413 | 430 |
+| 8 concurrent consumers, one delivery per transaction | 2,671 | 1,974 | 2,179 |
+| 16 concurrent consumers, one delivery per transaction | 3,970 | 2,913 | 3,403 |
+| 8 concurrent consumers, groups of up to 16 | 7,554 | 6,821 | 4,773 |
+
+The rows drain a burst with `ConcurrentBatches = 4`. At a steady 3,000 messages per second through RabbitMQ, 8
+consumers without groups fell behind (2,781 per second reached, p99 1.5 s), and with groups of up to 16 they kept up
+with a p99 of 28 ms. Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
 [the end-to-end benchmark](../benchmarks/Outbox.EndToEnd/README.md).
 
 ### Limiting inbox claim lock waits
