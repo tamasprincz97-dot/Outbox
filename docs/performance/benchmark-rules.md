@@ -12,7 +12,8 @@ before 2026-12-02 cite that file; this is where its rule lives now. The hosts ar
   5% is not trusted there. Identical configurations have differed by a factor of two on a developer workstation.
 - **Only a quiet Linux host decides a time gate**: dedicated vCPUs, steal below 1% for the whole run, A and B
   interleaved, at least five samples, and ranges that do not overlap (or the per-round rule of `gates.py`). A host whose
-  steal rises above 1% during a run counts as shared for that run.
+  steal rises above 1% during a run counts as shared for that run. Since 2026-12-06 the owner accepts the tuned WSL2
+  Ubuntu distro on the workstation as that Linux host, provided the session's `preflight.txt` is kept with the results.
 - Why Linux: the owner answered D6 on 2026-12-02 that the library runs mostly on Linux in production (`1315831`). A
   Windows result on time is a lead for Linux, not a substitute.
 - The hosted CI runners (GitHub Actions, standard `ubuntu-24.04`) decide allocation only, never time.
