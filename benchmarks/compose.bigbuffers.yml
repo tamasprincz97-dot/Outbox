@@ -1,0 +1,13 @@
+# Diagnostic override for the DiskProof phase of Outbox.EndToEnd/run-quiet-session.ps1: shared_buffers of 8 GB, so the
+# data pages of a run stay in PostgreSQL's own cache. The data directory is the ordinary server's. A run on this server
+# is a diagnostic, never a result.
+#
+#   docker compose -f benchmarks/compose.yml -f benchmarks/compose.bigbuffers.yml up -d --force-recreate --wait pg
+#   docker compose -f benchmarks/compose.yml up -d --force-recreate --wait pg      back to the ordinary server
+services:
+  pg:
+    # A command override replaces the whole list, so this repeats the base command line.
+    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}",
+      "-c", "track_wal_io_timing=${PG_TRACK_WAL_IO_TIMING:-off}", "-c", "shared_buffers=8GB"]
+    mem_limit: 12g
+    memswap_limit: 12g

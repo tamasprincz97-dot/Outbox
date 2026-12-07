@@ -12,7 +12,8 @@ internal static partial class Program
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
-        ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, CancellationToken ct)
+        ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
+        CancellationToken ct)
     {
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
@@ -135,7 +136,10 @@ internal static partial class Program
             processorCount = Environment.ProcessorCount,
             serverGc = GCSettings.IsServerGC,
             postgresFsync = "on",
-            postgresSynchronousCommit = "on",
+            // run-matrix.ps1 rejects a report without synchronous_commit=on, so an --async-commit run never becomes a matrix result.
+            postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
+            settings.AsyncCommit,
+            postgresDisk,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,

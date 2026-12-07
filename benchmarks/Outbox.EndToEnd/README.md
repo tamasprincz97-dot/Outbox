@@ -74,6 +74,42 @@ Use the workload's first-entry p99 budget. Compare both half-window commit-cohor
 
 For maximum sustainable throughput, compare the highest offered rate that meets the same tail budget, drops, backlog, and durable reconciliation criteria in the repeated runs. Use burst throughput to measure how quickly a configuration clears a backlog. For minimum latency, compare p99 at the same offered rate and distinguish producer-side latency, observed commit to first entry, and business commit to settlement. When both arms run in the same invocation, `tuning-pairs.csv` records the candidate-minus-control entry rate and p99 for each matched round.
 
+## Running on WSL2
+
+A tuned WSL2 Ubuntu 24.04 distro on the workstation serves as the Linux host for timing sessions.
+
+1. Install the distro from Windows with `wsl --install -d Ubuntu-24.04` and create the Linux user.
+2. Clone the repository inside the Linux file system, for example under `~/Outbox`. A clone under `/mnt/c` sends every file access through the Windows file system and does not give Linux results.
+3. From the clone, run `bash benchmarks/Outbox.EndToEnd/setup-wsl.sh` to see the state of each item, then `bash benchmarks/Outbox.EndToEnd/setup-wsl.sh --yes`. The script enables systemd, removes the Windows PATH from the distro, installs Docker Engine with the compose plugin, the .NET SDK and PowerShell 7, and disables the timers that can fire during a long session. After a change to `/etc/wsl.conf`, run `wsl --shutdown` in Windows, open the distro again and run the script once more. Log in again after the script adds the user to the `docker` group.
+4. Quit Docker Desktop for the whole session. Its own distro runs in the same virtual machine as the Ubuntu distro and competes for its CPUs, memory and disk. Turn off sleep on the Windows side as well, because the session script cannot hold Windows awake from inside WSL.
+5. Run `pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -PlanOnly` to check the plan, then the same command without `-PlanOnly`.
+
+Results land in `~/.local/share/OutboxExperiments/quiet-<UTC time>/`: `session-summary.txt`, `session-arms.csv`, the per-arm results under `results/`, and `preflight.txt`, which records the kernel, clock source, pressure, Docker engine, file system and `pg_test_fsync` figures of the session. Keep `preflight.txt` with any result taken from the session.
+
+### PostgreSQL disk counters
+
+Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background writer counters and the run database's `xact_commit` right before its measured window and again after the load has stopped and the connection pools are closed. The full delta goes to a `*.pg-io.csv` file beside the run's JSON, and the report's `postgresDisk` object carries the columns that reach `summary.csv` and `session-arms.csv`:
+
+| Column | Meaning |
+| --- | --- |
+| `walSyncs`, `walSyncMs` | WAL flushes to disk and the time they took. Server-wide, so they include the dispatcher, the inbox and background processes. |
+| `walWrites`, `walWriteMs`, `walBytes` | WAL buffer writes, their time, and the WAL volume. |
+| `commits` | Committed transactions of the run's database, read-only ones included. |
+| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Commits per sync shows how much group commit there is. |
+| `walSyncTimeShare` | Sync time as a share of the loaded wall time. Close to 1 means the WAL flush is busy all the time. |
+| `trackWalIoTiming` | The server's `track_wal_io_timing`. When it is `off`, the time columns are zero. |
+| `checkpointsInWindow`, `otherClients`, `otherDatabaseWrites`, `disturbed`, `disturbedReason` | Whether something else shared the server during the window. |
+
+A run is marked `disturbed` when a checkpoint fell inside its window, when another client backend was connected at either snapshot, or when rows changed in another database. The run's own `CREATE DATABASE` and `DROP DATABASE` lie outside the window, and its own connections do not count. The session summary leaves disturbed runs out of its medians, counts them per arm and lists each with its reason; a disturbed run does not fail the session. A timed or WAL-triggered checkpoint of the server itself would also mark a run, but with `checkpoint_timeout=30min`, `max_wal_size` of 4 or 8 GB and the forced checkpoint of every run's `DROP DATABASE`, none should fall inside a window.
+
+The session script starts PostgreSQL with `track_wal_io_timing=on` (`PG_TRACK_WAL_IO_TIMING` in `compose.yml`) and recreates a running server that lacks it. `preflight.txt` records the setting and `pg_test_timing`, whose clock cost decides the overhead of the timing.
+
+### The DiskProof phase
+
+The session's last phase runs the Ladder's arm at 3,000 events/s in four arms per round: `control` on the ordinary server, `async-commit` with `--async-commit 1`, `tmpfs` with the data directory in memory (`benchmarks/compose.tmpfs.yml`) and `big-buffers` with 8 GB `shared_buffers` (`benchmarks/compose.bigbuffers.yml`). Each round recreates PostgreSQL three times and the phase always leaves the ordinary server running. The tmpfs server starts empty and the big-buffers server restarts with an empty buffer cache; the harness creates its own database for every run in any case.
+
+These arms are diagnostics, not results. They show which disk cost limits the rate; none of them is a configuration the library runs in. The session summary lists them in a section of their own, and `session-arms.csv` marks them with `diagnostic = True`. How to read them is in `docs/performance/disk-bottleneck-diagnosis-guide.md`.
+
 ## Run a single arm
 
 ```powershell
@@ -97,14 +133,15 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--offered-rate N`, `--producer-queue N`, `--producer-batch N`, `--producers N` | Positive offered rate schedules producer transactions independently of commit completion. The queue is bounded in transactions and drops a complete offered group when full. Rate zero is a closed-loop burst. |
 | `--producer-business-mode per-message\|per-operation` | `per-message` writes a producer business row per event. `per-operation` writes one business row for the transaction and commits it with all events in that transaction. |
 | `--publish-parallelism N`, `--concurrent-batches N`, `--batch-size N`, `--batch-publish 0\|1`, `--claim-with-save 0\|1` | Dispatcher settings. |
-| `--dispatch-data-source shared\|dedicated`, `--dispatch-no-reset 0\|1`, `--async-dispatch-commit 0\|1` | The default shares the PostgreSQL data source and keeps all commits synchronous. No Reset On Close and asynchronous outcome commits require the dedicated dispatcher pool. The report records its verified `synchronous_commit` value. Producer and inbox commits remain synchronous in every mode. |
+| `--dispatch-data-source shared\|dedicated`, `--dispatch-no-reset 0\|1`, `--async-dispatch-commit 0\|1` | The default shares the PostgreSQL data source and keeps all commits synchronous. No Reset On Close and asynchronous outcome commits require the dedicated dispatcher pool. The report records its verified `synchronous_commit` value. Producer and inbox commits remain synchronous in every mode except `--async-commit 1`. |
+| `--async-commit 0\|1` | Diagnostic only. Sets `synchronous_commit=off` on the producer, dispatcher and inbox connections, to show how much of a run waits for WAL flushes. The report says `postgresSynchronousCommit: "off"` and `asyncCommit: true`, `run-matrix.ps1` rejects such a report, and the session script marks the row as a diagnostic. Never quote it as a result. |
 | `--commit-with-insert 0\|1` | Combine the producer outbox insert and commit on the Array or Batch writer. COPY is incompatible. |
 | `--wake-mode in-process\|poll\|listen-notify\|wal`, `--poll-ms N` | Default `in-process` and 5,000 ms fallback. The LISTEN/NOTIFY producer and dispatcher use separate notifiers. WAL and poll modes leave the writer without a notifier. WAL requires a disposable PostgreSQL instance running with `wal_level=logical`, configured senders and slots, and a role with replication permission. |
 | `--dispatch-trace-every N` | Sample dispatcher wakeups and batch phases using the existing activity source. Zero disables tracing. Positive values capture the first event and every Nth event in each stream, with at most 512 samples per stream. Use a separate diagnostic run. |
 | `--p99-budget-ms N`, `--drain-timeout-seconds N`, `--run-timeout-seconds N` | Optional paced screen budget and bounded run and settlement drain. |
 | `--probe-producer-rollback 1`, `--probe-inbox-replay 1`, `--probe-broker-redelivery 1` | Deferred PostgreSQL commit failure rolls back both producer writes. Direct inbox probes cover a committed duplicate and a repeated fresh ID in one batch. The transport probe re-delivers completed work before its first settlement. Use probe runs for correctness. |
 
-The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`. A direct single-arm run accepts `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP`, `OUTBOX_COMPARISON_KAFKA`, and `OUTBOX_COMPARISON_NATS` for disposable infrastructure. It creates a unique database and queue, topic, or stream and removes those resources after the run. The matrix instead pins credentials and endpoints to its local Compose services.
+The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except for `synchronous_commit` under `--async-commit 1`. A direct single-arm run accepts `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP`, `OUTBOX_COMPARISON_KAFKA`, and `OUTBOX_COMPARISON_NATS` for disposable infrastructure. It creates a unique database and queue, topic, or stream and removes those resources after the run. The matrix instead pins credentials and endpoints to its local Compose services.
 
 ## Interpret the results
 
