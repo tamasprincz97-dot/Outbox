@@ -10,7 +10,7 @@ namespace Samples.Billing.Service;
 
 /// <summary>
 /// Every stored payload format the library has, picked by <c>Billing:Serializer</c>. A process registers one serializer
-/// (the first registration wins), and it must read every row still in the table: the MessagePack serializers read JSON rows
+/// (a second registration throws), and it must read every row still in the table: the MessagePack serializers read JSON rows
 /// through their legacy fallback, and the zstd serializer passes plain rows to its inner serializer.
 /// </summary>
 public static class BillingSerializers

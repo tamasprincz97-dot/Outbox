@@ -93,6 +93,18 @@ public sealed class OutboxSerializersTests
         Assert.IsType<OutboxSerializers>(provider.GetRequiredService<IOutboxSerializer>());
     }
 
+    /// <summary>A keyed serializer is the application's own; the outbox resolves only the unkeyed one, so it does not block.</summary>
+    [Fact]
+    public void AddOutboxSerializers_IgnoresAKeyedSerializer()
+    {
+        var services = new ServiceCollection().AddKeyedSingleton<IOutboxSerializer>("archive", Json);
+        services.AddOutboxSerializers(MessagePack, s => s.For<JsonEvent>(Json));
+
+        using var provider = services.BuildServiceProvider();
+        Assert.IsType<OutboxSerializers>(provider.GetRequiredService<IOutboxSerializer>());
+        Assert.Same(Json, provider.GetRequiredKeyedService<IOutboxSerializer>("archive"));
+    }
+
     /// <summary>One format in a commit sends today's statement with the scalar format; mixed formats send the per-row one.</summary>
     [Theory]
     [InlineData(false)]

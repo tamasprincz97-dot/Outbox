@@ -88,18 +88,29 @@ internal sealed class OutboxBackgroundService(
         var (result, mayHaveMore, error) = drained;
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
-        if (result.PublisherUnavailable)
-        {
-            OutboxLogger.LogPublisherUnavailable(logger, ++_consecutiveOutages);
-        }
-        // A failed read says nothing about the broker, so only a clean drain ends an outage.
-        else if (_consecutiveOutages > 0 && error is null)
-        {
-            OutboxLogger.LogPublisherRecovered(logger, _consecutiveOutages);
-            _consecutiveOutages = 0;
-        }
+        TrackOutage(logger, ref _consecutiveOutages, result.PublisherUnavailable, clean: error is null);
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         return mayHaveMore;
+    }
+
+    /// <summary>
+    /// Counts and logs a batch that met an outage, or logs the end of one; shared with <see cref="OutboxRetryService"/>.
+    /// Returns whether the batch met an outage.
+    /// </summary>
+    internal static bool TrackOutage(ILogger logger, ref int consecutiveOutages, bool unavailable, bool clean)
+    {
+        if (unavailable)
+        {
+            OutboxLogger.LogPublisherUnavailable(logger, ++consecutiveOutages);
+            return true;
+        }
+        // A failed read says nothing about the broker, so only a clean batch ends an outage.
+        if (consecutiveOutages > 0 && clean)
+        {
+            OutboxLogger.LogPublisherRecovered(logger, consecutiveOutages);
+            consecutiveOutages = 0;
+        }
+        return false;
     }
 
     /// <summary>Linear backoff after a worker error: 2, 4 ... 30 seconds.</summary>

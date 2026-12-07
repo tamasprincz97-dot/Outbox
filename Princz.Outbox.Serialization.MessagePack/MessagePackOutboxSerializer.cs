@@ -4,7 +4,6 @@ using MessagePack;
 using MessagePack.Formatters;
 using MessagePack.Resolvers;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Princz.Outbox.Serialization.MessagePack;
 
@@ -220,21 +219,34 @@ public sealed class MessagePackOutboxSerializer : IOutboxSerializer
 public static class MessagePackOutboxServiceCollectionExtensions
 {
     /// <summary>Registers the direct RabbitMQ default: MessagePack/LZ4 for public POCOs, with legacy JSON decoding.</summary>
-    /// <remarks>First serializer registration wins. Pass the resolved serializer to the RabbitMQ publisher options as well.</remarks>
+    /// <remarks>Pass the resolved serializer to the RabbitMQ publisher options as well.</remarks>
+    /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddRabbitMqOutboxSerializer(this IServiceCollection services,
         bool useLz4 = false, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null,
         int lz4MinBytes = MessagePackOutboxSerializer.DefaultLz4MinBytes, MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
     {
-        services.TryAddSingleton<IOutboxSerializer>(MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4, legacySerializer, options, lz4MinBytes, resolver));
-        return services;
+        return AddSerializer(services, MessagePackOutboxSerializer.CreateRabbitMqDefault(useLz4, legacySerializer, options, lz4MinBytes, resolver));
     }
 
-    /// <summary>Registers <see cref="MessagePackOutboxSerializer"/> with the given settings. First serializer registration wins.</summary>
+    /// <summary>Registers <see cref="MessagePackOutboxSerializer"/> with the given settings.</summary>
+    /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddMessagePackOutboxSerializer(this IServiceCollection services,
         bool useLz4 = false, IOutboxSerializer? legacySerializer = null, MessagePackSerializerOptions? options = null,
         int lz4MinBytes = MessagePackOutboxSerializer.DefaultLz4MinBytes, MessagePackOutboxResolver resolver = MessagePackOutboxResolver.Standard)
     {
-        services.TryAddSingleton<IOutboxSerializer>(new MessagePackOutboxSerializer(useLz4, legacySerializer, options, lz4MinBytes, resolver));
+        return AddSerializer(services, new MessagePackOutboxSerializer(useLz4, legacySerializer, options, lz4MinBytes, resolver));
+    }
+
+    // The outbox resolves one unkeyed serializer, so a second one would be ignored and the writers would store the first
+    // one's format. A keyed serializer is the application's own.
+    private static IServiceCollection AddSerializer(IServiceCollection services, IOutboxSerializer serializer)
+    {
+        if (services.Any(static d => d.ServiceType == typeof(IOutboxSerializer) && !d.IsKeyedService))
+        {
+            throw new InvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Register one serializer, " +
+                "or call AddOutboxSerializers instead of the serializer registrations to give a type a serializer of its own.");
+        }
+        services.AddSingleton(serializer);
         return services;
     }
 }

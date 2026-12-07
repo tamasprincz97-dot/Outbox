@@ -24,7 +24,7 @@ internal static partial class OutboxLogger
     [LoggerMessage(Level = LogLevel.Error, Message = "Outbox processor tick failed (consecutive errors: {Count})")]
     internal static partial void LogProcessorTickFailed(ILogger logger, Exception exception, int count);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Broker unavailable; outbox dispatch is paused and spends no retries (consecutive attempts: {Count})")]
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Broker unavailable; outbox dispatch is paused (consecutive attempts: {Count}). An Outage result spends no retry; an Unavailable result is charged on the retry lane and in a batch where another message was published")]
     internal static partial void LogPublisherUnavailable(ILogger logger, int count);
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Outbox dispatch resumed after {Count} broker-unavailable attempts")]

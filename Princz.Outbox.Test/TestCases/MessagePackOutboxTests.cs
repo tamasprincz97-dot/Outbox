@@ -66,15 +66,22 @@ public class MessagePackOutboxTests
     }
 
     [Fact]
-    public async Task RabbitMqDefault_RespectsExplicitJsonAndFirstRegistrationWins()
+    public void SerializerRegistrations_ThrowWhenAnotherSerializerIsRegistered()
     {
+        // A second serializer was ignored before, so the writers stored the first one's format without a word.
         var services = new ServiceCollection();
         services.AddSystemTextJsonSerializer(new JsonSerializerOptions());
-        services.AddRabbitMqOutboxSerializer();
-        services.AddRabbitMqOutboxSerializer();
-        await using var provider = services.BuildServiceProvider();
-        Assert.IsType<SystemTextJsonOutboxSerializer>(provider.GetRequiredService<IOutboxSerializer>());
-        Assert.Single(services, service => service.ServiceType == typeof(IOutboxSerializer));
+        Assert.Throws<InvalidOperationException>(() => services.AddRabbitMqOutboxSerializer());
+        Assert.Throws<InvalidOperationException>(() => services.AddMessagePackOutboxSerializer());
+        Assert.Throws<InvalidOperationException>(() => services.AddSystemTextJsonSerializer(new JsonSerializerOptions()));
+        Assert.Throws<InvalidOperationException>(() => services.AddMemoryPackSerializer());
+        Assert.IsType<SystemTextJsonOutboxSerializer>(Assert.Single(services).ImplementationInstance);
+
+        // The same registration again changes nothing, and a keyed serializer, which the outbox never resolves, blocks none.
+        Assert.Single(new ServiceCollection().AddMemoryPackSerializer().AddMemoryPackSerializer());
+        var keyed = new ServiceCollection().AddKeyedSingleton<IOutboxSerializer>("archive", new SystemTextJsonOutboxSerializer(new()));
+        keyed.AddRabbitMqOutboxSerializer();
+        Assert.Equal(2, keyed.Count);
     }
 
     [Theory]

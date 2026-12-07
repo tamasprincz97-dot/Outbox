@@ -31,6 +31,38 @@ public sealed class SystemTextJsonWriterReuseTests
         Assert.Contains("\n", System.Text.Encoding.UTF8.GetString(written.WrittenSpan));
     }
 
+    /// <summary>
+    /// The serializer keeps a copy of the options made at construction, so a change to the caller's instance afterwards
+    /// reaches neither write path, and both still write the same bytes.
+    /// </summary>
+    [Fact]
+    public void OptionsChangedAfterConstruction_ReachNeitherPath_AndBothPathsWriteTheSameBytes()
+    {
+        var options = new JsonSerializerOptions();
+        var serializer = new SystemTextJsonOutboxSerializer(options);
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection().AddSystemTextJsonSerializer(options);
+        options.Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping;
+        options.WriteIndented = true;
+        var registered = (SystemTextJsonOutboxSerializer)Assert.Single(services).ImplementationInstance!;
+        var message = new Message(1, "<é>", null);
+
+        foreach (var candidate in new[] { serializer, registered })
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            candidate.Serialize(message, buffer);
+            var bytes = candidate.Serialize(message).Content;
+            Assert.Equal(bytes, buffer.WrittenSpan.ToArray());
+            var objectBuffer = new ArrayBufferWriter<byte>();
+            candidate.Serialize(message, typeof(Message), objectBuffer);
+            Assert.Equal(bytes, objectBuffer.WrittenSpan.ToArray());
+            Assert.Equal(bytes, candidate.Serialize(message, typeof(Message)).Content);
+            var text = System.Text.Encoding.UTF8.GetString(bytes);
+            Assert.DoesNotContain("<é>", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("\n", text, StringComparison.Ordinal);
+        }
+        Assert.False(options.IsReadOnly);
+    }
+
     [Theory]
     [InlineData(512)]
     [InlineData(131072)]

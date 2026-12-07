@@ -398,11 +398,24 @@ With MassTransit, derive from `InboxBatchConsumer<T>` (an `IConsumer<Batch<T>>`)
 receives only the new messages. On a transaction of your own, `NpgsqlInbox.TryClaimManyAsync(connection, transaction, ids,
 consumerId, ct)` returns the new ids.
 
-Groups and concurrent consumers add up. On one Windows workstation with local Docker services and durable commits
-(2026-12-04, two runs per row, a lead, not a Linux number), 8 KiB JSON through RabbitMQ reached about 470 messages per
-second from the producer's commit to the consumer's business commit with one serial consumer, about 3,300 with 16
-concurrent consumers and `ConcurrentBatches = 4`, and about 5,750 with 8 consumers that each process groups of up to 16.
-4 KiB MessagePack through Kafka went from about 390 to about 5,500. Commands:
+Use groups when one consumer service has to keep up with more than about 2,500 messages per second. The default stays
+one delivery per transaction, because a group fails as a whole: one failing message holds back the other deliveries of
+its group until it is processed alone.
+
+The numbers behind that advice come from one Windows workstation with local Docker services and durable commits
+(2026-12-04, medians of five rounds, a screen and not a Linux number). They count messages per second from the
+producer's commit to the first entry into the consumer's business code, for 8 KiB JSON:
+
+| Consumer setup | RabbitMQ | Kafka (Confluent) | NATS JetStream |
+| --- | ---: | ---: | ---: |
+| 1 consumer, one delivery per transaction | 531 | 413 | 430 |
+| 8 concurrent consumers, one delivery per transaction | 2,671 | 1,974 | 2,179 |
+| 16 concurrent consumers, one delivery per transaction | 3,970 | 2,913 | 3,403 |
+| 8 concurrent consumers, groups of up to 16 | 7,554 | 6,821 | 4,773 |
+
+The rows drain a burst with `ConcurrentBatches = 4`. At a steady 3,000 messages per second through RabbitMQ, 8
+consumers without groups fell behind (2,781 per second reached, p99 1.5 s), and with groups of up to 16 they kept up
+with a p99 of 28 ms. Results: [the end-to-end matrix](performance/e2e-matrix-results-2026-12-04.md). Commands:
 [the end-to-end benchmark](../benchmarks/Outbox.EndToEnd/README.md).
 
 ### Limiting inbox claim lock waits
@@ -597,7 +610,7 @@ For new direct RabbitMQ setups, reference the optional
 (pass `useLz4: true` for LZ4), supports public event classes without attributes, and can decode existing JSON
 rows. Pass the resolved `IOutboxSerializer` as `RabbitMqOutboxPublisherOptions.Serializer`
 so each stored row gets the matching content type. Explicit JSON and MemoryPack
-registrations remain supported; the first serializer registration wins. MemoryPack
+registrations remain supported; register one serializer, since a second registration throws. MemoryPack
 requires generated event contracts. Payload formats: MemoryPack, MessagePack (Standard or the .NET-only Native
 resolver), and either of them with Zstandard level 3 and a trained dictionary through the optional
 [Zstd integration](../Princz.Outbox.Compression.Zstd/README.md). See the [codec and incremental-reader measurements](performance/rabbitmq-codecs-streaming-2026-11-05.md), including the large-message allocation fix and compression tradeoffs.
@@ -972,8 +985,16 @@ services.AddOutboxSerializers(MessagePackOutboxSerializer.CreateRabbitMqDefault(
 
 Every writer then stores `OrderShipped` as JSON and every other type as MessagePack, and a reader picks the serializer
 by each row's stored format, so rows written before the switch still read. The call throws if a serializer is already
-registered, because the first registration would win. A writer you build yourself (the EF unit-of-work provider, the
+registered, because the outbox resolves only one. A writer you build yourself (the EF unit-of-work provider, the
 interceptor) must be given this registered instance.
+
+The stored format picks the reader only when the formats differ. A type whose JSON serializer replaces another JSON
+serializer (a JSON default, or a JSON serializer it had of its own) has its older JSON rows read by the new one, and a
+JSON reader does not refuse a row written with other options: a property it cannot match is left at its default, and
+the message is published with that value. Before such a change, make sure the new options read the older rows, for
+example with `PropertyNameCaseInsensitive = true` when the property naming changes, or let the pending rows drain first.
+This matters where the dispatcher deserializes a row (`MassTransitOutboxPublisher`); the publishers that send the stored
+bytes as they are do not read them.
 
 
 Payloads currently use `ArrayPool<byte>` without clearing on return. Reusable managed

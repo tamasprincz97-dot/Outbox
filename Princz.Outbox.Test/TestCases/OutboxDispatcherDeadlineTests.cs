@@ -68,6 +68,27 @@ public sealed class OutboxDispatcherDeadlineTests
         Assert.Equal(1, Assert.Single(store.Batches).SaveCalls);
     }
 
+    [Fact]
+    public async Task ASaveCanceledWithoutAHostStop_IsATimeout()
+    {
+        var store = new RecordingStore { OnSave = static _ => throw new OperationCanceledException() };
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => Dispatcher(store, new RecordingPublisher()).DispatchAsync().AsTask());
+
+        Assert.IsType<OperationCanceledException>(error.InnerException, exactMatch: false);
+        Assert.True(Assert.Single(store.Batches).Disposed);
+    }
+
+    [Fact]
+    public async Task ASaveCanceledAfterAHostStop_StaysACancellation()
+    {
+        using var host = new CancellationTokenSource();
+        var store = new RecordingStore { OnSave = static _ => throw new OperationCanceledException() };
+        var dispatcher = Dispatcher(store, new RecordingPublisher { OnPublish = host.Cancel });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => dispatcher.DispatchAsync(host.Token).AsTask());
+    }
+
     private static OutboxDispatcher Dispatcher(IOutboxStore store, IOutboxPublisher publisher, TimeSpan? publishTimeout = null) =>
         new(store, publisher, Options.Create(new OutboxOptions
         {
@@ -97,6 +118,7 @@ public sealed class OutboxDispatcherDeadlineTests
         internal List<bool> ReadCanceledOnEntry { get; } = [];
         internal List<bool> SaveCanceledOnEntry { get; } = [];
         internal List<FakeOutboxReadBatch> Batches { get; } = [];
+        internal Func<CancellationToken, ValueTask>? OnSave { get; init; }
 
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
@@ -105,7 +127,7 @@ public sealed class OutboxDispatcherDeadlineTests
             var batch = new FakeOutboxReadBatch([message], (_, saveToken) =>
             {
                 SaveCanceledOnEntry.Add(saveToken.IsCancellationRequested);
-                return ValueTask.CompletedTask;
+                return OnSave?.Invoke(saveToken) ?? ValueTask.CompletedTask;
             });
             Batches.Add(batch);
             return ValueTask.FromResult<IOutboxReadBatch>(batch);

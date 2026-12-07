@@ -10,8 +10,10 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// Preserves MassTransit's normal message serialization and transport contract. The message carries the row id as its
 /// message id, a stored correlation id, and a stored traceparent as the trace a MassTransit consumer continues. While the
 /// broker is down the bus retries the send itself, so a publish waits until <c>ct</c> ends it and throws
-/// <see cref="OperationCanceledException"/>, which the dispatcher counts as an outage. Any other exception is the message's
-/// failure.
+/// <see cref="OperationCanceledException"/>, which the dispatcher counts as <see cref="OutboxPublishStatus.Unavailable"/>.
+/// A fresh batch in which nothing was published then counts as an outage and spends no retry; on the retry lane, and in a
+/// batch where another message was published, each such message is charged a retry, so a broker outage longer than a
+/// message's remaining retry delays dead-letters it. Any other exception is the message's failure.
 /// </summary>
 public sealed class MassTransitOutboxPublisher(IPublishEndpoint endpoint, IOutboxSerializer serializer) : IOutboxPublisher
 {
