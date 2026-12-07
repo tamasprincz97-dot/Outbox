@@ -70,10 +70,14 @@ for pp_broker in rabbitmq rabbitmq-amqp10 kafka kafka-dekaf jetstream; do
   dotnet-trace collect --profile gc-verbose --output "$pp_results/$pp_broker.nettrace" --show-child-io -- \
     dotnet "$pp_e2e_dll" --broker "$pp_broker" --messages "$pp_messages" --warmup 500 \
     --publish-parallelism 16 --batch-size 100 --batch-publish 0 --offered-rate 0 \
-    --dispatch-trace-every 1000000 --run-timeout-seconds "$pp_timeout" \
+    --dispatch-trace-every 1000000 --run-timeout-seconds "$pp_timeout" --drain-timeout-seconds "$pp_timeout" \
     --output "$pp_results/$pp_broker.json" || break
 done
 ```
+
+Set `--drain-timeout-seconds` as well as the run timeout. Its 60-second default stops the run with exit 134 when the
+inbox cannot settle the cohort in time. On the 2026-12-07 WSL2 run the profiled inbox settled 218 to 279 messages/s,
+so 200,000 messages needed 12 to 15 minutes ([results](protopromise-step0-results-2026-12-07.md)).
 
 This example uses one concurrent dispatch batch and the harness's closed-loop workload. Change the workload explicitly
 if the owner is screening a different operating point. The sparse dispatcher trace provides the UTC measurement start

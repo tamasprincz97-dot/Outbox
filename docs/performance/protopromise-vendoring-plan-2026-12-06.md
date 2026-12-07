@@ -50,6 +50,9 @@ by the completed messages in that same window. Measure suspension frequency sepa
 Use the [Step 0 procedure in the guide](protopromise-benchmarks-guide.md#step-0-profile-the-shipped-publishers-on-wsl2)
 to check sensitivity and keep the raw evidence.
 
+**Result (2026-12-07):** proceed to Stage 1 for RabbitMQ AMQP 1.0, Dekaf and NATS JetStream; no publisher box was
+detected for RabbitMQ 0.9.1 and Confluent Kafka. See [Step 0 results](protopromise-step0-results-2026-12-07.md).
+
 - **Proceed to Stage 1** when a covered workload has a repeatable, actionable box allocation rate. Build the allowlist
   from the methods attributed to those misses.
 - **Close the copy work for the covered workloads** when the evidence puts box allocation below the recorded minimum
