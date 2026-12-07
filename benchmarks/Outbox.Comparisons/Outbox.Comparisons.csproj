@@ -34,6 +34,8 @@
     <ProjectReference Include="../../Princz.Outbox.Transport.Kafka/Princz.Outbox.Transport.Kafka.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.KafkaDekaf/Princz.Outbox.Transport.KafkaDekaf.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.Nats/Princz.Outbox.Transport.Nats.csproj" />
-    <ProjectReference Include="../../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />  </ItemGroup>
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
+    <ProjectReference Include="../../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
+  </ItemGroup>
 </Project>
 

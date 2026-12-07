@@ -1,3 +1,5 @@
+#pragma warning disable CS0618 // Keep the legacy Lanes comparison arm available.
+
 // E10: pooled vs lane dispatch connections, end to end. Should the default OutboxDispatchConnections change from Pooled to Lanes?
 // Pooled (NpgsqlPooledOutboxStore) rents a pooled connection per batch; Lanes (NpgsqlLaneOutboxStore) holds ConcurrentBatches + 1
 // open connections with statements prepared once. A withdrawn microbenchmark claimed Lanes reads 24-30% faster; this checks the real

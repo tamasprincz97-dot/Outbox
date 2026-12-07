@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """python benchmarks/Outbox.Micro/test_counters.py"""
 import csv
+import json
 import sys
 import tempfile
 import unittest
@@ -138,6 +139,57 @@ class Report(unittest.TestCase):
             header_only.write_text(",".join(HEADER) + "\n")
             self.assertEqual(1, counters.main(["report", str(empty), str(header_only), str(out)]))
             self.assertIn("No measurements", out.read_text())
+
+
+def write_full_json(directory, instructions, counted=True):
+    """instructions: {method: {round: instructions per op}}; writes one BenchmarkDotNet full JSON for N01_Item."""
+    benchmarks = []
+    for method, rounds in instructions.items():
+        for round_number, value in rounds.items():
+            metrics = [{"Value": 0.5, "Descriptor": {"Id": "Gen0Collects", "DisplayName": "Gen0"}}]
+            if counted:
+                metrics += [{"Value": value, "Descriptor": {"Id": "InstructionRetired", "DisplayName": "InstructionRetired/Op"}},
+                            {"Value": value * 2, "Descriptor": {"Id": "TotalCycles", "DisplayName": "TotalCycles/Op"}}]
+            benchmarks.append({"Type": "N01_Item", "Method": method, "Parameters": f"Waiters=0&Round={round_number}",
+                               "Metrics": metrics})
+    Path(directory, "N01_Item-report-full.json").write_text(json.dumps({"Benchmarks": benchmarks}))
+
+
+class Etw(unittest.TestCase):
+    ARMS = {"Control": {1: 100.0, 2: 200.0}, "ControlAgain": {1: 102.0, 2: 196.0}, "Fast": {1: 50.0, 2: 120.0}}
+
+    def run_etw(self, instructions, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            write_full_json(d, instructions, **kw)
+            out = Path(d, "out.md")
+            code = counters.main(["etw", d, str(out)])
+            return code, out.read_text()
+
+    def test_arms_are_paired_with_control_within_each_round(self):
+        # Round 1: 50/100 = 0.5; round 2: 120/200 = 0.6. Pairing across rounds would give other ratios.
+        code, text = self.run_etw(self.ARMS)
+        rows = table_rows(text, "N01")
+        self.assertEqual(0, code)
+        self.assertEqual("0.550 (0.500 to 0.600), 2", rows["Fast"][1])
+        self.assertEqual("0.550 (0.500 to 0.600), 2", rows["Fast"][2])  # cycles: twice instructions on both sides
+        self.assertEqual("1", rows["Control"][1])
+
+    def test_the_aa_arm_shows_its_spread(self):
+        _, text = self.run_etw(self.ARMS)
+        self.assertEqual("1.000 (0.980 to 1.020), 2", table_rows(text, "N01")["ControlAgain"][1])
+
+    def test_gc_metrics_are_not_counters(self):
+        _, text = self.run_etw(self.ARMS)
+        self.assertNotIn("Gen0Collects", text)
+
+    def test_a_round_without_its_control_is_not_paired(self):
+        code, text = self.run_etw({"Control": {1: 100.0}, "Fast": {1: 50.0, 2: 10.0}})
+        self.assertEqual("0.500 (0.500 to 0.500), 1", table_rows(text, "N01")["Fast"][1])
+
+    def test_a_run_without_counters_fails(self):
+        code, text = self.run_etw(self.ARMS, counted=False)
+        self.assertEqual(1, code)
+        self.assertIn("No counter values", text)
 
 
 if __name__ == "__main__":

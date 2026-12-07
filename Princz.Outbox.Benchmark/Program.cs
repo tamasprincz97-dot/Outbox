@@ -10,8 +10,10 @@ internal static class Program
     // Exits 1 when a benchmark failed, so CI's Dry run (tests.yml) catches a broken benchmark.
     static int Main(string[] args)
     {
-        // Linux only: hardware counters with the arms interleaved in one process (Benchmarks/Micro/CounterRunner.cs).
+        // Interleave arms in one process. Hardware counters require Linux; --time-only is portable.
         if (args.Length > 0 && args[0] == "counters") return Micro.CounterRunner.Run(args[1..]);
+
+        if (args.Length > 0 && args[0] == "uuid-order") return Utils.UuidOrderProbe.RunAsync(args[1..]).GetAwaiter().GetResult();
 
         if (args.Length == 1 && args[0] == "async-lock-check")
         {

@@ -314,6 +314,9 @@ internal static class InboxComparison
 
     internal static async Task Run(int samples, int iterations, string root)
     {
+        var payloadBytes = Program.ReadSizes("OUTBOX_COMPARISON_INBOX_PAYLOAD_BYTES", [], 512, 16 * 1024).SingleOrDefault();
+        var text = payloadBytes == 0 ? new string('a', 400) : Program.CreateMessages(1, payloadBytes)[0].Data;
+        var body = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, text), Program.Json);
         await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         LaneRecorder first = new(Path.Combine(root, "inbox-first"), "first-delivery-marker-committed"), duplicate = new(Path.Combine(root, "inbox-duplicate"), "duplicate-rejected");
         var princz = new PrinczAdapter(db); var erickson = new EricksonAdapter(db); var wolverine = new WolverineAdapter(db, true); var massTransit = new MassTransitAdapter(db);
@@ -349,8 +352,6 @@ internal static class InboxComparison
         await using var efScope = efProvider.CreateAsyncScope();
         var efRepository = efScope.ServiceProvider.GetRequiredService<IInboxRepository>();
         var idempotency = new InboxIdempotencyChecker(new PostgreSqlIdempotencyRepository(db, new StaticOptionsMonitor<OutboxRuntimeOptions>(new OutboxRuntimeOptions { SchemaName = "erickson", TableName = "messages" })));
-        var text = new string('a', 400);
-        var body = JsonSerializer.SerializeToUtf8Bytes(new ComparisonMessage(Guid.Empty, text), Program.Json);
         var princzEndpoint = await bus.GetSendEndpoint(new Uri("queue:inbox-princz")); var massTransitEndpoint = await bus.GetSendEndpoint(new Uri("queue:inbox-masstransit"));
 
         (string Library, string Table, Func<Guid, Task> First, Func<Guid, Task> Duplicate)[] cases =
@@ -430,8 +431,8 @@ internal static class InboxComparison
             foreach (var adapter in new Adapter[] { massTransit, wolverine, erickson, princz }) await adapter.DisposeAsync();
         }
         const string Limitations = "Each sample runs the rows in an order shuffled with a fixed seed, after 30 warm-up deliveries each. Compare like with like. *-consumer-inmemory run a real consumer through MassTransit's consume pipeline on the InMemory transport. Princz-repository, Princz-ef-repository, EricksonLopez-checker and Wolverine-store call the storage directly: no transport, handler or ack. Princz-ef-repository is the EF Core integration's inbox (AddInboxServices<OutboxDbContext>): the same insert as Princz-repository inside an EF Core transaction, plus a SaveChangesAsync with nothing tracked before the commit. Like Princz-repository it keeps one scope, so one context, for the whole run, where an application makes a scope and a context per delivery. Wolverine stores the whole body and flips it to Handled, and a duplicate costs a server error and an exception. The EricksonLopez table follows its repository and upstream tests, not its shipped DDL, which does not match. SlimMessageBus 3.5.0 has no inbox.";
-        await first.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
-        await duplicate.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, limitations = Limitations });
+        await first.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloadBytes = body.Length, limitations = Limitations });
+        await duplicate.Finish(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloadBytes = body.Length, limitations = Limitations });
     }
 
     private static Envelope Incoming(Guid id, byte[] body) => new() { Id = id, Data = body, MessageType = "comparison.message", ContentType = "application/json", Destination = WolverineAdapter.Destination, Status = EnvelopeStatus.Incoming, OwnerId = 1 };

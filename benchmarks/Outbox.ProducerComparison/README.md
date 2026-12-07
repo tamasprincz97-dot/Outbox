@@ -55,6 +55,8 @@ its timing window. The executable is named `Outbox.Tuning.dll` only to use the
 existing friend boundary; this project has its own build/output directory and
 must not be referenced together with the original tuning executable.
 
+Use `--bytes 512` through `--bytes 16384` to size the complete serialized JSON body, including JSON fields and the message ID. It is an alternative to `--chars`. For example, `--writer array --batch 100 --bytes 4096 --random` uses a seeded event with exactly 4 KiB of JSON. The result records the actual size as `wireBytesPerMessage`.
+
 ## Validation and measurement boundaries
 
 `--check` covers each writer's successful business/outbox commit with exact

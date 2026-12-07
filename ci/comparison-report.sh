@@ -10,9 +10,18 @@ set -euo pipefail
 
 reset() { bash benchmarks/Outbox.Comparisons/reset-ci.sh outbox-postgres outbox-rabbitmq; }
 accepted=()
+# The marker is searched in the commits after the base commit. Latchkey CI looks only on a pull request update.
+# GitHub Actions runs .github/workflows/benchmark-allocations.yml by hand on a branch, and the base is the commit
+# that workflow checked out at $HOME/outbox-base and measured.
+base=
+if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = pr_update ]; then
+  base=$(bash ci/base-commit.sh)
+elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+  base=$(git -C "$HOME/outbox-base" rev-parse HEAD)
+fi
 # grep reads to the end (no -q): an early exit makes git log die of SIGPIPE, which pipefail turns into "no marker".
-if [ "${LATCHKEY_CI_EVENT_CLASS:-}" = pr_update ] &&
-   git log --format=%B "$(bash ci/base-commit.sh)..HEAD" | grep -F '[benchmark-allocation-accepted]' >/dev/null; then
+if [ -n "$base" ] &&
+   git log --format=%B "$base..HEAD" | grep -F '[benchmark-allocation-accepted]' >/dev/null; then
   accepted=(--allocation-accepted)
   echo "notice: [benchmark-allocation-accepted] is in a commit message, so allocation regressions are warnings."
 fi
