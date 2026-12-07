@@ -703,7 +703,7 @@ try {
     }
     if (Get-Process -Name testhost -ErrorAction SilentlyContinue) { throw 'A test host is running.' }
     if (-not $IsWindows) {
-        $processList = Get-Command ps -CommandType Application
+        $processList = Get-Command ps -CommandType Application -TotalCount 1
         if (& $processList -eo args | Where-Object { $_ -match '(^|\s|[/\\])testhost(?:[.]dll)?(\s|$)' }) {
             throw 'A test host is running.'
         }
