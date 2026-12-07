@@ -268,13 +268,15 @@ plan, but do not decide adoption.
   `Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs` gain two arms built like `Control`, each with its
   own `ValueTask<int>[]` field and the existing `RequireAll` result check: `ControlGeneric`, over a new
   `ValueTask<int> PooledAtT(DeliverySource, int)` with `PoolingAsyncValueTaskMethodBuilder<>` that returns the
-  classification, and `SharedPoolBox`, over `SharedAtT` with the same body and `SharedPoolValueTaskMethodBuilder<>`.
-  `Control` and `ControlAgain` keep the non-generic `PooledAt`, so Step 0's calibration type is unchanged.
+  classification, and `SharedPoolGeneric`, over `SharedAtT` with the same body and `SharedPoolValueTaskMethodBuilder<>`.
+  The name ends in `Generic` because `benchmarks/Outbox.Micro/micro.py` judges a candidate against the control whose
+  name it shares as a suffix, so it is read against `ControlGeneric`. `Control` and `ControlAgain` keep the non-generic `PooledAt`, so Step 0's calibration type is unchanged.
 - A new `P07_ResumeCost` in the same file, `[Params(1, 16)] InFlight` and a source parameter `Inline`, `AsyncSource`,
   `AsyncTask`. `DeliverySource` (`NewIdeaBenchmarks.cs`) gains a constructor flag that sets its core's
   `RunContinuationsAsynchronously`. `AsyncTask` awaits a `TaskCompletionSource<OutboxPublishResult>` created with
-  `RunContinuationsAsynchronously`, through a `Task`-taking twin of each body. Arms: the BCL body, the shared-pool body,
-  and a source-only arm that creates and completes the sources with no async method. Expected, as differences: the
+  `RunContinuationsAsynchronously`; each body takes the source as a `ValueTask<OutboxPublishResult>`. Arms: `Control`
+  (the BCL body; `micro.py` needs a `Control` arm), `SharedPoolBox` (the shared-pool body) and `SourceOnly`, which
+  creates, completes and awaits the same sources with no async method. Expected, as differences: the
   shared-pool arm minus the source-only arm is about 32 B per operation on `AsyncSource` and about 40 B on `AsyncTask`;
   the BCL arm minus the source-only arm is its box on misses.
 - P03, the cross-thread read case and the `CounterRunner --flowing` filter wait for Stage 2.
