@@ -94,8 +94,9 @@ and keeps the BCL's observable behavior:
 - **Start.** `Start(ref stateMachine)` delegates to the public BCL builder's `Start`, which saves and restores the
   execution and synchronization contexts around the first `MoveNext`.
 - **Synchronous completion.** A method that returns without yielding rents no box and returns its result in the
-  `ValueTask`. One that throws or is canceled without yielding gives a faulted or canceled `ValueTask`; the BCL builder
-  allocates an unpooled box for this, and the copy may do the same or use `ValueTask.FromException`/`FromCanceled`.
+  `ValueTask`. One that throws without yielding gives a faulted `ValueTask`, and an `OperationCanceledException` gives a
+  canceled one even when the exception carries no canceled token. The BCL builder uses an unpooled box for both; the
+  copy does the same. `ValueTask.FromCanceled` is not a substitute: it requires an already canceled token.
 - **Suspension.** On the first yield the builder rents a box, assigns it to itself, then copies the state machine into
   it, in the BCL's order. At each suspension the box captures `ExecutionContext.Capture()` (null when flow is
   suppressed) and registers one `Action` cached on the box through the awaiter's own `UnsafeOnCompleted` (for
@@ -130,14 +131,15 @@ cached `Action` without allocating in the common case, but this is measured, not
   clears its slot. A box returned to a full pool is dropped. The cap applies to idle boxes per generated method in the
   process.
 - Sizing: the default deployment has one window of 16 publishes, and the harness operating point below has 4 batches of
-  16, so 64. The configuration maximum is 16 batches of 64, so 1,024 outstanding, which can overflow 256 and miss on the
-  next wave. The pool counters measure this (section 3); the cap or the lock changes only on measurement. Per-core
+  16, so 64. The planned stress setting is 16 batches of 64, so 1,024 outstanding, which can overflow 256 and miss on the
+  next wave. It is not the maximum: the harness allows up to 256 publishes per batch. The pool counters measure this (section 3); the cap or the lock changes only on measurement. Per-core
   stripes without sharing would bring back the locality problem.
 - ponytail: one lock per box type, taken twice per message. Replace it if a profile shows contention.
 
 ### Diagnostics
 
-`Rented`, `Missed`, `Dropped` and the peak retained depth, counted only when the `Princz.Outbox.BoxPoolDiagnostics`
+`Rented`, `Missed`, `Dropped`, the peak retained depth and the peak outstanding count (rented and not yet returned),
+counted only when the `Princz.Outbox.BoxPoolDiagnostics`
 `AppContext` switch is on. It is read once into a `static readonly` field, so a Release build with the switch off pays
 nothing. Tests and the allocation runs read the counters through an internal static accessor; timing runs keep the
 switch off.
@@ -170,7 +172,8 @@ transport.
   `ConfigureAwait(false)` resume where the BCL builder resumes. Each case awaits inside the method and also consumes the
   returned `ValueTask`.
 - Synchronous success rents no box. A synchronous exception or cancellation surfaces from the returned `ValueTask` as
-  with the BCL builder, and takes no box from the pool.
+  with the BCL builder, and takes no box from the pool. Include an `OperationCanceledException` with a default token:
+  the `ValueTask` reports canceled, as with the BCL builder.
 - Delayed consumption and reentrant reuse after success, fault and cancellation: the exception or cancellation token
   survives, the box is reused by a new operation, and a stale or premature read throws without recycling a live box.
 - Concurrent operations with distinct ambient values stay isolated across box reuse.
