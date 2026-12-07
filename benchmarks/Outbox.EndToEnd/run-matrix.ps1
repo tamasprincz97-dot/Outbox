@@ -132,6 +132,10 @@ function New-TuningPair($Lane, $Option, $Control, $Candidate, $Shared = @{}) {
 }
 
 $brokers = 'rabbitmq', 'rabbitmq-amqp10', 'kafka', 'kafka-dekaf', 'jetstream'
+# The PostgreSQL counters of a run's loaded window (report.postgresDisk), copied by name into summary.csv.
+# run-quiet-session.ps1 reads the same names.
+$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
+    'commitsPerWalSync', 'walSyncTimeShare', 'trackWalIoTiming'
 $rabbitControl = @{
     broker = 'rabbitmq'; codec = 'json'; bytes = 8192; consumers = 8; prefetch = 256
     producers = 4; 'publish-parallelism' = 16; 'batch-size' = 100
@@ -575,7 +579,7 @@ function Read-Result($Case) {
         $groups += $count
         $groupMessages += $size * $count
     }
-    @{
+    $result = @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
         inboxBatch = (Read-Metric $report 'inboxBatch'); dispatcherBatches = (Read-Metric $report 'concurrentBatches')
@@ -612,6 +616,10 @@ function Read-Result($Case) {
         duplicates = $duplicates
         ackBoundary = $report['ackBoundary']; runtime = $report['runtime']
     }
+    # A report from a binary older than these counters has no postgresDisk; its columns stay empty.
+    $disk = $report['postgresDisk']
+    foreach ($column in $diskColumns) { $result[$column] = if ($disk -is [Collections.IDictionary]) { $disk[$column] } }
+    $result
 }
 
 function Save-TuningPairs($Rows) {
@@ -674,6 +682,9 @@ $rows = @(
             firstHandlerP95Ms = $null; firstHandlerP99Ms = $null; insertToFirstHandlerP99Ms = $null
             businessP95Ms = $null; businessP99Ms = $null
             settlementP99Ms = $null
+            walSyncs = $null; walSyncMs = $null; walWrites = $null; walWriteMs = $null; walBytes = $null; commits = $null
+            walSyncsPerSecond = $null; msPerWalSync = $null; commitsPerWalSync = $null; walSyncTimeShare = $null
+            trackWalIoTiming = $null
             duplicates = $null; ackBoundary = $null; runtime = $null; raw = $case.raw; incompleteReport = $null
             log = $case.log; error = $null
         }

@@ -318,6 +318,8 @@ public static class PgDiagnostics
     /// Server-wide counters as one flat map (key = view:row:column): pg_stat_io (reads, writes, extends, hits, evictions and fsyncs
     /// per backend type, object and context), pg_stat_slru (MultiXact and the other SLRUs), pg_stat_wal, pg_stat_checkpointer and
     /// pg_stat_bgwriter. Take one before and one after a window and pass both to <see cref="DumpIoDeltaAsync"/>.
+    /// The WAL write and sync times are in milliseconds and stay zero unless the server runs with track_wal_io_timing = on.
+    /// The columns are those of PostgreSQL 14 to 17; PostgreSQL 18 moved the WAL write and sync counters to pg_stat_io.
     /// </summary>
     public static async Task<Dictionary<string, double>> SnapshotIoAsync(NpgsqlDataSource admin)
     {
@@ -332,7 +334,8 @@ public static class PgDiagnostics
             UNION ALL
             SELECT 'wal', v.k, v.v FROM pg_stat_wal,
                 LATERAL (VALUES ('wal_records', wal_records::float8), ('wal_fpi', wal_fpi::float8), ('wal_bytes', wal_bytes::float8),
-                                ('wal_buffers_full', wal_buffers_full::float8), ('wal_sync', wal_sync::float8)) v(k, v)
+                                ('wal_buffers_full', wal_buffers_full::float8), ('wal_write', wal_write::float8),
+                                ('wal_write_time', wal_write_time), ('wal_sync', wal_sync::float8), ('wal_sync_time', wal_sync_time)) v(k, v)
             UNION ALL
             SELECT 'checkpointer', v.k, v.v::float8 FROM pg_stat_checkpointer,
                 LATERAL (VALUES ('num_timed', num_timed), ('num_requested', num_requested), ('buffers_written', buffers_written)) v(k, v)

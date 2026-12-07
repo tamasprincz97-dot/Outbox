@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Experiments.Shared;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -61,6 +62,9 @@ internal static partial class Program
         var admin = new NpgsqlConnectionStringBuilder(target.ConnectionString) { Database = "postgres", Pooling = false };
         target.Database = databaseName;
         target.NoResetOnClose = false;
+        // The producer, inbox and dispatcher connections all derive from this string, so one option reaches all three.
+        if (settings.AsyncCommit)
+            target.Options = $"{target.Options} -c synchronous_commit=off".TrimStart();
         await using var control = new NpgsqlConnection(admin.ConnectionString);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(settings.RunTimeoutSeconds));
 
@@ -69,10 +73,11 @@ internal static partial class Program
         try
         {
             await using var source = NpgsqlDataSource.Create(target.ConnectionString);
-            var producerCommit = await VerifyPostgresCommitAsync(source, "on", "producer and inbox", limit.Token);
+            var producerCommit = await VerifyPostgresCommitAsync(source, settings.AsyncCommit ? "off" : "on", "producer and inbox", limit.Token);
             await using var dispatchSource = settings.DispatchDataSource == "dedicated" ? CreateDispatchDataSource(target, settings) : null;
             var dispatchCommit = dispatchSource is null ? producerCommit
-                : await VerifyPostgresCommitAsync(dispatchSource, settings.AsyncDispatchCommit ? "off" : "on", "dispatcher", limit.Token);
+                : await VerifyPostgresCommitAsync(dispatchSource, settings.AsyncCommit || settings.AsyncDispatchCommit ? "off" : "on",
+                    "dispatcher", limit.Token);
             if (settings.WakeMode == "wal") await VerifyWalWakeAsync(source, limit.Token);
             var layout = settings.OutboxLayout == "split" ? OutboxStorageLayout.Split : OutboxStorageLayout.SingleTable;
             var schema = layout == OutboxStorageLayout.Split ? "outbox-split.sql" : "outbox.sql";
@@ -215,6 +220,7 @@ internal static partial class Program
         await host.StartAsync(stop.Token);
         var receiver = receive(host.Services, stop.Token);
         long startedAt;
+        PgCounters countersBefore;
         ProducerRun producerRun;
         try
         {
@@ -233,6 +239,7 @@ internal static partial class Program
                 await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
             }
 
+            countersBefore = await ReadPgCountersAsync(source, stop.Token);
             startedAt = Stopwatch.GetTimestamp();
             dispatchTrace?.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
@@ -257,8 +264,50 @@ internal static partial class Program
             }
         }
 
+        var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
+        var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
-            dispatchTrace?.Capture(startedAt), ct);
+            dispatchTrace?.Capture(startedAt), disk, ct);
+    }
+
+    private sealed record PgCounters(Dictionary<string, double> Io, long Commits);
+
+    // Names and units match the session's result columns: times in milliseconds, the share against the loaded wall time.
+    private sealed record PostgresDisk(double WalSyncs, double WalSyncMs, double WalWrites, double WalWriteMs, double WalBytes,
+        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeShare,
+        string TrackWalIoTiming);
+
+    private static async Task<PgCounters> ReadPgCountersAsync(NpgsqlDataSource source, CancellationToken ct)
+    {
+        var io = await PgDiagnostics.SnapshotIoAsync(source);
+        await using var command = source.CreateCommand("SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()");
+        return new PgCounters(io, Convert.ToInt64(await command.ExecuteScalarAsync(ct)));
+    }
+
+    private static async Task<PostgresDisk> MeasureDiskAsync(BenchmarkDatabase database, PgCounters before, double loadSeconds,
+        string? output, CancellationToken ct)
+    {
+        // Backends publish their cumulative statistics (pg_stat_wal, pg_stat_io, pg_stat_database) up to about a second late,
+        // and an idle pooled connection can hold its share until it closes. The host has stopped, so closing the idle pools
+        // ends those backends, which flushes their counters on exit. The pause also covers the WAL writer and the checkpointer,
+        // which report on their own schedule. Without both, the second snapshot misses the tail of the run.
+        database.Business.Clear();
+        database.Dispatcher?.Clear();
+        await Task.Delay(TimeSpan.FromSeconds(1.5), ct);
+        var after = await ReadPgCountersAsync(database.Business, ct);
+        if (output is not null)
+            await PgDiagnostics.DumpIoDeltaAsync(before.Io, after.Io, Path.ChangeExtension(output, ".pg-io.csv"),
+                Path.GetFileNameWithoutExtension(output));
+        await using var show = database.Business.CreateCommand("SHOW track_wal_io_timing");
+        var timing = (string)(await show.ExecuteScalarAsync(ct))!;
+
+        double Delta(string key) => after.Io.GetValueOrDefault(key) - before.Io.GetValueOrDefault(key);
+        var syncs = Delta("wal:wal_sync");
+        var syncMs = Delta("wal:wal_sync_time");
+        var commits = after.Commits - before.Commits;
+        return new PostgresDisk(syncs, syncMs, Delta("wal:wal_write"), Delta("wal:wal_write_time"), Delta("wal:wal_bytes"), commits,
+            syncs / loadSeconds, syncs > 0 ? syncMs / syncs : null, syncs > 0 ? commits / syncs : null, syncMs / 1000 / loadSeconds,
+            timing);
     }
 
     private static async Task WaitOrThrowAsync(Task producer, Task receiver, CancellationTokenSource stop)
