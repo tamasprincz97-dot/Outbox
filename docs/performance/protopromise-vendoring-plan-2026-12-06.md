@@ -62,6 +62,8 @@ detected for RabbitMQ 0.9.1 and Confluent Kafka. See [Step 0 results](protopromi
 
 ## 4. Stage 1: a bounded pooled `ValueTask` builder
 
+The [Stage 1 plan](protopromise-stage1-plan-2026-12-07.md) narrows this section to the three methods Step 0 found.
+
 **What:** an internal `AsyncMethodBuilder` for `ValueTask` and `ValueTask<T>`, adapted from the .NET 10
 `PoolingAsyncValueTaskMethodBuilder` (box, reset and consumption paths, continuation registration) with its pool
 replaced by a shared per-type pool modeled on ProtoPromise's `PoolInternal.cs`. Follow the BCL's execution-context
