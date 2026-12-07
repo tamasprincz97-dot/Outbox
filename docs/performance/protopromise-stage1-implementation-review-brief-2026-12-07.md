@@ -132,7 +132,7 @@ that folder exists. Otherwise fetch them from GitHub.
     - Is any test unable to fail?
 11. **Benchmarks and harness, if present.**
     - Do P01 and P04 keep `Control` and `ControlAgain` on the non-generic `PooledAt`?
-    - Do `ControlGeneric` and `SharedPoolBox` differ only in the builder?
+    - Do `ControlGeneric` and `SharedPoolGeneric` (P01, P04; named so `micro.py` pairs them by suffix) differ only in the builder?
     - Does P07 have the `Inline`, `AsyncSource` and `AsyncTask` sources and a source-only arm?
     - Does the end-to-end report write `boxPools` (`afterWarmup`, `afterFinal`, `delta`) and `gc` (gen0, gen1, gen2,
       pause) at the points the plan names?

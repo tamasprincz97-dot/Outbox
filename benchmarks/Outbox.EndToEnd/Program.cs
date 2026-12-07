@@ -14,6 +14,7 @@ using NpgsqlTypes;
 using Princz.Outbox;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Serialization.MessagePack;
+using Princz.Outbox.Threading;
 
 namespace Outbox.EndToEnd;
 
@@ -224,6 +225,8 @@ internal static partial class Program
         long startedAt;
         PgCounters countersBefore;
         ProducerRun producerRun;
+        RunSnapshot afterWarmup;
+        RunSnapshot afterFinal;
         try
         {
             // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
@@ -242,6 +245,8 @@ internal static partial class Program
             }
 
             countersBefore = await ReadPgCountersAsync(source, stop.Token);
+            // Box-pool and GC counters after the warm-up's database check, or before the measured run without a warm-up.
+            afterWarmup = RunSnapshot.Take();
             startedAt = Stopwatch.GetTimestamp();
             dispatchTrace?.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
@@ -249,6 +254,7 @@ internal static partial class Program
             producerRun = await measured;
             await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
                 settings, stop.Token);
+            afterFinal = RunSnapshot.Take();
             if (settings.ProbeInboxReplay)
                 await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
             if (settings.ProbeBrokerRedelivery)
@@ -269,7 +275,7 @@ internal static partial class Program
         var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
         var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
-            dispatchTrace?.Capture(startedAt), disk, ct);
+            dispatchTrace?.Capture(startedAt), disk, afterWarmup, afterFinal, ct);
     }
 
     private sealed record PgCounters(Dictionary<string, double> Io, long Commits, long OtherClients, long OtherDatabaseWrites);

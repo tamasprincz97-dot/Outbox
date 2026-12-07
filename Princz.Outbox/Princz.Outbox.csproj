@@ -28,7 +28,7 @@
 
   <ItemGroup>
     <!-- The licenses of adapted third-party code travel with the package. -->
-    <None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
+    <None Update="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
   </ItemGroup>
 
 </Project>

@@ -109,6 +109,9 @@ ITEMS = {
     "P03": ("ProtoPromise: the RabbitMQ publisher's two async layers per message as promises", "new"),
     "P04": ("ProtoPromise: the per-message publish method with confirms on another thread", "new"),
     "P06": ("ProtoPromise: AsyncLock instead of DotNext's AsyncExclusiveLock for the send lock", "new"),
+    # Informational: diagnostic for Stage 1 (docs/performance/protopromise-stage1-plan-2026-12-07.md); the end-to-end
+    # totals decide adoption.
+    "P07": ("Stage 1: what a scheduled resume costs the pooling and the shared-pool ValueTask builders", "informational"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),

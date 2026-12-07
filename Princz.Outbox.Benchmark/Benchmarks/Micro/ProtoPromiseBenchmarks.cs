@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using BenchmarkDotNet.Attributes;
 using DotNext.Threading;
+using Princz.Outbox.Threading;
 using Proto.Promises;
 using ProtoAsyncLock = Proto.Promises.Threading.AsyncLock;
 
@@ -57,11 +58,19 @@ internal static class ProtoPromiseBench
 /// (<c>ConcurrentBatches</c> 4). <see cref="Pending"/> false completes each waiter before the publish starts (a broker
 /// that confirms synchronously, a buffered Kafka produce), so no method suspends. <c>ControlAgain</c> is the A/A arm.
 /// </para>
+/// <para>
+/// Stage 1 (docs/performance/protopromise-stage1-plan-2026-12-07.md): <c>ControlGeneric</c> is Control's body returning
+/// <c>ValueTask&lt;int&gt;</c> with <see cref="PoolingAsyncValueTaskMethodBuilder{TResult}"/>, the builder of the three
+/// publishers, and <c>SharedPoolGeneric</c> the same body with <see cref="SharedPoolValueTaskMethodBuilder{TResult}"/>. Read
+/// <c>SharedPoolGeneric</c> against <c>ControlGeneric</c> (micro.py pairs them by the <c>Generic</c> suffix); Control keeps the
+/// non-generic builder, Step 0's calibration type.
+/// </para>
 /// </remarks>
 public class P01_PublishStateMachine : MicroBenchmark
 {
     private DeliverySource[] _sources = [];
     private ValueTask[] _tasks = [];
+    private ValueTask<int>[] _genericTasks = [];
     private Task[] _bclTasks = [];
     private Promise[] _promises = [];
     private readonly int[] _results = new int[Rows];
@@ -77,6 +86,7 @@ public class P01_PublishStateMachine : MicroBenchmark
     {
         _sources = [.. Enumerable.Range(0, InFlight).Select(_ => new DeliverySource())];
         _tasks = new ValueTask[InFlight];
+        _genericTasks = new ValueTask<int>[InFlight];
         _bclTasks = new Task[InFlight];
         _promises = new Promise[InFlight];
     }
@@ -111,6 +121,30 @@ public class P01_PublishStateMachine : MicroBenchmark
             for (var i = 0; i < InFlight; i++) _tasks[i] = PooledAt(Begin(i), batch + i);
             Complete();
             for (var i = 0; i < InFlight; i++) await _tasks[i];
+        }
+        return _results[^1];
+    }
+
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public async Task<int> ControlGeneric()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _genericTasks[i] = PooledAtT(Begin(i), batch + i);
+            Complete();
+            for (var i = 0; i < InFlight; i++) await _genericTasks[i];
+        }
+        return _results[^1];
+    }
+
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public async Task<int> SharedPoolGeneric()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _genericTasks[i] = SharedAtT(Begin(i), batch + i);
+            Complete();
+            for (var i = 0; i < InFlight; i++) await _genericTasks[i];
         }
         return _results[^1];
     }
@@ -189,6 +223,24 @@ public class P01_PublishStateMachine : MicroBenchmark
         try { result = await source.WaitAsync(); }
         catch (Exception) { _results[index] = -1; return; }
         _results[index] = ProtoPromiseBench.Classify(result);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> PooledAtT(DeliverySource source, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await source.WaitAsync(); }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
+    }
+
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    private async ValueTask<int> SharedAtT(DeliverySource source, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await source.WaitAsync(); }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
     }
 
     private async ValueTask DefaultAt(DeliverySource source, int index)
@@ -374,11 +426,14 @@ public class P03_PublisherLayers : MicroBenchmark
 /// <remarks>
 /// The handshake spins on both threads (no allocation, no kernel wait), so a case keeps two cores busy. It adds the same
 /// latency to every arm; the ratio, not the absolute time, is the result. Needs at least two free cores.
+/// <c>ControlGeneric</c> and <c>SharedPoolGeneric</c> are P01's Stage 1 arms; read <c>SharedPoolGeneric</c> against
+/// <c>ControlGeneric</c> (micro.py pairs them by the <c>Generic</c> suffix). Here the shared pool gets its boxes back on the dispatcher thread, which rents them again.
 /// </remarks>
 public class P04_CrossThreadCompletion : MicroBenchmark
 {
     private DeliverySource[] _sources = [];
     private ValueTask[] _tasks = [];
+    private ValueTask<int>[] _genericTasks = [];
     private Task[] _bclTasks = [];
     private Promise[] _promises = [];
     private readonly int[] _results = new int[Rows];
@@ -395,6 +450,7 @@ public class P04_CrossThreadCompletion : MicroBenchmark
     {
         _sources = [.. Enumerable.Range(0, InFlight).Select(_ => new DeliverySource())];
         _tasks = new ValueTask[InFlight];
+        _genericTasks = new ValueTask<int>[InFlight];
         _bclTasks = new Task[InFlight];
         _promises = new Promise[InFlight];
         // Reset, so a setup after a cleanup starts a working completer (the counter runner sets P04 up per turn).
@@ -440,6 +496,30 @@ public class P04_CrossThreadCompletion : MicroBenchmark
             for (var i = 0; i < InFlight; i++) _tasks[i] = PooledAt(_sources[i], batch + i);
             AwaitCompleter();
             for (var i = 0; i < InFlight; i++) _tasks[i].GetAwaiter().GetResult();
+        }
+        return _results[^1];
+    }
+
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public int ControlGeneric()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _genericTasks[i] = PooledAtT(_sources[i], batch + i);
+            AwaitCompleter();
+            for (var i = 0; i < InFlight; i++) _genericTasks[i].GetAwaiter().GetResult();
+        }
+        return _results[^1];
+    }
+
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public int SharedPoolGeneric()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _genericTasks[i] = SharedAtT(_sources[i], batch + i);
+            AwaitCompleter();
+            for (var i = 0; i < InFlight; i++) _genericTasks[i].GetAwaiter().GetResult();
         }
         return _results[^1];
     }
@@ -522,6 +602,24 @@ public class P04_CrossThreadCompletion : MicroBenchmark
         try { result = await source.WaitAsync(); }
         catch (Exception) { _results[index] = -1; return; }
         _results[index] = ProtoPromiseBench.Classify(result);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> PooledAtT(DeliverySource source, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await source.WaitAsync(); }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
+    }
+
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    private async ValueTask<int> SharedAtT(DeliverySource source, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await source.WaitAsync(); }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
     }
 
     private async Task TaskAt(DeliverySource source, int index)
@@ -653,5 +751,140 @@ public class P06_SendLock : MicroBenchmark
             }
         }
         return acquired;
+    }
+}
+
+/// <summary>
+/// Stage 1 item 7, diagnostic: what a resume costs each builder when the awaited operation schedules the continuation
+/// instead of running it inside its completion (docs/performance/protopromise-stage1-plan-2026-12-07.md, "What public APIs
+/// cost"). It explains the end-to-end totals and does not decide adoption. A batch starts <see cref="InFlight"/> publishes
+/// from one thread, completes them and awaits each result, as P01 does with <c>Pending</c> true.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Control is P01's <c>ControlGeneric</c> body (<see cref="PoolingAsyncValueTaskMethodBuilder{TResult}"/>), named Control so
+/// micro.py has its control; <c>SharedPoolBox</c> is the same body with <see cref="SharedPoolValueTaskMethodBuilder{TResult}"/>.
+/// Both await a <c>ValueTask&lt;OutboxPublishResult&gt;</c> argument, so one body serves every source.
+/// </para>
+/// <para>
+/// <see cref="Source"/>: <c>Inline</c> is P01's waiter, which resumes the method inside <c>Complete</c>. <c>AsyncSource</c> is
+/// the same waiter with its continuations run asynchronously, as Dekaf's produce result (the public API path wraps the
+/// continuation in a thread-pool work item, about 32 B). <c>AsyncTask</c> is a <see cref="TaskCompletionSource{TResult}"/>
+/// created with <see cref="TaskCreationOptions.RunContinuationsAsynchronously"/> (an <c>AwaitTaskContinuation</c>, about
+/// 40 B).
+/// </para>
+/// <para>
+/// <c>SourceOnly</c> creates, completes and reads the same sources per operation with no async method, so each builder's
+/// cost is its arm minus <c>SourceOnly</c>: expected about 32 B per operation for <c>SharedPoolBox</c> on
+/// <c>AsyncSource</c> and about 40 B on <c>AsyncTask</c>; Control minus <c>SourceOnly</c> is the BCL box on misses. The
+/// completion source and its task are new per operation in every arm, so read these differences, not the absolute bytes.
+/// </para>
+/// </remarks>
+public class P07_ResumeCost : MicroBenchmark
+{
+    /// <summary>How the awaited operation resumes the publish method.</summary>
+    public enum Resume
+    {
+        Inline,
+        AsyncSource,
+        AsyncTask,
+    }
+
+    private DeliverySource[] _sources = [];
+    private TaskCompletionSource<OutboxPublishResult>[] _completions = [];
+    private ValueTask<int>[] _tasks = [];
+    private ValueTask<OutboxPublishResult>[] _waits = [];
+    private readonly int[] _results = new int[Rows];
+
+    [Params(1, 16)]
+    public int InFlight { get; set; }
+
+    [Params(Resume.Inline, Resume.AsyncSource, Resume.AsyncTask)]
+    public Resume Source { get; set; }
+
+    [GlobalSetup]
+    public void Setup()
+    {
+        var runAsynchronously = Source == Resume.AsyncSource;
+        _sources = [.. Enumerable.Range(0, InFlight).Select(_ => new DeliverySource(runAsynchronously))];
+        _completions = new TaskCompletionSource<OutboxPublishResult>[InFlight];
+        _tasks = new ValueTask<int>[InFlight];
+        _waits = new ValueTask<OutboxPublishResult>[InFlight];
+    }
+
+    [GlobalCleanup]
+    public void Cleanup() => ProtoPromiseBench.RequireAll(_results, 1, nameof(P07_ResumeCost));
+
+    [Benchmark(Baseline = true, OperationsPerInvoke = Rows)]
+    public async Task<int> Control()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _tasks[i] = PooledAtT(Begin(i), batch + i);
+            Complete();
+            for (var i = 0; i < InFlight; i++) await _tasks[i];
+        }
+        return _results[^1];
+    }
+
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public async Task<int> SharedPoolBox()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _tasks[i] = SharedAtT(Begin(i), batch + i);
+            Complete();
+            for (var i = 0; i < InFlight; i++) await _tasks[i];
+        }
+        return _results[^1];
+    }
+
+    // The sources alone: completed before they are awaited, so every await finishes synchronously.
+    [Benchmark(OperationsPerInvoke = Rows)]
+    public async Task<int> SourceOnly()
+    {
+        for (var batch = 0; batch < Rows; batch += InFlight)
+        {
+            for (var i = 0; i < InFlight; i++) _waits[i] = Begin(i);
+            Complete();
+            for (var i = 0; i < InFlight; i++) _results[batch + i] = ProtoPromiseBench.Classify(await _waits[i]);
+        }
+        return _results[^1];
+    }
+
+    private ValueTask<OutboxPublishResult> Begin(int i)
+    {
+        if (Source != Resume.AsyncTask) return _sources[i].WaitAsync();
+        var completion = new TaskCompletionSource<OutboxPublishResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _completions[i] = completion;
+        return new ValueTask<OutboxPublishResult>(completion.Task);
+    }
+
+    // With an asynchronous source the methods resume on the thread pool; the awaits above wait for them.
+    private void Complete()
+    {
+        for (var i = 0; i < InFlight; i++)
+        {
+            if (Source == Resume.AsyncTask) _completions[i].SetResult(OutboxPublishResult.Published);
+            else _sources[i].Complete();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<int> PooledAtT(ValueTask<OutboxPublishResult> wait, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await wait; }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
+    }
+
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    private async ValueTask<int> SharedAtT(ValueTask<OutboxPublishResult> wait, int index)
+    {
+        OutboxPublishResult result;
+        try { result = await wait; }
+        catch (Exception) { return _results[index] = -1; }
+        return _results[index] = ProtoPromiseBench.Classify(result);
     }
 }
