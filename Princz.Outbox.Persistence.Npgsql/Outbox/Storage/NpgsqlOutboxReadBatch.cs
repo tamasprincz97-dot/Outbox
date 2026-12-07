@@ -119,7 +119,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
             if (await reader.NextResultAsync(ct) && await reader.ReadAsync(ct))
             {
                 next = store.Batches.Get();
-                next.Lease(batchSize);
+                next.Lease(batchSize, store.StrictContentLeases);
                 // Only a DeleteInline batch has flags, and so does the batch its save claims.
                 if (external is not null) nextExternal = ArrayPool<bool>.Shared.Rent(batchSize);
                 await NpgsqlOutboxStore.ReadMessagesAsync(reader, next, ct, onRow: true, nextExternal);

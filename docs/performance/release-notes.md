@@ -30,6 +30,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Fixed (worker): the dispatcher cuts a failed publish's error text to 2,048 characters and removes NUL characters and
   unpaired surrogates before the store saves it. Only the built-in PostgreSQL store did this, so a custom
   `IOutboxStore` could receive text its database rejects.
+- Added (worker): opt-in `OutboxOptions.StrictContentLeases` guards the holds a zero-copy transport takes on a batch's
+  payload memory. Disposing a hold twice releases it once, and a hold taken after its message's batch has ended throws
+  `ObjectDisposedException`, also when the store already reuses the batch's buffers for a later batch. Both mistakes
+  could let a send read memory the pool had handed to someone else. It costs one small object per batch and one per
+  hold; off by default, where a hold allocates nothing as before.
 - Fixed (cleanup): `AddOutboxCleanupService` registers options validation. A process that only runs cleanup accepted
   a zero or negative retention, which deletes rows the moment they finish; it now fails at startup.
 - Fixed (outbox writers): the declared message type must match the runtime type in all built-in units of work and

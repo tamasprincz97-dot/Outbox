@@ -288,6 +288,84 @@ public sealed class OutboxMessageBatchTests
         Assert.True(hold.IsReleased);
     }
 
+    [Fact]
+    public void StrictLeasesOff_EveryHoldOfABatch_IsTheSameObject_AndTheLeaseIsTheBatch()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 2, reusable: true);
+        batch.Lease(2, strictContentLeases: false);
+        Fill(batch, length: 16, value: 1);
+        Fill(batch, length: 16, value: 2);
+
+        // No lease object per batch and no owner per hold: the default path allocates nothing for a hold.
+        Assert.Same(batch, batch[0].ContentLease);
+        using var first = batch[0].ContentLease!.Retain();
+        using var second = batch[1].ContentLease!.Retain();
+        Assert.Same(first, second);
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    [Fact]
+    public void StrictLeases_ASecondDisposeOfOneOwner_DoesNotReleaseTheSlabAnotherHoldStillReads()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1, strictContentLeases: true);
+        Fill(batch, length: 4096, value: (byte)'A');
+        var held = batch[0];
+        var first = held.ContentLease!.Retain();
+        var second = held.ContentLease!.Retain();
+        Assert.NotSame(first, second);
+        // The slab now belongs to the two holds alone.
+        Assert.True(((IPooledResettable)batch).TryReset());
+
+        first.Dispose();
+        first.Dispose();
+        // Rent what the pool would hand out next and scribble on it: the bytes the second hold reads must not be among them.
+        var other = ArrayPool<byte>.Shared.Rent(4096);
+        other.AsSpan().Fill((byte)'B');
+
+        Assert.Equal(-1, held.Content.Span.IndexOfAnyExcept((byte)'A'));
+        ArrayPool<byte>.Shared.Return(other);
+        second.Dispose();
+    }
+
+    [Fact]
+    public void StrictLeases_ARetainAfterTheBatchObjectWasReused_Throws()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1, strictContentLeases: true);
+        Fill(batch, length: 64, value: 1);
+        var lease = batch[0].ContentLease!;
+        Assert.True(((IPooledResettable)batch).TryReset());
+        batch.Lease(1, strictContentLeases: true);
+        Fill(batch, length: 64, value: 2);
+
+        // The batch object is live again, but for a later batch: a hold now would keep the wrong payload.
+        Assert.Throws<ObjectDisposedException>(() => lease.Retain());
+        // The later batch's own messages still take holds.
+        Assert.NotSame(lease, batch[0].ContentLease);
+        batch[0].ContentLease!.Retain().Dispose();
+        ((IPooledResettable)batch).TryReset();
+    }
+
+    [Fact]
+    public void StrictLeases_AHoldTakenInTime_KeepsThePayloadReadableAfterTheBatchEnded()
+    {
+        using var batch = new OutboxMessageBatch(capacity: 1, reusable: true);
+        batch.Lease(1, strictContentLeases: true);
+        Fill(batch, length: 4096, value: (byte)'A');
+        var held = batch[0];
+        var owner = held.ContentLease!.Retain();
+
+        Assert.True(((IPooledResettable)batch).TryReset());
+        batch.Lease(1, strictContentLeases: true);
+        Fill(batch, length: 4096, value: (byte)'B');
+
+        Assert.Equal(-1, held.Content.Span.IndexOfAnyExcept((byte)'A'));
+        Assert.Equal(-1, batch[0].Content.Span.IndexOfAnyExcept((byte)'B'));
+        owner.Dispose();
+        ((IPooledResettable)batch).TryReset();
+    }
+
 
     /// <summary>
     /// An application-defined store's copy costs the batch object alone: the descriptors and the slab come from the shared

@@ -126,10 +126,14 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private TimeProvider _timeProvider = TimeProvider.System;
     private ILogger? _logger;
 
+    /// <summary>Whether read batches give their messages strict content leases (<see cref="OutboxOptions.StrictContentLeases"/>).</summary>
+    internal bool StrictContentLeases { get; private set; }
+
     /// <summary>The registrations' one place that sets what the initializers set, before the store is first used.</summary>
     internal NpgsqlOutboxStore Configure(OutboxCompletion completion, OutboxStorageLayout layout, OutboxPartitioning? partitioning,
-        TimeProvider timeProvider, ILogger? logger)
+        TimeProvider timeProvider, ILogger? logger, bool strictContentLeases = false)
     {
+        StrictContentLeases = strictContentLeases;
         _completion = completion;
         _layout = layout;
         _partitioning = partitioning;
@@ -178,7 +182,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
                 {
                     // Buffers are rented only once a row arrives, so an empty read rents none.
                     messages = _batches.Get();
-                    messages.Lease(batchSize);
+                    messages.Lease(batchSize, StrictContentLeases);
                     if (Completion == OutboxCompletion.DeleteInline) external = ArrayPool<bool>.Shared.Rent(batchSize);
                     await ReadMessagesAsync(reader, messages, ct, onRow: true, external);
                 }

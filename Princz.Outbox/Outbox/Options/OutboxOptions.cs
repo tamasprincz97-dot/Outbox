@@ -99,6 +99,14 @@ public sealed class OutboxOptions
     /// </summary>
     public bool ClaimWithSave { get; set; }
 
+    /// <summary>
+    /// Guards the holds a zero-copy transport takes on a batch's payload memory. Default: false. With it on, disposing a hold
+    /// twice releases it once, and a hold taken after its message's batch has ended throws <see cref="ObjectDisposedException"/>,
+    /// also when the store has reused the batch's buffers for a later batch. The cost is one small object per batch and one per
+    /// hold; with it off a hold allocates nothing, and both mistakes go unchecked. Applies to the built-in PostgreSQL stores.
+    /// </summary>
+    public bool StrictContentLeases { get; set; }
+
     /// <summary>Maximum duration of opening a connection and reading one batch, including waiting for a pooled connection. Default: 30 seconds.</summary>
     public TimeSpan BatchReadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
