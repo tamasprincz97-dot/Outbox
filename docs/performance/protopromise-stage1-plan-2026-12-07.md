@@ -2,9 +2,11 @@
 
 This page turns section 4 of the [internal-copy plan](protopromise-vendoring-plan-2026-12-06.md#4-stage-1-a-bounded-pooled-valuetask-builder)
 into work for the three methods that [Step 0](protopromise-step0-results-2026-12-07.md) found allocating a state-machine
-box about once per message. It was revised after [its first review](protopromise-stage1-plan-review-2026-12-07.md) and
-again after a [Goldfish review round](protopromise-stage1-plan-goldfish-round1-2026-12-07.md); section 7 maps each
-finding to its change.
+box about once per message. Where the two differ (namespace, counters, micro arms, P03, the suppressed-flow test), this
+page replaces sections 4 and 5 of the internal-copy plan for Stage 1. It was revised after
+[its first review](protopromise-stage1-plan-review-2026-12-07.md) and after Goldfish review rounds
+[1](protopromise-stage1-plan-goldfish-round1-2026-12-07.md) and [2](protopromise-stage1-plan-goldfish-round2-2026-12-07.md);
+section 7 maps each finding to its change.
 
 | Publisher | File | Method | Box B/message |
 | --- | --- | --- | --- |
@@ -60,10 +62,15 @@ All in namespace `Princz.Outbox.Threading`, assembly `Princz.Outbox`:
 | --- | --- | --- |
 | `SharedPoolValueTaskMethodBuilder<TResult>` | `Princz.Outbox/Threading/SharedPoolValueTaskMethodBuilder.cs` | mutable `struct`; fields `SharedPoolBox<TResult>? _box`, `TResult _result`, `bool _syncDone` |
 | `SharedPoolBox<TResult>` | `Princz.Outbox/Threading/SharedPoolBox.cs` | `abstract class : IValueTaskSource<TResult>`; field `ManualResetValueTaskSourceCore<TResult> Core`; `Version`, `SetResult`, `SetException`, `GetStatus`, `OnCompleted` forward to `Core` |
-| `SharedPoolBox<TResult, TStateMachine>` | same file | `sealed`; fields `TStateMachine? StateMachine`, `ExecutionContext? Context`, `readonly Action _moveNext`; static `BoxPool<…>` instance |
+| `SharedPoolBox<TResult, TStateMachine>` | same file | `sealed`; fields `TStateMachine? StateMachine`, `ExecutionContext? Context`, `readonly Action MoveNextAction` (created in the constructor), `static readonly ContextCallback s_callback`, `static readonly BoxPool<…> Pool = new(typeof(TStateMachine).FullName)` |
 | `SyncFaultBox<TResult>` | same file | `sealed : SharedPoolBox<TResult>`; never pooled, never counted; its `GetResult` does not recycle |
-| `BoxPool<TBox>` | `Princz.Outbox/Threading/BoxPool.cs` | `sealed class`, one static instance per box type |
+| `BoxPool<TBox>` | `Princz.Outbox/Threading/BoxPool.cs` | `sealed class`, constructor `(string name)` registers it; `TBox? TryRent()` returns null on a miss and the caller allocates; `Return(TBox)` |
 | `BoxPoolDiagnostics` | same file | non-generic `static class`; registry of every pool and `Snapshot()` |
+
+`SharedPoolValueTaskMethodBuilder.cs` and `SharedPoolBox.cs` keep the upstream two-line .NET Foundation MIT header and
+add the adapted-from line. `BoxPool.cs` is the library's own and has the library's usual header. The library runs every
+analyzer; a targeted `#pragma warning disable <id> // <reason>` is allowed where adapted code needs it, as in
+`OutboxDispatcher.cs`.
 
 The builder is `internal`. The first implementation step compiles one transport method against it. If the compiler
 rejects an internal builder used through `InternalsVisibleTo`, make the builder `public` with
@@ -104,7 +111,8 @@ Async debugging views lose the BCL's `m_task`/`ObjectIdForDebugger` tracking for
   (for `ICriticalNotifyCompletion`) or `OnCompleted`. The awaiter keeps its configuration: `ConfigureAwait(false)`, a
   captured `SynchronizationContext` or a non-default `TaskScheduler` behave as with the BCL builder. There is no
   thread-pool hop of the builder's own.
-- **Resumption.** The action reads `Context`; if null it calls `StateMachine.MoveNext()` directly, so the method resumes
+- **Resumption.** `MoveNext` is called on the box's `StateMachine` field in place, never on a local copy: a struct
+  state machine copied to a local loses its state. The action reads `Context`; if null it calls `StateMachine!.MoveNext()` directly, so the method resumes
   with the completing thread's ambient state, as the BCL does. Otherwise it calls
   `ExecutionContext.Run(Context, s_callback, this)` with a static callback; `Run` maps `Default` to a fast path, as the
   BCL's internal `RunInternal` does.
@@ -132,8 +140,11 @@ benchmark and the totals measure it. ProtoPromise's builder pays the same cost f
 
 - **Consumer contract.** One read per operation, made before any continuation is registered or from or after the
   registered continuation. A read after the core reports completion but before the completer has invoked the
-  continuation is outside the contract: `Reset` would clear fields the completer still reads. The dispatcher's `Reap`
-  already keeps to this (`OutboxDispatcher.cs:598-602`). Two concurrent reads with the same token are also outside it.
+  continuation is outside the contract: `Reset` would clear fields the completer still reads. Two concurrent reads with
+  the same token are also outside it. Every consumer in the repository keeps to it: the dispatcher's `Add` reads a
+  result that completed before registration (`OutboxDispatcher.cs:575-580`), `Reap` reads from its callback
+  (`OutboxDispatcher.cs:599-616`), and `PublishAtAsync`, NATS's batch loop and public callers of `PublishAsync` use
+  `await`.
 - **`GetResult(token)`**, unlike the BCL, which recycles even on a bad read:
 
   ```csharp
@@ -179,12 +190,17 @@ Always on, updated inside the lock each push or pop already takes, so they cost 
 | `Contended` | `Lock.TryEnter()` failed before the blocking `Enter()` |
 
 `BoxPoolDiagnostics.Snapshot()` returns one record per pool, keyed by `typeof(TStateMachine).FullName` (for example
-`…RabbitMqAmqp10OutboxPublisher+<PublishCoreAsync>d__37`), plus totals. Each pool registers itself once, in its static
-constructor. Tests read their own method's pool: each test uses its own async method, so pools do not leak between
-tests.
+`…RabbitMqAmqp10OutboxPublisher+<PublishCoreAsync>d__37`), plus totals. A pool registers when its box type's static
+field is first initialized, so a method that never yielded has no record yet. Tests find their method's record by the key
+containing `+<MethodName>d__` and treat a missing record as all zeros; each test uses its own async methods, so pools do
+not leak between tests.
 
-`Princz.Outbox/Global.cs` gains `InternalsVisibleTo("Outbox.EndToEnd")`. The harness writes a `boxPools` section to its
-report: the snapshot after warm-up drain and after the final drain, and their difference.
+`Princz.Outbox/Global.cs` gains `InternalsVisibleTo("Outbox.EndToEnd")`. The harness records two snapshots: right after
+the warm-up's database check (`Program.cs`, after warm-up) and right after the measured run's database check. At both
+points it also reads `GC.CollectionCount(0)`, `(1)`, `(2)` and `GC.GetTotalPauseDuration()`. `BenchmarkReport.cs`
+writes `boxPools: { afterWarmup, afterFinal, delta }` (each a snapshot with per-pool records and totals) and
+`gc: { gen0, gen1, gen2, pauseMs }` as the measured window's differences. With `--warmup 0` the first snapshot is taken
+before the measured run.
 
 ### Call sites
 
@@ -194,11 +210,11 @@ The three methods change their attribute from `PoolingAsyncValueTaskMethodBuilde
 ### Notices
 
 `Princz.Outbox/THIRD-PARTY-NOTICES.md`, packed into the `.nupkg` by
-`<None Include="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />` in `Princz.Outbox/Princz.Outbox.csproj`:
+`<None Update="THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />` in `Princz.Outbox/Princz.Outbox.csproj` (the
+file is already a default `None` item). `Princz.Outbox.Benchmark/THIRD-PARTY-NOTICES.md` is the format to follow:
 
-- The .NET Foundation copyright and full MIT grant, with the upstream revision and paths of the adapted files
-  (`PoolingAsyncValueTaskMethodBuilderT.cs`, and `ManualResetValueTaskSourceCore.cs` only as used through its public
-  API, not copied).
+- The .NET Foundation copyright and full MIT grant, with the upstream revision and the path of the adapted file,
+  `PoolingAsyncValueTaskMethodBuilderT.cs`.
 - A credit to ProtoPromise for the shared-pool design. The pool is written for the library, not copied; if any
   ProtoPromise code is copied or adapted, its copyright, MIT grant and revision (a9ecd30) are added as well.
 
@@ -207,24 +223,33 @@ The three methods change their attribute from `PoolingAsyncValueTaskMethodBuilde
 The owner writes the margins and thresholds into `benchmarks/Outbox.EndToEnd/stage1-gates.md` before any measured run.
 The values below are defaults the owner may change then, not after. Verdicts are per transport.
 
-**Correctness tests** in `Princz.Outbox.Test/TestCases/SharedPoolBuilderTests.cs`, deterministic and differential: each
-case has a twin method with each builder attribute and asserts the same observations from both. Helpers in
+**Builds compared.** *Baseline* is the candidate commit with only the three attributes reverted to
+`PoolingAsyncValueTaskMethodBuilder<>`, so library, harness and report code are identical. *A/A* is baseline against
+baseline. Every comparison below is one A/A pair, then five baseline/candidate pairs, alternating order.
+
+**Correctness tests** in `Princz.Outbox.Test/TestCases/SharedPoolBuilderTests.cs`, deterministic. Helpers in
 `Princz.Outbox.Test/TestUtils/ControlledValueTaskSource.cs`: an `IValueTaskSource<int>` over
 `ManualResetValueTaskSourceCore<int>` whose `RunContinuationsAsynchronously` is set per test and which the test completes
 on a thread it chooses; a recording `SynchronizationContext`; and a `TaskScheduler` that runs on one named thread.
 
-- Ambient state (`Activity.Current`, an `AsyncLocal<int>`, a logger scope) set before the first await and changed
-  between two suspensions is seen after each resumption, with and without `ConfigureAwait(false)`.
+*Differential*: each case has a twin method per builder attribute and asserts the same observations from both.
+
+- Ambient state (`Activity.Current`, an `AsyncLocal<int>`, a scope of a `LoggerExternalScopeProvider`) set before the
+  first await and changed between two suspensions is seen after each resumption, with and without
+  `ConfigureAwait(false)`.
 - Suppressed flow (`ExecutionContext.SuppressFlow`): completed inline on a thread with its own `AsyncLocal` value, the
   method resumes seeing the completing thread's value with both builders.
 - Under the recording `SynchronizationContext` and under the one-thread `TaskScheduler`, a plain await posts or runs
   there and `ConfigureAwait(false)` does not, with both builders. Each case awaits inside the method and also consumes
   the returned `ValueTask` with `await`.
-- Synchronous success rents no box (`Rented` unchanged). A synchronous exception and an `OperationCanceledException`
-  with a default token surface from the returned `ValueTask` as faulted and canceled, with the same exception object,
-  and take no box (`Rented` unchanged).
+- A synchronous exception and an `OperationCanceledException` with a default token surface from the returned
+  `ValueTask` as faulted and canceled, with the same exception object.
+
+*Shared-pool only* (the BCL builder has no counters and recycles on any read):
+
+- Synchronous success, a synchronous exception and a synchronous cancellation rent no box (`Rented` unchanged).
 - Delayed consumption after success, fault and cancellation: the result, exception or cancellation token survives;
-  `Returned` rises by one; the next operation rents the same box object (`Missed` unchanged).
+  `Returned` rises by one; the next operation reuses the box (`Missed` unchanged, `Retained` back to its prior value).
 - A read with the old token after the box is reused throws `InvalidOperationException` and leaves the new operation
   intact. A read before completion throws and does not change `Returned`.
 - A read made inside the registered continuation recycles the box and the method completes normally.
@@ -240,49 +265,59 @@ A registration exception is rethrown on the thread pool and ends the test host, 
 plan, but do not decide adoption.
 
 - `P01_PublishStateMachine` and `P04_CrossThreadCompletion` in
-  `Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs` gain two arms built like `Control`:
-  `ControlGeneric`, over a new `ValueTask<int> PooledAtT(DeliverySource, int)` with `PoolingAsyncValueTaskMethodBuilder<>`,
-  and `SharedPoolBox`, over `SharedAtT` with the same body and `SharedPoolValueTaskMethodBuilder<>`. `Control` and
-  `ControlAgain` keep the non-generic `PooledAt`, so Step 0's calibration type is unchanged.
-- A new `P07_ResumeCost` in the same file, `[Params(1, 16)] InFlight`, measures per-operation allocation of the
-  `ControlGeneric` and `SharedPoolBox` bodies against three sources: the inline `DeliverySource`, a `DeliverySource` whose
-  core runs continuations asynchronously, and a `TaskCompletionSource<OutboxPublishResult>` created with
-  `RunContinuationsAsynchronously`. Expected: the shared-pool arm allocates about 32 B and 40 B per operation on the last
-  two; the BCL arm allocates its box on misses.
+  `Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs` gain two arms built like `Control`, each with its
+  own `ValueTask<int>[]` field and the existing `RequireAll` result check: `ControlGeneric`, over a new
+  `ValueTask<int> PooledAtT(DeliverySource, int)` with `PoolingAsyncValueTaskMethodBuilder<>` that returns the
+  classification, and `SharedPoolBox`, over `SharedAtT` with the same body and `SharedPoolValueTaskMethodBuilder<>`.
+  `Control` and `ControlAgain` keep the non-generic `PooledAt`, so Step 0's calibration type is unchanged.
+- A new `P07_ResumeCost` in the same file, `[Params(1, 16)] InFlight` and a source parameter `Inline`, `AsyncSource`,
+  `AsyncTask`. `DeliverySource` (`NewIdeaBenchmarks.cs`) gains a constructor flag that sets its core's
+  `RunContinuationsAsynchronously`. `AsyncTask` awaits a `TaskCompletionSource<OutboxPublishResult>` created with
+  `RunContinuationsAsynchronously`, through a `Task`-taking twin of each body. Arms: the BCL body, the shared-pool body,
+  and a source-only arm that creates and completes the sources with no async method. Expected, as differences: the
+  shared-pool arm minus the source-only arm is about 32 B per operation on `AsyncSource` and about 40 B on `AsyncTask`;
+  the BCL arm minus the source-only arm is its box on misses.
 - P03, the cross-thread read case and the `CounterRunner --flowing` filter wait for Stage 2.
 
 **Allocation on the shipped path:**
 
-- **Totals.** The publisher lane's matched rows `RabbitMQ.AMQP.Client-confirmed-raw` at p16, `Dekaf-confirmed-raw-p16`
-  and `NATS.JetStream-confirmed-raw-p16`, baseline against candidate, with an A/A pair first and five pairs each. Read
-  `AllocatedBytesPerOperation / BatchSize`. This catches cost that moves from boxes into work items, delegates or
-  awaiters.
+- **Totals.** `Outbox.Comparisons` publisher lane with `OUTBOX_COMPARISON_PAYLOADS=8192` and
+  `OUTBOX_COMPARISON_PUBLISHERS` set to `RabbitMQ.AMQP.Client-confirmed-raw-p16`, `Dekaf-confirmed-raw-p16` and
+  `NATS.JetStream-confirmed-raw-p16`. The deciding cell is `BatchSize` 100 at 8,192 B, read as
+  `AllocatedBytesPerOperation / 100`; `BatchSize` 1 is diagnostic, because one publish in flight mostly hits the BCL's
+  thread slot. This catches cost that moves from boxes into work items, delegates or awaiters.
 - **Boxes.** Step 0's profile for `rabbitmq-amqp10`, `kafka-dekaf` and `jetstream` on both builds. Count the BCL box
   type, `SharedPoolBox` types, `QueueUserWorkItemCallbackDefaultContext` and `AwaitTaskContinuation`. A missing sample
   is a non-detection with Step 0's limit (about 1.6 B/message), not a measured zero. The candidate's `boxPools` report
   gives the exact miss and drop counts. `rabbitmq` and `kafka` run as unchanged instrumentation controls.
-- **Wide concurrency.** One allocation run per transport at `--concurrent-batches 16 --publish-parallelism 64`,
-  recording `PeakOutstanding`, miss and drop rates, and `Contended`.
+- **Wide concurrency.** One `Outbox.EndToEnd` run per transport with the time command below, changing only
+  `--concurrent-batches 16 --publish-parallelism 64`, reading `PeakOutstanding`, miss and drop rates, and `Contended`
+  from `boxPools`.
 
 **Time on the shipped path:**
 
-- Baseline/candidate `Outbox.EndToEnd` pairs at the README's 3,000 messages/s operating point (`--consumers 8
-  --inbox-batch 16 --concurrent-batches 4 --producer-batch 10 --offered-rate 3000`), with `--publish-parallelism 16
-  --batch-publish 0`, clean Release builds. A/A first.
-- Read reconciled `firstBusinessHandlerMessagesPerSecond`, `producerCommitToFirstHandlerMs.p99`, and the gen0 and gen2
-  collection counts. 256 retained boxes per method live in gen2 and are written on every rent, so a card-marking cost
-  could show up in p99 or gen0 pause time and not in throughput.
-- If the setup cannot sustain 3,000 messages/s, run at the highest rate it sustains and record that rate.
+- `Outbox.EndToEnd` at the README's 3,000 messages/s operating point: `--bytes 8192 --messages 20000 --warmup 500
+  --consumers 8 --inbox-batch 16 --concurrent-batches 4 --producer-batch 10 --offered-rate 3000
+  --publish-parallelism 16 --batch-publish 0 --drain-timeout-seconds 1800`, clean Release builds.
+- Read `firstBusinessHandlerMessagesPerSecond`, `producerCommitToFirstHandlerMs.p99`, and `gc` (gen0, gen2, pause).
+  256 retained boxes per method live in gen2 and are written on every rent, so a card-marking cost could show up in p99,
+  gen0 count or pause time and not in throughput.
+- A rate is sustained when every run at it reports `sustainableScreen` true. If 3,000 is not sustained, step the offered
+  rate down by 500 until it is, and run every pair there.
 - Expect no measurable throughput gain: 335 B/message at 3,000 messages/s is about 1 MB/s. The gate is no regression.
 - NATS batch mode also calls `SendAsync`; include a `--batch-publish 1` NATS pair if batch publishing is in deployment
   scope. Dekaf's batch path uses `TryFire` and is not changed.
 
+**Noise and verdicts.** For each metric, the noise is the absolute A/A difference. A pair's effect is candidate minus
+baseline. A metric improves when the median of the five effects is better than the noise by the margin and all five
+effects have the same sign; it regresses when the median is worse than the noise.
+
 **Adopt** a transport when all hold:
 
-1. Its total allocation drops by at least 50 B/message beyond the A/A noise.
-2. After warm-up at the operating point, `Missed` is at most 1% of `Rented` and `Dropped` is 0.
-3. Throughput, p99 and gen0 count do not regress beyond the A/A noise, at 3,000 messages/s or at the highest rate the
-   setup sustains.
+1. Total allocation in the deciding cell improves by at least 50 B/message.
+2. In every candidate time run, `boxPools.delta` shows `Missed` at most 1% of `Rented` and `Dropped` 0 for that
+   transport's method.
+3. Throughput, p99, gen0 count and GC pause do not regress, at 3,000 messages/s or the sustained rate.
 
 **Fall back** per transport: a transport that fails keeps the BCL builder; for Dekaf, the waiter is then measured as a
 separate candidate.
@@ -292,7 +327,7 @@ separate candidate.
 | Risk | Mitigation |
 | --- | --- |
 | The adapted code drifts from later runtime fixes | Headers pin v10.0.15; re-diff the three upstream files at each .NET major upgrade |
-| A consumer outside the contract (read in the completion window, double read) corrupts a shared, process-wide pool | Only the dispatcher's `Reap` consumes these methods; the contract is in the box's doc comment; the pre-read status check stops stale and premature reads |
+| A consumer outside the contract (read in the completion window, double read) corrupts a shared, process-wide pool | Every consumer in the repository keeps to the contract (section 2); it is in the box's doc comment; the pre-read check stops stale reads and reads before completion, not a read in the completion window |
 | A registration exception ends the process | Same as the BCL; code review |
 | About 32–40 B per scheduled resume remains | Measured by `P07_ResumeCost` and the totals; the adopt rule needs a net drop |
 | Up to 256 idle boxes per method stay in gen2 | Bounded: three methods; gen counts are read in the time pairs |
@@ -310,13 +345,15 @@ separate candidate.
    | Modify | the three publisher files in the table at the top (attribute and `using` only) |
    | Create | `Princz.Outbox.Test/TestCases/SharedPoolBuilderTests.cs`, `Princz.Outbox.Test/TestUtils/ControlledValueTaskSource.cs` |
    | Modify | `Princz.Outbox.Benchmark/Benchmarks/Micro/ProtoPromiseBenchmarks.cs` (P01, P04 arms; `P07_ResumeCost`) |
-   | Modify | `benchmarks/Outbox.EndToEnd/` report and warm-up hook (`boxPools` section) |
+   | Modify | `Princz.Outbox.Benchmark/Benchmarks/Micro/NewIdeaBenchmarks.cs` (`DeliverySource` flag) |
+   | Modify | `benchmarks/Outbox.EndToEnd/Program.cs` (snapshots), `benchmarks/Outbox.EndToEnd/BenchmarkReport.cs` (`boxPools`, `gc`) |
 
-   The agent builds the solution with no new warnings. It does not run tests or benchmarks.
+   The agent builds the solution with no new warnings. It does not run tests or benchmarks. Implementation began on
+   this branch in parallel with review round 2; the files already there are the starting point, brought to this page.
 2. The owner runs the unit and transport tests, and `dotnet pack Princz.Outbox` with a listing of the `.nupkg` to check
    that `THIRD-PARTY-NOTICES.md` is in it.
-3. The owner writes `stage1-gates.md`, then runs the micro benchmarks, the allocation runs, and the time pairs on WSL2,
-   with `--drain-timeout-seconds` on every end-to-end run.
+3. The owner writes `stage1-gates.md` (margins, and any change to the defaults in section 3), then runs the micro
+   benchmarks, the allocation runs, and the time pairs on WSL2.
 4. Record the verdict per transport here and in the internal-copy plan; then the cleanup in its section 7.
 
 ## 6. Not in Stage 1
@@ -354,3 +391,17 @@ Goldfish round 1 ([report](protopromise-stage1-plan-goldfish-round1-2026-12-07.m
 | No pool alternative, no risks | Section 2, "Why not `Microsoft.Extensions.ObjectPool`"; section 4 |
 | Revision mismatch | Section 1 and 2: v10.0.15, identical to v10.0.0 for these files |
 | Micro work had no consumer | Section 3: diagnostic only, trimmed to P01, P04 and P07 |
+
+Goldfish round 2 ([report](protopromise-stage1-plan-goldfish-round2-2026-12-07.md)):
+
+| Finding | Change |
+| --- | --- |
+| The harness records no GC counts for adopt rule 3 | Section 2, "Diagnostics": a `gc` section at the same snapshot points |
+| The totals cell and the pair aggregation are undefined | Section 3: the deciding cell, the full command, "Noise and verdicts" |
+| Baseline is undefined; the harness differs from `main` | Section 3, "Builds compared" |
+| Differential tests cannot assert pool counters for the BCL twin | Section 3: differential and shared-pool-only lists |
+| Tests cannot find their pool | Section 2, "Diagnostics": key lookup, a missing record counts as zero |
+| P07 needs `DeliverySource` changes and a `Task` body | Section 3 and the section 5 table |
+| Harness files given as a directory | Section 5 table: `Program.cs`, `BenchmarkReport.cs` |
+| Implementation already under way | Section 5, step 1 |
+| Nits: consumers wording, `MoveNext` in place, headers, pack `Update`, scope provider, pragmas, parent override, wide run | Sections 1, 2, 3, 4 |
