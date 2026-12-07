@@ -21,7 +21,10 @@ services:
       - ./postgresql.conf:/etc/postgresql/postgresql.conf:ro
       - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-extensions.sql:ro
     # The command line wins over the file, so the interval a database runs with is the one it was started with.
-    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}"]
+    # run-quiet-session.ps1 sets PG_TRACK_WAL_IO_TIMING=on so pg_stat_wal records WAL write and sync times; the other
+    # harnesses keep it off. compose.tmpfs.yml and compose.bigbuffers.yml repeat this command line: keep them in step.
+    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}",
+      "-c", "track_wal_io_timing=${PG_TRACK_WAL_IO_TIMING:-off}"]
     # A guard on a host without swap. No CPU limit: a quota throttles in bursts, and the harness needs both cores.
     mem_limit: 2560m
     memswap_limit: 2560m

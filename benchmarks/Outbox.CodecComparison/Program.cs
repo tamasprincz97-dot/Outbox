@@ -27,7 +27,11 @@ internal static class Program
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var i && i >= 0 ? args[i + 1] : fallback;
         var name = Arg("--codec", "json");
         var mode = Arg("--mode", "micro");
-        var chars = int.Parse(Arg("--chars", "8192"));
+        var target = Arg("--json-bytes", "");
+        var jsonTarget = target.Length == 0 ? (int?)null : int.Parse(target);
+        if (jsonTarget is < 512 or > 16384 || (jsonTarget.HasValue && args.Contains("--chars")))
+            ThrowHelper.ThrowArgumentException("Use --json-bytes in the range 512–16384 or specify --chars.");
+        var chars = jsonTarget is { } size ? size - ReferenceJsonBytes("") : int.Parse(Arg("--chars", "8192"));
         var entropy = args.Contains("--entropy");
         var iterations = int.Parse(Arg("--iterations", mode == "broker" ? "2048" : Math.Clamp(64 * 1024 * 1024 / chars, 512, 100000).ToString()));
         var concurrency = int.Parse(Arg("--concurrency", "32"));
@@ -36,6 +40,10 @@ internal static class Program
         var output = Path.GetFullPath(Arg("--output", "artifacts/codec-streaming/codec.json"));
         if (chars < 1 || iterations < 1 || minimumMilliseconds < 0 || concurrency is < 1 or > 64) ThrowHelper.ThrowArgumentOutOfRangeException(nameof(args));
         var text = Text(chars, entropy);
+        if (jsonTarget.HasValue) text = text.Replace('+', '-').Replace('/', '_');
+        var jsonBytes = ReferenceJsonBytes(text);
+        if (jsonTarget is { } expectedSize && jsonBytes != expectedSize)
+            ThrowHelper.ThrowInvalidOperationException($"Reference JSON was {jsonBytes} bytes, expected {expectedSize}.");
         var (codec, expectedEncoding) = CreateCodec(name, text);
         using var writer = new ReusableWriter();
         codec.Write(writer);
@@ -57,7 +65,7 @@ internal static class Program
             typeof(MessagePackOutboxSerializer).Assembly, typeof(ConnectionFactory).Assembly };
         var report = new
         {
-            mode, codec = name, encoding, chars, entropy, iterations, concurrency, minimumMilliseconds, sample, payloadBytes = wire.Length,
+            mode, codec = name, encoding, chars, entropy, iterations, concurrency, minimumMilliseconds, sample, jsonBytes, payloadBytes = wire.Length,
             payloadSha256 = Convert.ToHexString(SHA256.HashData(wire)), checks, metrics,
             runtime = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription,
             processors = Environment.ProcessorCount, serverGc = System.Runtime.GCSettings.IsServerGC,
@@ -67,7 +75,7 @@ internal static class Program
         };
         Directory.CreateDirectory(Path.GetDirectoryName(output)!);
         await File.WriteAllTextAsync(output, JsonSerializer.Serialize(report, ReportJson));
-        Console.WriteLine(JsonSerializer.Serialize(new { mode, codec = name, encoding, chars, entropy, payloadBytes = wire.Length, metrics }));
+        Console.WriteLine(JsonSerializer.Serialize(new { mode, codec = name, encoding, chars, entropy, jsonBytes, payloadBytes = wire.Length, metrics }));
     }
 
     private static object Micro(ICodec codec, ReusableWriter writer, byte[] wire, string text, int iterations, int minimumMilliseconds)
@@ -210,13 +218,14 @@ internal static class Program
     // rabbitmq-lz4 is the useLz4 opt-in with the library's 1024-byte threshold.
     private static (ICodec Codec, OutboxContentEncoding? Expected) CreateCodec(string name, string text)
     {
-        var payload = new EventPayload { Id = Guid.Parse("a1b2c3d4-e5f6-7890-abcd-ef1234567890"), Text = text, Number = 42 };
+        var payload = CreatePayload(text);
         var plain = new PlainPayload { Id = payload.Id, Number = payload.Number, Text = payload.Text };
         const OutboxContentEncoding None = OutboxContentEncoding.None, Lz4 = OutboxContentEncoding.MessagePackLz4BlockArray;
         return name switch
         {
             "json" => (new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web)), payload, "application/json"), None),
-            "json-generated" => (new Codec<EventPayload>(new SystemTextJsonOutboxSerializer(PayloadJsonContext.Default.Options), payload, "application/json"), None),
+            "json-generated" => (new Codec<EventPayload>(SystemTextJsonOutboxSerializer.CreateSourceGenerated(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web), PayloadJsonContext.Default), payload, "application/json"), None),
             "memorypack" => (new Codec<EventPayload>(new MemoryPackOutboxSerializer(), payload, "application/x-memorypack"), None),
             "messagepack" => (new Codec<EventPayload>(new MessagePackOutboxSerializer(useLz4: false), payload, MessagePackOutboxSerializer.ContentType), None),
             "messagepack-lz4" => (new Codec<EventPayload>(new MessagePackOutboxSerializer(useLz4: true, lz4MinBytes: 0), payload, MessagePackOutboxSerializer.ContentType), Lz4),
@@ -239,6 +248,14 @@ internal static class Program
         using var provider = services.BuildServiceProvider();
         return new Codec<PlainPayload>(provider.GetRequiredService<IOutboxSerializer>(), payload, MessagePackOutboxSerializer.ContentType);
     }
+
+    private static EventPayload CreatePayload(string text) => new()
+    {
+        Id = Guid.Parse("a1b2c3d4-e5f6-7890-abcd-ef1234567890"), Text = text, Number = 42
+    };
+
+    private static int ReferenceJsonBytes(string text) =>
+        JsonSerializer.SerializeToUtf8Bytes(CreatePayload(text), PayloadJsonContext.Default.EventPayload).Length;
 
     private static void Validate(IPayload payload, string text)
     {

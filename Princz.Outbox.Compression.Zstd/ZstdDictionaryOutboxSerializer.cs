@@ -1,6 +1,5 @@
 ﻿using System.Buffers;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.ObjectPool;
 using ZstdSharp;
 using ThrowHelper = CommunityToolkit.Diagnostics.ThrowHelper;
@@ -268,11 +267,19 @@ public static class ZstdOutboxDictionaries
 /// <summary>Registration of the zstd dictionary serializer (Princz.Outbox.Compression.Zstd).</summary>
 public static class ZstdOutboxServiceCollectionExtensions
 {
-    /// <summary>Registers <see cref="ZstdDictionaryOutboxSerializer"/> over <paramref name="inner"/>. First serializer registration wins.</summary>
+    /// <summary>Registers <see cref="ZstdDictionaryOutboxSerializer"/> over <paramref name="inner"/>.</summary>
+    /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddZstdDictionaryOutboxSerializer(this IServiceCollection services, IOutboxSerializer inner,
         byte[] currentDictionary, IEnumerable<byte[]>? previousDictionaries = null)
     {
-        services.TryAddSingleton<IOutboxSerializer>(new ZstdDictionaryOutboxSerializer(inner, currentDictionary, previousDictionaries));
+        // The outbox resolves one unkeyed serializer, so a second one would be ignored and the writers would store the
+        // first one's format. A keyed serializer is the application's own.
+        if (services.Any(static d => d.ServiceType == typeof(IOutboxSerializer) && !d.IsKeyedService))
+        {
+            throw new InvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Register one serializer, " +
+                "or call AddOutboxSerializers instead of the serializer registrations to give a type a serializer of its own.");
+        }
+        services.AddSingleton<IOutboxSerializer>(new ZstdDictionaryOutboxSerializer(inner, currentDictionary, previousDictionaries));
         return services;
     }
 }

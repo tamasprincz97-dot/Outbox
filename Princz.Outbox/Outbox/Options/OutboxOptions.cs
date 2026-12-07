@@ -28,7 +28,8 @@ public sealed class OutboxOptions
     /// Overlapping batches do not share this limit; see <see cref="ConcurrentBatches"/>.
     /// Publishes wait on the broker, so this bounds in-flight messages rather than CPU work or database connections.
     /// Raising it speeds batches, but when a broker stalls after the batch had a confirmed publish, the batch charges a retry to
-    /// each of its messages still in flight. A batch with nothing confirmed counts as an outage and spends no retries.
+    /// each of its messages still in flight. A fresh batch with nothing confirmed counts as an outage and spends no retries; a
+    /// batch of the retry lane is charged for its <c>Unavailable</c> messages even then, and only an <c>Outage</c> is free there.
     /// A closed channel republishes what was in flight on it.
     /// </summary>
     public int PublishParallelism { get; set; } = 16;
@@ -64,8 +65,9 @@ public sealed class OutboxOptions
     /// least this many connections. Each batch applies PublishParallelism on its own, so one pipeline can have up to
     /// ConcurrentBatches × PublishParallelism publishes in flight. That bound is per pipeline: across a deployment it is
     /// instances × ConcurrentBatches × PublishParallelism, and nothing caps that total.
-    /// A broker stall is classified per batch: a batch with nothing confirmed spends no retries, and a batch that had a confirmed
-    /// publish charges a retry to its own messages still in flight.
+    /// A broker stall is classified per batch: a fresh batch with nothing confirmed spends no retries, and a batch that had a
+    /// confirmed publish charges a retry to its own messages still in flight. A batch of the retry lane charges its
+    /// <c>Unavailable</c> messages either way; only an <c>Outage</c> spends no retry there.
     /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
     /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
     /// </summary>
@@ -99,13 +101,23 @@ public sealed class OutboxOptions
     /// </summary>
     public bool ClaimWithSave { get; set; }
 
+    /// <summary>
+    /// Guards the holds a zero-copy transport takes on a batch's payload memory. Default: false. With it on, disposing a hold
+    /// twice releases it once, and a hold taken after its message's batch has ended throws <see cref="ObjectDisposedException"/>,
+    /// also when the store has reused the batch's buffers for a later batch. The cost is one small object per batch and one per
+    /// hold; with it off a hold allocates nothing, and both mistakes go unchecked. Applies to the built-in PostgreSQL stores.
+    /// </summary>
+    public bool StrictContentLeases { get; set; }
+
     /// <summary>Maximum duration of opening a connection and reading one batch, including waiting for a pooled connection. Default: 30 seconds.</summary>
     public TimeSpan BatchReadTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
     /// Maximum duration of publishing one batch, which holds its connection and row locks throughout.
     /// Keep PostgreSQL's <c>idle_in_transaction_session_timeout</c> above this, or the server ends the transaction and its publishes are sent again.
-    /// A batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no retries.
+    /// A fresh batch that reaches this with no successful publish counts as a broker outage: dispatch pauses and spends no
+    /// retries. A batch of the retry lane, or one with a successful publish, charges a retry to each message still in flight
+    /// when the limit passes, since such a message counts as <c>Unavailable</c>.
     /// The open transaction holds back vacuum database-wide for this long during a broker stall, so keep it short on busy databases.
     /// </summary>
     public TimeSpan PublishBatchTimeout { get; set; } = TimeSpan.FromSeconds(30);

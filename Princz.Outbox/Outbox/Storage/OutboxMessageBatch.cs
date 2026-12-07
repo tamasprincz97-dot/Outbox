@@ -37,6 +37,9 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     private int _released;
     // Made by the first hold, so a batch nobody holds costs no object. It lasts while only the batch has a share.
     private OutboxPayloadHold? _hold;
+    // Set by Lease when strict content leases are on: this batch's messages carry it instead of the batch, and the end of
+    // the batch invalidates it, so a hold through a message of an earlier batch fails instead of holding this one.
+    private StrictLease? _lease;
 
     internal OutboxMessageBatch(int capacity, bool reusable = false)
     {
@@ -84,7 +87,8 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
             ref readonly var message = ref GetDescriptor(index);
             return new OutboxStoredMessage(message.Id, message.TypeId, _slab.AsMemory(message.Offset, message.Length),
                 message.RetryCount, message.Format, message.Encoding,
-                _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId, this);
+                _slab.AsMemory(message.Offset + message.Length, message.TraceParentLength), message.CorrelationId,
+                (IOutboxContentLease?)_lease ?? this);
         }
     }
 
@@ -112,24 +116,33 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     /// <summary>
     /// Holds the payload slab of the current batch. Every hold of one batch is the same object, and the instance keeps it
     /// for its next batch unless a batch ended with a hold outstanding. So a hold allocates the first time, and the first
-    /// time after such an end.
+    /// time after such an end. With strict content leases the messages carry a <see cref="StrictLease"/> instead.
     /// </summary>
     /// <exception cref="ObjectDisposedException">This batch object is currently inactive.</exception>
     IDisposable IOutboxContentLease.Retain()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _released) != Live, this);
+        return CurrentHold().Retain();
+    }
+
+    /// <summary>The hold of the current slab, made by the first caller that needs one.</summary>
+    private OutboxPayloadHold CurrentHold()
+    {
         var hold = Volatile.Read(ref _hold);
-        if (hold is null)
-        {
-            var created = new OutboxPayloadHold();
-            hold = Interlocked.CompareExchange(ref _hold, created, null) ?? created;
-        }
-        return hold.Retain();
+        if (hold is not null) return hold;
+        var created = new OutboxPayloadHold();
+        return Interlocked.CompareExchange(ref _hold, created, null) ?? created;
     }
 
     /// <summary>A send that still reads the slab keeps it; this batch then starts over with a new slab and a new hold.</summary>
     private void EndPayload()
     {
+        // The strict lease is marked ended, with a full fence, before the hold count is read below; see StrictLease.Retain.
+        if (_lease is { } lease)
+        {
+            _lease = null;
+            lease.End();
+        }
         // No send starts at the end of a batch, so the count can only fall while this runs: a reading that has gone
         // stale costs one slab that could have been reused, and is still correct.
         if (_hold is not { IsIdle: false } hold) return;
@@ -182,9 +195,13 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         Count++;
     }
 
-    /// <summary>Readies a reused instance for a batch of up to <paramref name="capacity"/> messages.</summary>
-    internal void Lease(int capacity)
+    /// <summary>
+    /// Readies a reused instance for a batch of up to <paramref name="capacity"/> messages. With
+    /// <paramref name="strictContentLeases"/> the batch's messages carry a lease of their own, bound to this batch.
+    /// </summary>
+    internal void Lease(int capacity, bool strictContentLeases = false)
     {
+        if (strictContentLeases) _lease = new StrictLease(this);
         if (_messages.Length < capacity)
         {
             if (_messages.Length > 0) ArrayPool<Descriptor>.Shared.Return(_messages);
@@ -237,6 +254,50 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
         ReturnSlab();
         if (_messages.Length > 0) ArrayPool<Descriptor>.Shared.Return(_messages);
         _messages = [];
+    }
+
+    /// <summary>
+    /// The content lease of one batch when <see cref="OutboxOptions.StrictContentLeases"/> is on. Every hold gets its own
+    /// owner, which releases once however often it is disposed, and a hold taken after the batch ended throws even when the
+    /// batch object already serves a later batch. It costs this object per batch and one owner per hold.
+    /// </summary>
+    private sealed class StrictLease(OutboxMessageBatch batch) : IOutboxContentLease
+    {
+        private int _ended;
+
+        /// <summary>Called by the batch, on the dispatcher's thread, when the batch ends.</summary>
+        internal void End() => Interlocked.Exchange(ref _ended, 1);
+
+        public IDisposable Retain()
+        {
+            if (Volatile.Read(ref _ended) != 0) ThrowEnded();
+            // If the batch ends meanwhile, this can be a later batch's hold, or one whose slab already went back to the
+            // pool. TryRetain refuses the second, as the pool must not get the slab twice; the check below gives the first back.
+            var hold = batch.CurrentHold();
+            if (!hold.TryRetain()) ThrowEnded();
+            // End marks this lease before the batch reads the hold count, and both that mark and TryRetain are full fences.
+            // So either the end sees this hold and leaves the slab with it, or this read sees the mark and gives the hold back.
+            if (Volatile.Read(ref _ended) != 0)
+            {
+                hold.Dispose();
+                ThrowEnded();
+            }
+            return new Owner(hold);
+        }
+
+        [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+        private static void ThrowEnded() =>
+            throw new ObjectDisposedException(nameof(OutboxMessageBatch), "The batch of this message has ended; take the hold before the publish call returns.");
+    }
+
+    /// <summary>One strict hold. A second dispose, also a concurrent one, finds nothing to release.</summary>
+    private sealed class Owner(OutboxPayloadHold hold) : IDisposable
+    {
+#pragma warning disable CA2213 // Dispose does dispose it, through the Exchange that makes a second call find nothing.
+        private OutboxPayloadHold? _hold = hold;
+#pragma warning restore CA2213
+
+        public void Dispose() => Interlocked.Exchange(ref _hold, null)?.Dispose();
     }
 
     /// <summary>Enumerates without allocating when the batch is typed as itself; through an interface the enumerator is boxed.</summary>

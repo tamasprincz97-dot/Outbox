@@ -83,14 +83,17 @@ public enum OutboxReadLane
 public readonly record struct OutboxStoredMessage(Guid Id, int TypeId, ReadOnlyMemory<byte> Content, int RetryCount,
     OutboxContentFormat Format, OutboxContentEncoding Encoding, ReadOnlyMemory<byte> TraceParent = default, Guid? CorrelationId = null,
     IOutboxContentLease? ContentLease = null);
-/// <summary>Counts known to be durable, because the commit that saved them succeeded.</summary>
+/// <summary>Counts known to be durable, because the commit that saved them succeeded. <paramref name="Retried"/> is the
+/// number of failures saved, the dead-lettered ones (a null <see cref="OutboxRetry.RetryAfter"/>) included, as the built-in
+/// stores report it; the dispatcher subtracts the dead letters for <c>outbox.messages_retried</c>.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxSavedOutcomes(int Completed, int Retried, int Released);
 /// <summary>What <see cref="IOutboxReadBatch.SaveAndReadNextAsync"/> returns: the durable counts, and the batch claimed with the
 /// save (null when none was claimed).</summary>
 public readonly record struct OutboxSavedAndNext(OutboxSavedOutcomes Saved, IOutboxReadBatch? Next);
 /// <summary>A failed publish to record. <paramref name="RetryCount"/> is the row's count as read, before this failure; the store
-/// sets retry_count to it + 1 and stores <paramref name="Error"/>. The store holds no retry policy (the dispatcher decides): a
+/// sets retry_count to it + 1 and stores <paramref name="Error"/>, which the dispatcher has cut to 2,048 characters and
+/// cleared of NUL characters and unpaired surrogates. The store holds no retry policy (the dispatcher decides): a
 /// null <paramref name="RetryAfter"/> dead-letters the row, otherwise the row is due that long after the save.</summary>
 [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct OutboxRetry(Guid Id, int RetryCount, string Error, TimeSpan? RetryAfter)

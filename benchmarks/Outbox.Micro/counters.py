@@ -12,15 +12,21 @@ The CSVs may come from a host without CPU counters (`counters --time-only`): the
 then shows time alone. Exits 1 when the CSVs hold no row. Each candidate gets a time verdict against the threshold and the A/A arm (see verdict()).
 Several CSVs (e.g. the normal and the --flowing process) are read together; rows keep the file they came from, so the
 flowing process's Control is paired only with its own arms.
+
+Usage: python counters.py etw <results-dir> <out.md>
+Reads BenchmarkDotNet's hardware counters (a run with --counters, ETW on Windows) from the *-report-full.json files under
+the directory and pairs every arm with its control within each round. Exits 1 when no counter value is found.
 """
 import csv
+import json
+import re
 import statistics
 import sys
 from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from micro import CALIBRATION, CONTROL, control_named, is_control  # noqa: E402  (one rule for both reports)
+from micro import CALIBRATION, CONTROL, _parameters, control_named, is_control  # noqa: E402  (one rule for both reports)
 
 METRICS = [("instructions", "Instructions"), ("cycles", "Cycles"), ("ns", "Time"), ("branch_misses", "Branch misses")]
 
@@ -156,7 +162,76 @@ def report(paths, out, threshold=0.05):
     return True
 
 
+ETW_COUNTERS = ["InstructionRetired", "TotalCycles", "BranchMispredictions"]
+
+
+def load_etw(directory):
+    """(item, case) -> method -> round -> {counter id: value per operation}. A counter is one of ETW_COUNTERS or any
+    metric BenchmarkDotNet shows per operation ('<Name>/Op'); GC, allocation and threading metrics are left out."""
+    cases = defaultdict(lambda: defaultdict(dict))
+    for report in sorted(Path(directory).glob("**/*-report-full.json")):
+        for benchmark in json.loads(report.read_text(encoding="utf-8"))["Benchmarks"]:
+            item = re.match(r"[IMNP]\d+", benchmark["Type"])
+            if not item:
+                continue
+            case, round_number = _parameters(benchmark.get("Parameters"))
+            counts = {m["Descriptor"]["Id"]: m["Value"] for m in benchmark.get("Metrics") or []
+                      if m["Descriptor"]["Id"] in ETW_COUNTERS or str(m["Descriptor"].get("DisplayName", "")).endswith("/Op")}
+            cases[(item.group(0), case)][benchmark["Method"]][round_number] = counts
+    return cases
+
+
+def etw(directory, out):
+    """Writes the counter report; False when no arm carries a counter value."""
+    cases = load_etw(directory)
+    ids = {i for arms in cases.values() for rounds in arms.values() for counts in rounds.values() for i in counts}
+    metrics = [i for i in ETW_COUNTERS if i in ids] + sorted(ids - set(ETW_COUNTERS))
+    lines = ["# Micro items: hardware counters (BenchmarkDotNet, ETW)", ""]
+    if not metrics:
+        lines.append("No counter values: the reports hold no hardware counter metrics (a run without --counters?).")
+        Path(out).write_text("\n".join(lines) + "\n")
+        return False
+    lines += [
+        f"Source: `{directory}`. Per arm and counter: the median over rounds of arm / its control (both per operation, "
+        "paired within one round), min to max over rounds in brackets, then the number of rounds paired. Below 1 is fewer "
+        "than the control. The A/A arm (ControlAgain, against Control) shows how far identical code reads apart.", ""]
+    skipped = []
+    for (item, case) in sorted(cases):
+        arms = cases[(item, case)]
+        if CONTROL not in arms:
+            continue
+        lines += [f"## {item} {case or '-'}", "", "| Arm | " + " | ".join(metrics) + " |", "| --- |" + " --- |" * len(metrics)]
+        order = ([CONTROL, CALIBRATION] + sorted(a for a in arms if is_control(a) and a != CONTROL)
+                 + sorted(a for a in arms if not _uncandidate(a)))
+        for arm in (a for a in order if a in arms):
+            if not any(arms[arm].values()):
+                skipped.append(f"{item} {case} {arm}")
+                continue
+            against = CONTROL if _uncandidate(arm) else control_named(arm, arms)
+            cells = []
+            for metric in metrics:
+                values = [counts[metric] / arms[against][r][metric] for r, counts in arms[arm].items()
+                          if metric in counts and arms[against].get(r, {}).get(metric)]
+                cells.append("1" if arm == CONTROL else "n/a" if not values else
+                             f"{statistics.median(values):.3f} ({min(values):.3f} to {max(values):.3f}), {len(values)}")
+            label = arm if against == CONTROL else f"{arm} (against {against})"
+            lines.append(f"| {label} | " + " | ".join(cells) + " |")
+        lines.append("")
+    if skipped:
+        lines.append("No counter metrics, left out: " + "; ".join(skipped) + ".")
+    Path(out).write_text("\n".join(lines) + "\n")
+    return True
+
+
 def main(argv):
+    if argv[:1] == ["etw"]:
+        if len(argv) != 3:
+            print(__doc__)
+            return 64
+        if not etw(argv[1], argv[2]):
+            print("counters.py: no hardware counter values in " + argv[1], file=sys.stderr)
+            return 1
+        return 0
     threshold = 0.05
     if "--threshold" in argv:
         i = argv.index("--threshold")

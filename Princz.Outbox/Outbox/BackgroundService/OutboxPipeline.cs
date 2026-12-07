@@ -233,7 +233,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
             // start but stop at the gate before reading.
             bool mayHaveMore;
-            try { mayHaveMore = AddOutcomes(await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, null, _ct)); }
+            try { mayHaveMore = AddOutcomes(await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, _ct)); }
             catch (Exception ex)
             {
                 RecordError(ex);

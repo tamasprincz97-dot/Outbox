@@ -1,0 +1,624 @@
+#requires -Version 7.2
+<#
+.SYNOPSIS
+One unattended measurement session for an idle machine: the test suite, a functional smoke, the search for the limit
+at 3,000 events per second, and the investigation of the slow Dekaf route.
+.DESCRIPTION
+Start it and leave the machine alone until it prints its summary. Do not click into the console window: a selection
+freezes the run on Windows. Every phase saves its results as it goes, so an interrupted session keeps what finished.
+
+Phases, in the order they run:
+  Tests     Builds the solution and runs the test project for both table layouts. A failure is recorded and the
+            session continues, so read the test line of the summary before trusting any timing.
+  Preflight Once the services are up: preflight.txt with the facts that decide whether the numbers can be trusted (OS,
+            WSL, CPUs, memory, clock source, pressure, Docker engine, file system, pg_test_fsync). Every probe is best
+            effort; a failed probe writes one line and the session goes on.
+  Smoke    run-matrix.ps1 -Profile Smoke: every broker route and inbox mode once. A failure stops the session.
+  Ladder    The control topology (8 inbox workers, groups of up to 4, 4 dispatcher batches, 5 events per business
+            transaction, 8 KiB JSON, RabbitMQ) at 1,500 to 3,500 offered events per second.
+  Dispatch  The control with 1, 2 or 4 dispatcher batches at 1,500 and 3,000 events/s, for the default of
+            OutboxOptions.ConcurrentBatches (1 today).
+  Producer  At 3,000 events/s: more producer workers, a longer producer queue, CommitWithInsert, and 1 or 3 events
+            per transaction. The earlier misses at 3,000 were offers dropped before the producer's commit.
+  Topology  At 3,000 events/s: 8 or 16 inbox workers, groups of 4 or 16, 2 or 4 dispatcher batches.
+  Tuning    At 3,000 events/s: eight single-option pairs against the control (see run-matrix.ps1 -CompareOption).
+  Kafka     Confluent against Dekaf: a burst with ten setting variants per client, a paced pair at 1,500 events/s,
+            and traced arms whose sidecars time each publish call.
+  DiskProof Diagnostics, not results. The Ladder's arm at 3,000 events/s on the ordinary server (control), with
+            synchronous_commit=off (async-commit), with the data directory in memory (tmpfs, compose.tmpfs.yml) and with
+            8 GB shared_buffers (big-buffers, compose.bigbuffers.yml). Each round recreates PostgreSQL three times; the
+            phase always leaves the ordinary server running. See docs/performance/disk-bottleneck-diagnosis-guide.md.
+
+Every arm runs with track_wal_io_timing=on (PG_TRACK_WAL_IO_TIMING in compose.yml), and every run reports its WAL
+syncs, sync time and commits in session-arms.csv.
+
+Results go to a new folder under the OutboxExperiments folder of the local application data (on Linux
+~/.local/share/OutboxExperiments). session-summary.txt has one line per arm, session-arms.csv one line per run,
+kafka-trace-summary.csv the publish timings.
+
+On Windows the script keeps the machine awake while it runs. In WSL or Linux, turn sleep off yourself first; in WSL
+that is the Windows host's sleep. On Linux the script expects a running Docker Engine (sudo systemctl start docker).
+
+The script runs on Windows and inside a WSL or Linux shell. Windows and WSL results are separate screens: compare
+arms only within one session's environment.
+.EXAMPLE
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1
+.EXAMPLE
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Smoke,Ladder,Producer
+.EXAMPLE
+./benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -PlanOnly
+#>
+[CmdletBinding()]
+param(
+    # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof. Default: all of them.
+    [string[]] $Phase = @('Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof'),
+    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer), and of DiskProof.
+    [ValidateRange(1, 20)]
+    [int] $Rounds = 5,
+    # Rounds of the screening phases (Topology, Tuning, Kafka).
+    [ValidateRange(1, 20)]
+    [int] $ScreenRounds = 3,
+    [ValidateRange(10, 600)]
+    [int] $WindowSeconds = 60,
+    [string] $RunRoot,
+    # Prints every arm without building, starting a service or running anything.
+    [switch] $PlanOnly
+)
+
+$ErrorActionPreference = 'Stop'
+# pwsh -File passes "Ladder,Kafka" as one string.
+$Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
+$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof' })
+if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka or DiskProof." }
+$repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+$matrix = Join-Path $PSScriptRoot 'run-matrix.ps1'
+$stateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')) 'OutboxExperiments'
+if (-not $RunRoot) { $RunRoot = Join-Path $stateRoot ('quiet-' + [DateTimeOffset]::UtcNow.ToString('yyyyMMddTHHmmssZ')) }
+$RunRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($RunRoot)
+$results = Join-Path $RunRoot 'results'
+$snapshot = Join-Path $RunRoot 'snapshot'
+$dll = Join-Path $snapshot 'Outbox.EndToEnd.dll'
+$null = [IO.Directory]::CreateDirectory($results)
+$failures = [Collections.Generic.List[string]]::new()
+$rows = [Collections.Generic.List[object]]::new()
+$traces = [Collections.Generic.List[object]]::new()
+$preflightSummary = @()
+$random = [Random]::new(20261206)
+$compose = @('compose', '--project-name', 'outbox-benchmarks', '-f', (Join-Path $repo 'benchmarks/compose.yml'))
+# Which server the pg service runs: ordinary, tmpfs or bigbuffers (the compose.<name>.yml overrides). Only DiskProof changes it.
+$pgVariant = 'ordinary'
+# The PostgreSQL counters of a run's loaded window (report.postgresDisk); run-matrix.ps1 copies the same names into summary.csv.
+$diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
+    'commitsPerWalSync', 'walSyncTimeShare', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
+    'disturbed', 'disturbedReason'
+
+function Add-Failure([string] $what, [string] $why) {
+    $failures.Add("$what : $why")
+    Write-Warning "$what failed. $why"
+}
+
+function Assert-Quiet {
+    $pattern = 'Outbox\.EndToEnd|testhost|Outbox\.Benchmark|dotnet test'
+    $commands = if ($IsWindows) {
+        @(Get-CimInstance Win32_Process -Filter "Name = 'dotnet.exe' OR Name = 'testhost.exe' OR Name = 'Outbox.EndToEnd.exe'").CommandLine
+    } else { @(& ps -ww -eo args) }
+    # This script's own path contains the harness name.
+    if (@($commands | Where-Object { $_ -match $pattern -and $_ -notmatch 'run-quiet-session' }).Count) {
+        throw 'Another Outbox test or benchmark process is running on this machine.'
+    }
+    # Windows and WSL share the Docker services but not their process lists, so also ask PostgreSQL who is connected.
+    if (docker ps --filter name=outbox-comparisons-pg --format '{{.Names}}' 2>$null) {
+        $clients = docker exec outbox-comparisons-pg psql -U postgres -Atc "select count(*) from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid()"
+        if ($LASTEXITCODE -eq 0 -and [int] $clients -gt 0) {
+            throw "$clients other connection(s) use the benchmark PostgreSQL. Another harness may be running in Windows or WSL."
+        }
+    }
+}
+
+function Start-Docker {
+    docker info *> $null
+    if ($LASTEXITCODE -eq 0) { return }
+    if (-not $IsWindows) {
+        throw ('Docker Engine is not running or this user cannot reach it. Start it with: sudo systemctl start docker. ' +
+            'If it runs, add the user to the docker group (sudo usermod -aG docker $USER) and log in again.')
+    }
+    $desktop = if ($IsWindows) { Join-Path $env:ProgramFiles 'Docker/Docker/Docker Desktop.exe' }
+    if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { throw 'Docker is not running. Start it, then run this script again.' }
+    Write-Host 'Starting Docker Desktop.'
+    Start-Process -FilePath $desktop
+    foreach ($attempt in 1..60) {
+        Start-Sleep -Seconds 5
+        docker info *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+    throw 'Docker Desktop did not become ready within 5 minutes.'
+}
+
+function Start-Services {
+    & docker @compose up -d --no-recreate --wait --wait-timeout 120 pg rabbit kafka *> (Join-Path $RunRoot 'compose-up.log')
+    if ($LASTEXITCODE) { throw "The benchmark services did not start. See $RunRoot/compose-up.log." }
+    Wait-PgReady
+    # --no-recreate keeps the command line a running server was started with, so one started without sync timing is
+    # recreated once here, before anything is measured.
+    if ((docker exec outbox-comparisons-pg psql -U postgres -Atc 'show track_wal_io_timing') -ne 'on') {
+        Write-Host 'Recreating PostgreSQL with track_wal_io_timing=on.'
+        Set-PgVariant 'ordinary'
+    }
+    if ((docker port outbox-comparisons-pg 5432) -notcontains '127.0.0.1:55432') {
+        if (-not $IsWindows) {
+            throw 'PostgreSQL has no host port 55432. Find what holds it with: ss -ltnp "sport = :55432"'
+        }
+        throw ('PostgreSQL has no host port 55432. On Windows this usually means WinNAT reserved the port. In an administrator ' +
+            'shell: net stop winnat; docker compose -f benchmarks/compose.yml up -d --force-recreate pg; net start winnat.')
+    }
+}
+
+# The pg service has no health check, so --wait returns while a fresh server still runs initdb on a socket-only
+# temporary server. A TCP answer means the real server is up.
+function Wait-PgReady {
+    foreach ($attempt in 1..120) {
+        docker exec outbox-comparisons-pg pg_isready -h 127.0.0.1 -U postgres -d outbox_compare *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Seconds 1
+    }
+    throw 'PostgreSQL did not accept TCP connections within 2 minutes.'
+}
+
+# Recreates the pg service as the ordinary server or with the compose.<variant>.yml override beside compose.yml.
+function Set-PgVariant([string] $variant) {
+    # Recorded first, so a recreate that fails still sends DiskProof's finally block back to the ordinary server.
+    $script:pgVariant = $variant
+    if ($PlanOnly) { Write-Host "plan  recreate pg as $variant"; return }
+    Write-Host "Recreating PostgreSQL as $variant."
+    $override = @(if ($variant -ne 'ordinary') { '-f'; (Join-Path $repo "benchmarks/compose.$variant.yml") })
+    & docker @compose @override up -d --force-recreate --wait --wait-timeout 120 pg *>> (Join-Path $RunRoot 'compose-recreate.log')
+    if ($LASTEXITCODE) { throw "PostgreSQL could not be recreated as $variant. See $RunRoot/compose-recreate.log." }
+    Wait-PgReady
+}
+
+function Build-Snapshot {
+    # A private copy of the Release output, so a rebuild in the checkout cannot change the binary mid-session.
+    $artifacts = Join-Path $RunRoot 'build'
+    git -C $repo rev-parse HEAD > (Join-Path $RunRoot 'build-head.txt')
+    git -C $repo status --short > (Join-Path $RunRoot 'build-status.txt')
+    dotnet build (Join-Path $PSScriptRoot 'Outbox.EndToEnd.csproj') -c Release --nologo --artifacts-path $artifacts *> (Join-Path $RunRoot 'build.log')
+    if ($LASTEXITCODE) { throw "The harness build failed. See $RunRoot/build.log." }
+    $built = @(Get-ChildItem -LiteralPath (Join-Path $artifacts 'bin/Outbox.EndToEnd') -Recurse -Filter Outbox.EndToEnd.dll -File)
+    if ($built.Count -ne 1) { throw 'Expected exactly one built Outbox.EndToEnd.dll.' }
+    Copy-Item -LiteralPath $built[0].Directory.FullName -Destination $snapshot -Recurse
+}
+
+function Get-SnapshotHash {
+    $hashes = Get-ChildItem -LiteralPath $snapshot -File -Recurse | Sort-Object FullName | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash }
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($hashes -join '')))
+}
+
+function Invoke-Tests {
+    $log = Join-Path $RunRoot 'tests'
+    $null = [IO.Directory]::CreateDirectory($log)
+    dotnet build (Join-Path $repo 'Princz.Outbox.sln') -c Release --nologo *> (Join-Path $log 'build.log')
+    if ($LASTEXITCODE) { Add-Failure 'Tests' "the solution did not build, see $log/build.log"; return }
+    $previous = $env:OUTBOX_TEST_LAYOUT
+    try {
+        foreach ($layout in 'SingleTable', 'Split') {
+            Write-Host "[Tests] layout $layout"
+            $env:OUTBOX_TEST_LAYOUT = $layout
+            dotnet test (Join-Path $repo 'Princz.Outbox.Test/Princz.Outbox.Test.csproj') -c Release --no-build --blame-hang-timeout 5m `
+                --blame-hang-dump-type none --logger trx --results-directory (Join-Path $log $layout) *> (Join-Path $log "$layout.log")
+            if ($LASTEXITCODE) { Add-Failure "Tests ($layout)" "see $log/$layout.log" }
+        }
+    } finally { $env:OUTBOX_TEST_LAYOUT = $previous }
+}
+
+# Facts a reader needs to judge whether the session's numbers can be trusted. A failing probe writes one line.
+function Invoke-Preflight {
+    $file = Join-Path $RunRoot 'preflight.txt'
+    $pg = 'outbox-comparisons-pg'
+    $probes = [ordered] @{
+        'Operating system' = {
+            if ($IsWindows) { [Environment]::OSVersion.VersionString }
+            else { uname -a; (Select-String -LiteralPath /etc/os-release -Pattern '^PRETTY_NAME=').Line }
+        }
+        'WSL' = {
+            if ($IsWindows) { 'no (Windows host)' }
+            elseif ((Get-Content -Raw -LiteralPath /proc/sys/kernel/osrelease) -match 'microsoft') { 'yes' } else { 'no' }
+        }
+        'CPUs and memory' = {
+            "logical CPUs $([Environment]::ProcessorCount); memory $([math]::Round([GC]::GetGCMemoryInfo().TotalAvailableMemoryBytes / 1GB, 1)) GiB"
+            if ($IsLinux) { (Select-String -LiteralPath /proc/meminfo -Pattern '^Mem(Total|Available):').Line }
+        }
+    }
+    if ($IsLinux) {
+        $probes['Clock source'] = { Get-Content -LiteralPath /sys/devices/system/clocksource/clocksource0/current_clocksource }
+        $probes['Transparent huge pages'] = { Get-Content -LiteralPath /sys/kernel/mm/transparent_hugepage/enabled }
+        $probes['Pressure'] = { foreach ($kind in 'cpu', 'io', 'memory') { Get-Content -LiteralPath "/proc/pressure/$kind" | ForEach-Object { "$kind $_" } } }
+        $probes['Steal and governor (benchmarks/Outbox.Gates/host.sh check)'] = { bash (Join-Path $repo 'benchmarks/Outbox.Gates/host.sh') check }
+    }
+    $probes['Docker server'] = { docker version --format 'server {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}' }
+    $probes['Docker engine'] = { docker info --format 'storage driver {{.Driver}}; operating system {{.OperatingSystem}}; kernel {{.KernelVersion}}' }
+    $probes['File systems'] = {
+        foreach ($path in $RunRoot, $repo) {
+            $type = if ($IsWindows) { [IO.DriveInfo]::new([IO.Path]::GetPathRoot($path)).DriveFormat } else { findmnt -n -o FSTYPE -T $path }
+            "$path : $type"
+            if ($IsLinux -and $path -like '/mnt/*') {
+                "WARNING: $path is on the Windows file system. Its I/O crosses into Windows, so this session is not a Linux result. Clone and run under the Linux home directory."
+            }
+        }
+    }
+    $probes['pg_test_fsync -s 3 (PostgreSQL container, postgres user, data directory)'] = {
+        $binary = @(docker exec $pg which pg_test_fsync)[0]
+        if (-not $binary) { throw 'pg_test_fsync is not on the PATH of the PostgreSQL container.' }
+        docker exec -u postgres $pg sh -c "$binary -s 3 -f `$PGDATA/preflight-fsync.tmp; status=`$?; rm -f `$PGDATA/preflight-fsync.tmp; exit `$status"
+    }
+    $probes['track_wal_io_timing (PostgreSQL container)'] = { docker exec $pg psql -U postgres -Atc 'show track_wal_io_timing' }
+    # The cost of one clock read is the documented way to judge the overhead of track_wal_io_timing.
+    $probes['pg_test_timing -d 3 (PostgreSQL container)'] = {
+        $binary = @(docker exec $pg which pg_test_timing)[0]
+        if (-not $binary) { throw 'pg_test_timing is not on the PATH of the PostgreSQL container.' }
+        docker exec $pg $binary -d 3
+    }
+    if ($PlanOnly) { Write-Host "plan  Preflight -> $file :: $($probes.Keys -join '; ')"; return }
+    Write-Host '[Preflight]'
+    $lines = @(
+        "Preflight $([DateTimeOffset]::UtcNow.ToString('o')) for $RunRoot"
+        foreach ($name in $probes.Keys) {
+            "== $name"
+            try {
+                $global:LASTEXITCODE = 0
+                $output = @(& $probes[$name] 2>&1 | ForEach-Object { "$_".TrimEnd() } | Where-Object { $_ })
+                if ($output.Count) { $output } else { 'no output' }
+                if ($global:LASTEXITCODE) { "probe exited with code $global:LASTEXITCODE" }
+            } catch { "probe failed: $($_.Exception.Message)" }
+        }
+    )
+    $lines | Set-Content -LiteralPath $file
+    $script:preflightSummary = @($lines | Where-Object { $_ -like 'WARNING:*' -or $_ -match '^Compare file sync methods|^\s*f(data)?sync\s+\S+ ops/sec' })
+    $lines | Where-Object { $_ -like 'WARNING:*' } | ForEach-Object { Write-Warning ($_ -replace '^WARNING: ') }
+}
+
+# The same limits run-matrix.ps1 gives a paced RabbitBatching arm.
+function New-PacedOptions([int] $rate) {
+    $cohort = $rate * $WindowSeconds
+    $drain = [math]::Max(60, [math]::Ceiling($cohort / 1500))
+    @{
+        'offered-rate' = $rate; messages = $cohort; 'p99-budget-ms' = 100; 'drain-timeout-seconds' = [int] $drain
+        'run-timeout-seconds' = [int] [math]::Max(180, $WindowSeconds + $drain + 60)
+    }
+}
+
+function Merge-Options([hashtable[]] $parts) {
+    $merged = @{}
+    foreach ($part in $parts) { foreach ($key in $part.Keys) { $merged[$key] = $part[$key] } }
+    $merged
+}
+
+function Read-Report([string] $path) {
+    # The raw file holds one row per message. Only the report object is needed here.
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $document = [Text.Json.JsonDocument]::Parse($stream)
+        try {
+            $report = $document.RootElement.GetProperty('report').GetRawText() | ConvertFrom-Json
+            $count = $document.RootElement.GetProperty('results').GetArrayLength()
+        } finally { $document.Dispose() }
+    } finally { $stream.Dispose() }
+    if ($report.admittedMessages -le 0 -or $report.firstBusinessHandlerEntries -ne $report.admittedMessages -or
+        $report.businessCommitted -ne $report.admittedMessages -or $count -ne $report.admittedMessages) {
+        throw 'The report does not reconcile admitted, entered and committed counts.'
+    }
+    $report
+}
+
+function Get-Quantile($values, [double] $quantile) {
+    $sorted = @($values | Where-Object { $null -ne $_ } | ForEach-Object { [double] $_ } | Sort-Object)
+    if ($sorted.Count) { $sorted[[int] [math]::Floor(($sorted.Count - 1) * $quantile)] }
+}
+
+function Save-Rows { $rows | Export-Csv -LiteralPath (Join-Path $RunRoot 'session-arms.csv') }
+
+# One arm outside the matrix: the harness binary with explicit options.
+function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable] $options) {
+    $directory = Join-Path $results $phaseName
+    $stem = Join-Path $directory "r$round-$arm"
+    $arguments = @(foreach ($key in $options.Keys | Sort-Object) { "--$key"; [string] $options[$key] })
+    if ($PlanOnly) { Write-Host "plan  $phaseName r$round $arm :: $($arguments -join ' ')"; return }
+    $null = [IO.Directory]::CreateDirectory($directory)
+    Write-Host "[$phaseName] round $round $arm"
+    $row = [ordered] @{
+        phase = $phaseName; arm = $arm; rate = [int] $options['offered-rate']; round = $round; status = 'failed'; screen = $null
+        entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
+        offerToCommitP99Ms = $null
+        # A DiskProof arm or a run without synchronous commit shows where time goes; it is never a result.
+        diagnostic = ($phaseName -eq 'diskproof') -or ($options['async-commit'] -eq 1)
+    }
+    foreach ($column in $diskColumns) { $row[$column] = $null }
+    try {
+        & dotnet $dll @arguments --output "$stem.json" *> "$stem.log"
+        if ($LASTEXITCODE) { throw "exit code $LASTEXITCODE, see $stem.log" }
+        $report = Read-Report "$stem.json"
+        $halves = @($report.measuredFirstHalf, $report.measuredSecondHalf | Where-Object { $_ -and $_.entryLatencyByCommitCohort } |
+            ForEach-Object { $_.entryLatencyByCommitCohort.p99 })
+        $row.status = 'passed'
+        $row.screen = $report.sustainableScreen
+        $row.entriesPerSecond = $report.firstBusinessHandlerMessagesPerSecond
+        $row.p99Ms = $report.producerCommitToFirstHandlerMs.p99
+        $row.worstHalfP99Ms = if ($halves.Count) { ($halves | Measure-Object -Maximum).Maximum }
+        $row.dropped = $report.droppedBeforeCommit
+        $row.producerPerSecond = $report.producerMessagesPerSecond
+        $row.offerToCommitP99Ms = if ($report.scheduledToProducerCommitMs) { $report.scheduledToProducerCommitMs.p99 }
+        foreach ($column in $diskColumns) { $row[$column] = $report.postgresDisk.$column }
+        $sidecar = "$stem.kafka-trace.json"
+        if (Test-Path -LiteralPath $sidecar) {
+            $samples = @((Get-Content -Raw -LiteralPath $sidecar | ConvertFrom-Json).samples)
+            foreach ($metric in 'producerCommitToPublisherCallMs', 'publisherCallToConfirmationMs', 'publisherConfirmationToReceiptMs', 'producerCommitToReceiptMs') {
+                $traces.Add([pscustomobject] [ordered] @{
+                    arm = $arm; round = $round; metric = $metric; samples = @($samples.$metric | Where-Object { $null -ne $_ }).Count
+                    p50Ms = Get-Quantile $samples.$metric .5; p99Ms = Get-Quantile $samples.$metric .99
+                    boundary = (@($samples.confirmationBoundary | Where-Object { $_ } | Select-Object -Unique) -join '+')
+                })
+            }
+            $traces | Export-Csv -LiteralPath (Join-Path $RunRoot 'kafka-trace-summary.csv')
+        }
+    } catch { Add-Failure "$phaseName r$round $arm" $_.Exception.Message }
+    $rows.Add([pscustomobject] $row)
+    Save-Rows
+}
+
+$control = @{
+    Profile = 'RabbitBatching'; Inbox = 'npgsql'; ProducerBatch = 5; InboxWorkers = 8; InboxCap = 4; DispatcherBatches = 4
+    P99BudgetMs = 100; WindowSeconds = $WindowSeconds; NoBuild = $true; BinaryDirectory = $snapshot
+}
+
+# A matrix series on top of the control. run-matrix.ps1 throws when an arm does not reconcile; the session goes on.
+function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
+    $call = Merge-Options $control, $settings, @{ OutputRoot = (Join-Path $results $phaseName) }
+    if ($PlanOnly) { $call.PlanOnly = $true }
+    try { & $matrix @call } catch { Add-Failure $phaseName $_.Exception.Message }
+    if ($PlanOnly) { return }
+    $number = { param($text) if ("$text" -ne '') { [double] $text } }
+    foreach ($csv in Get-ChildItem -LiteralPath $call.OutputRoot -Recurse -Filter summary.csv -File) {
+        foreach ($line in Import-Csv -LiteralPath $csv.FullName) {
+            $halves = @($line.firstHalfP99Ms, $line.secondHalfP99Ms | Where-Object { $_ } | ForEach-Object { [double] $_ })
+            $row = [ordered] @{
+                phase = $phaseName; arm = "$($line.lane) $($line.arm -replace '^rabbit-npgsql-|-single-array-mark-processed', '')"
+                rate = [int] $line.offeredRate; round = [int] $line.round; status = $line.status
+                screen = $(if ($line.sustainableScreen) { $line.sustainableScreen -eq 'True' })
+                entriesPerSecond = & $number $line.firstHandlerPerSecond; p99Ms = & $number $line.firstHandlerP99Ms
+                worstHalfP99Ms = $(if ($halves.Count) { ($halves | Measure-Object -Maximum).Maximum })
+                dropped = & $number $line.dropped; producerPerSecond = & $number $line.producerPerSecond; offerToCommitP99Ms = $null
+                diagnostic = $false
+            }
+            foreach ($column in $diskColumns) {
+                $row[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
+            }
+            $rows.Add([pscustomobject] $row)
+        }
+    }
+    Save-Rows
+}
+
+# disturbed is a bool from a report and the text True or False from a summary.csv.
+function Test-Disturbed($row) { "$($row.disturbed)" -eq 'True' }
+
+# Medians come from passed runs that nothing else disturbed; an arm whose runs were all disturbed keeps its line.
+function Format-Arms($selected) {
+    $selected | Group-Object phase, arm, rate | ForEach-Object {
+        $passed = @($_.Group | Where-Object { $_.status -eq 'passed' -and -not (Test-Disturbed $_) })
+        $scored = @($passed | Where-Object { $null -ne $_.screen })
+        $worst = @($passed.worstHalfP99Ms | Where-Object { $null -ne $_ })
+        [pscustomobject] [ordered] @{
+            phase = $_.Group[0].phase; arm = $_.Group[0].arm; rate = $_.Group[0].rate; runs = $_.Group.Count
+            failed = @($_.Group | Where-Object status -ne 'passed').Count
+            disturbed = @($_.Group | Where-Object { Test-Disturbed $_ }).Count
+            'met screen' = $(if ($scored.Count) { "$(@($scored | Where-Object screen).Count)/$($scored.Count)" } else { '-' })
+            'entries/s' = '{0:N0}' -f (Get-Quantile $passed.entriesPerSecond .5)
+            'p99 ms' = '{0:N1}' -f (Get-Quantile $passed.p99Ms .5)
+            'worst half p99' = $(if ($worst.Count) { '{0:N1}' -f ($worst | Measure-Object -Maximum).Maximum } else { '-' })
+            dropped = '{0:N0}' -f ($passed.dropped | Measure-Object -Sum).Sum
+            'syncs/s' = '{0:N0}' -f (Get-Quantile $passed.walSyncsPerSecond .5)
+            'ms/sync' = '{0:N2}' -f (Get-Quantile $passed.msPerWalSync .5)
+            'commits/sync' = '{0:N1}' -f (Get-Quantile $passed.commitsPerWalSync .5)
+        }
+    }
+}
+
+function Write-Summary {
+    $table = Format-Arms @($rows | Where-Object { -not $_.diagnostic })
+    $diagnostics = @($rows | Where-Object { $_.diagnostic })
+    $disturbed = @($rows | Where-Object { Test-Disturbed $_ } | Select-Object phase, arm, rate, round, disturbedReason)
+    $text = @(
+        "Session $RunRoot"
+        "Environment: $([Runtime.InteropServices.RuntimeInformation]::OSDescription)"
+        if ($preflightSummary.Count) { 'Preflight (all facts in preflight.txt), pg_test_fsync in ops/sec:'; $preflightSummary }
+        'entries/s and p99 ms are medians over the runs of an arm; p99 is producer commit to first handler entry.'
+        'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
+        'syncs/s, ms/sync and commits/sync are medians of the WAL counters over the loaded part of each run.'
+        'disturbed: runs during which another client, a checkpoint or another database shared the server; the medians leave them out.'
+        # Format-Table shows only the first ten columns of an object unless told to show them all.
+        ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
+        if ($diagnostics.Count) {
+            'DIAGNOSTICS, NOT RESULTS. These arms turn synchronous commit off or change the database server (data directory'
+            'in memory, 8 GB shared_buffers) to show where the time goes. Never read them as rates the library reaches.'
+            'See docs/performance/disk-bottleneck-diagnosis-guide.md.'
+            (Format-Arms $diagnostics | Format-Table -Property * -AutoSize | Out-String -Width 250)
+        }
+        if ($disturbed.Count) {
+            'DISTURBED RUNS, left out of every median above:'
+            ($disturbed | Format-Table -AutoSize | Out-String -Width 250)
+        }
+        if ($traces.Count) { 'Kafka publish timing of the traced arms (sampled messages):'; ($traces | Format-Table -AutoSize | Out-String -Width 250) }
+        if ($failures.Count) { 'FAILURES:'; $failures } else { 'No failures recorded.' }
+    ) -join [Environment]::NewLine
+    $text | Set-Content -LiteralPath (Join-Path $RunRoot 'session-summary.txt')
+    Write-Host $text
+}
+
+$pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in $Phase) + 9 * $Rounds * ('Producer' -in $Phase) + 8 * $ScreenRounds * ('Topology' -in $Phase) +
+    16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase)
+$burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
+# DiskProof recreates PostgreSQL three times a round. About 30 seconds each: shutdown checkpoint, initdb on tmpfs, start.
+$recreates = 3 * $Rounds * ('DiskProof' -in $Phase)
+$minutes = [math]::Ceiling(($pacedArms * ($WindowSeconds + 20) + $burstArms * 40 + $recreates * 30) / 60)
+Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates PostgreSQL recreates, about $minutes minutes, plus tests, preflight and smoke. Results in $RunRoot"
+
+$lease = $awake = $null
+# compose.yml reads this for the pg command line. Set for the whole session, so the matrix runs' compose calls see it too.
+$previousTiming = $env:PG_TRACK_WAL_IO_TIMING
+$env:PG_TRACK_WAL_IO_TIMING = 'on'
+try {
+    if (-not $PlanOnly) {
+        $null = [IO.Directory]::CreateDirectory($stateRoot)
+        # The same reservation file the local validation runbook uses.
+        try { $lease = [IO.File]::Open((Join-Path $stateRoot 'local-benchmark.lease'), 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] { throw 'Another Outbox session owns the benchmark reservation.' }
+        if ($IsWindows) {
+            # Keep the machine awake until this process ends (ES_CONTINUOUS | ES_SYSTEM_REQUIRED). A Windows PowerShell
+            # child holds the request, because Add-Type cannot compile in a PowerShell installed as a .NET tool.
+            $command = 'Add-Type -Name Power -Namespace OutboxSession -MemberDefinition ''[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);''; ' +
+                "`$null = [OutboxSession.Power]::SetThreadExecutionState([uint32] 2147483649); Wait-Process -Id $PID"
+            $awake = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-EncodedCommand',
+                ([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command)))
+        }
+        Start-Docker
+        Assert-Quiet
+        Build-Snapshot
+        $snapshotHash = Get-SnapshotHash
+        if ('Tests' -in $Phase) { Invoke-Tests }
+        Start-Services
+        Assert-Quiet
+    }
+
+    if ('Preflight' -in $Phase) { Invoke-Preflight }
+
+    if ('Smoke' -in $Phase) {
+        $smoke = @{ Profile = 'Smoke'; NoBuild = $true; BinaryDirectory = $snapshot; OutputRoot = (Join-Path $results 'smoke'); PlanOnly = [bool] $PlanOnly }
+        try { & $matrix @smoke } catch { throw "The functional smoke failed, so no timing was taken. $($_.Exception.Message)" }
+    }
+
+    if ('Ladder' -in $Phase) { Invoke-Matrix 'ladder' @{ OfferedRate = 1500, 2000, 2500, 3000, 3500; Rounds = $Rounds } }
+
+    # Only the dispatcher batch count moves; arm names carry cb1/cb2/cb4, so the summary groups per count and rate.
+    if ('Dispatch' -in $Phase) { Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, 3000; DispatcherBatches = 1, 2, 4; Rounds = $Rounds } }
+
+    # The Ladder's arm at 3,000 events/s as explicit options, because the matrix has no selector for producer workers or
+    # queue length, and DiskProof changes the server between arms.
+    $rabbit = Merge-Options @{
+        broker = 'rabbitmq'; codec = 'json'; bytes = 8192; inbox = 'npgsql'; consumers = 8; prefetch = 256; 'inbox-batch' = 4
+        'concurrent-batches' = 4; 'batch-size' = 100; 'publish-parallelism' = 16; producers = 4; 'producer-batch' = 5
+        'producer-business-mode' = 'per-operation'; warmup = 500
+    }, (New-PacedOptions 3000)
+
+    if ('Producer' -in $Phase) {
+        $variants = [ordered] @{
+            'control' = @{}
+            'producers8' = @{ producers = 8 }
+            'producers16' = @{ producers = 16 }
+            'queue2048' = @{ 'producer-queue' = 2048 }
+            'producers8-commit-with-insert' = @{ producers = 8; 'commit-with-insert' = 1 }
+            'events1' = @{ 'producer-batch' = 1 }
+            'events1-producers16' = @{ 'producer-batch' = 1; producers = 16 }
+            'events3' = @{ 'producer-batch' = 3 }
+            'events3-producers16' = @{ 'producer-batch' = 3; producers = 16 }
+        }
+        foreach ($round in 1..$Rounds) {
+            foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
+                Invoke-Arm 'producer' $name $round (Merge-Options $rabbit, $variants[$name])
+            }
+        }
+    }
+
+    if ('Topology' -in $Phase) {
+        Invoke-Matrix 'topology' @{ OfferedRate = 3000; InboxWorkers = 8, 16; InboxCap = 4, 16; DispatcherBatches = 2, 4; Rounds = $ScreenRounds }
+    }
+
+    if ('Tuning' -in $Phase) {
+        Invoke-Matrix 'tuning' @{
+            OfferedRate = 3000; Rounds = $ScreenRounds
+            CompareOption = 'commit-with-insert', 'dispatch-source', 'async-dispatch-commit', 'no-reset-on-close',
+                'publisher-connection', 'publish-parallelism', 'claim-with-save', 'batch-publish'
+        }
+    }
+
+    if ('Kafka' -in $Phase) {
+        $clients = [ordered] @{ confluent = 'kafka'; dekaf = 'kafka-dekaf' }
+        $kafka = @{
+            bytes = 8192; codec = 'json'; inbox = 'npgsql'; warmup = 500; producers = 4; 'batch-size' = 100; 'concurrent-batches' = 4
+            consumers = 8; 'inbox-batch' = 16; 'publish-parallelism' = 16; 'kafka-partitions' = 1
+            'drain-timeout-seconds' = 300; 'run-timeout-seconds' = 480
+        }
+        # The burst of the matrix of 4 December 2026 (Confluent 6,821 and Dekaf 1,989 entries per second).
+        $burst = Merge-Options $kafka, @{ messages = 20000; 'producer-batch' = 100 }
+        $variants = [ordered] @{
+            'control' = @{}
+            'linger1' = @{ 'kafka-linger-ms' = 1 }
+            'linger5' = @{ 'kafka-linger-ms' = 5 }
+            'parallel1' = @{ 'publish-parallelism' = 1 }
+            'parallel4' = @{ 'publish-parallelism' = 4 }
+            'parallel64' = @{ 'publish-parallelism' = 64 }
+            'batch' = @{ 'batch-publish' = 1 }
+            'batch-parallel64' = @{ 'batch-publish' = 1; 'publish-parallelism' = 64 }
+            'partitions4' = @{ 'kafka-partitions' = 4 }
+            'partitions8' = @{ 'kafka-partitions' = 8 }
+        }
+        foreach ($round in 1..$ScreenRounds) {
+            $order = @($clients.Keys)
+            if ($round % 2 -eq 0) { [Array]::Reverse($order) }
+            foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
+                foreach ($client in $order) {
+                    Invoke-Arm 'kafka-burst' "$client-$name" $round (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client] })
+                }
+            }
+        }
+        # Traced arms are diagnostic: the sidecar times each publish call. Keep them out of rate comparisons.
+        foreach ($name in 'control', 'linger1', 'batch') {
+            foreach ($client in $clients.Keys) {
+                Invoke-Arm 'kafka-traced' "$client-$name" 1 (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client]; 'dispatch-trace-every' = 10 })
+            }
+        }
+        # The realistic shape: 5 events per business transaction at a fixed 1,500 events per second.
+        $paced = Merge-Options $kafka, (New-PacedOptions 1500), @{
+            'producer-batch' = 5; 'producer-business-mode' = 'per-operation'; 'drain-timeout-seconds' = 300; 'run-timeout-seconds' = 480
+        }
+        foreach ($round in 1..$ScreenRounds) {
+            $order = @($clients.Keys)
+            if ($round % 2 -eq 0) { [Array]::Reverse($order) }
+            foreach ($name in 'control', 'linger1') {
+                foreach ($client in $order) {
+                    Invoke-Arm 'kafka-paced' "$client-$name" $round (Merge-Options $paced, $variants[$name], @{ broker = $clients[$client] })
+                }
+            }
+        }
+    }
+
+    # Diagnostics, not results: each arm removes one disk cost from the Ladder's arm at 3,000 events/s. Every round runs
+    # all four arms, so drift over the session hits each of them alike. A failed recreate ends the phase; the finally
+    # block always brings the ordinary server back, also after Ctrl+C.
+    if ('DiskProof' -in $Phase) {
+        $ordinaryArms = [ordered] @{ 'control' = @{}; 'async-commit' = @{ 'async-commit' = 1 } }
+        try {
+            foreach ($round in 1..$Rounds) {
+                foreach ($name in @($ordinaryArms.Keys) | Sort-Object { $random.Next() }) {
+                    Invoke-Arm 'diskproof' $name $round (Merge-Options $rabbit, $ordinaryArms[$name])
+                }
+                Set-PgVariant 'tmpfs'
+                Invoke-Arm 'diskproof' 'tmpfs' $round $rabbit
+                Set-PgVariant 'bigbuffers'
+                Invoke-Arm 'diskproof' 'big-buffers' $round $rabbit
+                Set-PgVariant 'ordinary'
+            }
+        }
+        catch { Add-Failure 'DiskProof' $_.Exception.Message }
+        finally { if ($pgVariant -ne 'ordinary') { Set-PgVariant 'ordinary' } }
+    }
+
+    if (-not $PlanOnly -and (Get-SnapshotHash) -ne $snapshotHash) {
+        Add-Failure 'Binary snapshot' 'the files changed during the session, so treat every timing of it as invalid'
+    }
+}
+finally {
+    if (-not $PlanOnly) { Write-Summary }
+    if ($lease) { $lease.Dispose() }
+    if ($awake) { Stop-Process -Id $awake.Id -ErrorAction SilentlyContinue }
+    $env:PG_TRACK_WAL_IO_TIMING = $previousTiming
+}
+if ($failures.Count) { exit 1 }

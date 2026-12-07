@@ -49,14 +49,20 @@ internal static class SerializationComparison
 
     private sealed record Row(string Name, IOutboxSerializer Serializer, string Column);
 
-    public sealed record Sample(string Library, int PayloadBytes, int BatchSize, int SampleNumber, int Iterations, double SaveMessagesPerSecond, double SaveAllocatedBytesPerOperation, double DispatchMessagesPerSecond, double DispatchAllocatedBytesPerOperation);
-    public sealed record Footprint(string Library, int PayloadBytes, int JsonBytes, double ContentBytes, double StoredBytes, double TableBytesPerRow, double DecodeMessagesPerSecond, double DecodeAllocatedBytes, bool RoundTrips);
+    public sealed record Sample(string Library, int PayloadBytes, int BatchSize, int SampleNumber, int Iterations, double SaveMessagesPerSecond, double SaveAllocatedBytesPerOperation, double DispatchMessagesPerSecond, double DispatchAllocatedBytesPerOperation, double DispatchP95Milliseconds);
+    public sealed record Footprint(string Library, int PayloadBytes, int JsonBytes, double ContentBytes, double StoredBytes, double TableBytesPerRow, double DecodeMessagesPerSecond, double DecodeAllocatedBytes, bool RoundTrips, long PglzRows, long Lz4Rows, long? ExternallyToastedRows);
 
-    internal static async Task Run(int samples, int iterations, string output)
+    internal static async Task Run(int samples, int iterations, string output, bool databaseLz4 = false)
     {
+        var payloads = Program.ReadSizes("OUTBOX_COMPARISON_SERIALIZATION_PAYLOADS", databaseLz4 ? [8192] : [512, 8192], 512, 16384);
+        var batchSizes = Program.ReadSizes("OUTBOX_COMPARISON_SERIALIZATION_BATCH_SIZES", [1, 100], 1, OutboxOptions.MaxBatchSize);
+        var parallelism = databaseLz4 ? 16 : 64;
         Directory.CreateDirectory(output);
         MessageTypeHelper.Add(TypeId, typeof(OrderPlaced));
-        await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
+        await using var database = await ComparisonDatabase.Open(databaseLz4);
+        var db = database.Source;
+        await Program.AssertDurable(db);
+        var observesToastPlacement = int.Parse((await Program.Scalar(db, "show server_version_num"))!) >= 170000;
         await new PrinczAdapter(db).Initialize();
         await using (var type = db.CreateCommand($"insert into outbox.outbox_message_types(id,assembly_qualified_type_name) values({TypeId},$1) on conflict do nothing"))
         {
@@ -81,36 +87,58 @@ internal static class SerializationComparison
             new("messagepack-lz4", new MessagePackOutboxSerializer(MessagePackSerializerOptions.Standard.WithCompression(MessagePackCompression.Lz4BlockArray)), uncompressed),
         ];
 
+        var original = rows[0];
+        if (databaseLz4) rows = [rows[0], rows[1]];
+
         await using var connection = await new ConnectionFactory { Uri = new Uri(BrokerComparison.AmqpUri) }.CreateConnectionAsync();
         await using var reader = await connection.CreateChannelAsync();
-        await reader.QueueDeclareAsync(Queue, durable: true, exclusive: false, autoDelete: false);
-        await reader.QueuePurgeAsync(Queue);
-        var received = Channel.CreateUnbounded<bool>(new UnboundedChannelOptions { SingleReader = true });
+        var queue = databaseLz4 ? $"{Queue}-{Guid.NewGuid():N}" : Queue;
+        await reader.QueueDeclareAsync(queue, durable: true, exclusive: false, autoDelete: databaseLz4);
+        if (!databaseLz4) await reader.QueuePurgeAsync(queue);
+        var received = Channel.CreateUnbounded<(Guid Id, int Bytes, bool MatchesFixture)>(new UnboundedChannelOptions { SingleReader = true });
+        Dictionary<Guid, byte[]>? expectedBodies = null;
         var consumer = new AsyncEventingBasicConsumer(reader);
-        consumer.ReceivedAsync += async (_, _) => await received.Writer.WriteAsync(true);
-        await reader.BasicConsumeAsync(Queue, autoAck: true, consumer);
-        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = Queue, ChannelCount = 4 });
+        consumer.ReceivedAsync += (_, args) =>
+        {
+            var body = args.Body.Span;
+            if (databaseLz4)
+            {
+                var id = ReadId(body);
+                var expected = Volatile.Read(ref expectedBodies);
+                var matches = expected is null || (expected.TryGetValue(id, out var bytes) && body.SequenceEqual(bytes));
+                received.Writer.TryWrite((id, body.Length, matches));
+            }
+            else received.Writer.TryWrite(default);
+            return Task.CompletedTask;
+        };
+        await reader.BasicConsumeAsync(queue, autoAck: true, consumer);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection, new RabbitMqOutboxPublisherOptions { RoutingKey = queue, ChannelCount = 4 });
         var store = new NpgsqlPooledOutboxStore(db) { Completion = OutboxCompletion.MarkProcessed }; // the old default, pinned
         var raw = new List<Sample>(); var footprints = new List<Footprint>();
         try
         {
-            foreach (var payloadBytes in new[] { 512, 8192 })
+            foreach (var payloadBytes in payloads)
             {
-                foreach (var row in rows) footprints.Add(await Measure(db, row, payloadBytes));
-                foreach (var batchSize in new[] { 1, 100 })
+                var order = CreateOrder(payloadBytes);
+                foreach (var row in rows) footprints.Add(await Measure(db, row, order, payloadBytes, observesToastPlacement));
+                foreach (var batchSize in batchSizes)
                 {
-                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = 64 }), NullLogger<OutboxDispatcher>.Instance);
+                    var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions { BatchSize = batchSize, PublishParallelism = parallelism }), NullLogger<OutboxDispatcher>.Instance);
                     for (var sample = 0; sample < samples; sample++)
                         foreach (var row in rows.OrderBy(_ => Random.Shared.Next()))
                         {
                             await Prepare(db, row);
                             var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
                             double saveTicks = 0, dispatchTicks = 0; long saveAllocated = 0, dispatchAllocated = 0;
+                            var latencies = new double[iterations];
+                            var deliveries = new (Guid Id, int Bytes, bool MatchesFixture)[batchSize];
                             // The rows at 512 B store identical bytes, yet whichever ran first after a cell changed measured up to 1.17x slower.
                             for (var i = -WarmOperations; i < iterations; i++)
                             {
                                 if (i == 0) { saveTicks = dispatchTicks = 0; saveAllocated = dispatchAllocated = 0; }
-                                var messages = Enumerable.Range(0, batchSize).Select(_ => CreateOrder(payloadBytes)).ToArray();
+                                var messages = Enumerable.Range(0, batchSize).Select(_ => CopyOrder(order)).ToArray();
+                                if (databaseLz4 && i == -WarmOperations)
+                                    Volatile.Write(ref expectedBodies, messages.ToDictionary(message => message.OutboxMessageId, message => json.Serialize(message).Content));
                                 var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
                                 await using (var unit = await provider.CreateUnitOfWorkAsync())
                                 {
@@ -122,11 +150,21 @@ internal static class SerializationComparison
                                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                                 before = GC.GetTotalAllocatedBytes(true); start = Stopwatch.GetTimestamp();
                                 var result = await dispatcher.DispatchAsync(timeout.Token);
-                                for (var arrived = 0; arrived < batchSize; arrived++) await received.Reader.ReadAsync(timeout.Token);
-                                dispatchTicks += Stopwatch.GetElapsedTime(start).TotalSeconds; dispatchAllocated += GC.GetTotalAllocatedBytes(true) - before;
+                                for (var arrived = 0; arrived < batchSize; arrived++) deliveries[arrived] = await received.Reader.ReadAsync(timeout.Token);
+                                var elapsed = Stopwatch.GetElapsedTime(start);
+                                dispatchTicks += elapsed.TotalSeconds; dispatchAllocated += GC.GetTotalAllocatedBytes(true) - before;
+                                if (i >= 0) latencies[i] = elapsed.TotalMilliseconds;
                                 Program.Assert(result.Acknowledged == batchSize, $"{row.Name}: acknowledged {result.Acknowledged} of {batchSize}");
+                                if (databaseLz4)
+                                {
+                                    var ids = messages.Select(message => message.OutboxMessageId).ToHashSet();
+                                    foreach (var delivered in deliveries)
+                                        Program.Assert(delivered.MatchesFixture && delivered.Bytes == payloadBytes && ids.Remove(delivered.Id), $"{row.Name}: unexpected delivery or wire JSON");
+                                    if (i == -WarmOperations) Volatile.Write(ref expectedBodies, null);
+                                }
                             }
-                            var line = new Sample(row.Name, payloadBytes, batchSize, sample, iterations, iterations * batchSize / saveTicks, (double)saveAllocated / iterations, iterations * batchSize / dispatchTicks, (double)dispatchAllocated / iterations);
+                            Array.Sort(latencies);
+                            var line = new Sample(row.Name, payloadBytes, batchSize, sample, iterations, iterations * batchSize / saveTicks, (double)saveAllocated / iterations, iterations * batchSize / dispatchTicks, (double)dispatchAllocated / iterations, latencies[(int)Math.Ceiling(iterations * .95) - 1]);
                             raw.Add(line); Console.WriteLine(line);
                             await Save(output, "samples.json", raw);
                         }
@@ -135,27 +173,39 @@ internal static class SerializationComparison
             await Task.Delay(TimeSpan.FromSeconds(2));
             Program.Assert(!received.Reader.TryRead(out _), "Unexpected duplicate delivery after benchmark");
             await Save(output, "footprint.json", footprints);
-            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, decodeLoops = DecodeLoops, sizeRows = SizeRows, limitations = Limitations });
+            await Save(output, "environment.json", new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, batchSizes, parallelism, postgres = await Program.Scalar(db, "select version()"), synchronousCommit = await Program.Scalar(db, "show synchronous_commit"), fsync = await Program.Scalar(db, "show fsync"), decodeLoops = DecodeLoops, sizeRows = SizeRows, boundary = databaseLz4 ? "PostgreSQL claims, reads and decompresses on the server when applicable, confirmed RabbitMQ dispatch, outbox completion and consumer arrival. Both arms use the same event shape and seeded data. Wire body is plain JSON, checked byte-for-byte in an untimed warmup and by size and identity during measurement. Save is measured separately." : null, limitations = Limitations });
         }
-        finally { await Prepare(db, rows[0]); await reader.QueueDeleteAsync(Queue); }
+        finally
+        {
+            if (!databaseLz4) await Prepare(db, original);
+            await reader.QueueDeleteAsync(queue);
+        }
     }
 
-    private static async Task<Footprint> Measure(NpgsqlDataSource db, Row row, int payloadBytes)
+    private static async Task<Footprint> Measure(NpgsqlDataSource db, Row row, OrderPlaced order, int payloadBytes, bool observesToastPlacement)
     {
         await Prepare(db, row);
         var provider = new NpgsqlOutboxUnitOfWorkProvider(db, row.Serializer, TimeProvider.System);
         for (var saved = 0; saved < SizeRows; saved += 100)
         {
             await using var unit = await provider.CreateUnitOfWorkAsync();
-            for (var i = 0; i < 100; i++) unit.AddOutboxMessage(CreateOrder(payloadBytes));
+            for (var i = 0; i < 100; i++) unit.AddOutboxMessage(CopyOrder(order));
             await unit.CommitAsync();
         }
         await using var checkpoint = db.CreateCommand("VACUUM outbox.outbox_messages"); await checkpoint.ExecuteNonQueryAsync();
-        await using var sizes = db.CreateCommand("select avg(octet_length(content))::float8, avg(pg_column_size(content))::float8, pg_table_size('outbox.outbox_messages')::float8 / count(*) from outbox.outbox_messages");
+        var toastCountSql = observesToastPlacement ? "count(*) filter (where pg_column_toast_chunk_id(content) is not null)" : "null::bigint";
+        await using var sizes = db.CreateCommand($"""
+            select avg(octet_length(content))::float8, avg(pg_column_size(content))::float8,
+                   pg_table_size('outbox.outbox_messages')::float8 / count(*),
+                   count(*) filter (where pg_column_compression(content) = 'pglz'),
+                   count(*) filter (where pg_column_compression(content) = 'lz4'),
+                   {toastCountSql}
+            from outbox.outbox_messages
+            """);
         await using var reader = await sizes.ExecuteReaderAsync(); await reader.ReadAsync();
         var (content, stored, table) = (reader.GetDouble(0), reader.GetDouble(1), reader.GetDouble(2));
-
-        var order = CreateOrder(payloadBytes);
+        var (pglzRows, lz4Rows) = (reader.GetInt64(3), reader.GetInt64(4));
+        long? externallyToastedRows = reader.IsDBNull(5) ? null : reader.GetInt64(5);
         var (bytes, encoding) = row.Serializer.Serialize(order);
         var format = row.Serializer.Format;
         var decoded = (OrderPlaced)row.Serializer.Deserialize(bytes, typeof(OrderPlaced), format, encoding)!;
@@ -167,7 +217,7 @@ internal static class SerializationComparison
         for (var i = 0; i < DecodeLoops; i++) row.Serializer.Deserialize(bytes, typeof(OrderPlaced), format, encoding);
         var seconds = Stopwatch.GetElapsedTime(start).TotalSeconds; var allocated = GC.GetTotalAllocatedBytes(true) - before;
         var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length;
-        var result = new Footprint(row.Name, payloadBytes, jsonBytes, content, stored, table, DecodeLoops / seconds, (double)allocated / DecodeLoops, roundTrips);
+        var result = new Footprint(row.Name, payloadBytes, jsonBytes, content, stored, table, DecodeLoops / seconds, (double)allocated / DecodeLoops, roundTrips, pglzRows, lz4Rows, externallyToastedRows);
         Console.WriteLine(result);
         return result;
     }
@@ -185,13 +235,42 @@ internal static class SerializationComparison
         var random = new Random(17893 + payloadBytes);
         var order = new OrderPlaced { OutboxMessageId = Princz.Outbox.OutboxMessageIds.New(), CustomerId = new Guid(random.NextInt64().ToString("x32")), PlacedAtUtc = new DateTime(2026, 11, 3, 12, 0, 0, DateTimeKind.Utc), Status = "PaymentAuthorized", Currency = "EUR", Total = 1234.56m, ShippingAddress = "Example Street 12, 1051 Budapest, Hungary" };
         var lines = new List<OrderLine>();
-        // Lines are added until the JSON form reaches the requested size, so every format encodes the same event.
-        while (JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length < payloadBytes)
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length;
+        while (bytes < payloadBytes)
         {
-            lines.Add(new OrderLine { Sku = random.NextInt64().ToString("X12"), Name = Products[random.Next(Products.Length)], Quantity = random.Next(1, 9), UnitPrice = random.Next(100, 99_999) / 100m });
-            order.Lines = lines.ToArray();
+            var line = new OrderLine { Sku = random.NextInt64().ToString("X12"), Name = Products[random.Next(Products.Length)], Quantity = random.Next(1, 9), UnitPrice = random.Next(100, 99_999) / 100m };
+            var lineBytes = JsonSerializer.SerializeToUtf8Bytes(line, Program.Json).Length + (lines.Count == 0 ? 0 : 1);
+            if (bytes + lineBytes > payloadBytes) break;
+            lines.Add(line);
+            bytes += lineBytes;
         }
+        order.Lines = lines.ToArray();
+        order.ShippingAddress += new string('x', payloadBytes - bytes);
+        Program.Assert(JsonSerializer.SerializeToUtf8Bytes(order, Program.Json).Length == payloadBytes, "Order payload size mismatch");
         return order;
+    }
+
+    private static OrderPlaced CopyOrder(OrderPlaced order) => new()
+    {
+        OutboxMessageId = OutboxMessageIds.New(),
+        CustomerId = order.CustomerId,
+        PlacedAtUtc = order.PlacedAtUtc,
+        Status = order.Status,
+        Currency = order.Currency,
+        Total = order.Total,
+        ShippingAddress = order.ShippingAddress,
+        Lines = order.Lines,
+    };
+
+    private static Guid ReadId(ReadOnlySpan<byte> body)
+    {
+        var reader = new Utf8JsonReader(body);
+        while (reader.Read())
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1 || !reader.ValueTextEquals("outboxMessageId"u8)) continue;
+            return reader.Read() && reader.TryGetGuid(out var id) ? id : Guid.Empty;
+        }
+        return Guid.Empty;
     }
 
     private static Task Save(string directory, string name, object value) => File.WriteAllTextAsync(Path.Combine(directory, name), JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));

@@ -1,0 +1,23 @@
+# Diagnostic override for the DiskProof phase of Outbox.EndToEnd/run-quiet-session.ps1: the PostgreSQL data directory in
+# memory, so no write of the server reaches a disk. fsync stays on, so the harness's startup check passes; the syncs
+# return at memory speed. A run on this server is a diagnostic, never a result.
+#
+#   docker compose -f benchmarks/compose.yml -f benchmarks/compose.tmpfs.yml up -d --force-recreate --wait pg
+#   docker compose -f benchmarks/compose.yml up -d --force-recreate --wait pg      back to the ordinary server
+#
+# The tmpfs sits beside the image's data volume, not on top of it. The ordinary server's anonymous volume stays attached
+# unused, so Compose hands it back on the return to the ordinary server and no data or volume is lost.
+# The server starts empty: initdb and postgres-init.sql run again, and the harness creates its own database per run.
+services:
+  pg:
+    environment:
+      PGDATA: /var/lib/postgresql/tmpfs/pgdata
+    tmpfs:
+      - /var/lib/postgresql/tmpfs:size=12g
+    # A command override replaces the whole list, so this repeats the base command line. WAL is kept only as far as
+    # max_wal_size needs, because every retained segment uses the container's memory.
+    command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}",
+      "-c", "track_wal_io_timing=${PG_TRACK_WAL_IO_TIMING:-off}", "-c", "wal_keep_size=0", "-c", "max_wal_size=4GB"]
+    # The tmpfs pages count against the container's memory limit.
+    mem_limit: 16g
+    memswap_limit: 16g

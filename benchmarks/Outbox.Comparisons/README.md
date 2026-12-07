@@ -51,6 +51,42 @@ Each producer and broker row is initialized, measured and disposed independently
 
 The consumers of the broker and publisher lanes read each delivery's id and compare its data with a `Utf8JsonReader`, and the harness reads deliveries without a cancellation token. Each row keeps one token source, armed for each operation, as a worker keeps one stopping token. Checks inside a clock build their message only when they fail. So B/op shows the library and the broker client, not the receiver or the harness.
 
+### First message-size benchmarks
+
+Run the four anchor cases below before sweeping payloads or changing durability, channel count, or replication. Start them sequentially against the disposable services to keep broker and database load from one case out of another. The legacy CI commands keep their existing payloads and batch sizes.
+
+| Case | Scope and first comparison |
+|---|---|
+| RabbitMQ, 8 KiB JSON at parallelism 16 | Confirmed raw publishes from already-serialized JSON and arrival at a consumer. The benchmark uses the real dispatcher over an in-memory store. |
+| Kafka, 4 KiB MessagePack at parallelism 16 | Confirmed publishing and full consumer decode through the same Kafka endpoint, measured with plain MessagePack and JSON. Both encode the same logical event. The MessagePack body is 4,096 bytes and the JSON control reports its own serialized size. |
+| PostgreSQL claim through RabbitMQ, 8 KiB JSON at parallelism 16 | A structured JSON event with PostgreSQL PGLZ versus PostgreSQL LZ4 column compression. PostgreSQL returns plain JSON and that is what RabbitMQ sends. The dispatch clock includes claim, read and database-side decompression, publish confirmation, outbox completion and delivery. A separate clock measures the durable save. |
+| PostgreSQL insert, 4 KiB MessagePack | Batch, Array and binary COPY with the production writer and serializer paths. Measures serialization, insert and durable commit. Every writer has a JSON control with the same logical event. |
+
+The focused producer and database-to-RabbitMQ modes create and drop their own uniquely named PostgreSQL databases, so the benchmark user needs permission to create databases. Both require `fsync=on` and `synchronous_commit=on`. The RabbitMQ runs use fresh queues and the Kafka run uses a fresh topic per codec. The compression comparison reports how many rows actually used PGLZ or LZ4 in `footprint.json`. PostgreSQL 17 and later also report how many rows were externally TOASTed.
+
+```powershell
+docker compose -f benchmarks/compose.yml up -d pg rabbit kafka
+dotnet build benchmarks/Outbox.Comparisons -c Release
+$cmp = "benchmarks/Outbox.Comparisons/bin/Release/net10.0/Outbox.Comparisons.dll"
+$out = "artifacts/first-message-size-benchmarks"
+
+$env:OUTBOX_COMPARISON_PUBLISHERS = "RabbitMQ.Client-confirmed-raw-p16"
+$env:OUTBOX_COMPARISON_PAYLOADS = "8192"
+$env:OUTBOX_COMPARISON_PUBLISHER_BATCH_SIZES = "100"
+dotnet $cmp --publishers --samples 3 --iterations 30 --output "$out/rabbit-8k"
+
+$env:OUTBOX_COMPARISON_PAYLOADS = "4096"
+dotnet $cmp --publisher-messagepack --samples 3 --iterations 30 --output "$out/kafka-4k"
+
+$env:OUTBOX_COMPARISON_SERIALIZATION_BATCH_SIZES = "100"
+dotnet $cmp --db-rabbitmq-lz4 --samples 3 --iterations 20 --output "$out/db-rabbit-lz4"
+
+$env:OUTBOX_COMPARISON_PRODUCER_BATCH_SIZES = "1,100"
+dotnet $cmp --producer-messagepack --samples 3 --iterations 30 --output "$out/db-insert-4k"
+```
+
+Once an anchor shows a material difference, rerun the corresponding pair at 512, 1,024, 1,536, 2,000, 2,048, 4,096, 8,192 and 16,384 bytes. Sizes are comma-separated in `OUTBOX_COMPARISON_PRODUCER_PAYLOADS`, `OUTBOX_COMPARISON_BROKER_PAYLOADS`, `OUTBOX_COMPARISON_SERIALIZATION_PAYLOADS` or `OUTBOX_COMPARISON_PAYLOADS` for the publisher. The producer, broker, serialization and publisher lanes accept batch sizes through their corresponding `OUTBOX_COMPARISON_*_BATCH_SIZES` variables. For the inbox comparison, set `OUTBOX_COMPARISON_INBOX_PAYLOAD_BYTES` to one size per run. In matched codec runs, `PayloadBytes` labels the MessagePack target size and `SerializedPayloadBytes` gives the actual size for the row.
+
 ### Data sources (decision O-2)
 
 The Princz rows that read and complete through a store, `Princz`, `Princz-asynccommit`, `Princz-delete`, `Princz-deleteinline`, `Princz-split` and `Princz-readbuffer` in read/complete and every `PrinczDispatcher-*` row, run that store on the dispatch data source the repository README documents ("Faster dispatch commits"): `UseOutboxDispatchSettings(1, OutboxDispatchConnections.Pooled)`, so No Reset On Close and a warm pool of its own, plus `synchronous_commit=off` for `-asynccommit`. Their saving before the clock, the resets and the checks stay on the shared plain source, which `docs/performance/options.md` says never to share with a No Reset On Close source. The Wolverine rows keep their default source. `Princz-plainsource` is the store on the shared plain source, the setup every Princz row had before, as the control for this choice. `Princz-readbuffer` adds `Read Buffer Size=65536` to the dispatch source, so an 8 KB payload fits one read buffer; compare it with `Princz` in the 8 KB read cells. The adapter rows of `endtoend` (`Princz`, `EricksonLopez`, `SlimMessageBus` and `Wolverine` over the MassTransit publisher) stay on the shared source.
@@ -79,8 +115,7 @@ The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comm
 [the ProtoPromise results](../../docs/performance/protopromise-results-2026-12-02.md) asks for: internal `async Promise`
 against the library's pooled `async ValueTask`, on Linux. Both use `LayeredRabbitMqPublisher.cs`, a copy of the RabbitMQ
 publisher's per-message slow path that sends every message through two async layers: the publisher's layer awaits the
-channel's, which takes the send lock (DotNext's `AsyncExclusiveLock`, as `RabbitMqConfirmedChannel` has it before D1;
-once D1 replaces that lock, change the copy's to match, for both rows), reads the
+channel's, which takes the same `SemaphoreSlim(1, 1)` send lock as `RabbitMqConfirmedChannel`, reads the
 sequence number, arms a reusable confirm waiter, hands the frames to the client, releases the lock and awaits the confirm
 (micro item P03). The two rows differ only there:
 
@@ -267,7 +302,7 @@ On a pull request the base commit is measured first on the same runner, and `com
 - **Invalid run:** a lane that did not finish fails the job.
 - **Allocations:** a rise in this repository's allocations past the limits at the top of `compare_results.py` fails the job, if it reproduces when both commits are measured again. Each cell on either side uses its lowest sample. Where the base commit's two lowest samples are further apart than the limit, nothing confirms its lowest, and the rise is a warning: the 8 KB read cells allocate by how many payload reads wait for the socket.
 - **Broken base:** if the base commit cannot be measured, the job fails unless a commit message of the pull request carries the marker `[benchmark-base-broken]` (Latchkey CI cannot read labels).
-- **Accepted allocation increase:** with the marker `[benchmark-allocation-accepted]` in a commit message of the pull request, `ci/comparison-report.sh` passes `--allocation-accepted`: allocation regressions are reported as warnings and the job passes (no recheck runs). An incomplete or invalid run still fails.
+- **Accepted allocation increase:** with the marker `[benchmark-allocation-accepted]` in a commit message of the pull request (under GitHub Actions, a commit after the measured base commit), `ci/comparison-report.sh` passes `--allocation-accepted`: allocation regressions are reported as warnings and the job passes (no recheck runs). An incomplete or invalid run still fails.
 - **Throughput:** this is reported beside the base commit's value and never fails the job or warns. Four local runs of identical code moved it too far for any useful rule, so measure repeat runs on GitHub's runners before adding one.
 
 Pushes to `main` and the weekly run report without comparing. The job log and the `comparison-results` artifact on the run page (kept 7 days) hold the report and raw samples. The retained-memory and CommandPool lanes do not run in CI.

@@ -34,6 +34,8 @@ internal static class BrokerComparison
     }
     internal static async Task Run(int samples, int iterations, string output)
     {
+        var payloads = Program.ReadSizes("OUTBOX_COMPARISON_BROKER_PAYLOADS", [512, 8192], 512, 16384);
+        var batchSizes = Program.ReadSizes("OUTBOX_COMPARISON_BROKER_BATCH_SIZES", [1, 100], 1, OutboxOptions.MaxBatchSize);
         Directory.CreateDirectory(output);
         await using var db = NpgsqlDataSource.Create(Program.ConnectionString);
         await using var asyncDb = Program.CreateAsyncCommitSource();
@@ -111,7 +113,7 @@ internal static class BrokerComparison
         adapters = Program.FilterAdapters(adapters);
         var raw = new List<object>();
         // Kept across operations, so the clock holds no array of the harness.
-        var delivered = new Delivery[100];
+        var delivered = new Delivery[batchSizes.Max()];
         try
         {
             foreach (var a in adapters)
@@ -123,10 +125,10 @@ internal static class BrokerComparison
                 try
                 {
                     Console.WriteLine($"Initializing broker {a.Name}"); await a.Initialize();
-                    foreach (var payloadBytes in new[] { 512, 8192 })
+                    foreach (var payloadBytes in payloads)
                     {
                         expected.Set(Program.CreateMessages(1, payloadBytes)[0].Data);
-                        foreach (var batchSize in new[] { 1, 100 })
+                        foreach (var batchSize in batchSizes)
                         {
                             await a.Reset();
                             await Program.WarmUpAsync($"{a.Name} {payloadBytes} B x {batchSize}", async () => { var seed = Program.CreateMessages(batchSize, payloadBytes); await a.Write(seed, true); await Operation(a, batchSize, received.Reader, bus, deadline, delivered); });
@@ -161,7 +163,7 @@ internal static class BrokerComparison
             // A late duplicate from an earlier row fails the next row's identity check, so only the last row needs this wait.
             await Task.Delay(TimeSpan.FromSeconds(2));
             Program.Assert(!received.Reader.TryRead(out _), "Unexpected duplicate delivery after benchmark");
-            await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, publisher = "Adapter rows: MassTransit8.5.12 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges. PrinczDispatcher-*: RabbitMqOutboxPublisher, confirmed, persistent; PrinczDispatcher-kafka-*: KafkaOutboxPublisher, acks=all, idempotent; PrinczDispatcher-nats-*: NatsOutboxPublisher, JetStream PubAck. Wolverine-native-*: its own RabbitMqSender, persistent, with confirms only where stated in limitations", rabbitmq = rabbitMqVersion, mode = $"PrinczDispatcher-* run the real OutboxDispatcher and RabbitMqOutboxPublisher; MassTransit uses its native EF bus-outbox delivery service; Wolverine-native-* run a real Wolverine host with UseRabbitMq and a durable outbox route to the raw queue; Princz, EricksonLopez, SlimMessageBus and Wolverine are single-dispatcher storage adapters over a common MassTransit RabbitMQ publisher, so they do not rank those libraries' native dispatchers", correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = Limitations }, new JsonSerializerOptions { WriteIndented = true }));
+            await File.WriteAllTextAsync(Path.Combine(output, "environment.json"), JsonSerializer.Serialize(new { completedAtUtc = DateTimeOffset.UtcNow, samples, iterations, payloads, batchSizes, publisher = "Adapter rows: MassTransit8.5.12 RabbitMQ confirms enabled, persistent default messages, durable default queue/exchanges. PrinczDispatcher-*: RabbitMqOutboxPublisher, confirmed, persistent; PrinczDispatcher-kafka-*: KafkaOutboxPublisher, acks=all, idempotent; PrinczDispatcher-nats-*: NatsOutboxPublisher, JetStream PubAck. Wolverine-native-*: its own RabbitMqSender, persistent, with confirms only where stated in limitations", rabbitmq = rabbitMqVersion, mode = $"PrinczDispatcher-* run the real OutboxDispatcher and RabbitMqOutboxPublisher; MassTransit uses its native EF bus-outbox delivery service; Wolverine-native-* run a real Wolverine host with UseRabbitMq and a durable outbox route to the raw queue; Princz, EricksonLopez, SlimMessageBus and Wolverine are single-dispatcher storage adapters over a common MassTransit RabbitMQ publisher, so they do not rank those libraries' native dispatchers", correctness = "Every measured transaction: exact count, unique expected application message IDs, exact Data equality; pending count zero after operation", limitations = Limitations }, new JsonSerializerOptions { WriteIndented = true }));
         }
         finally { await bus.StopAsync(); }
     }

@@ -678,6 +678,25 @@ public sealed class OutboxDrainAndMetricsTests
         Assert.Equal(2, batch.Failures!.Length);
     }
 
+    /// <summary>The store's Retried counts both failures; the retry counter counts only the one that waits for another attempt.</summary>
+    [Fact]
+    public async Task DeadLetteredFailure_IsCountedAsFailedPermanently_NotAsRetried()
+    {
+        using var retried = new Measured("outbox.messages_retried");
+        using var deadLettered = new Measured("outbox.messages_failed_permanently");
+        var store = new Store(2);
+        var publisher = new Publisher { Fail = true, RejectAt = position => position == 1 };
+        var dispatcher = new OutboxDispatcher(store, publisher, Options.Create(new OutboxOptions()), NullLogger<OutboxDispatcher>.Instance);
+
+        Assert.Equal(2, (await dispatcher.DispatchAsync()).Retried);
+
+        Assert.Equal(1, retried.Total);
+        Assert.Equal(1, deadLettered.Total);
+        var failures = Assert.Single(store.Batches).Failures!;
+        Assert.Single(failures, failure => failure.RetryAfter is null);
+        Assert.Single(failures, failure => failure.RetryAfter is not null);
+    }
+
     [Fact]
     public async Task UnknownType_IsCountedAndReleasedWithoutARetry_AndLeavesNoWorkBehind()
     {
@@ -890,6 +909,8 @@ public sealed class OutboxDrainAndMetricsTests
         public int? UnknownTypeId { get; init; }
         /// <summary>Publications at these positions (from 1) report an unknown type.</summary>
         public Func<int, bool>? UnknownAt { get; init; }
+        /// <summary>Publications at these positions (from 1) are rejected, which dead-letters them.</summary>
+        public Func<int, bool>? RejectAt { get; init; }
         /// <summary>Holds each row the store marked until this task completes.</summary>
         public Task? HoldMarked { get; init; }
         public int Published => Volatile.Read(ref _published);
@@ -900,6 +921,7 @@ public sealed class OutboxDrainAndMetricsTests
         public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
         {
             var position = Interlocked.Increment(ref _position);
+            if (RejectAt?.Invoke(position) == true) return OutboxPublishResult.Rejected("rejected for good");
             if (Fail) throw new InvalidOperationException("rejected");
             if (UnknownTypeId is not null || UnknownAt?.Invoke(position) == true) return OutboxPublishResult.UnknownType;
             if (Hold is not null) await Hold(position);

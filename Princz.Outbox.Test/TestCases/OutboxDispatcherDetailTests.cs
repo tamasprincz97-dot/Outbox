@@ -35,6 +35,19 @@ public sealed class OutboxDispatcherDetailTests
             store.Messages.Select(m => Assert.Single(failures, f => f.Id == m.Id).RetryAfter));
     }
 
+    [Fact]
+    public async Task FailedText_ReachesTheStoreCappedAndRepaired()
+    {
+        var store = new MemoryOutboxStore(1);
+        // A NUL, a lone surrogate half, and more text than a row keeps: what a publisher of the application's own may return.
+        var text = "a\0b\uD800" + new string('x', 5000);
+
+        await Dispatcher(store, new DelegatePublisher(_ => OutboxPublishResult.Failed(text))).DispatchAsync();
+
+        var error = Assert.Single(Assert.Single(store.Batches).Failures!).Error;
+        Assert.Equal("ab�" + new string('x', OutboxErrorText.MaxLength - 3), error);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

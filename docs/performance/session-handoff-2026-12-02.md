@@ -228,7 +228,7 @@ evaluation doc at `23d66ab`). A dashboard with the charts exists outside the rep
 on whole-socket or metal instances. The cloud container this session ran in has none either (no `cpu` event source, no
 `arch_perfmon`). `counters.yml` with `ci/counters-decide.sh` and `ci/counters-measure.sh` probes the `xlarge` runner (marker
 `[benchmark-counters]`) and, only if it finds a PMU, runs P01 to P06 in the counter runner, three launches normal and
-three flowing. The decisive run is the owner's Windows workstation, from an administrator shell:
+three flowing. (Since retired: `counters.yml` and both scripts were removed with the move to GitHub Actions.) The decisive run is the owner's Windows workstation, from an administrator shell:
 `MICRO_FILTER='Princz.Outbox.Benchmark.Micro.P0*' MICRO_COUNTERS=InstructionRetired+TotalCycles OUTBOX_MICRO_ROUNDS=5 bash ci/micro-measure.sh`.
 
 **Micro workflow** (`80ec6c1`; details in `benchmarks/Outbox.Micro/README.md` and the release notes):

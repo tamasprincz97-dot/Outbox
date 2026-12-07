@@ -51,22 +51,31 @@ public static class OutboxServiceCollectionExtensions
         }
     }
 
-    /// <summary>
-    /// Registers a <see cref="System.Text.Json"/>-based outbox serializer.
-    /// Safe to call multiple times — first registration wins.
-    /// </summary>
+    /// <summary>Registers a <see cref="System.Text.Json"/>-based outbox serializer.</summary>
+    /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions)
     {
-        var serializer = new SystemTextJsonOutboxSerializer(jsonSerializerOptions);
-        services.TryAddSingleton<IOutboxSerializer>(serializer);
-        return services;
+        return AddSerializer(services, new SystemTextJsonOutboxSerializer(jsonSerializerOptions));
     }
 
-    /// <summary>Registers a JSON serializer with source-generated contexts. The first serializer registration wins.</summary>
+    /// <summary>Registers a JSON serializer with source-generated contexts.</summary>
+    /// <exception cref="InvalidOperationException">Another <see cref="IOutboxSerializer"/> is already registered.</exception>
     public static IServiceCollection AddSystemTextJsonSerializer(this IServiceCollection services, JsonSerializerOptions jsonSerializerOptions,
         params JsonSerializerContext[] contexts)
     {
-        services.TryAddSingleton<IOutboxSerializer>(SystemTextJsonOutboxSerializer.CreateSourceGenerated(jsonSerializerOptions, contexts));
+        return AddSerializer(services, SystemTextJsonOutboxSerializer.CreateSourceGenerated(jsonSerializerOptions, contexts));
+    }
+
+    // The outbox resolves one unkeyed serializer, so a second one would be ignored and the writers would store the first
+    // one's format. A keyed serializer is the application's own.
+    private static IServiceCollection AddSerializer(IServiceCollection services, IOutboxSerializer serializer)
+    {
+        if (services.Any(static d => d.ServiceType == typeof(IOutboxSerializer) && !d.IsKeyedService))
+        {
+            ThrowHelper.ThrowInvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Register one serializer, " +
+                $"or call {nameof(AddOutboxSerializers)} instead of the serializer registrations to give a type a serializer of its own.");
+        }
+        services.AddSingleton(serializer);
         return services;
     }
 
@@ -74,14 +83,17 @@ public static class OutboxServiceCollectionExtensions
     /// Registers an <see cref="OutboxSerializers"/> as the <see cref="IOutboxSerializer"/>: <paramref name="defaultSerializer"/>
     /// writes every type that <paramref name="configure"/> gives no serializer of its own.
     /// </summary>
-    /// <exception cref="InvalidOperationException">An <see cref="IOutboxSerializer"/> is already registered. Serializer
-    /// registrations are first-wins, so this one would be ignored and the writers would store the other's format.</exception>
+    /// <exception cref="InvalidOperationException">An <see cref="IOutboxSerializer"/> is already registered. The outbox
+    /// resolves one, so this one would be ignored and the writers would store the other's format.</exception>
     public static IServiceCollection AddOutboxSerializers(this IServiceCollection services, IOutboxSerializer defaultSerializer,
         Action<OutboxSerializersBuilder> configure)
     {
-        if (services.Any(d => d.ServiceType == typeof(IOutboxSerializer)))
+        // A keyed serializer is the application's own; the outbox resolves only the unkeyed one.
+        if (services.Any(static d => d.ServiceType == typeof(IOutboxSerializer) && !d.IsKeyedService))
+        {
             ThrowHelper.ThrowInvalidOperationException($"An {nameof(IOutboxSerializer)} is already registered. Call {nameof(AddOutboxSerializers)} " +
                 "instead of the other serializer registration, and pass that serializer as the default or as a type's serializer.");
+        }
         services.AddSingleton<IOutboxSerializer>(new OutboxSerializers(defaultSerializer, configure));
         return services;
     }
@@ -97,6 +109,10 @@ public static class OutboxServiceCollectionExtensions
         // registration (e.g. a fake clock in tests) wins because of TryAdd semantics.
         services.TryAddSingleton(TimeProvider.System);
         services.TryAddSingleton(new OutboxCleanupMarker());
+        // A process that only cleans up registers no dispatcher, so the validator is added here too: an unchecked zero
+        // retention would delete rows the moment they finish.
+        services.AddOptions<OutboxOptions>();
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IValidateOptions<OutboxOptions>, OutboxOptionsValidator>());
         services.AddHostedService<OutboxCleanupService>();
         return services;
     }

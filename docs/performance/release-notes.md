@@ -17,6 +17,8 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.
 - Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
   classes and structs. See the [serialization guide](../guide.md#source-generated-json-contracts).
+- Changed (benchmark CI): the manual GitHub Actions allocation comparison replaces the Latchkey counters workflow.
+  The report evaluates allocation regressions and keeps hosted-runner timings diagnostic.
 - Changed (outbox telemetry): emit dead-letter counts only when available and compute oldest-pending age from
   the last observed message timestamp, including during a database refresh failure.
 - Added (inbox): an explicit EF helper runs a handler in the caller's transaction. Acknowledge delivery after
@@ -24,6 +26,19 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Added (inbox): opt-in PostgreSQL lock-wait timeout for claiming a marker. A timeout throws
   `InboxClaimTimeoutException` and the delivery can be retried.
 - Fixed (worker): dispatch rejects non-singleton dispatcher registrations before using the dispatcher.
+- Fixed (worker): a save of publish outcomes that passes its 30-second limit throws `TimeoutException` that names
+  the limit, as a blocked read already did. It was an `OperationCanceledException`, which ranked below every other
+  batch's failure. A save cut short by a host stop is still a cancellation.
+- Fixed (worker): the dispatcher cuts a failed publish's error text to 2,048 characters and removes NUL characters and
+  unpaired surrogates before the store saves it. Only the built-in PostgreSQL store did this, so a custom
+  `IOutboxStore` could receive text its database rejects.
+- Added (worker): opt-in `OutboxOptions.StrictContentLeases` guards the holds a zero-copy transport takes on a batch's
+  payload memory. Disposing a hold twice releases it once, and a hold taken after its message's batch has ended throws
+  `ObjectDisposedException`, also when the store already reuses the batch's buffers for a later batch. Both mistakes
+  could let a send read memory the pool had handed to someone else. It costs one small object per batch and one per
+  hold; off by default, where a hold allocates nothing as before.
+- Fixed (cleanup): `AddOutboxCleanupService` registers options validation. A process that only runs cleanup accepted
+  a zero or negative retention, which deletes rows the moment they finish; it now fails at startup.
 - Fixed (outbox writers): the declared message type must match the runtime type in all built-in units of work and
   the EF Core save interceptor. Passing a derived event through a base type or interface now throws
   `ArgumentException` before serialization or buffering. Pass the event as its concrete type.
@@ -35,6 +50,35 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Changed (behaviour, events): a copy of an `OutboxEvent` made with `with` gets a new `OutboxMessageId`. It kept the
   original's id, so the inbox dropped the copy as a duplicate. Set the id in the same expression to keep it:
   `e with { OutboxMessageId = e.OutboxMessageId }`.
+- Changed (behaviour, metrics): `outbox.messages_retried` no longer counts a failure that dead-letters its message
+  (a `Rejected` result, or a failed last attempt); such a message is counted only in
+  `outbox.messages_failed_permanently`. The counter counted it in both, although it is documented as messages
+  scheduled for another attempt. A dashboard that used `outbox.messages_retried` as the count of all failed publishes
+  shows lower values; add `outbox.messages_failed_permanently` to it. `OutboxSavedOutcomes.Retried` keeps its
+  meaning, every failure saved, dead letters included. Test: `DeadLetteredFailure_IsCountedAsFailedPermanently_NotAsRetried`.
+- Fixed (docs): the README, the XML docs of `OutboxOptions.PublishParallelism`, `ConcurrentBatches` and
+  `PublishBatchTimeout`, the class doc of `MassTransitOutboxPublisher` and the worker's "Broker unavailable" warning
+  said that a batch where nothing was published spends no retry. That holds only on the fresh lane: the retry lane, and
+  any batch with a success, charges a retry for each `Unavailable` result, a publish timeout included. Only an
+  `Outage` result, or a fresh batch with no success, is free. The behaviour is unchanged.
+- Fixed (registration): `AddOutboxSerializers` no longer throws when the only `IOutboxSerializer` already registered
+  is a keyed one, which the outbox never resolves. Test: `AddOutboxSerializers_IgnoresAKeyedSerializer`.
+- Changed (behaviour, JSON serializer): `new SystemTextJsonOutboxSerializer(options)` and
+  `AddSystemTextJsonSerializer(options)` take a read-only copy of the options at construction, as
+  `CreateSourceGenerated` already did. A change to the caller's instance afterwards no longer applies. It reached the
+  serializer's array paths but not its buffer-writer path, which had copied the escaping and indentation settings at
+  construction, so one message type could be written with two encoders. Options that are already read-only are used
+  as they are. Test: `OptionsChangedAfterConstruction_ReachNeitherPath_AndBothPathsWriteTheSameBytes`.
+- Fixed (docs): the guide says that a type whose JSON serializer is replaced by another JSON serializer has its older
+  rows read by the new one, which does not refuse a row written with other options.
+- Breaking (registration): `AddSystemTextJsonSerializer` (both overloads), `AddRabbitMqOutboxSerializer`,
+  `AddMessagePackOutboxSerializer`, `AddMemoryPackSerializer` and `AddZstdDictionaryOutboxSerializer` throw
+  `InvalidOperationException` when another unkeyed `IOutboxSerializer` is already registered. They ignored the second
+  registration, so the writers stored the first serializer's format without a word, while `AddOutboxSerializers` and
+  `AddOutboxWriter` already threw. Each of these helpers builds a new serializer, so calling one twice, or two of them,
+  now throws too; `AddMemoryPackSerializer` called again changes nothing. A keyed serializer blocks none of them.
+  Register one serializer, or use `AddOutboxSerializers` to give a type a serializer of its own. Test:
+  `SerializerRegistrations_ThrowWhenAnotherSerializerIsRegistered`.
 - Deprecated: use `OutboxDispatchConnections.Pooled` in the store registration and dispatch data source settings.
   Leave `RabbitMqOutboxPublisherOptions.ZeroCopyBody` unset to use the default copy path. Both legacy settings
   remain supported through 0.2.0.
@@ -391,13 +435,12 @@ and the `OUTBOX_FEED_URL` and `OUTBOX_FEED_CREDENTIALS` secrets are removed.
 - Benchmarks (micro workflow), not measured on CI yet: the job runs on the `large` runner (8 vCPU) instead of `small`
   (2 vCPU), with 8 warm-up and 16 measured iterations of 200 ms instead of 6 and 12 of 250 ms (six rounds fit Latchkey's
   180-minute limit on a job, ten no longer do). This changes the default before the comparison that the methodology review's fix 11 asked
-  for (the entry on `MICRO_WARMUP`, `MICRO_ITERATIONS` and `MICRO_ITERATION_TIME` below); that comparison is still not run. P04 and N25's `Threads=2` case, which need three or more cores, can now be
-  judged there. Beside the rounds, a second job (`ci/micro-interleaved.sh`, its own `large` runner) runs every micro class through the counter runner, every arm of a
+  for (the entry on `MICRO_WARMUP`, `MICRO_ITERATIONS` and `MICRO_ITERATION_TIME` below); that comparison is still pending. P04 and N25's `Threads=2` case need three or more cores. Beside the rounds, the archived Latchkey job (`ci/micro-interleaved.sh`, its own `large` runner) ran every micro class through the counter runner, every arm of a
   case in one process in shuffled blocks, so a process's speed mode, which the 2026-11-22 noise investigation found
   neither pinning, more launches nor `DOTNET_TieredPGO=0` removes, falls on every arm alike. The runner gained
   `--time-only` for hosts without a CPU PMU (every Latchkey runner) and handles every return type the micro classes use;
   `counters.py` gained a time verdict against the threshold and the A/A arm, and its tests (`test_counters.py`). A
-  `counters.yml` workflow probes the `xlarge` runner for a PMU and counts instructions of P01 to P06 if it has one.
+  `counters.yml` workflow defined a PMU probe for the `xlarge` runner and was retired with the move to GitHub Actions. Run timing and PMU probes on an owner benchmark host.
   Checked in a 4-vCPU cloud container: the time-only pass runs all 61 items; on P06 its A/A arm read 1.002 and 1.003 and
   `ProtoPromiseAsyncLock` 0.57 to 0.58, ahead in every block.
   Since then (not run on Latchkey yet): the pass opens the runner's counters once before using them and times alone when that fails (a visible PMU can still refuse `perf_event_open`); a failed case or launch now fails the job after the CSVs, logs and report are kept, and `counters.py report` exits 1 on CSVs with no row.

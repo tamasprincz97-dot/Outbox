@@ -24,7 +24,9 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--mode", choices=["micro", "broker"], default="micro")
     parser.add_argument("--samples", type=int, default=3)
-    parser.add_argument("--chars", default="512,8192,131072")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--json-bytes", help="comma-separated reference JSON sizes (512–16384 bytes)")
+    size.add_argument("--chars", help="legacy comma-separated text lengths")
     parser.add_argument("--codecs", default="json,json-generated,memorypack,messagepack,messagepack-lz4,contractless,contractless-lz4,contractless-lz4-pooled,rabbitmq-default,rabbitmq-lz4")
     parser.add_argument("--entropy", choices=["both", "repeated", "random"], default="both")
     parser.add_argument("--iterations", type=int)
@@ -40,11 +42,15 @@ def main():
     if (output / "manifest.json").exists():
         parser.error("Choose a new output directory")
     entropy = [False, True] if args.entropy == "both" else [args.entropy == "random"]
-    matrix = [dict(codec=c, chars=int(n), entropy=e) for c, n, e in itertools.product(
-        args.codecs.split(","), args.chars.split(","), entropy)]
+    exact_bytes = args.chars is None
+    axis = "json-bytes" if exact_bytes else "chars"
+    sizes = [int(n) for n in (args.chars or args.json_bytes or "512,1024,2048,4096,8192,12288,16384").split(",")]
+    if exact_bytes and any(n < 512 or n > 16384 for n in sizes):
+        parser.error("--json-bytes sizes must be between 512 and 16384")
+    matrix = [dict(codec=c, size=n, entropy=e) for c, n, e in itertools.product(args.codecs.split(","), sizes, entropy)]
     dotnet = str(Path(os.environ["DOTNET_ROOT"]) / "dotnet") if "DOTNET_ROOT" in os.environ else "dotnet"
     manifest = dict(startedUtc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                    mode=args.mode, samples=args.samples, seed=args.seed,
+                    mode=args.mode, sizeAxis=axis, samples=args.samples, seed=args.seed,
                     concurrency=args.concurrency, minimumMilliseconds=args.minimum_ms,
                     binaries={p.name: sha256(p) for p in sorted(binary.parent.glob("*.dll"))},
                     sources={p.name: sha256(p) for p in sorted(Path(__file__).parent.iterdir()) if p.suffix in [".cs", ".csproj", ".py"]},
@@ -54,11 +60,11 @@ def main():
     def save():
         groups = {}
         for row in manifest["records"]:
-            key = (row["cell"]["codec"], row["cell"]["chars"], row["cell"]["entropy"])
+            key = (row["cell"]["codec"], row["cell"]["size"], row["cell"]["entropy"])
             groups.setdefault(key, []).append(row)
         summary = []
-        for (codec, chars, ent), rows in sorted(groups.items()):
-            cell = dict(codec=codec, chars=chars, entropy=ent, samples=len(rows), payloadBytes=rows[0]["payloadBytes"],
+        for (codec, size, ent), rows in sorted(groups.items()):
+            cell = dict(codec=codec, size=size, entropy=ent, samples=len(rows), jsonBytes=rows[0]["jsonBytes"], payloadBytes=rows[0]["payloadBytes"],
                         encoding=rows[0].get("encoding"))
             for metric in rows[0]["metrics"]:
                 values = [r["metrics"][metric] for r in rows]
@@ -69,7 +75,7 @@ def main():
         if summary:
             with (output / "summary.csv").open("w", newline="") as f:
                 writer = csv.writer(f)
-                keys = list(summary[0])[:6]
+                keys = list(summary[0])[:7]
                 metrics = list(manifest["records"][0]["metrics"])
                 writer.writerow(keys + [m + "_" + s for m in metrics for s in ["median", "min", "max"]])
                 for row in summary:
@@ -79,17 +85,17 @@ def main():
         shuffled = matrix.copy()
         random.Random(args.seed + sample).shuffle(shuffled)
         for cell in shuffled:
-            label = f"s{sample}-{cell['codec']}-c{cell['chars']}-{'entropy' if cell['entropy'] else 'repeat'}"
+            label = f"s{sample}-{cell['codec']}-{axis}{cell['size']}-{'entropy' if cell['entropy'] else 'repeat'}"
             result = output / (label + ".json")
             command = [dotnet, str(binary), "--mode", args.mode, "--codec", cell["codec"],
-                       "--chars", str(cell["chars"]), "--sample", str(sample), "--concurrency", str(args.concurrency),
+                       "--" + axis, str(cell["size"]), "--sample", str(sample), "--concurrency", str(args.concurrency),
                        "--minimum-ms", str(args.minimum_ms), "--output", str(result)]
             if cell["entropy"]:
                 command.append("--entropy")
             if args.iterations is not None:
                 command += ["--iterations", str(args.iterations)]
             elif args.mode == "broker":
-                command += ["--iterations", str(4096 if cell["chars"] <= 8192 else 1024)]
+                command += ["--iterations", str(4096 if cell["size"] <= 8192 else 1024)]
             start = time.monotonic()
             with (output / (label + ".log")).open("w") as log:
                 child = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
@@ -105,7 +111,7 @@ def main():
                            for name in ["nanosecondsPerMessage", "allocatedBytesPerMessage"]}
             else:
                 metrics = {name: metrics[name] for name in ["messagesPerSecond", "allocatedBytesPerMessage", "cpuMillisecondsPerMessage"]}
-            manifest["records"].append(dict(cell=cell, sample=sample, payloadBytes=row["payloadBytes"], encoding=row["encoding"],
+            manifest["records"].append(dict(cell=cell, sample=sample, jsonBytes=row["jsonBytes"], payloadBytes=row["payloadBytes"], encoding=row["encoding"],
                                             metrics=metrics, resultFile=result.name,
                                             processSeconds=time.monotonic() - start))
             save()

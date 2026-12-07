@@ -1,0 +1,69 @@
+name: Benchmark allocation comparison
+
+# Run on demand. The comparison report gates matching allocations; hosted-runner timings are diagnostic.
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Optional base ref or commit (defaults to the merge base with origin/main)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmark-allocations-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Check the allocation report and start disposable services
+        run: |
+          python3 benchmarks/Outbox.Comparisons/test_compare_results.py
+          bash ci/services.sh comparison
+
+      - name: Measure the base and head on the same runner
+        env:
+          REQUESTED_BASE: ${{ inputs.baseline }}
+        run: |
+          if [ -n "$REQUESTED_BASE" ]; then
+            base=$(git rev-parse --verify --end-of-options "$REQUESTED_BASE^{commit}")
+          else
+            base=$(git merge-base refs/remotes/origin/main HEAD)
+          fi
+          git worktree add --detach "$HOME/outbox-base" "$base"
+          bash "$HOME/outbox-base/benchmarks/Outbox.Comparisons/run-ci.sh" "$PWD/baseline" > base.log 2>&1 || { tail -100 base.log; exit 1; }
+          bash benchmarks/Outbox.Comparisons/reset-ci.sh outbox-postgres outbox-rabbitmq
+          bash benchmarks/Outbox.Comparisons/run-ci.sh results > current.log 2>&1 || { tail -100 current.log; exit 1; }
+
+      - name: Compare allocations
+        run: bash ci/comparison-report.sh
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-allocations
+          path: |
+            results/
+            baseline/
+            recheck/
+            baseline-recheck/
+            *.log
+          retention-days: 7

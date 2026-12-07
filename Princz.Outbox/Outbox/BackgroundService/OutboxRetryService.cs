@@ -33,16 +33,10 @@ internal sealed class OutboxRetryService(
                     do
                     {
                         result = await pipeline.RunBatchAsync(OutboxReadLane.Due, stoppingToken);
-                        if (result.PublisherUnavailable)
+                        if (OutboxBackgroundService.TrackOutage(logger, ref outages, result.PublisherUnavailable, clean: true))
                         {
                             // No retries were spent; wait before reading the same rows again.
-                            OutboxLogger.LogPublisherUnavailable(logger, ++outages);
                             await Task.Delay(OutboxBackgroundService.GetPublisherOutageDelay(outages), _timeProvider, stoppingToken);
-                        }
-                        else if (outages > 0)
-                        {
-                            OutboxLogger.LogPublisherRecovered(logger, outages);
-                            outages = 0;
                         }
                     } while (result.PublisherUnavailable || OutboxPipeline.MayHaveMore(result, settings.BatchSize));
                     errors = 0;

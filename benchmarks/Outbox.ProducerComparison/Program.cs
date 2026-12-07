@@ -36,7 +36,18 @@ internal static class Program
         string Arg(string name, string fallback) => Array.IndexOf(args, name) is var index && index >= 0 ? args[index + 1] : fallback;
         var writer = Arg("--writer", "array");
         var count = int.Parse(Arg("--batch", "100"));
+        var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var characters = int.Parse(Arg("--chars", "8192"));
+        int? payloadBytes = null;
+        if (args.Contains("--bytes", StringComparer.Ordinal))
+        {
+            if (args.Contains("--chars", StringComparer.Ordinal))
+                ThrowHelper.ThrowArgumentException("Select either --bytes or --chars.");
+            payloadBytes = int.Parse(Arg("--bytes", "8192"));
+            if (payloadBytes is < 512 or > 16 * 1024)
+                ThrowHelper.ThrowArgumentException("--bytes must be between 512 and 16384.");
+            characters = payloadBytes.Value - serializer.Serialize(new ProducerEvent()).Content.Length;
+        }
         var warmups = int.Parse(Arg("--warmups", "5"));
         var iterations = int.Parse(Arg("--iterations", "20"));
         var output = Path.GetFullPath(Arg("--output", "artifacts/producer-comparison/result.json"));
@@ -58,12 +69,14 @@ internal static class Program
         MessageTypeHelper.Add(TypeId, typeof(ProducerEvent));
         var database = await TuningDatabase.Prepare(admin, TypeId);
         await SetupBusiness(admin);
-        var serializer = new SystemTextJsonOutboxSerializer(new JsonSerializerOptions(JsonSerializerDefaults.Web));
         var payload = Payload(characters, random);
+        if (payloadBytes is not null) payload = payload.Replace('+', '-'); // The JSON encoder escapes '+' in Base64.
         var messages = Enumerable.Range(0, count).Select(_ => new ProducerEvent { Text = payload }).ToArray();
         var ids = new SequenceIds(messages);
         ids.Prepare(1);
         var wireBytes = serializer.Serialize(messages[0]).Content.Length;
+        if (payloadBytes is not null && wireBytes != payloadBytes)
+            ThrowHelper.ThrowInvalidOperationException("Actual serialized size differs from --bytes.");
         var transactionBytes = (long)wireBytes * count;
         if (args.Contains("--check"))
         {

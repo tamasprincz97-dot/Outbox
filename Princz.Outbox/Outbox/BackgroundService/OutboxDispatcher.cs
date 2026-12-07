@@ -57,22 +57,16 @@ public sealed class OutboxDispatcher(
     }
 
     /// <summary>Dispatches one batch of fresh rows. Await the returned value exactly once.</summary>
-    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, null, ct);
+    public ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default) => DispatchAsync(OutboxReadLane.Fresh, null, null, ct);
 
     /// <summary>Dispatches one batch of the given lane's rows. Await the returned value exactly once.</summary>
-    public ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, CancellationToken ct = default) => DispatchAsync(lane, null, ct);
+    public ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, CancellationToken ct = default) => DispatchAsync(lane, null, null, ct);
 
     /// <summary>
     /// Dispatches one batch of a draining lane. With a <paramref name="chain"/>, the batch its previous save already claimed is
-    /// dispatched without a read, and a full batch that made progress claims the next one in its save's round trip.
-    /// </summary>
-    internal ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain, CancellationToken ct) =>
-        DispatchAsync(lane, chain, null, ct);
-
-    /// <summary>
-    /// As <see cref="DispatchAsync(OutboxReadLane, OutboxChainedRead?, CancellationToken)"/>, and tells
-    /// <paramref name="fullRead"/> when the batch came back full, before publishing it: rows may be left, and a drain can
-    /// start other lanes on them while this batch publishes.
+    /// dispatched without a read, and a full batch that made progress claims the next one in its save's round trip. With a
+    /// <paramref name="fullRead"/>, it is told when the batch came back full, before publishing it: rows may be left, and a
+    /// drain can start other lanes on them while this batch publishes.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain,
@@ -206,8 +200,9 @@ public sealed class OutboxDispatcher(
                         TimeSpan? retryAfter = publishOutcome.State == PublishState.Rejected ? null
                             : RetryAfter(message.RetryCount, _options.RetryIntervals) is { } delay
                                 ? (publishOutcome.RetryAfter is { } hint && hint >= TimeSpan.Zero ? hint : delay) : null;
+                        // Capped and repaired here, so every store gets text it can save, whatever publisher wrote it.
                         // ! A failed, rejected or unavailable outcome always carries its error text.
-                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount, publishOutcome.Error!, retryAfter);
+                        failures[failedCount++] = new OutboxRetry(message.Id, message.RetryCount, OutboxErrorText.ForStorage(publishOutcome.Error!), retryAfter);
                         if (retryAfter is null) deadLettered++;
                         break;
                     }
@@ -254,6 +249,14 @@ public sealed class OutboxDispatcher(
                     outcome = await owned.SaveAsync(successes.AsMemory(0, successful), failures.AsMemory(0, failedCount), saveToken);
                 }
             }
+            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            {
+                // No stop was asked for, so the save passed its limit. Left as a cancellation it would rank below every other
+                // batch's failure and read as a shutdown.
+                ThrowHelper.ThrowTimeoutException(
+                    $"Saving the outcomes of an outbox batch took longer than {SaveTimeout.TotalSeconds:0} seconds. The batch rolls back, so its published messages are sent again.", ex);
+                throw;
+            }
             finally
             {
                 saveEnded = Stopwatch.GetTimestamp();
@@ -261,7 +264,9 @@ public sealed class OutboxDispatcher(
             }
             saved = true;
             RecordAgeAtPublish(successes.AsSpan(0, successful));
-            OutboxInstrumentation.MessagesRetried.Add(outcome.Retried);
+            // A store's Retried counts every failure it recorded, the dead-lettered ones too; the counter counts only the rows
+            // that wait for another attempt. Clamped, so a custom store that already left out its dead letters adds no negative.
+            OutboxInstrumentation.MessagesRetried.Add(Math.Max(0, outcome.Retried - deadLettered));
             OutboxInstrumentation.MessagesFailedPermanently.Add(deadLettered);
             ct.ThrowIfCancellationRequested();
             // Rows of an unknown type come straight back on the next read, so they do not count as work left to do;

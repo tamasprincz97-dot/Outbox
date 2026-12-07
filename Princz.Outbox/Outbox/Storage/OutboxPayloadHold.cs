@@ -20,6 +20,22 @@ internal sealed class OutboxPayloadHold : IDisposable
         return this;
     }
 
+    /// <summary>
+    /// Adds one hold unless the last one has already ended and the slab may be back in the pool. For a strict lease, whose
+    /// caller can reach a hold that has gone stale.
+    /// </summary>
+    internal bool TryRetain()
+    {
+        var holds = Volatile.Read(ref _holds);
+        while (holds > 0)
+        {
+            var seen = Interlocked.CompareExchange(ref _holds, holds + 1, holds);
+            if (seen == holds) return true;
+            holds = seen;
+        }
+        return false;
+    }
+
     /// <summary>Ends one hold. The last one returns a slab that its batch left behind.</summary>
     public void Dispose()
     {

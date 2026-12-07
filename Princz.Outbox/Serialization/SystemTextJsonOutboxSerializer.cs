@@ -6,7 +6,7 @@ using System.Text.Json.Serialization.Metadata;
 
 namespace Princz.Outbox;
 
-public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions) : IOutboxSerializer
+public sealed class SystemTextJsonOutboxSerializer : IOutboxSerializer
 {
     public const string ContentType = OutboxContentTypes.Json;
     public OutboxContentFormat Format => OutboxContentFormat.Json;
@@ -39,23 +39,41 @@ public sealed class SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSer
         return new SystemTextJsonOutboxSerializer(configured);
     }
 
-    private readonly JsonSerializerOptions _options = jsonSerializerOptions;
+    /// <summary>
+    /// Creates a JSON serializer with a read-only copy of <paramref name="jsonSerializerOptions"/>, taken now: a later change
+    /// to the caller's instance does not reach it. Options that are already read-only are used as they are.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The options have no type resolver and reflection is disabled.</exception>
+    public SystemTextJsonOutboxSerializer(JsonSerializerOptions jsonSerializerOptions)
+    {
+        ArgumentNullException.ThrowIfNull(jsonSerializerOptions);
+        // Both write paths read these options, so neither may see a change the other does not.
+        if (!jsonSerializerOptions.IsReadOnly)
+        {
+            jsonSerializerOptions = new JsonSerializerOptions(jsonSerializerOptions);
+            jsonSerializerOptions.MakeReadOnly(populateMissingResolver: true);
+        }
+        _options = jsonSerializerOptions;
+        // The writer's options win over the serializer options for escaping and indentation, so they come from them: the
+        // buffer path then writes the same bytes as SerializeToUtf8Bytes.
+        _writerOptions = new JsonWriterOptions
+        {
+            Encoder = _options.Encoder,
+            Indented = _options.WriteIndented,
+            IndentCharacter = _options.IndentCharacter,
+            IndentSize = _options.IndentSize,
+            NewLine = _options.NewLine,
+            MaxDepth = _options.MaxDepth,
+            SkipValidation = true,
+        };
+    }
+
+    private readonly JsonSerializerOptions _options;
 
     /// <summary>The options it serializes with, for the wire formats' start-up check.</summary>
     internal JsonSerializerOptions Options => _options;
 
-    // The writer's options win over the serializer options for escaping and indentation, so they come from them: the buffer
-    // path then writes the same bytes as SerializeToUtf8Bytes.
-    private readonly JsonWriterOptions _writerOptions = new()
-    {
-        Encoder = jsonSerializerOptions.Encoder,
-        Indented = jsonSerializerOptions.WriteIndented,
-        IndentCharacter = jsonSerializerOptions.IndentCharacter,
-        IndentSize = jsonSerializerOptions.IndentSize,
-        NewLine = jsonSerializerOptions.NewLine,
-        MaxDepth = jsonSerializerOptions.MaxDepth,
-        SkipValidation = true,
-    };
+    private readonly JsonWriterOptions _writerOptions;
 
     // One parked writer per thread, with the key of the instance whose options it carries; a call on another instance makes
     // its own. The key, not the instance, so the slot does not keep a serializer (and its options' converters) alive.

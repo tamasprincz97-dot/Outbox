@@ -21,6 +21,7 @@ internal static partial class Program
               --publish-parallelism 16 --concurrent-batches 1 --batch-size 100
               --batch-publish 0|1 --claim-with-save 0|1 --commit-with-insert 0|1
               --dispatch-data-source shared|dedicated --dispatch-no-reset 0|1 --async-dispatch-commit 0|1
+              --async-commit 0|1  (diagnostic only: synchronous_commit=off for producer, dispatcher and inbox)
               --wake-mode in-process|poll|listen-notify|wal --poll-ms 5000
               --consumers 1 --inbox-batch 1 --prefetch N
               --rabbit-queue classic|quorum --channels 4 --separate-connection 0|1
@@ -81,6 +82,7 @@ internal static partial class Program
         public bool CommitWithInsert { get; init; }
         public bool DispatchNoReset { get; init; }
         public bool AsyncDispatchCommit { get; init; }
+        public bool AsyncCommit { get; init; }
         public bool SeparateConnection { get; init; }
         public bool KafkaFlush { get; init; }
         public bool KafkaOrdered { get; init; }
@@ -168,6 +170,7 @@ internal static partial class Program
                 CommitWithInsert = Number("--commit-with-insert", 0, 0, 1) == 1,
                 DispatchNoReset = Number("--dispatch-no-reset", 0, 0, 1) == 1,
                 AsyncDispatchCommit = Number("--async-dispatch-commit", 0, 0, 1) == 1,
+                AsyncCommit = Number("--async-commit", 0, 0, 1) == 1,
                 SeparateConnection = Number("--separate-connection", 0, 0, 1) == 1,
                 KafkaOrdered = Number("--kafka-ordered", 0, 0, 1) == 1,
                 KafkaFlush = Number("--kafka-flush", 0, 0, 1) == 1,
