@@ -293,7 +293,9 @@ public sealed class OutboxMessageBatch : IReadOnlyList<OutboxStoredMessage>, IPo
     /// <summary>One strict hold. A second dispose, also a concurrent one, finds nothing to release.</summary>
     private sealed class Owner(OutboxPayloadHold hold) : IDisposable
     {
+#pragma warning disable CA2213 // Dispose does dispose it, through the Exchange that makes a second call find nothing.
         private OutboxPayloadHold? _hold = hold;
+#pragma warning restore CA2213
 
         public void Dispose() => Interlocked.Exchange(ref _hold, null)?.Dispose();
     }

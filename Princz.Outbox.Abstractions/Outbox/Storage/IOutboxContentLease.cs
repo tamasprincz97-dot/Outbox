@@ -13,5 +13,6 @@ public interface IOutboxContentLease
     /// so a late call can succeed without keeping the original payload valid. <c>OutboxOptions.StrictContentLeases</c> makes a
     /// second dispose do nothing and a late call throw <see cref="ObjectDisposedException"/>.
     /// </summary>
+    /// <exception cref="ObjectDisposedException">The lease's batch is not live; a strict lease also throws once its own batch has ended.</exception>
     IDisposable Retain();
 }
