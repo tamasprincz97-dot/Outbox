@@ -47,6 +47,7 @@
     <ProjectReference Include="../Princz.Outbox.Serialization.MemoryPack/Princz.Outbox.Serialization.MemoryPack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Serialization.MessagePack/Princz.Outbox.Serialization.MessagePack.csproj" />
     <ProjectReference Include="../Princz.Outbox.Compression.Zstd/Princz.Outbox.Compression.Zstd.csproj" />
+    <ProjectReference Include="../Princz.Outbox.Diagnostics.HealthChecks/Princz.Outbox.Diagnostics.HealthChecks.csproj" />
     <None Update="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

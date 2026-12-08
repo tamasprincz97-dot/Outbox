@@ -20,7 +20,7 @@ if (( ${#existing[@]} != 0 )); then
 fi
 
 mapfile -t projects < <(grep -l '<PackageId>' ./*/*.csproj)
-expected=14
+expected=15
 if (( ${#projects[@]} != expected )); then
   echo "Found ${#projects[@]} package projects, expected $expected." >&2
   exit 1

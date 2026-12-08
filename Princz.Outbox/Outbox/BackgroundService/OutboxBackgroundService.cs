@@ -15,7 +15,8 @@ internal sealed class OutboxBackgroundService(
     IOutboxNotifier notifier,
     OutboxPipeline pipeline,
     TimeProvider? timeProvider = null,
-    IOutboxStore? store = null) : Microsoft.Extensions.Hosting.BackgroundService
+    IOutboxStore? store = null,
+    OutboxDispatchState? dispatchState = null) : Microsoft.Extensions.Hosting.BackgroundService
 {
     private readonly OutboxOptions _options = outboxOptions.Value;
     private readonly TimeProvider _timeProvider = timeProvider ?? TimeProvider.System;
@@ -26,6 +27,7 @@ internal sealed class OutboxBackgroundService(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         OutboxLogger.LogStarting(logger);
+        dispatchState?.WorkerStarted(_timeProvider.GetUtcNow());
         // The poll and the relay end with the worker: on a host stop, and also when the notifier's wait fails. Bound to
         // the host's token alone, the poll would keep a failed worker waiting in the finally until the host stops.
         using var ending = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -89,9 +91,33 @@ internal sealed class OutboxBackgroundService(
         _totalProcessedMessages += result.Acknowledged;
         OutboxLogger.LogIterationCompleted(logger, ++_totalIterations, result.Acknowledged, _totalProcessedMessages);
         TrackOutage(logger, ref _consecutiveOutages, result.PublisherUnavailable, clean: error is null);
+        if (dispatchState is not null) TrackStateOutage(dispatchState, result, clean: error is null);
         if (error is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
         return mayHaveMore;
     }
+
+    /// <summary>
+    /// Feeds <see cref="OutboxDispatchState.OutageSince"/>, which ends later than the count above: only on a drain that shows
+    /// the broker working, or on an empty read after a quiet period. Its remarks give the rules.
+    /// </summary>
+    private void TrackStateOutage(OutboxDispatchState state, in OutboxDispatchResult result, bool clean)
+    {
+        var now = _timeProvider.GetUtcNow();
+        // A charged batch (ChargeUnavailableAfter) reports no outage, and the result cannot tell it from one whose messages
+        // all failed, so during an outage both count as the broker still being down.
+        if (result.PublisherUnavailable || (result.Acquired > 0 && result.Acknowledged == 0 && state.OutageSince is not null))
+        {
+            _lastUnavailableAt = now;
+            if (result.PublisherUnavailable) state.OutageStarted(now);
+        }
+        // An empty read says little while another instance may hold the rows in a slow failing publish.
+        else if (clean && (result.Acknowledged > 0 || now - _lastUnavailableAt >= _options.PublishBatchTimeout + TimeSpan.FromSeconds(MaxDelaySeconds)))
+        {
+            state.OutageEnded();
+        }
+    }
+
+    private DateTimeOffset _lastUnavailableAt = DateTimeOffset.MinValue;
 
     /// <summary>
     /// Counts and logs a batch that met an outage, or logs the end of one; shared with <see cref="OutboxRetryService"/>.
@@ -158,6 +184,7 @@ internal sealed class OutboxBackgroundService(
         {
             var (oldest, deadLetters) = await store.GetBacklogAsync(limit.Token);
             OutboxInstrumentation.RecordOldestPending(oldest, _timeProvider);
+            dispatchState?.OldestPendingObserved(oldest);
             OutboxInstrumentation.RecordDeadLetterCount(deadLetters);
         }
         // Keep the last observed timestamp; the drain logs failures against the same database.

@@ -7,6 +7,7 @@ using Xunit;
 using Princz.Outbox.Persistence.EFCore;
 using Princz.Outbox.Persistence.Npgsql;
 using Princz.Outbox.Compression.Zstd;
+using Princz.Outbox.Diagnostics.HealthChecks;
 using Princz.Outbox.Serialization.MemoryPack;
 using Princz.Outbox.Serialization.MessagePack;
 using Princz.Outbox.Transport.Kafka;
@@ -40,6 +41,7 @@ public class PackageBoundaryTests
     private static readonly Assembly SerializationMemoryPack = typeof(MemoryPackOutboxSerializer).Assembly;
     private static readonly Assembly SerializationMessagePack = typeof(MessagePackOutboxSerializer).Assembly;
     private static readonly Assembly CompressionZstd = typeof(ZstdDictionaryOutboxSerializer).Assembly;
+    private static readonly Assembly DiagnosticsHealthChecks = typeof(OutboxHealthCheckOptions).Assembly;
 
     // A reference whose name starts with one of these is a storage, a broker client, a codec or another package of this library.
     private static readonly string[] Specific =
@@ -66,7 +68,7 @@ public class PackageBoundaryTests
         [
             Abstractions, Runtime, PersistenceNpgsql, PersistenceEFCore, TransportRabbitMq, TransportMassTransit,
             TransportKafka, TransportNats, TransportRabbitMqAmqp10, TransportKafkaDekaf, TransportWolverine, SerializationMemoryPack, SerializationMessagePack,
-            CompressionZstd,
+            CompressionZstd, DiagnosticsHealthChecks,
         ];
         Assert.Equal(
             [
@@ -75,7 +77,7 @@ public class PackageBoundaryTests
                 "Princz.Outbox.Transport.RabbitMqAmqp10", "Princz.Outbox.Transport.KafkaDekaf", "Princz.Outbox.Transport.Wolverine",
                 "Princz.Outbox.Serialization.MemoryPack",
                 "Princz.Outbox.Serialization.MessagePack",
-                "Princz.Outbox.Compression.Zstd",
+                "Princz.Outbox.Compression.Zstd", "Princz.Outbox.Diagnostics.HealthChecks",
             ],
             assemblies.Select(assembly => assembly.GetName().Name));
     }
@@ -94,6 +96,7 @@ public class PackageBoundaryTests
             (TransportRabbitMqAmqp10, "Princz.Outbox.Transport.RabbitMqAmqp10"), (TransportKafkaDekaf, "Princz.Outbox.Transport.KafkaDekaf"),
             (SerializationMemoryPack, "Princz.Outbox.Serialization.MemoryPack"),
             (SerializationMessagePack, "Princz.Outbox.Serialization.MessagePack"), (CompressionZstd, "Princz.Outbox.Compression.Zstd"),
+            (DiagnosticsHealthChecks, "Princz.Outbox.Diagnostics.HealthChecks"),
         ];
         Assert.All(expected, package => Assert.All(
             package.Assembly.GetExportedTypes().Where(type => !type.IsNested),
@@ -113,6 +116,10 @@ public class PackageBoundaryTests
 
     [Fact]
     public void Runtime_ReferencesOnlyTheAbstractions() => Assert.Equal([AbstractionsName], SpecificReferences(Runtime));
+
+    [Fact]
+    public void DiagnosticsHealthChecks_ReferencesOnlyTheRuntime() =>
+        Assert.Equal([RuntimeName], SpecificReferences(DiagnosticsHealthChecks));
 
     [Fact]
     public void PersistenceNpgsql_ReferencesOnlyNpgsql() =>

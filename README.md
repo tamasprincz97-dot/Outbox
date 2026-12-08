@@ -26,7 +26,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 - You need scheduled delivery. The only delay is per type, on the AMQP 1.0 publisher with quorum queues on RabbitMQ 4.4.
 - You need custom message headers. The message id, type, correlation id and `traceparent` are what is sent.
 - You need Azure Service Bus, Amazon SQS or another broker not listed above.
-- You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`. There is no health-check endpoint either.
+- You want a service bus: sagas, handler routing, a dead-letter UI. Dead letters are reached through `IOutboxStore.GetDeadLettersAsync` and `ReplayAsync`. Liveness and readiness checks come from `Princz.Outbox.Diagnostics.HealthChecks` ([health checks](docs/guide.md#health-checks)).
 
 | Read this | For |
 |---|---|
@@ -147,12 +147,13 @@ flowchart LR
     MSP[Serialization.MessagePack] --> Core
     Core[Princz.Outbox<br/>dispatcher, options,<br/>inbox processor] --> A[Abstractions<br/>interfaces, ids]
     C[Serialization.MemoryPack<br/>Compression.Zstd] --> A
+    H[Diagnostics.HealthChecks] --> Core
 
     classDef core fill:#ede9fe,stroke:#7c3aed,color:#2e1065
     classDef storage fill:#dbeafe,stroke:#2563eb,color:#0b1f44
     classDef transport fill:#fef3c7,stroke:#d97706,color:#451a03
     classDef codec fill:#ccfbf1,stroke:#0d9488,color:#042f2e
-    class Core,A core
+    class Core,A,H core
     class EF,Npg storage
     class T transport
     class MSP,C codec
@@ -174,6 +175,7 @@ An arrow means "references". Purple is the core, blue storage, amber transports,
 | | `Princz.Outbox.Transport.KafkaDekaf` | Kafka via Dekaf, a pure C# client (opt-in) |
 | | `Princz.Outbox.Transport.Nats` | NATS JetStream |
 | Codec | `Serialization.MemoryPack`, `Serialization.MessagePack`, `Compression.Zstd` | Smaller payloads |
+| Diagnostics | `Princz.Outbox.Diagnostics.HealthChecks` | Backlog, broker and worker health checks that query nothing ([health checks](docs/guide.md#health-checks)) |
 
 The namespace is the package name, except that `Abstractions` and the core share `Princz.Outbox`.
 
@@ -269,6 +271,7 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 - **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start).
 - **PgBouncer in transaction mode.** LISTEN/NOTIFY does not work through it (the poll still delivers), and the WAL watcher needs a direct connection. Connection-string `Options` such as `synchronous_commit=off` may be dropped: set them with `ALTER ROLE <dispatch role> SET ...` instead.
 - **Type ids.** Register every type id in the dispatching host, and alert on `outbox.unknown_type` if it keeps rising.
+- **Probes.** `AddHealthChecks().AddOutboxChecks()` gives a liveness check for a stalled worker, a broker-outage check to alert on and a backlog check ([health checks](docs/guide.md#health-checks)).
 
 Details: [Durable processing](docs/guide.md#durable-processing), [Faster dispatch commits](docs/guide.md#faster-dispatch-commits) and [Monitoring](docs/monitoring.md).
 
