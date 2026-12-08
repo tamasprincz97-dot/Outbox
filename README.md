@@ -30,6 +30,7 @@ A transactional outbox and inbox for .NET 10 on PostgreSQL. Messages are written
 
 | Read this | For |
 |---|---|
+| [Documentation index](docs/README.md) | Every page, including the tutorial and integration recipes |
 | [User guide](docs/guide.md) | Every option, guarantee and transport limit |
 | [Options and measurements](docs/performance/options.md) | Each option and the measurement behind it |
 | [Release notes](docs/performance/release-notes.md) | Changes and breaking changes |

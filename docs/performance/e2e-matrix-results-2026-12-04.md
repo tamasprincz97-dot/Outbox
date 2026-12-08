@@ -23,6 +23,7 @@ The owner's metric is the number of messages per second that travel from the pro
 |---|---|
 | Aggregates (median, lowest, highest per arm) | [data/e2e-matrix-2026-12-04](data/e2e-matrix-2026-12-04/): `full-aggregate.csv`, `rabbit-aggregate.csv`, `rabbit-stages-all.csv`, `kafka-aggregate.csv` |
 | Lever runs (A/B) | Same folder: `levers.sh`, `rabbit-arms.txt`, `dekaf-arms.txt`, `ef-arms.txt`, `*-results.txt` |
+| Aggregate reports per case (first overnight pass, smoke and short runs) | [data/e2e-2026-12-04](data/e2e-2026-12-04/README.md): `cases.json`, `reports.jsonl` and `summary.csv` per dataset, plus `index.json` with run IDs, hashes and container images. The overnight Full set holds the 118 cases that passed before the interruption. |
 | Raw reports with per-message timestamps | `benchmarks/Outbox.EndToEnd/bin/matrix/overnight-20261204T011705307Z/` (Full, and under `resume/` Full, Rabbit and Kafka) and `bin/matrix/remaining-20261204T162917Z/` (the 19 Kafka arms that were rerun). `bin` is ignored by git. |
 | Sweep with PostgreSQL counters | `benchmarks/Outbox.EndToEnd/bin/sweep-20261204-010716.txt` and `sweep-20261204-013142.txt` |
 | Earlier plan and component results | [e2e-performance-research-2026-12-04.md](e2e-performance-research-2026-12-04.md) |

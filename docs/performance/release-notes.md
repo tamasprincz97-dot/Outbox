@@ -10,8 +10,8 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   batch has started for longer than `StallAfter`. The broker check is not tagged `ready`: every instance shares the
   broker, so readiness would take them all out of service at once; map it by name to opt in. `StallAfter` defaults to
   `BatchReadTimeout + PublishBatchTimeout` + 30 s (save limit) + 30 s (longest outage or error pause) + `PollInterval` +
-  30 s (margin for rollback, driver cancellation and the first publisher build), 155 s at the defaults; the owner's
-  choice between this and a shorter limit (O1) is open. In a process that runs no worker all three report `Healthy`.
+  30 s (margin for rollback, driver cancellation and the first publisher build), 155 s at the defaults; the owner
+  kept this over a shorter limit (O1, decided 2026-12-08). In a process that runs no worker all three report `Healthy`.
   The defaults are chosen, not measured. See the [guide](../guide.md#health-checks). Tests: `OutboxHealthCheckTests`,
   `PackageBoundaryTests.DiagnosticsHealthChecks_ReferencesOnlyTheRuntime`.
 - Added (worker): `OutboxDispatchState`, a singleton registered by `AddOutboxDispatcher` and
@@ -28,6 +28,10 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   `OutboxDispatchState? dispatchState = null`. The two earlier constructors are kept, so compiled callers still bind.
 - Changed, not measured: each fresh batch reads the clock once and makes one volatile write when a dispatch state is
   registered (the default through DI).
+- Added (packaging): every Princz.Outbox.* package sets `PackageProjectUrl` and `RepositoryUrl`
+  (https://github.com/tamasprincz97-dot/Outbox, type git). No license is added: Compression.Zstd,
+  Serialization.MemoryPack, Serialization.MessagePack and Diagnostics.HealthChecks keep declaring none, and the
+  repository has no LICENSE file (owner's decision, 2026-12-08).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations

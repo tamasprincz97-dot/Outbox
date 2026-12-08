@@ -1,0 +1,23 @@
+# Princz.Outbox documentation
+
+Princz.Outbox writes messages to PostgreSQL in the same transaction as your business data, dispatches them to a broker, and deduplicates deliveries in the consumer's database. Start with the page that matches your task.
+
+## Get started
+
+- [How it works](../README.md#how-it-works) shows the write, dispatch and consume steps and the message lifecycle.
+- [Quick start](../README.md#quick-start) writes an event with the Npgsql writer or EF Core.
+- [Step by step with the order sample](tutorial.md) runs the full path: dispatch, retries, a dead-letter replay and a duplicate delivery.
+- [Samples](../samples/README.md) lists the sample apps and what each one shows.
+
+## Integrate and operate
+
+- [Integration recipes](integrations.md) covers EF Core and Npgsql writers, a standalone dispatcher, MassTransit and Wolverine, and inbox consumers.
+- [Production checklist](../README.md#production-checklist) lists connections, timeouts, vacuum and retention.
+- [Storage layouts and partitioning](storage-layouts.md) covers the tables, indexes and retention.
+- [Monitoring and troubleshooting](monitoring.md) covers the library's telemetry and PostgreSQL diagnostics.
+
+## Look up details
+
+- [User guide](guide.md) is the full reference: guarantees, options, transports, the inbox and payload formats.
+- [Options and measurements](performance/options.md) lists each option and the measurement behind it.
+- [Release notes](performance/release-notes.md) track changes that affect existing applications.
