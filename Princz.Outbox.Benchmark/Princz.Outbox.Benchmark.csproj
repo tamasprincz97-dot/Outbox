@@ -10,7 +10,7 @@
 		<!-- No XML documentation here, which two analyzers report once per project. -->
 		<NoWarn>$(NoWarn);Ex0000;SA0001</NoWarn>
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<!-- Not a package: keeps `dotnet pack Princz.Outbox.sln` to the fourteen library packages. -->
+		<!-- Not a package: keeps `dotnet pack Princz.Outbox.sln` to the fifteen library packages. -->
 		<IsPackable>false</IsPackable>
 	</PropertyGroup>
 

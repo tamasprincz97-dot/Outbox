@@ -1,7 +1,7 @@
 name: Publish to nuget.org
 
 # Started by hand on main with the version to release. Runs the regression and MassTransit floor tests, then packs all
-# fourteen packages at exactly that version and pushes them to nuget.org. Versions on nuget.org are public and cannot be
+# fifteen packages at exactly that version and pushes them to nuget.org. Versions on nuget.org are public and cannot be
 # deleted (only unlisted), so this never runs on a push. Needs the secret NUGET_ORG_API_KEY: a nuget.org API key with
 # the "Push new packages and package versions" scope for Princz.*.
 on:

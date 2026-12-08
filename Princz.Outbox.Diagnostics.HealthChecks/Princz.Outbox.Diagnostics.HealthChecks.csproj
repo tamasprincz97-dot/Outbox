@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Diagnostics.HealthChecks</PackageId><Version>0.1.0</Version></PropertyGroup>
+  <PropertyGroup>
+    <Description>Health checks for Princz.Outbox: a backlog check (degraded only), a broker-outage check for readiness and a stalled-worker check for liveness. They read the dispatcher's in-process state and query neither the database nor the broker.</Description>
+    <PackageTags>outbox;transactional;messaging;healthchecks;kubernetes;dotnet</PackageTags>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../Princz.Outbox/Princz.Outbox.csproj" /><PackageReference Include="Microsoft.Extensions.Diagnostics.HealthChecks" /></ItemGroup>
+</Project>
