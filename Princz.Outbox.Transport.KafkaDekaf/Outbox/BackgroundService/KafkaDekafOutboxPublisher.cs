@@ -230,7 +230,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// The client has copied the content when this call completes, so nothing reads the message's memory after it.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
-    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

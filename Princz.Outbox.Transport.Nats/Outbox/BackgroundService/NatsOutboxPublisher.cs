@@ -188,7 +188,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     /// A single publish: checks the token, counts itself in flight and leaves on every exit, in this one state machine. A
     /// batch send is counted by its batch.
     /// </param>
-    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, bool counted, CancellationToken ct)
     {
         if (counted)

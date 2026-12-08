@@ -354,7 +354,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         PublishCoreAsync(message, alone: true, ct);
 
     /// <summary>Both publish paths: they differ only in how they pass the gate, counted in or alone.</summary>
-    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<OutboxPublishResult> PublishCoreAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
     {
         // The client ignores a canceled token and would send the message anyway.
