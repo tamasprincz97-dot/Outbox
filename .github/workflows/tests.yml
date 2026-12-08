@@ -71,7 +71,7 @@ jobs:
           restore-keys: nuget-${{ runner.os }}-
       - name: Build and test on the MassTransit floor
         run: bash ci/test-masstransit-floor.sh
-  # All fourteen .nupkg files at a per-commit preview version, kept 7 days on the run page. Publishing is publish-nuget.yml.
+  # All fifteen .nupkg files at a per-commit preview version, kept 7 days on the run page. Publishing is publish-nuget.yml.
   pack:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

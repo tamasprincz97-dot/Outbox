@@ -13,16 +13,22 @@ namespace Princz.Outbox;
 /// A singleton dispatcher serves every cycle. Each cycle limits only its own publications, so up to ConcurrentBatches × PublishParallelism
 /// can be in flight per pipeline; every instance adds its own.
 /// </summary>
-public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider = null)
-    : IDisposable
+public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider = null,
+    OutboxDispatchState? dispatchState = null) : IDisposable
 {
     /// <summary>The constructor of earlier versions, kept so callers compiled against it still bind.</summary>
-    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options) : this(scopeFactory, options, null)
+    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options) : this(scopeFactory, options, null, null)
+    {
+    }
+
+    /// <summary>The constructor of earlier versions, kept so callers compiled against it still bind.</summary>
+    public OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<OutboxOptions> options, TimeProvider? timeProvider)
+        : this(scopeFactory, options, timeProvider, null)
     {
     }
 
     private readonly IOptions<OutboxOptions> _options = options;
-    // Times only the wake grace of a drain with more than one lane, so a test can drive it.
+    // Times the wake grace of a drain with more than one lane, so a test can drive it, and stamps fresh batch starts.
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     /// <summary>
@@ -132,7 +138,18 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
 
     /// <summary>Dispatches one batch with the singleton dispatcher.</summary>
     internal ValueTask<OutboxDispatchResult> RunBatchAsync(OutboxReadLane lane, CancellationToken ct) =>
-        _dispatcher.Value.DispatchAsync(lane, ct);
+        (lane == OutboxReadLane.Fresh ? StartFreshBatch() : _dispatcher.Value).DispatchAsync(lane, ct);
+
+    /// <summary>
+    /// Records a fresh batch's start for <see cref="OutboxDispatchState"/>, then returns the dispatcher. Its start, not its end:
+    /// a hung batch is as old as its start either way. Before the resolve, so a dispatcher that fails to resolve, or one built
+    /// by hand, still shows that the worker tries.
+    /// </summary>
+    private OutboxDispatcher StartFreshBatch()
+    {
+        dispatchState?.FreshBatchStarted(_time.GetUtcNow());
+        return _dispatcher.Value;
+    }
 
     /// <summary>
     /// One drain's shared state: its lanes add their outcomes and report errors under its lock. It keeps its lane and chain
@@ -233,7 +250,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
             // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
             // start but stop at the gate before reading.
             bool mayHaveMore;
-            try { mayHaveMore = AddOutcomes(await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, _ct)); }
+            try { mayHaveMore = AddOutcomes(await pipeline.StartFreshBatch().DispatchAsync(OutboxReadLane.Fresh, _ct)); }
             catch (Exception ex)
             {
                 RecordError(ex);
@@ -375,7 +392,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
                     // A batch the last save claimed was read before its number, so it says nothing about later reads.
                     var claimedEarlier = chain?.Next is not null;
                     OutboxDispatchResult result;
-                    try { result = await pipeline._dispatcher.Value.DispatchAsync(OutboxReadLane.Fresh, chain, relayed ? this : null, _ct); }
+                    try { result = await pipeline.StartFreshBatch().DispatchAsync(OutboxReadLane.Fresh, chain, relayed ? this : null, _ct); }
                     catch (Exception ex)
                     {
                         RecordError(ex);

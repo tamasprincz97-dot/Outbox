@@ -1,7 +1,7 @@
 name: Publish to nuget.org
 
 # Started by hand on main with the version to release. Runs the regression and MassTransit floor tests, packs all
-# fourteen packages at exactly that version, pushes them to nuget.org and tags the commit v<version>. Versions on
+# fifteen packages at exactly that version, pushes them to nuget.org and tags the commit v<version>. Versions on
 # nuget.org are public and cannot be deleted (only unlisted), so this never runs on a push.
 #
 # Authentication is nuget.org trusted publishing (OIDC): no API key is stored. It needs a policy on
