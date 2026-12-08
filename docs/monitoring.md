@@ -16,6 +16,7 @@ Everything here is optional. The library never calls an extension, and the queri
 - Processed counts come from these counters, not the tables: under `OutboxCompletion.DeleteMessage` (opt-in since 0.1.1) no processed row exists, and `outbox.messages_purged` with `kind` = processed stays at zero.
 - Tracing: with a listener on the `Princz.Outbox` ActivitySource, each batch is one `outbox.dispatch` span linking the traceparents stored with its messages. Messages enqueued under a recorded Activity carry its traceparent to the broker (`traceparent` header).
 - `outbox.partition.headroom` (gauge, seconds; partitioned tables only, reported by processes that maintain partitions): time until inserts run past the newest partition. Alert when it falls below one partition Interval; inserts fail with 23514 when it reaches 0. The startup check and cleanup also log it (Critical / Error).
+- Health checks: `Princz.Outbox.Diagnostics.HealthChecks` turns the oldest pending age, the fresh lane's broker outage and the time since the last fresh batch into `outbox-backlog`, `outbox-broker` and `outbox-worker` (liveness) checks, read from `OutboxDispatchState` without a query ([guide](guide.md#health-checks)).
 - Logs for broker outages, recoveries, failed drains and cleanup runs (with partitions created and dropped). A failed publish logs the full exception; the row's `error` keeps only `"{type}: {message}"`, at most 2048 characters.
 
 ### Partitioned tables

@@ -2,6 +2,32 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Added (health checks): a fifteenth package, `Princz.Outbox.Diagnostics.HealthChecks`.
+  `AddHealthChecks().AddOutboxChecks(o => ...)` adds three checks that query neither the database nor the broker:
+  `outbox-backlog` (tag `outbox`) is `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge`
+  (5 min) and never `Unhealthy`; `outbox-broker` (tag `outbox`) is `Unhealthy` when the fresh lane's broker outage has
+  lasted longer than `UnhealthyOutage` (2 min); `outbox-worker` (tags `outbox`, `live`) is `Unhealthy` when no fresh
+  batch has started for longer than `StallAfter`. The broker check is not tagged `ready`: every instance shares the
+  broker, so readiness would take them all out of service at once; map it by name to opt in. `StallAfter` defaults to
+  `BatchReadTimeout + PublishBatchTimeout` + 30 s (save limit) + 30 s (longest outage or error pause) + `PollInterval` +
+  30 s (margin for rollback, driver cancellation and the first publisher build), 155 s at the defaults; the owner's
+  choice between this and a shorter limit (O1) is open. In a process that runs no worker all three report `Healthy`.
+  The defaults are chosen, not measured. See the [guide](../guide.md#health-checks). Tests: `OutboxHealthCheckTests`,
+  `PackageBoundaryTests.DiagnosticsHealthChecks_ReferencesOnlyTheRuntime`.
+- Added (worker): `OutboxDispatchState`, a singleton registered by `AddOutboxDispatcher` and
+  `AddOutboxProcessorBackgroundService`: `WorkerStartedAt`, `LastFreshBatchStartedAt` (empty and chained batches
+  included; the retry lane does not count), `OutageSince` and `OldestPendingWrittenAt` (from the refresh that feeds
+  `outbox.oldest_pending_age`, kept per host). `OutageSince` is stamped when the drain that met the outage ends. It ends
+  with a drain that acknowledges a message, or with an empty read once no drain has found the broker unavailable for
+  `PublishBatchTimeout` + 30 s, so an instance that reads nothing while another holds the rows keeps it. A read error
+  never ends it, and during an outage a drain that read rows and acknowledged none keeps it alive, because a batch charged
+  under `ChargeUnavailableAfter` reports no outage. The pipeline records each fresh batch's start before it resolves the
+  dispatcher, so a dispatcher built by hand or one whose resolve fails still shows progress. Tests:
+  `OutboxDispatchStateTests`.
+- Changed (API): `OutboxPipeline`'s primary constructor gains a last optional parameter,
+  `OutboxDispatchState? dispatchState = null`. The two earlier constructors are kept, so compiled callers still bind.
+- Changed, not measured: each fresh batch reads the clock once and makes one volatile write when a dispatch state is
+  registered (the default through DI).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations

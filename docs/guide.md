@@ -4,7 +4,7 @@ The full reference: packages, guarantees, options, transports and their limits. 
 
 ## Packages
 
-The library is fourteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
+The library is fifteen packages, named by what they do and then by the technology. A host references the ones it uses. They are built and versioned together, so upgrade them together.
 
 | Package | Holds | Brings |
 |---|---|---|
@@ -22,6 +22,7 @@ The library is fourteen packages, named by what they do and then by the technolo
 | `Princz.Outbox.Serialization.MemoryPack` | `AddMemoryPackSerializer` | MemoryPack |
 | `Princz.Outbox.Serialization.MessagePack` | `AddRabbitMqOutboxSerializer`, `AddMessagePackOutboxSerializer` | MessagePack |
 | `Princz.Outbox.Compression.Zstd` | `AddZstdDictionaryOutboxSerializer` | ZstdSharp |
+| `Princz.Outbox.Diagnostics.HealthChecks` | `AddOutboxChecks`: backlog, broker and worker health checks ([Health checks](#health-checks)) | Microsoft.Extensions.Diagnostics.HealthChecks |
 
 A namespace is its package's name. The two exceptions are `Princz.Outbox.Abstractions` and `Princz.Outbox`, which share the namespace `Princz.Outbox`, and the EF migrations, which are in `Princz.Outbox.Persistence.EFCore.Migrations`. A typical host imports `Princz.Outbox` plus one namespace per package it uses, for example `Princz.Outbox.Persistence.Npgsql` and `Princz.Outbox.Transport.RabbitMq`. An assembly that only declares events references `Princz.Outbox.Abstractions` alone.
 
@@ -29,7 +30,7 @@ Register a publisher yourself: the dispatcher has no default one. Call `AddMassT
 
 ## Projects
 
-- The fourteen package projects above, each in a folder named after its package
+- The fifteen package projects above, each in a folder named after its package
 - `Princz.Outbox.Test` — integration tests (Testcontainers: PostgreSQL, RabbitMQ)
 - `Princz.Outbox.Benchmark` — BenchmarkDotNet benchmarks
 - [`samples/`](../samples/README.md) — four apps covering the library end to end: an orders API (EF interceptor and unit of work, dead-letter replay), a dispatcher worker (RabbitMQ, LISTEN/NOTIFY), a billing service (Npgsql writers, Split layout, partitioning, codecs, WAL watcher, MassTransit publisher, Npgsql inbox) and a shipping consumer (EF inbox), with a compose file and an end-to-end smoke script; built by `samples/Samples.sln`
@@ -560,6 +561,51 @@ Passing this parameter when an `IOutboxStore` is already registered throws, beca
 store would win. `Options` is a startup parameter that a
 connection pooler may reject or drop. Behind one, use a separate database role for dispatch
 and run `ALTER ROLE <dispatch role> SET synchronous_commit = off`.
+
+## Health checks
+
+`Princz.Outbox.Diagnostics.HealthChecks` adds three checks that read `OutboxDispatchState`, the dispatcher's state in this
+process. A probe queries neither the database nor the broker.
+
+```csharp
+builder.Services.AddHealthChecks().AddOutboxChecks(o => o.UnhealthyOutage = TimeSpan.FromMinutes(5));
+
+app.MapHealthChecks("/health/live", new() { Predicate = r => r.Tags.Contains("live") });
+// Optional: only if a broker outage should take this instance out of service (see below).
+app.MapHealthChecks("/health/ready", new() { Predicate = r => r.Name == "outbox-broker" });
+```
+
+| Check | Tags | Reports |
+|---|---|---|
+| `outbox-backlog` | `outbox` | `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge` (5 min). Never `Unhealthy` |
+| `outbox-broker` | `outbox` | `Unhealthy` when the fresh lane's broker outage has lasted longer than `UnhealthyOutage` (2 min) |
+| `outbox-worker` | `outbox`, `live` | `Unhealthy` when no fresh batch has started for longer than `StallAfter` (155 s at the default options); `Healthy` when this process runs no worker |
+
+- A backlog never fails a probe, on purpose: every instance shares it, and taking instances out of service would slow
+  the drain. ASP.NET Core answers 200 for `Degraded` unless `ResultStatusCodes` says otherwise. The age comes from the
+  same refresh as the `outbox.oldest_pending_age` gauge (at most every 5 seconds, kept when a refresh fails), but per host.
+- The broker check is not tagged `ready`. Every instance shares the broker, so a readiness check on it would take every
+  instance out of service at once, while the outbox is what keeps producers working through an outage. Map it to
+  readiness yourself, by name as above, only if that is what you want; otherwise alert on it.
+- The worker check is for liveness: a restart is the fix for a dispatcher that stopped starting batches. Empty batches
+  count, so an idle worker starts one every `PollInterval`. The default `StallAfter` is the sum of:
+  - `BatchReadTimeout`, `PublishBatchTimeout` and 30 s (the save limit): the limits of one batch;
+  - 30 s: the longest pause after an outage or an error, after which the next batch starts at once;
+  - `PollInterval`: the wait for the next poll after a drain that ended idle;
+  - 30 s of margin for what has no limit of its own: a batch's rollback and connection return, the database driver's
+    cancellation grace, and building the publisher for the first batch.
+
+  Set `StallAfter` when you change those options a lot. With `ConcurrentBatches` above 1, a slow batch holds only its
+  lane, so the gap is shorter. Idle time counts from the later of the worker's start and its last fresh batch.
+- The broker check covers the fresh lane only, and the outage is stamped when the drain that met it ends, so up to one
+  batch late. It ends with a drain that acknowledges a message, or with a drain that reads nothing once no drain has found
+  the broker unavailable for `PublishBatchTimeout` + 30 s: with several instances, another one may hold the rows in a
+  slow failing publish while this one reads nothing. A read error never ends it. While it lasts, a drain that read rows
+  and acknowledged none counts as the broker still being down, because a batch charged under `ChargeUnavailableAfter`
+  reports no outage of its own. A retry lane that fails while the broker works is not an outage.
+- In a process that runs no worker (dispatcher only), all three checks report `Healthy`: only the worker records the
+  outage, the oldest pending message and its own start.
+- The defaults are chosen, not measured.
 
 ## Retired options
 
