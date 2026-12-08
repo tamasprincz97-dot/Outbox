@@ -2,6 +2,8 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Added (packaging): every Princz.Outbox.* package sets `PackageProjectUrl` and `RepositoryUrl`
+  (https://github.com/tamasprincz97-dot/Outbox, type git).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations
