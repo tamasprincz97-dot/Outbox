@@ -352,6 +352,9 @@ public sealed class SharedPoolBuilderTests
     public async Task DelayedRead_KeepsTheOutcome_ReturnsTheBox_AndTheNextOperationRentsTheSameBox(string outcome, string expected)
     {
         var (bcl, _) = await RunDelayed(DelayedBcl, outcome);
+        // Warms the pool, so the measured operation rents an idle box: a rent from an empty pool allocates, and its return
+        // would add one to Retained.
+        await RunDelayed(DelayedShared, "success");
 
         var before = Counters(nameof(DelayedShared));
         var (shared, box) = await RunDelayed(DelayedShared, outcome);
@@ -360,6 +363,7 @@ public sealed class SharedPoolBuilderTests
         Assert.Equal(expected, bcl);
         Assert.Equal(bcl, shared);
         Assert.Equal(before.Returned + 1, afterRead.Returned);
+        Assert.Equal(before.Retained, afterRead.Retained);
 
         var next = new ControlledValueTaskSource();
         var nextTask = TestThreads.OnPool(() => DelayedShared(next, null, CancellationToken.None));

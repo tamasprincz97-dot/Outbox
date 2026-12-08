@@ -236,6 +236,15 @@ class MicroTests(unittest.TestCase):
         self.assertEqual(rows[0].state, micro.FASTER)
         self.assertNotRegex(micro.render(rows, [], failures, "shared"), r"\| N26 \|.*\| apply \|")
 
+    def test_a_diagnostic_arm_of_a_new_item_never_recommends_apply(self):
+        # Stage 1: SharedPoolGeneric of P01 and P04 is measured for the record; the item's other arms stay candidates.
+        self.assertLessEqual({("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")}, micro.INFORMATIONAL_ARMS)
+        rows, failures = self.rows([benchmark("P01_PublishStateMachine", m, v, r)
+                                    for r in range(1, 11) for m, v in (("Control", 1000), ("SharedPoolGeneric", 500), ("Promise", 500))])
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| P01 \| one case \| SharedPoolGeneric \|.*\| informational: the owner's decision stands \|")
+        self.assertRegex(text, r"\| P01 \| one case \| Promise \|.*\| apply \|")
+
     def test_n25_judges_only_the_cases_the_runner_has_processors_for(self):
         benchmarks = [benchmark("N25_Amqp10SendGate", m, v, r, f"Threads={t}")
                       for r in range(1, 11) for t in (1, 4) for m, v in (("Control", 1000), ("CountThenCheck", 500))]

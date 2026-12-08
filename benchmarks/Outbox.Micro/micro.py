@@ -116,6 +116,8 @@ ITEMS = {
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
                ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny")}
+# Diagnostic arms of a "new" item: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
+INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
@@ -425,7 +427,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
               "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     uncontended = {row.item for row in rows if uncontended_only([r for r in rows if r.item == row.item])}
     for row in rows:
-        decision = "follow-up" if (row.item, row.arm) in REFINEMENTS else ITEMS.get(row.item, ("", "new"))[1]
+        decision = ("informational" if (row.item, row.arm) in INFORMATIONAL_ARMS else "follow-up" if (row.item, row.arm) in REFINEMENTS
+                    else ITEMS.get(row.item, ("", "new"))[1])
         single = row.item in CONTENDED and (threads(row.item, row.case) or 0) <= 1 and row.state != MISSING
         advice = "not judged" if row.state in (OVERSUBSCRIBED, AA_WIDER) else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         arm = row.arm if row.against == CONTROL else f"{row.arm} (against {row.against})"
