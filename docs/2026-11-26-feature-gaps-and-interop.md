@@ -327,9 +327,11 @@ Lower priority because their audiences are smaller.
   exchanges, `UseRawJsonDeserializer()`, `UseMassTransitInterop()`, `DefaultIncomingMessage<T>()`), and a migration
   order for types that already have rows. Most mistakes show up as consumer faults while the outbox reports
   `Published`.
-- **Doc drift found.** `README.md:532` says only the AMQP 0.9.1 publisher reads `WireFormats` and "the other
-  publishers follow"; the AMQP 1.0, Kafka and NATS publishers now read it (section "Wire formats on Kafka and NATS",
-  and `RabbitMqAmqp10OutboxPublisher` implements `IOutboxWireFormatsPublisher`). Not fixed here.
+- **Doc drift found (fixed 2026-12-01).** `README.md:532` said only the AMQP 0.9.1 publisher reads `WireFormats` and
+  "the other publishers follow"; the AMQP 1.0 and Kafka publishers read it too, and the NATS publisher its
+  Wolverine formats. The sentence now lives in `docs/guide.md` and names every reader; see
+  [MassTransit and Wolverine consumers](guide.md#masstransit-and-wolverine-consumers) and
+  [Wire formats on Kafka and NATS](guide.md#wire-formats-on-kafka-and-nats).
 
 ### What would make it easier
 
