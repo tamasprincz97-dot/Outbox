@@ -1,0 +1,412 @@
+[
+  {
+    "profile": "Full",
+    "stage": "All",
+    "rounds": 5,
+    "seed": 20261204,
+    "executionEvidence": "windows-screen",
+    "status": "running",
+    "startedUtc": "2026-12-04T01:17:20.3196691+00:00",
+    "completedUtc": null,
+    "includeTuned": true,
+    "dataset": "overnight-full-8000",
+    "runId": "20261204T011720Z-full-bc9dca8489fb439ba639b100cffe990c",
+    "caseCount": 405,
+    "caseStatuses": {
+      "passed": 118,
+      "pending": 287
+    },
+    "sourceCommit": "c1ce58e6c561f5c51662ea2663c26cc286282a7a",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "F2BB8AD73978C434EC71FA857D8000C449988D2B8FB0D90BD11888B23C4B4F42",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "34D9560B21ABB9A2C7422237B0D5C32D2CB4DA5568D2F0401DD908929E8BA333",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.7.0",
+      "gcAndJitEnvironment": []
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      },
+      {
+        "service": "nats",
+        "image": "nats:2.15.3-alpine",
+        "imageId": "sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+        "startedAt": "2026-12-04T00:15:29.246872193Z"
+      }
+    ],
+    "reportCount": 118
+  },
+  {
+    "profile": "Smoke",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "functional-smoke",
+    "status": "passed",
+    "startedUtc": "2026-12-04T01:17:05.4849384+00:00",
+    "completedUtc": "2026-12-04T01:17:20.2472677+00:00",
+    "includeTuned": false,
+    "dataset": "overnight-smoke",
+    "runId": "20261204T011705Z-smoke-44b62860757e4e0e8603270016f21641",
+    "caseCount": 6,
+    "caseStatuses": {
+      "passed": 6
+    },
+    "sourceCommit": "c1ce58e6c561f5c51662ea2663c26cc286282a7a",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "F2BB8AD73978C434EC71FA857D8000C449988D2B8FB0D90BD11888B23C4B4F42",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "34D9560B21ABB9A2C7422237B0D5C32D2CB4DA5568D2F0401DD908929E8BA333",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.7.0",
+      "gcAndJitEnvironment": []
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      },
+      {
+        "service": "nats",
+        "image": "nats:2.15.3-alpine",
+        "imageId": "sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+        "startedAt": "2026-12-04T00:15:29.246872193Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      }
+    ],
+    "reportCount": 6
+  },
+  {
+    "profile": "Smoke",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "functional-smoke",
+    "status": "passed",
+    "startedUtc": "2026-12-04T01:09:19.0968991+00:00",
+    "completedUtc": "2026-12-04T01:09:43.1864158+00:00",
+    "includeTuned": false,
+    "dataset": "desktop-smoke",
+    "runId": "20261204T010919Z-smoke-2317ad66ce174c5085b9b1f9e89aeaa5",
+    "caseCount": 6,
+    "caseStatuses": {
+      "passed": 6
+    },
+    "sourceCommit": "c1ce58e6c561f5c51662ea2663c26cc286282a7a",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "F2BB8AD73978C434EC71FA857D8000C449988D2B8FB0D90BD11888B23C4B4F42",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "34D9560B21ABB9A2C7422237B0D5C32D2CB4DA5568D2F0401DD908929E8BA333",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.7.0",
+      "gcAndJitEnvironment": []
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      },
+      {
+        "service": "nats",
+        "image": "nats:2.15.3-alpine",
+        "imageId": "sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+        "startedAt": "2026-12-04T00:15:29.246872193Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      }
+    ],
+    "reportCount": 6
+  },
+  {
+    "profile": "Full",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "windows-screen",
+    "status": "passed",
+    "startedUtc": "2026-12-04T00:58:35.5291459+00:00",
+    "completedUtc": "2026-12-04T01:00:38.9901583+00:00",
+    "includeTuned": true,
+    "dataset": "short-full",
+    "runId": "20261204T005835Z-full-ab70edc5fc394493999928327f900921",
+    "caseCount": 81,
+    "caseStatuses": {
+      "passed": 81
+    },
+    "sourceCommit": "e3ab7393a367a717cd42557778834c2c7b2d6030",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "AE8B6A36FF5D17ACD1D5D0C420CA603D559457B933DC42207F80C33A9D318F7A",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "B7F969F29E3AC6B048E1AA9E5A5FE83D37F6791FF97997A76D5E936FB4805F7C",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.6.9",
+      "gcAndJitEnvironment": [
+        {
+          "Name": "DOTNET_gcServer",
+          "Value": "1"
+        }
+      ]
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      },
+      {
+        "service": "nats",
+        "image": "nats:2.15.3-alpine",
+        "imageId": "sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+        "startedAt": "2026-12-04T00:15:29.246872193Z"
+      }
+    ],
+    "reportCount": 81
+  },
+  {
+    "profile": "Rabbit",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "windows-screen",
+    "status": "passed",
+    "startedUtc": "2026-12-04T00:54:47.0140373+00:00",
+    "completedUtc": "2026-12-04T00:55:23.6302528+00:00",
+    "includeTuned": false,
+    "dataset": "short-rabbit",
+    "runId": "20261204T005447Z-rabbit-19e19a06ea1247cc998623314ed590f7",
+    "caseCount": 24,
+    "caseStatuses": {
+      "passed": 24
+    },
+    "sourceCommit": "e3ab7393a367a717cd42557778834c2c7b2d6030",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "AE8B6A36FF5D17ACD1D5D0C420CA603D559457B933DC42207F80C33A9D318F7A",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "B7F969F29E3AC6B048E1AA9E5A5FE83D37F6791FF97997A76D5E936FB4805F7C",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.6.9",
+      "gcAndJitEnvironment": [
+        {
+          "Name": "DOTNET_gcServer",
+          "Value": "1"
+        }
+      ]
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      }
+    ],
+    "reportCount": 24
+  },
+  {
+    "profile": "Kafka",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "windows-screen",
+    "status": "passed",
+    "startedUtc": "2026-12-04T00:55:23.6482625+00:00",
+    "completedUtc": "2026-12-04T00:56:11.0372122+00:00",
+    "includeTuned": false,
+    "dataset": "short-kafka",
+    "runId": "20261204T005523Z-kafka-0d35a805409940b8ad85c96b9f3d4889",
+    "caseCount": 15,
+    "caseStatuses": {
+      "passed": 15
+    },
+    "sourceCommit": "e3ab7393a367a717cd42557778834c2c7b2d6030",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "AE8B6A36FF5D17ACD1D5D0C420CA603D559457B933DC42207F80C33A9D318F7A",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "B7F969F29E3AC6B048E1AA9E5A5FE83D37F6791FF97997A76D5E936FB4805F7C",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.6.9",
+      "gcAndJitEnvironment": [
+        {
+          "Name": "DOTNET_gcServer",
+          "Value": "1"
+        }
+      ]
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      }
+    ],
+    "reportCount": 15
+  },
+  {
+    "profile": "Smoke",
+    "stage": "All",
+    "rounds": 1,
+    "seed": 20261204,
+    "executionEvidence": "functional-smoke",
+    "status": "passed",
+    "startedUtc": "2026-12-04T00:54:32.6758516+00:00",
+    "completedUtc": "2026-12-04T00:54:46.9905277+00:00",
+    "includeTuned": false,
+    "dataset": "short-smoke",
+    "runId": "20261204T005432Z-smoke-cf48a8c273284b89a2e0ab6d81c90413",
+    "caseCount": 6,
+    "caseStatuses": {
+      "passed": 6
+    },
+    "sourceCommit": "e3ab7393a367a717cd42557778834c2c7b2d6030",
+    "sourceWorktreeDirty": true,
+    "benchmarkBinarySha256": "AE8B6A36FF5D17ACD1D5D0C420CA603D559457B933DC42207F80C33A9D318F7A",
+    "runtimeConfigSha256": "ABC33BE2CC60BD28EBDE8C25AD5C6F0872CCAD01512702C8C157F9E130624F13",
+    "dependenciesSha256": "D3DEC35FBE26096A8993E441F92DD66347C0B9D203652DD5D97F7D8D29AE9997",
+    "composeSha256": "4DFF376D4FDD271CF064CFAA1875EA90BFF1C0BF95B8F9998EF70690836D5405",
+    "runnerSha256": "B7F969F29E3AC6B048E1AA9E5A5FE83D37F6791FF97997A76D5E936FB4805F7C",
+    "environment": {
+      "os": "Microsoft Windows 10.0.26200",
+      "cpu": "AMD Ryzen 9 9900X 12-Core Processor            ",
+      "architecture": "X64",
+      "logicalProcessors": 24,
+      "powershell": "7.6.9",
+      "gcAndJitEnvironment": [
+        {
+          "Name": "DOTNET_gcServer",
+          "Value": "1"
+        }
+      ]
+    },
+    "containers": [
+      {
+        "service": "pg",
+        "image": "postgres:17.11-alpine",
+        "imageId": "sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b",
+        "startedAt": "2026-12-03T22:54:41.221267628Z"
+      },
+      {
+        "service": "kafka",
+        "image": "apache/kafka:4.4.0",
+        "imageId": "sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
+        "startedAt": "2026-12-03T22:54:40.54924124Z"
+      },
+      {
+        "service": "nats",
+        "image": "nats:2.15.3-alpine",
+        "imageId": "sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a",
+        "startedAt": "2026-12-04T00:15:29.246872193Z"
+      },
+      {
+        "service": "rabbit",
+        "image": "rabbitmq:4.4-alpine",
+        "imageId": "sha256:21577d148f4f7563a87d761862fa353f59348a094833ca8b1b1a46a8102dffce",
+        "startedAt": "2026-12-03T22:54:39.875308656Z"
+      }
+    ],
+    "reportCount": 6
+  }
+]
