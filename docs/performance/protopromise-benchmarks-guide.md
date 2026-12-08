@@ -103,33 +103,10 @@ applies to the measured configurations of the five publishers. [Plan and decisio
 
 ## Stage 1 measure the shipped-path pairs
 
-After the correctness and micro gates, the owner runs the same baseline and candidate builds through two comparisons
-on WSL2. Start each comparison with an A/A pair, then run five baseline/candidate pairs with alternating order.
-Set the per-cell margins and paired verdict rules before running. Use the same broker, workload and runtime settings
-for both builds.
-
-| Metric | Run and output |
-| --- | --- |
-| First business handler entries per second and commit-to-first-handler p99 | Run the actual publisher through `Outbox.EndToEnd`, with profiling off. Read `report.firstBusinessHandlerMessagesPerSecond` and `report.producerCommitToFirstHandlerMs.p99` from reconciled reports at matched offered rates. Use the harness's offered-rate screen if comparing maximum sustainable throughput. |
-| Managed bytes per message | Run the shipped publisher through the matching `Outbox.Comparisons --publishers` row. Divide `AllocatedBytesPerOperation` by `BatchSize` in each `samples.json` cell and compare matched payloads and batch sizes. The allocation boundary includes managed work on both publisher and consumer threads. |
-
-Use the following publisher row names in `OUTBOX_COMPARISON_PUBLISHERS`, one row per invocation, with the
-`--samples 5 --iterations 20 --output <fresh-directory>` pairing recipe. Keep the layered RabbitMQ row for diagnosis.
-
-| `Outbox.EndToEnd --broker` | `OUTBOX_COMPARISON_PUBLISHERS` |
-| --- | --- |
-| `rabbitmq` | `RabbitMQ.Client-confirmed-raw-p16` |
-| `rabbitmq-amqp10` | `RabbitMQ.AMQP.Client-confirmed-raw-p16` |
-| `kafka` | `Confluent.Kafka-confirmed-raw-p16` |
-| `kafka-dekaf` | `Dekaf-confirmed-raw-p16` |
-| `jetstream` | `NATS.JetStream-confirmed-raw-p16` |
-
-Hardware counters are optional and serve the later instruction report. On WSL2, `counters --filter P06` can check whether
-the host exposes them. For the Stage 1 comparison, the planned runner change puts `PooledBox`, `PromiseFlowingContext`,
-`Control` and `ControlAgain` together in flowing mode. The unmodified runner currently selects only `Control` and
-`PromiseFlowingContext` in that mode. Report unavailable PMU counts as unavailable and judge P04 on time and allocation.
-[Publisher lane](../../benchmarks/Outbox.Comparisons/README.md#the-protopromise-pair-decision-d4) ·
-[End-to-end metrics](../../benchmarks/Outbox.EndToEnd/README.md#interpret-the-results)
+Section 3 of the [Stage 1 plan](protopromise-stage1-plan-2026-12-07.md#3-gates) replaces this section: its builds,
+commands, rate choice and verdict rules are the ones to follow. This guide supplies only the commands the plan links
+to, such as [Step 4](#step-4-measure), [Step 5](#step-5-report) and the
+[profile command](#capture-and-read-the-allocation-profiles).
 
 ## The short path on the Windows desktop
 
