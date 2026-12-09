@@ -12,7 +12,14 @@
   <!-- The .NET 11 runtime-async switches (Directory.Build.props), appended, never replacing what a project set. The
        feature is on only for the three runtime-async modes and only on net11.0; OutboxAsyncLowering
        (Princz.Outbox/Threading) turns the constants into the [RuntimeAsyncMethodGeneration] arguments. -->
+  <!-- The two benchmark hosts keep one lowering in every arm (review backlog B19): neither the runtime-async feature nor the
+       OUTBOX_* lowering constants reach them, so an arm comparison measures the library, not the harness as well.
+       OutboxHostLowering echoes what the assembly was really compiled with; OutboxRuntimeAsync still echoes the switch. -->
   <PropertyGroup>
+    <_OutboxPinnedHost Condition="'$(MSBuildProjectName)' == 'Outbox.Comparisons' or '$(MSBuildProjectName)' == 'Outbox.EndToEnd'">true</_OutboxPinnedHost>
+    <_OutboxLibrary Condition="$(MSBuildProjectName.StartsWith('Princz.Outbox')) and '$(MSBuildProjectName)' != 'Princz.Outbox.Test' and '$(MSBuildProjectName)' != 'Princz.Outbox.Benchmark'">true</_OutboxLibrary>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(_OutboxPinnedHost)' != 'true'">
     <DefineConstants Condition="'$(OutboxPublisherBuilder)' == 'Bcl'">$(DefineConstants);OUTBOX_PUBLISHER_BCL</DefineConstants>
     <DefineConstants Condition="'$(OutboxRuntimeAsync)' == 'all'">$(DefineConstants);OUTBOX_POOLED_RUNTIME_ASYNC;OUTBOX_PUBLISHER_RUNTIME_ASYNC</DefineConstants>
     <DefineConstants Condition="'$(OutboxRuntimeAsync)' == 'keepPooledButPublishers'">$(DefineConstants);OUTBOX_PUBLISHER_RUNTIME_ASYNC</DefineConstants>
@@ -21,7 +28,21 @@
   <ItemGroup>
     <AssemblyMetadata Include="OutboxRuntimeAsync" Value="$(OutboxRuntimeAsync)" />
     <AssemblyMetadata Include="OutboxPublisherBuilder" Value="$(OutboxPublisherBuilder)" />
+    <AssemblyMetadata Include="OutboxHostLowering" Value="off" Condition="'$(_OutboxPinnedHost)' == 'true'" />
   </ItemGroup>
+  <!-- Hosts that pool async methods but cannot see Princz.Outbox's internal polyfill compile their own copy, so their
+       pooled methods can carry [RuntimeAsyncMethodGeneration(false)] (review finding N20, ci/check-async-optout.py). -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Outbox.Gates' or '$(MSBuildProjectName)' == 'e10-pooled-vs-lanes'">
+    <Compile Include="$(MSBuildThisFileDirectory)Princz.Outbox/Threading/RuntimeAsyncMethodGenerationAttribute.cs" Link="Shared/RuntimeAsyncMethodGenerationAttribute.cs" Visible="false" />
+  </ItemGroup>
+  <!-- Tripwire (review backlog B10): runtime async drops the pooled builders of every method without the opt-out, and
+       Directory.Build.props takes OutboxRuntimeAsync from any global property or environment variable. So a library
+       (packable Princz.Outbox.*) project compiles with runtime-async=on only when the build also says
+       OutboxAllowRuntimeAsync=true, which only the benchmark arm builds (matrix.py) pass; a release or CI build never does. -->
+  <Target Name="CheckOutboxRuntimeAsyncTripwire" BeforeTargets="CoreCompile" Condition="'$(_OutboxLibrary)' == 'true'">
+    <Error Condition="$([System.String]::Copy('$(Features)').ToLowerInvariant().Contains('runtime-async=on')) and '$(OutboxAllowRuntimeAsync)' != 'true'"
+           Text="$(MSBuildProjectName) would compile with runtime-async=on (Features='$(Features)', OutboxRuntimeAsync=$(OutboxRuntimeAsync)). That is for the runtime-async benchmark arms only: add -p:OutboxAllowRuntimeAsync=true if this is one (docs/performance/net11-runtime-async-review-2026-12-09.md, B10)." />
+  </Target>
   <Target Name="CheckOutboxSwitches" BeforeTargets="CoreCompile">
     <Error Condition="'$(OutboxPublisherBuilder)' != 'Shared' and '$(OutboxPublisherBuilder)' != 'Bcl'" Text="OutboxPublisherBuilder must be Shared or Bcl, not '$(OutboxPublisherBuilder)'." />
     <Error Condition="'$(OutboxRuntimeAsync)' != 'off' and '$(OutboxRuntimeAsync)' != 'all' and '$(OutboxRuntimeAsync)' != 'keepPooled' and '$(OutboxRuntimeAsync)' != 'keepPooledButPublishers'" Text="OutboxRuntimeAsync must be off, all, keepPooled or keepPooledButPublishers, not '$(OutboxRuntimeAsync)'." />
