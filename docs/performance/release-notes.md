@@ -32,6 +32,15 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   (https://github.com/tamasprincz97-dot/Outbox, type git). No license is added: Compression.Zstd,
   Serialization.MemoryPack, Serialization.MessagePack and Diagnostics.HealthChecks keep declaring none, and the
   repository has no LICENSE file (owner's decision, 2026-12-08).
+- Changed (behaviour, worker): `OutboxOptions.ConcurrentBatches` defaults to 2 instead of 1. With the defaults, the
+  worker runs 3 dispatch lanes instead of 2 (`ConcurrentBatches` + 1, the extra one for the retry lane);
+  `UseOutboxDispatchSettings`, given the option's value, sizes the Pooled dispatch pool at a minimum of 3 instead of 2
+  and a maximum of 5 instead of 4; up to 32 publishes are in flight per pipeline instead of 16
+  (`ConcurrentBatches × PublishParallelism`); the open dispatch transactions, and the duplicates after a broker stall,
+  double; and `OutboxBackgroundService` takes the wake-relay path, which it only takes above one batch. Callers that
+  pass a fixed number to `UseOutboxDispatchSettings` should pass the new value, or set `ConcurrentBatches = 1` to keep
+  the old behaviour. See
+  [PublishParallelism and ConcurrentBatches](../../README.md#publishparallelism-and-concurrentbatches).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations

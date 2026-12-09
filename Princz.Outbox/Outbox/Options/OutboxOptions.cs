@@ -60,7 +60,7 @@ public sealed class OutboxOptions
     public const int MaxBatchSize = 1000;
 
     /// <summary>
-    /// Number of overlapping dispatch batches. Default: 1. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
+    /// Number of overlapping dispatch batches. Default: 2. Allowed: 1 to <see cref="MaxConcurrentBatches"/>.
     /// Each holds one database connection while it publishes, so the dispatch connection pool needs at
     /// least this many connections. Each batch applies PublishParallelism on its own, so one pipeline can have up to
     /// ConcurrentBatches × PublishParallelism publishes in flight. That bound is per pipeline: across a deployment it is
@@ -71,7 +71,7 @@ public sealed class OutboxOptions
     /// An interrupted message is republished through <see cref="IOutboxPublisher.PublishAloneAsync"/>;
     /// <c>RabbitMqOutboxPublisher</c> (Princz.Outbox.Transport.RabbitMq) holds back every other send, from all batches, while it runs.
     /// </summary>
-    public int ConcurrentBatches { get; set; } = 1;
+    public int ConcurrentBatches { get; set; } = 2;
 
     /// <summary>
     /// Upper bound for <see cref="ConcurrentBatches"/>. The connection pool does not bound the work: every batch's task is created
