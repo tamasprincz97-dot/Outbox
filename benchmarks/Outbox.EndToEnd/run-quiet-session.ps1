@@ -29,9 +29,11 @@ Phases, in the order they run:
             8 GB shared_buffers (big-buffers, compose.bigbuffers.yml). Each round recreates PostgreSQL three times; the
             phase always leaves the ordinary server running. See docs/performance/disk-bottleneck-diagnosis-guide.md.
 
-Two more phases run only when named in -Phase:
+Three more phases run only when named in -Phase:
   DispatchCheck  The control with 1 or 2 dispatcher batches and inbox groups of up to 1 or 4, at 1,500 events/s
-            (-DispatchCheckCap1Rate for the arms with groups of 1).
+            (-DispatchCheckCap1Rate for the arms with groups of 1). Writes dispatchcheck-pairs.csv.
+  Readiness Diagnostics, not results. The control (4 dispatcher batches, groups of up to 4) at 1,500 events/s once per
+            round. Adjacent runs pair under DispatchCheck's sync-cost rule; GO when the first 6 pairs are all clean.
   MemoryLadder   Diagnostics, not results. The control topology with 8 producer workers on the tmpfs server at 3,000 to
             8,000 events/s, to see where the application limit is once the disk is out of the way. Kafka is stopped
             and RabbitMQ keeps its data in memory (compose.rabbitmem.yml) for the phase. Every run gets a fresh tmpfs
@@ -60,10 +62,11 @@ pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Smoke,Ladder,
 #>
 [CmdletBinding()]
 param(
-    # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck.
-    # Default: all of them except MemoryLadder and DispatchCheck.
+    # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder,
+    # DispatchCheck, Readiness. Default: all of them except MemoryLadder, DispatchCheck and Readiness.
     [string[]] $Phase = @('Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof'),
-    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer, DispatchCheck), and of DiskProof and MemoryLadder.
+    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer, DispatchCheck, Readiness), and of DiskProof
+    # and MemoryLadder.
     [ValidateRange(1, 20)]
     [int] $Rounds = 5,
     # Rounds of the screening phases (Topology, Tuning, Kafka).
@@ -84,8 +87,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # pwsh -File passes "Ladder,Kafka" as one string.
 $Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
-$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck' })
-if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder or DispatchCheck." }
+$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
+if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck or Readiness." }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $matrix = Join-Path $PSScriptRoot 'run-matrix.ps1'
 $stateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')) 'OutboxExperiments'
@@ -99,6 +102,10 @@ $failures = [Collections.Generic.List[string]]::new()
 $rows = [Collections.Generic.List[object]]::new()
 $traces = [Collections.Generic.List[object]]::new()
 $preflightSummary = @()
+# Readiness verdict and DispatchCheck tallies, repeated in session-summary.txt.
+$pairSummary = [Collections.Generic.List[string]]::new()
+# Session-wide start order of the runs in session-arms.csv.
+$seq = 0
 $random = [Random]::new(20261206)
 $compose = @('compose', '--project-name', 'outbox-benchmarks', '-f', (Join-Path $repo 'benchmarks/compose.yml'))
 # Which server the pg service runs: ordinary, tmpfs or bigbuffers (the compose.<name>.yml overrides). Only DiskProof and
@@ -303,11 +310,20 @@ function Invoke-Preflight {
         }
     }
     if ($IsLinux) {
+        # Changes on every boot, so a WSL restart between two sessions shows as a different id.
+        $probes['Boot id'] = { Get-Content -LiteralPath /proc/sys/kernel/random/boot_id }
         $probes['Clock source'] = { Get-Content -LiteralPath /sys/devices/system/clocksource/clocksource0/current_clocksource }
         $probes['Transparent huge pages'] = { Get-Content -LiteralPath /sys/kernel/mm/transparent_hugepage/enabled }
         $probes['Pressure'] = { foreach ($kind in 'cpu', 'io', 'memory') { Get-Content -LiteralPath "/proc/pressure/$kind" | ForEach-Object { "$kind $_" } } }
         $probes['Steal and governor (benchmarks/Outbox.Gates/host.sh check)'] = { bash (Join-Path $repo 'benchmarks/Outbox.Gates/host.sh') check }
+        # Mount options (discard) and discard support of the disks that hold the root and Docker's data.
+        $probes['Root mount (findmnt -no SOURCE,OPTIONS /)'] = { findmnt -no SOURCE,OPTIONS / }
+        $probes['Docker root mount (findmnt -no SOURCE,FSTYPE,OPTIONS -T DockerRootDir)'] = {
+            findmnt -no SOURCE,FSTYPE,OPTIONS -T (docker info --format '{{.DockerRootDir}}')
+        }
+        $probes['Discard support (lsblk -D)'] = { lsblk -D }
     }
+    else { $probes['Mounts and discard support'] = { 'not applicable on Windows' } }
     $probes['Docker server'] = { docker version --format 'server {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}' }
     $probes['Docker engine'] = { docker info --format 'storage driver {{.Driver}}; operating system {{.OperatingSystem}}; kernel {{.KernelVersion}}' }
     $probes['File systems'] = {
@@ -399,7 +415,8 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
     $null = [IO.Directory]::CreateDirectory($directory)
     Write-Host "[$phaseName] round $round $arm"
     $row = [ordered] @{
-        phase = $phaseName; arm = $arm; rate = [int] $options['offered-rate']; round = $round; status = 'failed'; screen = $null
+        phase = $phaseName; arm = $arm; rate = [int] $options['offered-rate']; round = $round; seq = $null; startedUtc = $null
+        completedUtc = $null; status = 'failed'; screen = $null
         entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
         offerToCommitP99Ms = $null; producerTransactionMeanMs = $null; producerTransactionP99Ms = $null
         meanDispatchBatchSize = $null; pgVariant = $script:pgVariant
@@ -408,7 +425,11 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
     }
     foreach ($column in $diskColumns) { $row[$column] = $null }
     try {
+        $script:seq++
+        $row.seq = $script:seq
+        $row.startedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         & dotnet $dll @arguments --output "$stem.json" *> "$stem.log"
+        $row.completedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         if ($LASTEXITCODE) { throw "exit code $LASTEXITCODE, see $stem.log" }
         $report = Read-Report "$stem.json"
         $halves = @($report.measuredFirstHalf, $report.measuredSecondHalf | Where-Object { $_ -and $_.entryLatencyByCommitCohort } |
@@ -450,7 +471,8 @@ $control = @{
 # A matrix series on top of the control. run-matrix.ps1 throws when an arm does not reconcile; the session goes on.
 # $settings may set its own OutputRoot, for two series of one phase: the rows are read from every summary.csv below it.
 function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
-    $call = Merge-Options $control, @{ OutputRoot = (Join-Path $results $phaseName) }, $settings
+    $since = [DateTimeOffset]::UtcNow
+    $call =Merge-Options $control, @{ OutputRoot = (Join-Path $results $phaseName) }, $settings
     if ($null -ne $Seed) { $call.Seed = $Seed }
     if ($PlanOnly) {
         $call.PlanOnly = $true
@@ -460,12 +482,23 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
     try { & $matrix @call } catch { Add-Failure $phaseName $_.Exception.Message }
     if ($PlanOnly) { return }
     $number = { param($text) if ("$text" -ne '') { [double] $text } }
-    foreach ($csv in Get-ChildItem -LiteralPath $call.OutputRoot -Recurse -Filter summary.csv -File) {
+    $utc = { param($time) if ($time) { ([DateTimeOffset] $time).ToUniversalTime().ToString('o') } }
+    $new = foreach ($csv in Get-ChildItem -LiteralPath $call.OutputRoot -Recurse -Filter summary.csv -File) {
+        # The manifest.json beside each summary.csv holds the start and end of every case. A series that started before
+        # this call is an older run in a reused -RunRoot and is left out.
+        $cases = @{}
+        $manifestFile = Join-Path $csv.DirectoryName 'manifest.json'
+        if (-not (Test-Path -LiteralPath $manifestFile)) { continue }
+        $manifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
+        if (-not $manifest.startedUtc -or [DateTimeOffset] $manifest.startedUtc -lt $since) { continue }
+        foreach ($case in $manifest.cases) { $cases[$case.raw] = $case }
         foreach ($line in Import-Csv -LiteralPath $csv.FullName) {
             $halves = @($line.firstHalfP99Ms, $line.secondHalfP99Ms | Where-Object { $_ } | ForEach-Object { [double] $_ })
-            $row = [ordered] @{
+            $case = $cases["$($line.raw)"]
+            [ordered] @{
                 phase = $phaseName; arm = "$($line.lane) $($line.arm -replace '^rabbit-npgsql-|-single-array-mark-processed', '')"
-                rate = [int] $line.offeredRate; round = [int] $line.round; status = $line.status
+                rate = [int] $line.offeredRate; round = [int] $line.round; seq = $null; startedUtc = & $utc $case.startedUtc
+                completedUtc = & $utc $case.completedUtc; status = $line.status
                 screen = $(if ($line.sustainableScreen) { $line.sustainableScreen -eq 'True' })
                 entriesPerSecond = & $number $line.firstHandlerPerSecond; p99Ms = & $number $line.firstHandlerP99Ms
                 worstHalfP99Ms = $(if ($halves.Count) { ($halves | Measure-Object -Maximum).Maximum })
@@ -474,19 +507,74 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
                 producerTransactionMeanMs = & $number $line.producerTransactionMeanMs
                 producerTransactionP99Ms = & $number $line.producerTransactionP99Ms
                 meanDispatchBatchSize = & $number $line.meanDispatchBatchSize; pgVariant = $script:pgVariant
-                diagnostic = $false
+                # Readiness measures run-to-run noise; it is never a result.
+                diagnostic = $phaseName -eq 'readiness'
+            } | ForEach-Object {
+                foreach ($column in $diskColumns) {
+                    $_[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
+                }
+                $_
             }
-            foreach ($column in $diskColumns) {
-                $row[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
-            }
-            $rows.Add([pscustomobject] $row)
         }
+    }
+    # seq follows the start times, not the order of the files; a case that never started gets none.
+    foreach ($row in @($new | Sort-Object { if ($_.startedUtc) { [DateTimeOffset] $_.startedUtc } else { [DateTimeOffset]::MaxValue } })) {
+        if ($row.startedUtc) { $script:seq++; $row.seq = $script:seq }
+        $rows.Add([pscustomobject] $row)
     }
     Save-Rows
 }
 
 # disturbed is a bool from a report and the text True or False from a summary.csv.
 function Test-Disturbed($row) { "$($row.disturbed)" -eq 'True' }
+
+# The gate's sync-cost rule. A pair is clean only when both runs passed, neither is disturbed, both have msPerWalSync
+# and |a - b| / min(a, b) <= 0.15. Runs without seq never started and are left out. With -ByRoundAndCap the cb1 and cb2
+# run of each (round, cap) form a pair, and a run without its partner gives a missing-partner pair. Without it the runs
+# pair in seq order, 1-2, 3-4, ...: a failed or disturbed run keeps its slot, and an unpaired last run is left out.
+function Get-RunPairs($runs, [switch] $ByRoundAndCap) {
+    $number = { param($text) if ("$text" -ne '') { [double] $text } }
+    $first, $second = if ($ByRoundAndCap) { 'cb1', 'cb2' } else { 'first', 'second' }
+    $started = @($runs | Where-Object { "$($_.seq)" -ne '' } | Sort-Object { [int] $_.seq })
+    $pairs = @(
+        if ($ByRoundAndCap) {
+            $started | Group-Object { [int] $_.round }, { if ($_.arm -match 'cap(\d+)') { [int] $Matches[1] } } |
+                Sort-Object { $_.Values[0] }, { $_.Values[1] } |
+                ForEach-Object { , @(@($_.Group | Where-Object arm -Match '\bcb1-')[0], @($_.Group | Where-Object arm -Match '\bcb2-')[0]) }
+        }
+        else { for ($i = 0; $i + 1 -lt $started.Count; $i += 2) { , @($started[$i], $started[$i + 1]) } }
+    )
+    foreach ($pair in $pairs) {
+        $a, $b = $pair
+        $msA = & $number $a.msPerWalSync
+        $msB = & $number $b.msPerWalSync
+        # A value of 0 or less means no WAL sync was timed; 0/0 would pass as clean.
+        $gap = if ($null -ne $msA -and $null -ne $msB -and [math]::Min($msA, $msB) -gt 0) { [math]::Abs($msB - $msA) / [math]::Min($msA, $msB) }
+        $status, $detail = if (-not $a -or -not $b) { 'missing-partner', "no $(if ($a) { $second } else { $first }) run" }
+            elseif ($a.status -ne 'passed' -or $b.status -ne 'passed') {
+                'failed-run', (@(if ($a.status -ne 'passed') { $first }; if ($b.status -ne 'passed') { $second }) -join ', ')
+            }
+            elseif ((Test-Disturbed $a) -or (Test-Disturbed $b)) {
+                'disturbed', (@(if (Test-Disturbed $a) { "${first}: $($a.disturbedReason)" }
+                    if (Test-Disturbed $b) { "${second}: $($b.disturbedReason)" }) -join '; ')
+            }
+            elseif ($null -eq $gap) { 'null-msPerWalSync', '' }
+            elseif ($gap -gt 0.15) { 'gap>15%', '' }
+            else { 'clean', '' }
+        $any = @($a, $b | Where-Object { $_ })[0]
+        [pscustomobject] [ordered] @{
+            runRoot = $RunRoot; round = $any.round; cap = $(if ($any.arm -match 'cap(\d+)') { [int] $Matches[1] })
+            "${first}Seq" = $a.seq; "${second}Seq" = $b.seq; "${first}MsPerWalSync" = $msA; "${second}MsPerWalSync" = $msB
+            relativeGap = $gap; status = $status; detail = $detail
+            "signOf${second}Minus${first}MsPerWalSync" = $(if ($null -ne $gap) { [math]::Sign($msB - $msA) })
+            "${first}FirstHandlerP99Ms" = $a.p99Ms; "${second}FirstHandlerP99Ms" = $b.p99Ms
+            "${first}WorstHalfP99Ms" = $a.worstHalfP99Ms; "${second}WorstHalfP99Ms" = $b.worstHalfP99Ms
+            "${first}FirstHandlerPerSecond" = $a.entriesPerSecond; "${second}FirstHandlerPerSecond" = $b.entriesPerSecond
+            "${first}OfferToCommitP99Ms" = $a.offerToCommitP99Ms; "${second}OfferToCommitP99Ms" = $b.offerToCommitP99Ms
+            "${second}Dropped" = $b.dropped; "${second}Screen" = $b.screen
+        }
+    }
+}
 
 # Medians come from passed runs that nothing else disturbed; an arm whose runs were all disturbed keeps its line.
 function Format-Arms($selected) {
@@ -526,7 +614,8 @@ function Write-Summary {
         ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
         if ($diagnostics.Count) {
             'DIAGNOSTICS, NOT RESULTS. These arms turn synchronous commit off or change the database server (data directory'
-            'in memory, 8 GB shared_buffers) to show where the time goes. Never read them as rates the library reaches.'
+            'in memory, 8 GB shared_buffers) to show where the time goes, or (Readiness) repeat one arm to measure the'
+            'noise between runs. Never read them as rates the library reaches.'
             'See docs/performance/disk-bottleneck-diagnosis-guide.md.'
             (Format-Arms $diagnostics | Format-Table -Property * -AutoSize | Out-String -Width 250)
         }
@@ -534,6 +623,7 @@ function Write-Summary {
             'DISTURBED RUNS, left out of every median above:'
             ($disturbed | Format-Table -AutoSize | Out-String -Width 250)
         }
+        if ($pairSummary.Count) { $pairSummary }
         if ($traces.Count) { 'Kafka publish timing of the traced arms (sampled messages):'; ($traces | Format-Table -AutoSize | Out-String -Width 250) }
         if ($failures.Count) { 'FAILURES:'; $failures } else { 'No failures recorded.' }
     ) -join [Environment]::NewLine
@@ -544,7 +634,7 @@ function Write-Summary {
 $ladderRates = 3000, 4000, 5000, 6000, 8000
 $pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in $Phase) + 9 * $Rounds * ('Producer' -in $Phase) + 8 * $ScreenRounds * ('Topology' -in $Phase) +
     16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase) +
-    $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase)
+    $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase)
 $burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
 # DiskProof recreates PostgreSQL three times a round; MemoryLadder before every run and once more at the end, and RabbitMQ
 # twice in all. About 30 seconds each: shutdown checkpoint, initdb on tmpfs, start.
@@ -616,6 +706,40 @@ try {
                 OfferedRate = 1500; DispatcherBatches = 1, 2; InboxCap = 4; Rounds = $Rounds
                 OutputRoot = (Join-Path $results 'dispatchcheck/cap4')
             }
+        }
+        # Reporting only: the registered gate rule decides, and a failed 2-batch run may fail the gate rather than call
+        # for a rerun.
+        if (-not $PlanOnly) {
+            $pairs = @(Get-RunPairs @($rows | Where-Object phase -EQ 'dispatchcheck') -ByRoundAndCap)
+            $pairs | Export-Csv -LiteralPath (Join-Path $RunRoot 'dispatchcheck-pairs.csv')
+            foreach ($cap in $pairs | Group-Object cap) {
+                $clean = @($cap.Group | Where-Object status -EQ 'clean')
+                $wins = @($clean | Where-Object { [double] $_.cb2FirstHandlerP99Ms -lt [double] $_.cb1FirstHandlerP99Ms }).Count
+                $line = ("DispatchCheck cap $($cap.Name), this session only: $($clean.Count) of $($cap.Count) pairs clean, " +
+                    "2 batches lower firstHandlerP99Ms in $wins of them (dispatchcheck-pairs.csv).")
+                $pairSummary.Add($line)
+                Write-Host $line
+            }
+        }
+    }
+
+    # Diagnostics, not results: run-to-run noise of one arm, judged by DispatchCheck's sync-cost rule on adjacent runs.
+    if ('Readiness' -in $Phase) {
+        Invoke-Matrix 'readiness' @{ OfferedRate = 1500; DispatcherBatches = 4; InboxCap = 4; Rounds = $Rounds }
+        if (-not $PlanOnly) {
+            $pairs = @(Get-RunPairs @($rows | Where-Object phase -EQ 'readiness'))
+            $first6 = @($pairs | Select-Object -First 6)
+            $verdict = if (@($first6 | Where-Object status -NE 'clean').Count) { 'NO-GO' }
+                elseif ($first6.Count -lt 6) { 'NO VERDICT (needs -Rounds >= 12)' }
+                else { 'GO' }
+            $lines = @(
+                foreach ($pair in $pairs) {
+                    $gap = if ($null -ne $pair.relativeGap) { '{0:N1} %' -f (100 * $pair.relativeGap) } else { '-' }
+                    "Readiness pair seq $($pair.firstSeq)-$($pair.secondSeq): gap $gap, $($pair.status) $($pair.detail)".TrimEnd()
+                }
+                "Readiness: $verdict (all of the first 6 pairs clean is GO)"
+            )
+            $lines | ForEach-Object { $pairSummary.Add($_); Write-Host $_ }
         }
     }
 
