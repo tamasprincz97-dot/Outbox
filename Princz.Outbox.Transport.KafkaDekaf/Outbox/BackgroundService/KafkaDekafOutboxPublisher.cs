@@ -7,6 +7,7 @@ using Dekaf.Errors;
 using Dekaf.Producer;
 using Dekaf.Protocol;
 using Dekaf.Serialization;
+using Princz.Outbox.Threading;
 
 namespace Princz.Outbox.Transport.KafkaDekaf;
 
@@ -229,7 +230,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// The client has copied the content when this call completes, so nothing reads the message's memory after it.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

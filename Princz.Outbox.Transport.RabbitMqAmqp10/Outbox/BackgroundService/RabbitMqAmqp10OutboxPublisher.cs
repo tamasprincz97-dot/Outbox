@@ -7,6 +7,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using RabbitMQ.AMQP.Client;
 using RabbitMQ.AMQP.Client.Impl;
+using Princz.Outbox.Threading;
 
 namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 
@@ -353,7 +354,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         PublishCoreAsync(message, alone: true, ct);
 
     /// <summary>Both publish paths: they differ only in how they pass the gate, counted in or alone.</summary>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
     private async ValueTask<OutboxPublishResult> PublishCoreAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
     {
         // The client ignores a canceled token and would send the message anyway.

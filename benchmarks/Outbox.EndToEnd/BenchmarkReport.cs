@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Princz.Outbox.Threading;
 
 namespace Outbox.EndToEnd;
 
@@ -11,9 +12,16 @@ internal static partial class Program
     private sealed record WindowCounts(int Offered, int ProducerCommitted, int FirstHandlerEntries, int BusinessCommitted,
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
+    // The shared-pool builder's counters (Stage 1) and the GC's counts, read together at the edges of the measured window.
+    private sealed record RunSnapshot(BoxPoolSnapshot BoxPools, int Gen0, int Gen1, int Gen2, TimeSpan GcPause)
+    {
+        public static RunSnapshot Take() => new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
+            GC.CollectionCount(2), GC.GetTotalPauseDuration());
+    }
+
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
-        CancellationToken ct)
+        RunSnapshot afterWarmup, RunSnapshot afterFinal, CancellationToken ct)
     {
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
@@ -189,6 +197,25 @@ internal static partial class Program
             insertToBusinessCommitMs = Summarize(results.Select(static row => row.insertToBusinessCommitMs)),
             businessCommitToAcknowledgementMs = Summarize(results.Select(static row => row.businessCommitToAcknowledgementMs)),
             duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck,
+            // Stage 1's shared-pool builder: every pool after the warm-up's database check, after the measured run's
+            // database check, and the measured window's share. Empty when no method uses the builder.
+            boxPools = new
+            {
+                afterWarmup = afterWarmup.BoxPools,
+                afterFinal = afterFinal.BoxPools,
+                delta = new BoxPoolSnapshot(
+                    [.. afterFinal.BoxPools.Pools.Select(after =>
+                        Subtract(after, afterWarmup.BoxPools.Pools.FirstOrDefault(before => before.Name == after.Name)))],
+                    Subtract(afterFinal.BoxPools.Total, afterWarmup.BoxPools.Total))
+            },
+            // The measured window's collections and pause time, between the same two points.
+            gc = new
+            {
+                gen0 = afterFinal.Gen0 - afterWarmup.Gen0,
+                gen1 = afterFinal.Gen1 - afterWarmup.Gen1,
+                gen2 = afterFinal.Gen2 - afterWarmup.Gen2,
+                pauseMs = (afterFinal.GcPause - afterWarmup.GcPause).TotalMilliseconds
+            },
             dispatchTrace = dispatchTrace is null ? null : new
             {
                 dispatchTrace.SampleEvery,
@@ -254,6 +281,18 @@ internal static partial class Program
             Console.Error.WriteLine($"The partial report could not be saved: {outputError.Message}");
         }
     }
+
+    // The counts of the measured phase. A pool first used in it has no earlier record (default, all zero). The peaks count
+    // from process start, so they keep the later snapshot's values.
+    private static BoxPoolCounters Subtract(BoxPoolCounters after, BoxPoolCounters before) => after with
+    {
+        Rented = after.Rented - before.Rented,
+        Missed = after.Missed - before.Missed,
+        Returned = after.Returned - before.Returned,
+        Dropped = after.Dropped - before.Dropped,
+        Retained = after.Retained - before.Retained,
+        Contended = after.Contended - before.Contended
+    };
 
     private static WindowCounts CountWindow(Observation[] rows, long start, long end)
     {

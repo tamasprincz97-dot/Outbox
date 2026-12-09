@@ -556,6 +556,14 @@ internal sealed class DeliverySource : IValueTaskSource<OutboxPublishResult>
 {
     private ManualResetValueTaskSourceCore<OutboxPublishResult> _core;
 
+    /// <param name="runContinuationsAsynchronously">
+    /// True queues the waiting method's continuation to the thread pool on completion, as Dekaf's pooled produce result
+    /// does, instead of running it inside <see cref="Complete"/>. <see cref="ManualResetValueTaskSourceCore{TResult}.Reset"/>
+    /// keeps the setting.
+    /// </param>
+    internal DeliverySource(bool runContinuationsAsynchronously = false) =>
+        _core.RunContinuationsAsynchronously = runContinuationsAsynchronously;
+
     internal ValueTask<OutboxPublishResult> WaitAsync() => new(this, _core.Version);
     internal void Complete() => _core.SetResult(OutboxPublishResult.Published);
 
