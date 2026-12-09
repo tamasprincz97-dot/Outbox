@@ -35,7 +35,7 @@ Use the same quiet host for all arms, with at least five interleaved pairs to co
 
 ### Compare inbox batching at fixed load
 
-Each `RabbitBatching` arm offers `rate × window seconds` events. It uses 8 KiB JSON events, four producer workers, and a classic queue. Change the inbox worker count with `-InboxWorkers`, for example `-InboxWorkers 4,8,16`. Each producer transaction writes one business operation and its outbox events atomically. Use `-ProducerBatch 1,3,5,10` to compare event counts per operation. The default is five. The historical `Rabbit` profile keeps its 100-event producer groups and one business row per event. The dispatcher can claim up to 100 outbox rows accumulated across several transactions. Supply `-Inbox` to compare providers with matched settings. Within each rate and round the runner shuffles the selected arms with a recorded seed.
+Each `RabbitBatching` arm offers `rate × window seconds` events. It uses 8 KiB JSON events, four producer workers (`-Producers` changes the count), and a classic queue. Change the inbox worker count with `-InboxWorkers`, for example `-InboxWorkers 4,8,16`. Each producer transaction writes one business operation and its outbox events atomically. Use `-ProducerBatch 1,3,5,10` to compare event counts per operation. The default is five. The historical `Rabbit` profile keeps its 100-event producer groups and one business row per event. The dispatcher can claim up to 100 outbox rows accumulated across several transactions. Supply `-Inbox` to compare providers with matched settings. Within each rate and round the runner shuffles the selected arms with a recorded seed.
 
 ```powershell
 # Inspect the full four-rate screen
@@ -110,6 +110,20 @@ A run is marked `disturbed` when a checkpoint fell inside its window, when anoth
 
 The session script starts PostgreSQL with `track_wal_io_timing=on` (`PG_TRACK_WAL_IO_TIMING` in `compose.yml`) and recreates a running server that lacks it. `preflight.txt` records the setting and `pg_test_timing`, whose clock cost decides the overhead of the timing.
 
+### A fresh server per run
+
+Before every run outside DiskProof and MemoryLadder the session recreates PostgreSQL: the ordinary server on disk, or the tmpfs server under `-InMemory` with its `PG_*` settings and memory check. After the recreate come the `ANALYZE`, `CHECKPOINT` and 2 s pause described under DiskProof, and `track_wal_io_timing` stays on. Matrix phases pass the recreate to `run-matrix.ps1 -BeforeEachCase`, which runs it before every case and never under `-PlanOnly`; the `Producer` and `Kafka` runs recreate before their own run. A failed recreate fails that run and the phase goes on, as any failed case does. DiskProof and MemoryLadder keep their own recreates, RabbitMQ and Kafka are not recreated per run, and the functional smoke runs without.
+
+Why: without it, runs later in a phase start from a different state (WAL, bloat, autovacuum, cache) than early ones. On 2026-12-07 the first tuning round met the screen in 11 of 16 runs against 3 of 16 in later rounds.
+
+Readiness and DispatchCheck get a fresh server per run as well; their thresholds, arms and seeds are unchanged.
+
+Cost: about 20 s per run, not yet measured. The plan line counts the recreates and adds their time; the default phase list has 250 such runs, about 83 minutes more.
+
+A fresh disk server is not production-like. The recreate keeps the data directory, so the server restarts with an empty cache, and every run creates its own database, which is therefore empty and unbloated; a production database is neither. The tmpfs server starts from a fresh `initdb`.
+
+`-SharedServer` restores one server per phase, the behaviour of the 2026-12-07 sessions, for comparisons with that data. Without it, the `containers` entry of a matrix `manifest.json` describes the server as it was when the series started, not the one each case ran on.
+
 ### The DiskProof phase
 
 The session's last phase runs the Ladder's arm at 3,000 events/s in four arms per round: `control` on the ordinary server, `async-commit` with `--async-commit 1`, `tmpfs` with the data directory in memory (`benchmarks/compose.tmpfs.yml`) and `big-buffers` with 8 GB `shared_buffers` (`benchmarks/compose.bigbuffers.yml`). Each round recreates PostgreSQL three times and the phase always leaves the ordinary server running. The tmpfs server starts empty and the big-buffers server restarts with an empty buffer cache; the harness creates its own database for every run in any case.
@@ -125,7 +139,7 @@ Neither phase is in the default list; name them in `-Phase`, for example `-Phase
 `MemoryLadder` runs the Ladder's control topology with 8 producer workers (the script's other arms use 4) on the tmpfs server at 3,000, 4,000, 5,000, 6,000 and 8,000 events/s, `-Rounds` rounds with the rates shuffled in each round. Its rows are diagnostics like DiskProof's: they show where the application stops keeping up once the disk is out of the way. The phase:
 
 1. Stops Kafka, which no ladder arm uses, so its memory is free for the phase.
-2. Recreates RabbitMQ once with `benchmarks/compose.rabbitmem.yml`: its data directory `/var/lib/rabbitmq` on a 4 GB tmpfs with a 6 GB `mem_limit`. The recreate passes `-V`, so the container gets a fresh anonymous volume instead of the previous one on the same path. RabbitMQ has no health check, so after every recreate the script waits until `rabbitmq-diagnostics -q check_port_connectivity` succeeds in the container, and fails the phase after 60 s.
+2. Recreates RabbitMQ once with `benchmarks/compose.rabbitmem.yml`: its data directory `/var/lib/rabbitmq` on a 4 GB tmpfs with a 6 GB `mem_limit`. The recreate passes `-V`, so the container gets a fresh anonymous volume instead of the previous one on the same path. RabbitMQ has no health check, so after every recreate the script waits until `rabbitmq-diagnostics -q check_port_connectivity` succeeds in the container, and fails the phase after 60 s. The check runs as the `rabbitmq` user (`docker exec -u rabbitmq`): run as root on a fresh volume, the CLI writes a root-owned `.erlang.cookie` before the broker starts, and the broker then cannot read it.
 3. Before every run, recreates PostgreSQL on tmpfs with `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, runs `ANALYZE`, a `CHECKPOINT` and the 2 s pause described above, then checks that the Docker VM has at least 23 GiB available (PostgreSQL's 14 GiB and RabbitMQ's 6 GiB `mem_limit` plus 3 GiB for the harness) and stops the phase with a message otherwise. A fresh server per run means one run's rows and WAL never add to the next: at 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL.
 4. After every run, reads `df` of the PostgreSQL tmpfs. Above 75 % it ends the phase with a capacity stop: a warning, not a failure and not a disturbance, because a full tmpfs crashes PostgreSQL. The remaining runs are skipped.
 5. In all cases at the end, restores the previous values of the three variables, the ordinary PostgreSQL server and the ordinary RabbitMQ broker, and starts Kafka again.
@@ -170,6 +184,26 @@ GO means that the noise floor allows clean pairs, not that the gate will get 5 c
 A GO counts only when the gate run's `preflight.txt` shows the same boot id and mount options as the Readiness run's; a different boot id means WSL was restarted in between. The gate run therefore includes the `Preflight` phase too. On Linux `preflight.txt` records `/proc/sys/kernel/random/boot_id`, `findmnt -no SOURCE,OPTIONS /`, `findmnt -no SOURCE,FSTYPE,OPTIONS -T` on Docker's root directory and `lsblk -D`; a missing tool or a failure writes one line and the preflight goes on. On Windows it writes one "not applicable" line.
 
 Optional steps before Readiness, by hand in the distro: `sudo fstrim -v /` trims the free blocks of the root file system, and `sudo mount -o remount,nodiscard /` turns online discard off until `sudo mount -o remount,discard /` or `wsl --shutdown`. The root mount of 2026-12-07 had `discard`. Whether WSL accepts the remount of its root is not yet tested, and discard as the cause of the slow syncs is a hypothesis.
+
+### The in-memory comparison mode
+
+`-InMemory` runs the comparison phases, `Dispatch`, `Producer`, `Topology`, `Tuning` and `Kafka`, with PostgreSQL and RabbitMQ in memory. On disk the sync cost (about 0.75 against 1.0 ms and more per sync) hides small code differences: on 2026-12-07 the `cb1` and `cb2` arms and the 16 topology and tuning arms stayed inside the noise, while the tmpfs server met 3,000 events/s in 5 of 5 runs at a p99 of 8 ms. In-memory runs compare code variants with each other; a winner gets a short confirmation on disk afterwards.
+
+Name the phases in `-Phase`; `-InMemory` with `Ladder`, `DiskProof`, `MemoryLadder`, `DispatchCheck` or `Readiness` stops at the start, because those phases choose their own server or must run on disk. The default phase list contains `Ladder` and `DiskProof`, so `-InMemory` alone stops too.
+
+```powershell
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Preflight,Dispatch,Producer,Topology,Tuning,Kafka -InMemory -InMemoryRate 6000 -PlanOnly
+```
+
+The mode reuses MemoryLadder's steps: the same three variables, `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, the last at `4GB` (the `compose.tmpfs.yml` default) only with `-SharedServer`, because then one tmpfs server lives through a whole phase and 16 GB of WAL cannot fit 12 GB. At 4 GB a checkpoint is requested after about 2 GB of WAL, some 35 s into a run at 6,000 events/s, so under `-SharedServer` most runs cross a checkpoint and are reported as disturbed; RabbitMQ recreated once with `compose.rabbitmem.yml`, and Kafka stopped unless the `Kafka` phase is selected. Before each selected phase it reads `df` of the PostgreSQL tmpfs left by the previous phase and checks the memory as below. Before every run (with `-SharedServer` once per phase) it recreates PostgreSQL on tmpfs with the `ANALYZE`, `CHECKPOINT` and 2 s pause described above, then checks that the Docker VM has the memory the containers may use: 23 GiB, or 24 GiB while Kafka runs (1 GiB for its 512 MB heap and the JVM; Kafka has no `mem_limit`). After the last phase it reads `df` once more. A tmpfs more than 75 % full is a capacity stop that ends the session with a failure line, because the next phase could fill it and crash PostgreSQL. A failure while setting up the servers or starting a phase (its memory check, or its recreate with `-SharedServer`) ends the session as well; a failed recreate or memory check before a single run fails only that run, and the phase goes on. In all cases at the end the script restores the variables, the ordinary PostgreSQL server and RabbitMQ broker, and starts Kafka again if it stopped it.
+
+The rate rule: `-InMemoryRate` (default 6000) replaces the 3,000 events/s of `Dispatch`, `Producer`, `Topology` and `Tuning`; `Dispatch` keeps its 1,500 arm, and `Kafka` keeps its own burst and 1,500 events/s shapes. Set it from the ceiling MemoryLadder found. The matrix phases run 8 producer workers, as MemoryLadder does (`run-matrix.ps1 -Producers 8`); the `Producer` phase varies the count itself and keeps its arms, and `Kafka` keeps 4.
+
+Every in-memory row has `pgVariant = tmpfs` and `diagnostic = True`, and `session-summary.txt` opens with a line saying that these runs compare variants and are never production rates.
+
+Known limit: a variant whose gain is fewer commits or fewer WAL syncs, such as claim-with-save or inbox grouping, shows less or nothing in memory; judge those on disk.
+
+Not yet tested, with `-SharedServer`: whether the 12 GB tmpfs holds a whole phase between recreates (`Tuning` runs 48 arms on one server). Each run drops its database, so the guard is the WAL limit: at 6,000 events/s about 60 MB/s of WAL means a checkpoint about every minute, cheap on tmpfs, and WAL of 4 to 5 GB plus one run's rows (about 3 GB) stays under 75 % of 12 GB. The `df` check runs only between phases and stops the next phase; it does not guard against a phase overflowing. Also not yet tested: whether PostgreSQL's 14 GB, RabbitMQ's 6 GB and Kafka fit the 31 GB VM together, which the memory check guards.
 
 ### Statements, producer transactions and dispatcher batch sizes
 
