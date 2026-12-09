@@ -41,6 +41,14 @@ def canon(arm_record):
     return out
 
 
+def legacy(data):
+    """Arm checks without the B5 census (the 2026-12-09 snapshot): verify with require_census=False, and host_off=False
+    because those sessions still built the benchmark hosts with the arm's lowering (review N9, fixed by B19)."""
+    assemblies = (data or {}).get("assemblies", [])
+    old = not any(a.get("mvid") for a in assemblies)
+    return {"require_census": not old, "host_off": not old}
+
+
 def check_arm_files(out):
     problems, checked, frameworks = [], 0, {}
     for arm in matrix.ARMS:
@@ -50,8 +58,8 @@ def check_arm_files(out):
                 problems.append(f"{p.relative_to(out)} missing"); continue
             data = json.loads(p.read_text())
             try:
-                if lane == "C": matrix.verify_arm(arm, data["arm"], data["cases"])
-                else: matrix.verify_arm(arm, data)
+                if lane == "C": matrix.verify_arm(arm, data["arm"], data["cases"], **legacy(data["arm"]))
+                else: matrix.verify_arm(arm, data, **legacy(data))
             except matrix.ArmMismatch as e:
                 problems.append(f"arm check {arm} lane {lane}: {e}")
             frameworks[(arm, lane)] = (data["arm"] if lane == "C" else data).get("framework")
@@ -90,7 +98,7 @@ def check_runs(out, frameworks, skip_c=False):
         if build is None: problems.append(f"{key}: no build-time arm check")
         elif canon(record) != canon(build): problems.append(f"line {seq} {key}: run arm record differs from arms/{arm}/arm-check-{lane}.json")
         try:
-            matrix.verify_arm(arm, record)
+            matrix.verify_arm(arm, record, **legacy(record))
         except matrix.ArmMismatch as ex:
             problems.append(f"line {seq} {key}: {ex}")
         if runtime != frameworks.get((arm, lane)): problems.append(f"line {seq} {key}: runtime {runtime} is not the build's {frameworks.get((arm, lane))}")

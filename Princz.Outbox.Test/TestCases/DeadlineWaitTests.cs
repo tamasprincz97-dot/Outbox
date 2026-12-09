@@ -341,6 +341,15 @@ public sealed class DeadlineWaitTests
         await WaitUntilAsync(() => counter.Count == 0);
         Assert.Equal(64 * 100, counter.Abandoned);
         Assert.Equal(0, counter.Lowest);
+        // A token-won wait is never pooled, so the workers' last iterations can leave the pool empty. One task-won wait
+        // after the run must come back to it.
+        var last = new TaskCompletionSource<R10>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var lastCts = new CancellationTokenSource())
+        {
+            var lastWait = DeadlineWait<R10>.WaitAsync(last.Task, lastCts.Token, counter);
+            last.SetResult(new R10());
+            await lastWait;
+        }
         Assert.InRange(DeadlineWait<R10>.Pooled(false), 1, DeadlineWait<R10>.PoolCapacity);
     }
 
