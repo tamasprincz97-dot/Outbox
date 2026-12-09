@@ -178,7 +178,8 @@ times the wakes per message, so it is largest at low and medium rates.
 ## 6. Open questions for the owner
 
 1. Keep the notifier change on its allocation result (98 B per wake to about 0), with time to be checked on Linux, or
-   hold it until the P08 `Remote` and lane B runs?
+   hold it until the P08 `Remote` and lane B runs? **Answered 2026-12-09: keep it.** P08 `Remote` and lane B on Linux
+   check the wake latency only.
 2. Wire `LinkedPool` into `BoxPool` and the three publishers' waiter pools if P09 shows it faster at 4 threads on Linux?
    `BoxPool` would keep its counters, which costs part of the gain.
 3. Add Marc Gravell's `MutexSlim` as a reference arm of N26 next to `Own`?

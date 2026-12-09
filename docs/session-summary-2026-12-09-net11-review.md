@@ -180,8 +180,8 @@ B9 (correct the analysis note, plan and guide), B18, B23, the AMQP `BufferManage
 
 ## 12. Answers to the open questions
 
-1. Notifier change: keep it now; the allocation result is deterministic and the semantics equal the old flag. A Linux
-   lane B run confirms wake latency but need not gate it.
+1. Notifier change: **kept (owner decision, 2026-12-09)**. The allocation result is deterministic and the semantics
+   equal the old flag. A Linux lane B run confirms wake latency but does not gate it.
 2. `LinkedPool`: do not wire yet; only if P09 wins on Linux at 4+ threads, otherwise delete in 0.2.0.
 3. `MutexSlim`: yes, as an N26 reference arm only.
 4. "MDAV": most likely MDA2AV (Diogo Martins), covered in the survey.
