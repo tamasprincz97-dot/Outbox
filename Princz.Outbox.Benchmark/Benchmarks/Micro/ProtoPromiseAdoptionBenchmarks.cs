@@ -187,8 +187,8 @@ public class P08_WakeEvent : MicroBenchmark
 /// <see cref="LinkedPool{T}"/> except <see cref="AsyncWakeEvent"/>'s per-event waiter pool.
 /// </para>
 /// <para>
-/// Threads are 1, 2, 4 and 8, the counts the LinkedPool decision rule reads
-/// (docs/performance/linkedpool-decision-brief-2026-12-09.md). A case runs on any machine: with more threads than cores the
+/// Threads are 1, 2, 4 and 8. The LinkedPool decision rule (docs/performance/linkedpool-decision-brief-2026-12-09.md)
+/// reads Threads=1 and Threads=4 and up; 2 and 8 show how the contention scales. A case runs on any machine: with more threads than cores the
 /// <see cref="Barrier"/> spins and then blocks, so the case only takes longer and measures the scheduler (and, for
 /// <c>LinkedPool</c>, a spin lock whose holder was preempted). micro.py reports such a case as oversubscribed and does not
 /// judge it: 8 threads need a runner with at least 9 cores (physical where BenchmarkDotNet records them), 4 threads 5.

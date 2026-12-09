@@ -41,15 +41,15 @@ min_free_gb=40
 # step|stage number|stage name|estimate|what it does
 steps_table() {
   cat << 'EOF'
-preflight|0|preflight|2 min|WSL, SDKs 10 and 11, Docker, python3, disk, git state, host info, 60 s quietness probe
+preflight|0|preflight|2 min|WSL, SDKs 10 and 11, Docker, python3, disk, git state, host info, harness tests, 60 s quietness probe
 micro-p08-wks|1|micro|10 min|P08 notifier wake (AsyncWakeEvent vs channel), 10 rounds, workstation GC, A/A arm ControlAgain
 micro-p08-srv|1|micro|10 min|P08 again with server GC (DOTNET_gcServer=1)
-micro-p09-wks|1|micro|10 min|P09 LinkedPool vs BoxPool vs Lock+Stack at the class's Threads params, workstation GC, A/A arm
-micro-p09-srv|1|micro|10 min|P09 again with server GC
+micro-p09-wks|1|micro|20 min|P09 LinkedPool vs BoxPool vs Lock+Stack at Threads 1, 2, 4 and 8, workstation GC, A/A arm
+micro-p09-srv|1|micro|20 min|P09 again with server GC
 micro-n26-wks|1|micro|65 min|N26 send lock: DotNext, SemaphoreSlim, Own (arm C), PooledFifo, MutexSlim, MutexSlimDirect; workstation GC
 micro-n26-srv|1|micro|65 min|N26 again with server GC
-micro-deadlinewait-wks|1|micro|10 min|B12 DeadlineWait micro (direct / WaitAsync / DeadlineWait), workstation GC, if the class exists
-micro-deadlinewait-srv|1|micro|10 min|B12 DeadlineWait micro with server GC, if the class exists
+micro-deadlinewait-wks|1|micro|10 min|B12 DeadlineWait micro N29 (WaitAsync+ContinueWith, its A/A copy, DeadlineWait, plain-await floor), workstation GC
+micro-deadlinewait-srv|1|micro|10 min|N29 again with server GC
 matrix-main|2|matrix|4 h|lanes A, B, C, all transports, the seven arms plus n10-shared#2 in every round (the guide's design)
 matrix-null|2|matrix|1 h 45 min|null session, lanes A and B: every arm label runs the reference (false-positive rate of the rule)
 matrix-f1-rollforward|2|matrix|1 h 15 min|F1/N1 step 1: roll-forward arms (n10 DLLs on .NET 11), lanes A and B, NATS and Dekaf
@@ -58,7 +58,7 @@ matrix-f1-pgo-off|2|matrix|1 h|the same with DOTNET_TieredPGO=0
 matrix-f1-tier-off|2|matrix|1 h|the same with DOTNET_TieredCompilation=0
 matrix-servergc|2|matrix|1 h 45 min|lanes A and B, all transports, the seven arms, server GC (DOTNET_gcServer=1)
 laneb-notifier|3|laneb|40 min|lane B, n10-shared and its A/A copy, all transports: AsyncWakeEvent wake latency, DeadlineWait B/msg, BoxPool contention
-analysis|4|analysis|5 min|verify_arms.py, analyze.py --out, reanalyze.py --clean s2c per session; micro.py report per micro run
+analysis|4|analysis|5 min|verify_arms.py (strict), analyze.py --out, reanalyze.py --clean s2c per session; micro.py report per micro run
 package|5|package|5 min|MANIFEST.md and a tar.gz of the results (binaries left out) beside the results folder
 EOF
 }
@@ -69,9 +69,13 @@ step_field() { steps_table | awk -F'|' -v s="$1" -v f="$2" '$1 == s { print $f }
 
 # Items the docs want on the quiet host for which no harness exists in this checkout yet: listed, never invented.
 has_class() { grep -rqsE "class [A-Za-z0-9_]*$1" --include='*.cs' Princz.Outbox.Benchmark/Benchmarks 2> /dev/null; }
+deadlinewait_class() {  # the class the *DeadlineWait* filter of the micro-deadlinewait steps selects (N29_DeadlineWait)
+  grep -rhosE "class [A-Za-z0-9_]*DeadlineWait[A-Za-z0-9_]*" --include='*.cs' Princz.Outbox.Benchmark/Benchmarks 2> /dev/null \
+    | sed 's/^class //' | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
 availability() {
   if has_class 'DeadlineWait[A-Za-z0-9_]*'; then
-    echo "B12 DeadlineWait micro: available (steps micro-deadlinewait-*)"
+    echo "B12 DeadlineWait micro: available ($(deadlinewait_class), steps micro-deadlinewait-*)"
   else
     echo "B12 DeadlineWait micro: not available yet (no DeadlineWait benchmark class); steps micro-deadlinewait-* skip themselves"
   fi
@@ -96,7 +100,7 @@ Recommended (from the repository root, in WSL2 Ubuntu, clone under \$HOME, Docke
   bash benchmarks/run-quiet-host.sh --smoke          # prove the wiring, about 40 minutes, results in ~/quiet-host-runs/<time>-smoke
   bash benchmarks/run-quiet-host.sh                  # the real run, about 16 hours; Ctrl-C stops cleanly
   bash benchmarks/run-quiet-host.sh --resume         # after a stop, a crash or a reboot: continues where it stopped
-Over two nights: --skip matrix (about 4 hours), then --resume (about 12 hours).
+Over two nights: --skip matrix (about 4.5 hours), then --resume (about 12 hours).
 Then send back the .tar.gz the last line names. Keep the WSL window open all night: a closed window stops the run like
 a Ctrl-C (closing the last one can stop the whole distro); --resume continues it.
 
@@ -323,8 +327,8 @@ on_interrupt() {
     say "stopping the benchmark containers"; docker compose -f "$compose" down -v > /dev/null 2>&1 || true
   fi
   if [ "$dry" = 0 ]; then dotnet build-server shutdown > /dev/null 2>&1 || true; fi
-  # hostprobe.py sets a threading.Event from its SIGINT handler, which can deadlock the interpreter; a sampler of this run
-  # that survived the Ctrl-C would keep fsyncing in the background, so it is killed.
+  # hostprobe.py stops on SIGINT/SIGTERM within its 50 ms sleep slices (a 5 s alarm as watchdog); a sampler of this run
+  # that outlived its step anyway would keep fsyncing in the background, so it is killed.
   if [ "$dry" = 0 ]; then pkill -KILL -f "hostprobe.py --out $out/" 2> /dev/null || true; fi
   say "stopped; continue with: bash benchmarks/run-quiet-host.sh --out $out --resume"
   exit 130
@@ -394,11 +398,12 @@ step_preflight() {
     echo "          dotnet --list-sdks has 10.x and 11.x and --list-runtimes has 10.x and 11.x (else hint or --install-sdks),"
     echo "          docker info and docker compose on Docker Engine (refuses Docker Desktop, also when it runs on Windows),"
     echo "          compose images present (else pulled), python3, ${min_free_gb} GB free,"
-    echo "          no other dotnet process (pgrep -af dotnet), nproc >= 5 for P09 Threads=4"
+    echo "          no other dotnet process (pgrep -af dotnet, exited ones ignored), nproc >= 9 for P09 Threads=8"
     [ "$install_sdks" = 1 ] && install_sdks_now
     x mkdir -p "$dir"
     x bash benchmarks/Outbox.Gates/host.sh check
     x "$py" -B -m unittest discover -s "$here"
+    x "$py" -B -m unittest discover -s benchmarks/Outbox.Micro
     x timeout -k 10 $((probe_seconds + 60)) "$py" -B "$here/hostprobe.py" --out "$dir/hostprobe.csv" --probe-dir "$dir" \
       --duration "$probe_seconds"
     x "$py" -B "$here/hostprobe.py" --summarize "$dir/hostprobe.csv"
@@ -463,11 +468,16 @@ step_preflight() {
   [ "$free_gb" -ge "$min_free_gb" ] || refuse "only ${free_gb} GB free under $out; the programme writes about 30 GB (arm builds, lane B reports)"
   local cores
   cores=$(nproc)
-  [ "$cores" -ge 5 ] || warn "nproc is $cores: micro.py marks P09 Threads=4 oversubscribed below 5 cores"
+  # micro.py's CONTENDED rule: a case of N threads needs N + 1 cores, else it is reported oversubscribed and not judged.
+  [ "$cores" -ge 9 ] || warn "nproc is $cores: micro.py marks P09 Threads=8 oversubscribed below 9 cores (Threads=4 below 5)"
   # Build servers left by an earlier build are this script's to stop; any other dotnet process is the owner's to close.
   dotnet build-server shutdown > /dev/null 2>&1 || true
   local others
   others=$(pgrep -af dotnet || true)
+  # matrix.py's rule: an exited, unreaped process ("[dotnet] <defunct>") does not count. pgrep runs first, so the filter's
+  # own command line is not in its output.
+  others=$(printf '%s\n' "$others" | "$py" -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import matrix
+print("\n".join(matrix.live_dotnet(sys.stdin.read())))' "$here")
   [ -z "$others" ] || refuse "other dotnet processes run (matrix.py refuses them too; close them, e.g. an IDE in WSL):
 $others"
 
@@ -481,13 +491,16 @@ $others"
   fi
   echo "CPU governor: $(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2> /dev/null || echo 'not exposed (WSL hides it; the Windows power plan applies)')"
 
-  echo "harness unit tests (matrix, analysis, statistics):"
+  echo "harness unit tests (matrix, verifier, analysis, statistics; micro.py):"
   if "$py" -B -m unittest discover -s "$here" > "$dir/unittest.txt" 2>&1; then grep -E '^(Ran |OK)' "$dir/unittest.txt" | tr '\n' ' '; echo
   else tail -20 "$dir/unittest.txt"; refuse "the harness's unit tests fail ($dir/unittest.txt)"; fi
+  if "$py" -B -m unittest discover -s benchmarks/Outbox.Micro > "$dir/unittest-micro.txt" 2>&1; then
+    grep -E '^(Ran |OK)' "$dir/unittest-micro.txt" | tr '\n' ' '; echo
+  else tail -20 "$dir/unittest-micro.txt"; refuse "micro.py's unit tests fail ($dir/unittest-micro.txt)"; fi
 
   echo "quietness probe, $probe_seconds s (hostprobe.py: steal, I/O pressure, an independent fsync probe)"
-  # In the background, under timeout: a Ctrl-C does not reach it (its SIGINT handler can hang the interpreter), this
-  # step's shell dies in `wait` at once, and the trap kills the sampler; timeout ends it should it outlive its duration.
+  # In the background, under timeout: on a Ctrl-C this step's shell returns from `wait` at once and the trap kills the
+  # sampler; timeout ends it should it outlive its duration.
   timeout -k 10 $((probe_seconds + 60)) "$py" -B "$here/hostprobe.py" --out "$dir/hostprobe.csv" --probe-dir "$dir" \
     --duration "$probe_seconds" &
   wait "$!"
@@ -519,7 +532,7 @@ EOF
     echo "commit $commit$dirty, host class $host_class, smoke $smoke, force $force"
     echo "$verdict"
     for line in "${warnings[@]}"; do echo "WARNING: $line"; done
-    echo "details: host-info.txt, host-check.txt, hostprobe.csv, hostprobe-summary.json, unittest.txt"
+    echo "details: host-info.txt, host-check.txt, hostprobe.csv, hostprobe-summary.json, unittest.txt, unittest-micro.txt"
   } > "$dir/preflight.txt"
   cp "$dir/preflight.txt" "$out/preflight.txt"
   if [ "$refused" = 1 ]; then echo "preflight refused; see above" >&2; return 1; fi
@@ -533,7 +546,7 @@ micro_filters() {  # micro_filters ITEM: the --filter patterns of an item (two a
       p08) echo '*.P08_*.Control *.P08_*.WakeEvent' ;;
       p09) echo '*.P09_*.Control *.P09_*.LinkedPool' ;;
       n26) echo '*.N26_*.Control *.N26_*.MutexSlim *.N26_*.MutexSlimDirect' ;;
-      deadlinewait) echo '*DeadlineWait*' ;;
+      deadlinewait) echo '*DeadlineWait*.Control *DeadlineWait*.DeadlineWait' ;;
     esac
   else
     case $1 in
@@ -596,23 +609,16 @@ step_matrix() {  # step_matrix SESSION_DIR ARGS... (matrix.py options; resuming 
   x mkdir -p "$dir"
   services_up
   build_servers_down
-  local rc=0 try
-  for try in 1 2 3; do
-    rc=0
-    if [ "$dry" = 1 ]; then
-      x "$py" -B "$here/matrix.py" --out "$dir" --src "$repo" --commit "$commit$dirty" "${seedargs[@]}" "${args[@]}"; break
-    fi
+  # matrix.py's own preflight refuses while another dotnet process runs; it ignores exited, unreaped ones ("[dotnet]
+  # <defunct>", as build nodes leave right after the arm builds), so no retry is needed here.
+  local rc=0
+  if [ "$dry" = 1 ]; then
+    x "$py" -B "$here/matrix.py" --out "$dir" --src "$repo" --commit "$commit$dirty" "${seedargs[@]}" "${args[@]}"
+  else
     "$py" -B "$here/matrix.py" --out "$dir" --src "$repo" --commit "$commit$dirty" "${seedargs[@]}" "${args[@]}" \
       2> "$dir/matrix-stderr.last" || rc=$?
     cat "$dir/matrix-stderr.last" >&2; cat "$dir/matrix-stderr.last" >> "$dir/matrix-stderr.txt"
-    # matrix.py refuses to measure while pgrep finds a dotnet process, and that includes "[dotnet] <defunct>": build
-    # processes that exited but were not reaped yet. Seen once right after the arm builds; a retry resumes the session.
-    if [ "$rc" = 1 ] && [ "$try" -lt 3 ] && grep -q 'another dotnet process runs' "$dir/matrix-stderr.last" \
-       && ! pgrep -af dotnet | grep -qv '<defunct>'; then
-      echo "matrix.py saw only exited (defunct) dotnet processes; trying again in 15 s"; sleep 15; continue
-    fi
-    break
-  done
+  fi
   build_servers_down
   services_down
   if [ "$rc" = 3 ]; then echo "matrix.py found $dir/STOP and stopped after its current run" >&2; return 3; fi
@@ -669,57 +675,38 @@ step_analysis() {
     echo "no matrix session in $out; analysing the committed snapshot $snapshot instead (read only, output to $dir)"
     sessions=("$repo/$snapshot")
   fi
-  local failed=0 name skipc bad
+  local failed=0 name
   for s in "${sessions[@]}"; do
     name=$(basename "$s")
     case $s in "$out"/3-laneb/*) name=laneb-$name ;; esac
     x mkdir -p "$dir/$name"
-    skipc=(); [ -d "$s/laneC" ] || [ "$s" = "$out/2-matrix/main" ] || skipc=(--skip-lane-c)
     echo "== $s"
     if [ "$dry" = 1 ]; then
-      x "$py" -B "$here/verify_arms.py" "$s" "${skipc[@]}"
+      x "$py" -B "$here/verify_arms.py" "$s"
       x "$py" -B "$here/analyze.py" "$s" --out "$dir/$name/analyze-exact.md"
       x "$py" -B "$here/reanalyze.py" "$s" --clean s2c
       continue
     fi
-    if "$py" -B "$here/verify_arms.py" "$s" "${skipc[@]}" > "$dir/$name/verify-arms.txt" 2>&1; then
+    # Strict: verify_arms.py reads each session's shape from its session.json and matrix.log (the B13 schedules, arm
+    # subsets, n10-shared#2, the roll-forward arms, null and soak sessions), so any mismatch fails the step.
+    if "$py" -B "$here/verify_arms.py" "$s" > "$dir/$name/verify-arms.txt" 2>&1; then
       echo "verify_arms: $(tail -1 "$dir/$name/verify-arms.txt")"
     else
-      # verify_arms.py predates matrix.py's current schedule: it expects the seven arms built for lanes A, B and C (check
-      # 1 and 4), no n10-shared#2 or roll-forward runs (check 2: "no build-time arm check") and round orders from a plain
-      # shuffle of the seven (check 3), and a resumed session's "present, kept" fails check 4. So on every new session
-      # those four checks fail by design; matrix.py itself stops a session on an arm mismatch (exit 2). What still fails
-      # the step: an arm check whose content does not match the arm table, matrix.log lines that differ from
-      # runs.jsonl, or the working-tree check; with --smoke nothing does (its sessions are lane B soak runs, whose log
-      # lines the verifier does not parse).
-      bad=$(sed -n 's/^- \([^:]*\):.*MISMATCH.*/\1/p' "$dir/$name/verify-arms.txt" | sort -u | tr '\n' ';')
-      if [ "$smoke" = 0 ] && { grep -qE '^    arm check ' "$dir/$name/verify-arms.txt" \
-         || [[ ";$bad" == *";matrix.log run lines;"* || ";$bad" == *";working tree;"* ]]; }; then
-        echo "verify_arms reports a mismatch: $dir/$name/verify-arms.txt"; tail -5 "$dir/$name/verify-arms.txt"; failed=1
-      else
-        echo "verify_arms: informational only (${bad%;} fail by design: the verifier predates the B13 schedule, arm" \
-          "subsets and soak runs) ($dir/$name/verify-arms.txt)"
-      fi
+      echo "verify_arms FAILED: $dir/$name/verify-arms.txt"; grep -E 'MISMATCH|^    |FAILED|Error' "$dir/$name/verify-arms.txt" | head -20
+      failed=1
     fi
     if "$py" -B "$here/analyze.py" "$s" --out "$dir/$name/analyze-exact.md" > /dev/null 2> "$dir/$name/analyze.err"; then
       echo "analyze.py: $dir/$name/analyze-exact.md"
     else
       echo "analyze.py failed: $dir/$name/analyze.err"; tail -5 "$dir/$name/analyze.err"; failed=1
     fi
+    # A section that does not apply to a session prints "not applicable: <reason>" and exits 0; a section that raises is
+    # written as such, its traceback goes to reanalyze.err and the exit is 1, which fails the step (a harness bug).
     if "$py" -B "$here/reanalyze.py" "$s" --clean s2c > "$dir/$name/reanalyze-s2c.md" 2> "$dir/$name/reanalyze.err"; then
       echo "reanalyze.py: $dir/$name/reanalyze-s2c.md"
     else
-      # reanalyze.py is written for the main session; on a session without lane B, or with one arm, some sections fail
-      # (an empty max() or runs test). Then each section runs alone, so the ones that apply are still written.
-      local section ok=0 broken=""
-      : > "$dir/$name/reanalyze-s2c.md"
-      for section in 1 2 2b 3 4 4b 4c 5; do
-        if "$py" -B "$here/reanalyze.py" "$s" --clean s2c --only "$section" >> "$dir/$name/reanalyze-s2c.md" \
-             2>> "$dir/$name/reanalyze.err"; then ok=$((ok + 1))
-        else broken+="$section "; printf '\n> Section %s: reanalyze.py failed on this session (reanalyze.err).\n\n' "$section" >> "$dir/$name/reanalyze-s2c.md"; fi
-      done
-      echo "reanalyze.py: $dir/$name/reanalyze-s2c.md, $ok of 8 sections; failed on this session: ${broken:-none} (reanalyze.err)"
-      [ "$ok" -gt 0 ] || failed=1
+      echo "reanalyze.py failed: $dir/$name/reanalyze-s2c.md, $dir/$name/reanalyze.err"; tail -5 "$dir/$name/reanalyze.err"
+      failed=1
     fi
   done
 
@@ -813,13 +800,13 @@ step_package() {
       fi
     done
     echo
-    echo "## Not available yet"
+    echo "## Pending items: available or not yet"
     echo
     availability | sed 's/^/- /'
     echo
     echo "## Layout"
     echo
-    echo "- 0-preflight/: preflight.txt, host-info.txt, host-check.txt, hostprobe.csv and its summary, unittest.txt"
+    echo "- 0-preflight/: preflight.txt, host-info.txt, host-check.txt, hostprobe.csv and its summary, unittest.txt, unittest-micro.txt"
     echo "- 1-micro/<item>-<wks|srv>/: BenchmarkDotNet artifacts (results/*-report-full.json), bdn.log, host-check.txt"
     echo "- 2-matrix/<session>/, 3-laneb/notifier/: matrix.py sessions (session.json, runs.jsonl, matrix.log, laneA/B/C, arms/*/arm-check-*.json);"
     echo "  the arm builds (arms/*/bin, arms/*/obj) are left out of the archive"

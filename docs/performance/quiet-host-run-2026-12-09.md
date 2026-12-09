@@ -34,7 +34,7 @@ analysis and the archive are rebuilt from everything measured so far.
 To split the run over two nights:
 
 ```bash
-bash benchmarks/run-quiet-host.sh --skip matrix    # night 1, about 4 hours: preflight, micro, lane B, analysis, archive
+bash benchmarks/run-quiet-host.sh --skip matrix    # night 1, about 4.5 hours: preflight, micro, lane B, analysis, archive
 bash benchmarks/run-quiet-host.sh --resume         # night 2, about 12 hours: the matrix stage, then analysis and archive again
 ```
 
@@ -54,27 +54,28 @@ bash benchmarks/run-quiet-host.sh --resume         # night 2, about 12 hours: th
    or rerun with `--install-sdks`. This installs to `~/.dotnet` through `dotnet-install.sh`. Once `~/.dotnet` exists,
    both SDKs must be in it: its `dotnet` is the one the script and `matrix.py` use, and it does not see an SDK that apt
    put in `/usr/lib/dotnet`. `--install-sdks` checks `~/.dotnet` for that reason.
-4. `python3`, about 40 GB free under `$HOME`, and at least 5 cores in the VM. Fewer cores mark P09 `Threads=4` as
-   oversubscribed.
-5. No git worktree inside the checkout, and no other `dotnet` process running.
+4. `python3`, about 40 GB free under `$HOME`, and at least 9 cores in the VM. A P09 case of N threads needs N + 1 cores,
+   so fewer than 9 mark `Threads=8` oversubscribed (and fewer than 5 `Threads=4`), and `micro.py` does not judge them.
+5. No git worktree inside the checkout, and no other `dotnet` process running. Exited ones that were not reaped yet
+   (`[dotnet] <defunct>`) do not count, for the script or for `matrix.py`.
 6. Leave the source tree alone while the run is going. BenchmarkDotNet and `matrix.py` build from it.
 
 ## What it runs
 
 | Stage | Step | Estimate | What |
 |---|---|---|---|
-| 0 | `preflight` | 2 min | Checks WSL, the SDKs and runtimes, Docker and the compose images, disk, git state and host info. Runs the harness unit tests and a 60-second `hostprobe.py` quietness probe. It refuses (unless `--force`) when steal is above 1%, CPU pressure `some avg10` is above 1, another `dotnet` process runs, or a worktree is nested. Writes `preflight.txt`, which benchmark-rules.md requires next to the results |
+| 0 | `preflight` | 2 min | Checks WSL, the SDKs and runtimes, Docker and the compose images, disk, git state and host info. Runs the unit tests of the matrix harness and of `micro.py`, and a 60-second `hostprobe.py` quietness probe. It refuses (unless `--force`) when steal is above 1%, CPU pressure `some avg10` is above 1, another `dotnet` process runs, or a worktree is nested. Writes `preflight.txt`, which benchmark-rules.md requires next to the results |
 | 1 | `micro-p08-wks`, `-srv` | 10 + 10 min | P08: `AsyncWakeEvent` against the old channel notifier, with the A/A arm. 10 rounds in the `ci/micro-measure.sh` schedule, under workstation GC and then server GC (`--envVars DOTNET_gcServer:1`) |
-| 1 | `micro-p09-wks`, `-srv` | 10 + 10 min | P09: `LinkedPool` against `BoxPool` and `Lock`+`Stack`, at the `Threads` values the class declares (now 1 and 4), with the A/A arm. This is the LinkedPool decision (linkedpool-decision-brief-2026-12-09.md) |
+| 1 | `micro-p09-wks`, `-srv` | 20 + 20 min | P09: `LinkedPool` against `BoxPool` and `Lock`+`Stack`, at `Threads` 1, 2, 4 and 8, with the A/A arm. This is the LinkedPool decision (linkedpool-decision-brief-2026-12-09.md) |
 | 1 | `micro-n26-wks`, `-srv` | 65 + 65 min | N26: the RabbitMQ 0.9.1 send lock, with DotNext, `SemaphoreSlim`, `Own` (arm C, D1), `PooledFifo`, and the two `MutexSlim` reference arms (`MutexSlim`, `MutexSlimDirect`), at `Tasks` 1, 4 and 8 and three hold modes |
-| 1 | `micro-deadlinewait-wks`, `-srv` | 10 + 10 min | B12 `DeadlineWait` micro. It runs only if a `DeadlineWait` benchmark class exists, and is marked `not-available` otherwise |
+| 1 | `micro-deadlinewait-wks`, `-srv` | 10 + 10 min | B12 `DeadlineWait` micro, class `N29_DeadlineWait`: `Task.WaitAsync` with the `ContinueWith` abandon counter (the code before bfc0bd0), its A/A copy, `DeadlineWait`, and a plain await as the floor, each with `RunContinuationsAsynchronously` false and true. The step looks the class up and marks itself `not-available` in a checkout without it |
 | 2 | `matrix-main` | 4 h | Lanes A, B and C, all three transports, the seven arms plus `n10-shared#2` in every round (the review guide's design) |
 | 2 | `matrix-null` | 1 h 45 min | A null session, lanes A and B. Every arm label runs the reference build, which measures the rule's false-positive rate |
 | 2 | `matrix-f1-rollforward` | 1 h 15 min | F1, step 1 of N1: the n10 DLLs on .NET 11 (`n10-shared@11`, `n10-bcl@11`) beside the n10 and n11 builds, lanes A and B, NATS and Dekaf |
 | 2 | `matrix-f1-tier-on`, `-pgo-off`, `-tier-off` | 3 x 1 h | F1, step 2 of N1: lane A, NATS and Dekaf, with a 10-second minimum warm-up. Tiering as shipped, then `DOTNET_TieredPGO=0`, then `DOTNET_TieredCompilation=0` |
 | 2 | `matrix-servergc` | 1 h 45 min | Lanes A and B, all transports and arms, with server GC (`DOTNET_gcServer=1`) |
 | 3 | `laneb-notifier` | 40 min | Lane B, `n10-shared` and its A/A copy, all transports. Checks `AsyncWakeEvent` wake latency, the AMQP 1.0 `DeadlineWait` saving (about 100 B per message expected), and `BoxPool` contention (`contended / rented`) for the LinkedPool brief |
-| 4 | `analysis` | 5 min | For each session: `verify_arms.py`, `analyze.py --out` (exact rule) and `reanalyze.py --clean s2c`. Also `micro.py report` for each micro run, and a lane B table that sets this run's `n10-shared` beside the 2026-12-09 snapshot. `verify_arms.py` predates `matrix.py`'s current schedule (`n10-shared#2` in every round, stored round orders, arm subsets, roll-forward arms), so its file, runs, orders and builds checks fail on every new session by design; the step reports them as informational and fails only on an arm-check content mismatch, a `matrix.log` line mismatch or the working-tree check (`matrix.py` itself stops a session on an arm mismatch). `reanalyze.py` sections that do not apply to a session (no lane B, one arm) are marked failed in its file and the others kept |
+| 4 | `analysis` | 5 min | For each session: `verify_arms.py`, `analyze.py --out` (exact rule) and `reanalyze.py --clean s2c`. Also `micro.py report` for each micro run, and a lane B table that sets this run's `n10-shared` beside the 2026-12-09 snapshot. `verify_arms.py` reads each session's shape from its `session.json` and `matrix.log` (the B13 schedules, arm subsets, `n10-shared#2`, the roll-forward arms, null and soak sessions) and is strict: any mismatch fails the step. `reanalyze.py` prints `not applicable: <reason>` for a section that does not fit a session (no lane B, one arm, a soak session); a section that raises is written as failed, and that fails the step too |
 | 5 | `package` | 5 min | `MANIFEST.md` (commit, SDKs, host, step status and timings) and `<results>.tar.gz` next to the results folder. Arm builds are left out |
 
 The total is about 16 hours, of which the matrix stage takes about 12. The 2026-12-09 matrix session alone took 3 h 40
@@ -82,7 +83,8 @@ min. Each matrix step starts fresh containers (`docker compose down -v`, then `u
 2026-12-09 session) and stops them afterwards. Micro steps run with the containers stopped.
 
 Not available yet, so listed and not run: B18 `RuntimeAsyncWindowBenchmarks`, the B23 task-like builder probe, and an
-A/A arm for N26. `benchmarks/remaining-runs.sh o1|capacity` also waits for a Linux host but is outside this programme.
+A/A arm for N26. The B12 `DeadlineWait` micro is available now (`N29_DeadlineWait`) and runs in stage 1.
+`benchmarks/remaining-runs.sh o1|capacity` also waits for a Linux host but is outside this programme.
 
 ## Stopping
 
@@ -97,7 +99,7 @@ The script ends with `send back: ~/quiet-host-runs/<time>.tar.gz`. Copy that fil
 `cp ~/quiet-host-runs/<time>.tar.gz* /mnt/c/Users/<you>/Downloads/`, then attach both. The archive holds:
 
 - `MANIFEST.md`, `preflight.txt`, `status.tsv`, `timeline.txt`, and `logs/<step>.log`
-- `0-preflight/`: host info, `host.sh check`, the probe CSV and its summary
+- `0-preflight/`: host info, `host.sh check`, the probe CSV and its summary, the unit test output
 - `1-micro/<item>-<wks|srv>/`: BenchmarkDotNet results
 - `2-matrix/<session>/` and `3-laneb/notifier/`: full `matrix.py` sessions (`session.json`, `runs.jsonl`,
   `matrix.log`, lane A, B and C results, and arm checks)

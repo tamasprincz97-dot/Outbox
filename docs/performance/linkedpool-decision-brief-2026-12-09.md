@@ -107,7 +107,7 @@ In steady state none of the first four allocates. The P09 `Allocated` column is 
 - One operation is one rent and one return on **each** of `Threads` threads, all on one shared pool, repeated
   `Rows` = 1,024 times per invocation (`OperationsPerInvoke = Rows`). The reported ns is the wall time of one such
   round, not per thread.
-- `[Params(1, 4)] Threads`. When Threads > 1, the extra threads are long-lived workers released by a `Barrier` (as in
+- `[Params(1, 2, 4, 8)] Threads` (1 and 4 until 2026-12-09; the results below ran at 1 and 4). When Threads > 1, the extra threads are long-lived workers released by a `Barrier` (as in
   N27), so the measurement contains no thread start-up. The pool is warmed with one item per thread, so a measured rent
   never allocates.
 - Arms: `Control` = `BoxPool<Item>` (baseline, with its counters). `ControlAgain` = the same code again (the A/A arm,
@@ -291,7 +291,7 @@ python3 benchmarks/Outbox.Micro/micro.py report results/p09-servergc results/p09
 Read in the report: the P09 rows at `Threads=4` (`LinkedPool` and `LockStack` against `Control`), the calibration
 section (the A/A arm's worst movement), and whether the 4-thread case is marked oversubscribed (then the host has too
 few cores and the case says nothing). Optional: on a host with at least 17 physical cores, add `16` to
-`[Params(1, 4)]` on `P09_IntrusivePool.Threads` for the `ConcurrentBatches` 16 regime.
+`[Params(1, 2, 4, 8)]` on `P09_IntrusivePool.Threads` for the `ConcurrentBatches` 16 regime.
 
 For the end-to-end check (point 3 above), run lane B of `benchmarks/net11-runtime-async/matrix.py` on the quiet host
 with the `n10-shared` arm at the highest offered rate the host sustains. Then sum
