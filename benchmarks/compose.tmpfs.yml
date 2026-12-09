@@ -13,11 +13,13 @@ services:
     environment:
       PGDATA: /var/lib/postgresql/tmpfs/pgdata
     tmpfs:
-      - /var/lib/postgresql/tmpfs:size=12g
+      - /var/lib/postgresql/tmpfs:size=${PG_TMPFS_SIZE:-12g}
     # A command override replaces the whole list, so this repeats the base command line. WAL is kept only as far as
-    # max_wal_size needs, because every retained segment uses the container's memory.
+    # max_wal_size needs, because every retained segment uses the container's memory. PG_MAX_WAL_SIZE sets it; the
+    # MemoryLadder phase of run-quiet-session.ps1 raises it for its higher rates.
     command: ["-c", "config_file=/etc/postgresql/postgresql.conf", "-c", "checkpoint_timeout=${PG_CHECKPOINT_TIMEOUT:-30min}",
-      "-c", "track_wal_io_timing=${PG_TRACK_WAL_IO_TIMING:-off}", "-c", "wal_keep_size=0", "-c", "max_wal_size=4GB"]
-    # The tmpfs pages count against the container's memory limit.
-    mem_limit: 16g
-    memswap_limit: 16g
+      "-c", "track_wal_io_timing=${PG_TRACK_WAL_IO_TIMING:-off}", "-c", "wal_keep_size=0", "-c", "max_wal_size=${PG_MAX_WAL_SIZE:-4GB}"]
+    # The tmpfs pages count against the container's memory limit. PG_TMPFS_SIZE and PG_MEM_LIMIT set the two; the
+    # MemoryLadder phase lowers the limit to 14g so RabbitMQ in memory fits beside it.
+    mem_limit: ${PG_MEM_LIMIT:-16g}
+    memswap_limit: ${PG_MEM_LIMIT:-16g}
