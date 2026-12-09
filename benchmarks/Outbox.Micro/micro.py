@@ -112,6 +112,10 @@ ITEMS = {
     # Informational: diagnostic for Stage 1 (docs/performance/protopromise-stage1-plan-2026-12-07.md); the end-to-end
     # totals decide adoption.
     "P07": ("Stage 1: what a scheduled resume costs the pooling and the shared-pool ValueTask builders", "informational"),
+    # ProtoPromise adoption, 2026-12-09 (docs/performance/protopromise-adoption-candidates-2026-12-09.md). P08 shipped on its
+    # allocation (about 98 B less per worker wake); its time is for the owner's Linux run. P09's pool is not wired in.
+    "P08": ("ProtoPromise adoption: the notifier's wait on an auto-reset event instead of a bounded channel", "applied"),
+    "P09": ("ProtoPromise adoption: an intrusive spin-locked pool instead of a locked array or stack", "informational"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
@@ -121,7 +125,7 @@ INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
-CONTENDED = {"N25": "Threads", "N27": "Threads"}
+CONTENDED = {"N25": "Threads", "N27": "Threads", "P09": "Threads"}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"
