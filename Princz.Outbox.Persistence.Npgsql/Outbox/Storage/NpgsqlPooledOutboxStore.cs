@@ -27,6 +27,7 @@ public sealed class NpgsqlPooledOutboxStore : NpgsqlOutboxStore, IOutboxDispatch
 
     // The store is its own session, so a batch costs no session object.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private protected override async ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct) =>
         (await OpenAsync(ct), this);
 

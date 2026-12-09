@@ -32,6 +32,13 @@ internal static partial class Program
             return 0;
         }
 
+        // Prints how this build lowered its async methods and exits; needs no broker or database.
+        if (args is ["--arm-check"])
+        {
+            Console.WriteLine(Outbox.Net11RuntimeAsync.ArmCheck.Json());
+            return 0;
+        }
+
         var settings = Settings.Parse(args);
         IOutboxSerializer serializer = settings.Codec == "json"
             ? SystemTextJsonOutboxSerializer.CreateSourceGenerated(new JsonSerializerOptions(JsonSerializerDefaults.Web),

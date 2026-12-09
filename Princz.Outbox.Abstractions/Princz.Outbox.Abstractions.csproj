@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>$(OutboxTargetFramework)</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>Princz.Outbox</RootNamespace>
@@ -19,5 +19,8 @@
 
   <ItemGroup>
     <PackageReference Include="ByteAether.Ulid" />
+    <!-- [RuntimeAsyncMethodGeneration] and its arguments; Princz.Outbox compiles the same files. -->
+    <Compile Include="../Princz.Outbox/Threading/OutboxAsyncLowering.cs" Link="Threading/OutboxAsyncLowering.cs" />
+    <Compile Include="../Princz.Outbox/Threading/RuntimeAsyncMethodGenerationAttribute.cs" Link="Threading/RuntimeAsyncMethodGenerationAttribute.cs" />
   </ItemGroup>
 </Project>

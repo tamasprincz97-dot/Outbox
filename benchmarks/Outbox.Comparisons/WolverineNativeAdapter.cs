@@ -92,6 +92,7 @@ internal sealed class WolverineNativeAdapter(NpgsqlDataSource db, WolverineNativ
         return rows;
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(Princz.Outbox.OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         if (mode == WolverineNativeMode.Pass)

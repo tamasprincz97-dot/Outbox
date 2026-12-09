@@ -69,6 +69,7 @@ public sealed class OutboxDispatcher(
     /// drain can start other lanes on them while this batch publishes.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal async ValueTask<OutboxDispatchResult> DispatchAsync(OutboxReadLane lane, OutboxChainedRead? chain,
         IOutboxFullReadObserver? fullRead, CancellationToken ct)
     {
@@ -418,6 +419,7 @@ public sealed class OutboxDispatcher(
     /// or everything has started. Any finished publish frees its place, so a slow message holds back only itself.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PublishInWindowAsync(IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
         CancellationToken publishToken, CancellationToken abandonToken)
     {
@@ -452,6 +454,7 @@ public sealed class OutboxDispatcher(
     /// like a single publish's.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PublishBatchAsync(IOutboxBatchPublisher batchPublisher, IReadOnlyList<OutboxStoredMessage> batch,
         PublishResult[] results, CancellationToken publishToken, CancellationToken abandonToken)
     {
@@ -677,6 +680,7 @@ public sealed class OutboxDispatcher(
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PublishAtAsync(int index, IReadOnlyList<OutboxStoredMessage> batch, PublishResult[] results,
         bool alone, CancellationToken publishToken, CancellationToken abandonToken)
     {

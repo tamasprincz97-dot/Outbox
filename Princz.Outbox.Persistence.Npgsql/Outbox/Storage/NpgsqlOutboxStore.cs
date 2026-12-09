@@ -36,6 +36,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 
     /// <summary>An open connection the caller disposes, which gives it back to its pool.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private protected async ValueTask<NpgsqlConnection> OpenAsync(CancellationToken ct)
     {
         if (_dataSource is not null) return await _dataSource.OpenConnectionAsync(ct);
@@ -160,6 +161,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     private protected abstract ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -218,6 +220,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <remarks><paramref name="external"/> is set per row read, at the row's index in <paramref name="batch"/>: whether its
     /// content is stored out of line (above <see cref="InlineLimit"/>).</remarks>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask ReadMessagesAsync(NpgsqlDataReader reader, OutboxMessageBatch batch, CancellationToken ct, bool onRow = false,
         bool[]? external = null)
     {
@@ -251,6 +254,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IReadOnlyList<OutboxDeadLetter>> GetDeadLettersAsync(int limit, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -276,6 +280,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<int> ReplayAsync(Guid id, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -297,6 +302,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 
     /// <summary>The oldest dispatchable message and the dead-letter count, in one query over the lane and dead-letter indexes.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxBacklog> GetBacklogAsync(CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -311,6 +317,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
 
     /// <inheritdoc/>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxPurged> PurgeAsync(DateTime processedBefore, DateTime failedBefore, DateTime inboxBefore,
         int batchSize, CancellationToken ct = default)
     {
@@ -439,6 +446,7 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// the deleted ids, and the largest is the next batch's resume-after id ($4). The inbox purge has neither.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask<int> PurgeAsync(NpgsqlConnection connection, string sql, DateTime cutoff, int batchSize, Guid? bound,
         CancellationToken ct)
     {

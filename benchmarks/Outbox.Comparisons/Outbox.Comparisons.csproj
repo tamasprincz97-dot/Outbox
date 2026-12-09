@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
+    <OutputType>Exe</OutputType><TargetFramework>$(OutboxTargetFramework)</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable>
     <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally><RunAnalyzers>false</RunAnalyzers><NuGetAudit>false</NuGetAudit>
   </PropertyGroup>
   <PropertyGroup Condition="'$(CommandPoolFeed)' != ''">
@@ -11,6 +11,11 @@
   <ItemGroup><GlobalPackageReference Remove="@(GlobalPackageReference)" /></ItemGroup>
   <ItemGroup>
     <Content Include="erickson-schema.sql" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The runtime-async switches (Directory.Build.targets): this host sees no internals of Princz.Outbox, so it compiles
+         its own copy of the polyfill; ArmCheck reports the lowering of the loaded assemblies. -->
+    <Compile Include="../../Princz.Outbox/Threading/OutboxAsyncLowering.cs" Link="Shared/OutboxAsyncLowering.cs" />
+    <Compile Include="../../Princz.Outbox/Threading/RuntimeAsyncMethodGenerationAttribute.cs" Link="Shared/RuntimeAsyncMethodGenerationAttribute.cs" />
+    <Compile Include="../net11-runtime-async/ArmCheck.cs" Link="Shared/ArmCheck.cs" />
     <PackageReference Include="EricksonLopez.Outbox.Storage.PostgreSql" Version="3.0.0" />
     <PackageReference Include="SlimMessageBus.Host.Outbox.PostgreSql" Version="3.5.0" />
     <PackageReference Include="WolverineFx.Postgresql" Version="6.59.1" />

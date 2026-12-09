@@ -62,6 +62,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     internal NpgsqlConnection Connection => connection;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         CancellationToken ct = default)
     {
@@ -94,6 +95,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     /// eligible row this batch keeps them and ends the empty transaction when it is disposed.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         int batchSize, CancellationToken ct = default)
     {
@@ -220,6 +222,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _state, Disposed) == Disposed) return;
@@ -240,6 +243,7 @@ internal sealed class NpgsqlOutboxReadBatch(NpgsqlConnection connection, NpgsqlT
 
     /// <summary>Ends the transaction and gives the connection back; a connection whose rollback failed is not reused.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask EndAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         IOutboxDispatchSession session, bool reusable)
     {

@@ -44,6 +44,7 @@ internal sealed class OutboxWriterLifetime
     /// is running.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal async ValueTask<bool> BeginDisposeAsync()
     {
         while (true)

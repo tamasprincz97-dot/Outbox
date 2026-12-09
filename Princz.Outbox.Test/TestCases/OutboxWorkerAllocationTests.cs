@@ -189,6 +189,7 @@ public sealed class OutboxWorkerAllocationTests
         private Batch Next() => Interlocked.Decrement(ref _fullReads) >= 0 ? _full : _partial;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private async ValueTask<IOutboxReadBatch> ReadLaterAsync()
         {
             await Task.Yield();
@@ -215,6 +216,7 @@ public sealed class OutboxWorkerAllocationTests
             }
 
             [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
             private static async ValueTask<OutboxSavedOutcomes> SaveLaterAsync(OutboxSavedOutcomes saved)
             {
                 await Task.Yield();

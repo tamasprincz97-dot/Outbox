@@ -15,6 +15,13 @@ internal static class Program
 
         if (args.Length > 0 && args[0] == "uuid-order") return Utils.UuidOrderProbe.RunAsync(args[1..]).GetAwaiter().GetResult();
 
+        // The .NET 11 runtime-async lane C: how this build lowered its async methods, then exit.
+        if (args is ["arm-check"])
+        {
+            Console.WriteLine($"{{\"arm\":{(global::Outbox.Net11RuntimeAsync.ArmCheck.Json(indented: false))},\"cases\":{Micro.RuntimeAsyncBenchmarks.Lowerings()}}}");
+            return 0;
+        }
+
         if (args.Length == 1 && args[0] == "async-lock-check")
         {
             Micro.PooledFifoAsyncLock.CheckAsync().GetAwaiter().GetResult();

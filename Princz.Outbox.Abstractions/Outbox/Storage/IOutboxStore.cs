@@ -61,6 +61,7 @@ public interface IOutboxReadBatch : IAsyncDisposable
     /// </remarks>
     // Pooled: a store that keeps the default pays no box per batch when its save suspends.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     async ValueTask<OutboxSavedAndNext> SaveAndReadNextAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
         int batchSize, CancellationToken ct = default) => new(await SaveAsync(confirmed, failures, ct), null);
 }

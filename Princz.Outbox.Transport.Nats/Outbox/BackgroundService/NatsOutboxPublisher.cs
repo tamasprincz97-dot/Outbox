@@ -128,6 +128,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     /// <see cref="OutboxPublishStatus.Outage"/> for every message.
     /// </remarks>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
         int maxInFlight, CancellationToken ct = default)
     {
@@ -188,7 +189,12 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
     /// A single publish: checks the token, counts itself in flight and leaves on every exit, in this one state machine. A
     /// batch send is counted by its batch.
     /// </param>
+#if OUTBOX_PUBLISHER_BCL
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+#else
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+#endif
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PublisherRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> SendAsync(OutboxStoredMessage message, bool counted, CancellationToken ct)
     {
         if (counted)

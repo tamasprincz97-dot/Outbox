@@ -20,6 +20,7 @@ public sealed class EFCoreOutboxUnitOfWorkProvider<T>(
     private readonly TimeSpan? _maxIdAge = maxIdAge;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWorkAsync(CancellationToken ct = default)
     {
         var context = await _dbFactory.CreateDbContextAsync(ct);

@@ -16,6 +16,7 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
     private readonly NpgsqlDataSource _dataSource = dataSource;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
         var connection = await _dataSource.OpenConnectionAsync(ct);
@@ -47,6 +48,7 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId,
         CancellationToken ct = default)
     {
@@ -118,6 +120,7 @@ internal sealed class NpgsqlInboxRepository(NpgsqlDataSource dataSource, int? lo
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         public async ValueTask DisposeAsync()
         {
             if (_disposed)

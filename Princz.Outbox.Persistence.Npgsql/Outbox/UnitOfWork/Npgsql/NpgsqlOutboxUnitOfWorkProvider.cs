@@ -48,6 +48,7 @@ public sealed class NpgsqlOutboxUnitOfWorkProvider(
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IOutboxUnitOfWork> CreateUnitOfWorkAsync(CancellationToken ct = default)
     {
         NpgsqlConnection? connection = null;

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Outbox.Net11RuntimeAsync;
 using Princz.Outbox.Threading;
 
 namespace Outbox.EndToEnd;
@@ -12,11 +13,14 @@ internal static partial class Program
     private sealed record WindowCounts(int Offered, int ProducerCommitted, int FirstHandlerEntries, int BusinessCommitted,
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
-    // The shared-pool builder's counters (Stage 1) and the GC's counts, read together at the edges of the measured window.
-    private sealed record RunSnapshot(BoxPoolSnapshot BoxPools, int Gen0, int Gen1, int Gen2, TimeSpan GcPause)
+    // The shared-pool builder's counters (Stage 1), the GC's counts and the whole process's CPU time and allocated bytes
+    // (the .NET 11 runtime-async plan), read together at the edges of the measured window.
+    private sealed record RunSnapshot(BoxPoolSnapshot BoxPools, int Gen0, int Gen1, int Gen2, TimeSpan GcPause, TimeSpan Cpu,
+        long AllocatedBytes)
     {
         public static RunSnapshot Take() => new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
-            GC.CollectionCount(2), GC.GetTotalPauseDuration());
+            GC.CollectionCount(2), GC.GetTotalPauseDuration(), Process.GetCurrentProcess().TotalProcessorTime,
+            GC.GetTotalAllocatedBytes(true));
     }
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
@@ -216,6 +220,18 @@ internal static partial class Program
                 gen2 = afterFinal.Gen2 - afterWarmup.Gen2,
                 pauseMs = (afterFinal.GcPause - afterWarmup.GcPause).TotalMilliseconds
             },
+            // The whole process (producers, Npgsql, inbox, consumers, dispatcher) between the same two points, so a change in
+            // the publishers alone is diluted by everything else.
+            cpu = new
+            {
+                cpuMs = (afterFinal.Cpu - afterWarmup.Cpu).TotalMilliseconds,
+                allocatedBytes = afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes,
+                cpuMicrosecondsPerMessage = admitted.Length == 0 ? (double?)null
+                    : (afterFinal.Cpu - afterWarmup.Cpu).TotalMicroseconds / admitted.Length,
+                allocatedBytesPerMessage = admitted.Length == 0 ? (double?)null
+                    : (double)(afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes) / admitted.Length
+            },
+            arm = ArmCheck.Collect(),
             dispatchTrace = dispatchTrace is null ? null : new
             {
                 dispatchTrace.SampleEvery,

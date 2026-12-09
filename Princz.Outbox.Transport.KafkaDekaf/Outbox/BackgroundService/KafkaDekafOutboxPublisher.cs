@@ -230,7 +230,12 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// The client has copied the content when this call completes, so nothing reads the message's memory after it.
     /// </summary>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
+#if OUTBOX_PUBLISHER_BCL
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+#else
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+#endif
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PublisherRuntimeAsync)]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -276,6 +281,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// also when that one's caller stopped waiting, so each record is alone in its Kafka record batch.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> PublishOneAtATimeAsync(OutboxStoredMessage message, CancellationToken ct)
     {
         try { await _alone.WaitAsync(ct); }
@@ -301,6 +307,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// </remarks>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> was canceled before the call; nothing was sent.</exception>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask PublishBatchAsync(IReadOnlyList<OutboxStoredMessage> messages, Memory<OutboxPublishResult> results,
         int maxInFlight, CancellationToken ct = default)
     {
@@ -481,6 +488,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// wins, <see cref="PublishBatchAsync"/> becomes that window.
     /// </remarks>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask FlushAsync(CancellationToken ct)
     {
         try { await _producer.FlushAsync(ct); }
@@ -498,6 +506,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
 
     /// <summary>Waits until the client has appended the record or given its failure to the handler. By its contract this never fails.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask AppendedAsync(ValueTask pending, KafkaDekafDeliveryWaiter waiter)
     {
         try { await pending; }
@@ -510,6 +519,7 @@ public sealed class KafkaDekafOutboxPublisher : IOutboxBatchPublisher, IAsyncDis
     /// is kept for <see cref="RetryAfter"/>, so the sends that wait behind a failed start share its result.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult?> StartAsync(CancellationToken ct)
     {
         if (Volatile.Read(ref _startFailed) is { IsRecent: true } recent) return recent.Result;

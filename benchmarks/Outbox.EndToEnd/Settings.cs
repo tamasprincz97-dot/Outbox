@@ -10,6 +10,7 @@ internal static partial class Program
     {
         public const string Help = """
             Outbox.EndToEnd
+              --arm-check  (alone: print the build's async lowering as JSON and exit, no broker needed)
               --broker rabbitmq|rabbitmq-amqp10|kafka|kafka-dekaf|jetstream
               --inbox npgsql|ef|ef-pooled|ef-raw --inbox-lock-timeout-ms N
               --codec json|messagepack [--bytes 512..16384 | --payload-file path] --messages 1000 --warmup 100

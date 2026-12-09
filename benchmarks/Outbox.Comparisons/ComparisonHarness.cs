@@ -72,6 +72,8 @@ internal static class Program
     }
     public static async Task Main(string[] args)
     {
+        // Prints how this build lowered its async methods and exits; needs no broker or database.
+        if (args is ["--arm-check"]) { Console.WriteLine(Outbox.Net11RuntimeAsync.ArmCheck.Json()); return; }
         string Arg(string key, string fallback) => Array.IndexOf(args, key) is var i && i >= 0 ? args[i + 1] : fallback;
         var samples = int.Parse(Arg("--samples", "5"));
         var iterations = int.Parse(Arg("--iterations", "40"));
@@ -80,6 +82,8 @@ internal static class Program
         if (args.Contains("--publishers", StringComparer.Ordinal) || args.Contains("--publisher-messagepack", StringComparer.Ordinal))
         {
             await PublisherComparison.Run(samples, iterations, output, args.Contains("--publisher-messagepack", StringComparer.Ordinal));
+            // The build's async lowering next to samples.json, for the .NET 11 runtime-async arm check.
+            await File.WriteAllTextAsync(Path.Combine(output, "arm.json"), Outbox.Net11RuntimeAsync.ArmCheck.Json());
             return;
         }
         if (args.Contains("--broker", StringComparer.Ordinal)) { await BrokerComparison.Run(samples, iterations, output); return; }
@@ -375,6 +379,7 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
     private Guid[] _ids = [];
     // The read opens the transaction that holds the row locks; nothing is durable until SaveAsync commits, so the complete lane holds the only commit.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask<object> ReadBatch(int batchSize, CancellationToken ct)
     {
         var batch = await _store.ReadBatchAsync(batchSize, ct: ct); var messages = batch.Messages;
@@ -384,12 +389,14 @@ internal sealed class PrinczAdapter(NpgsqlDataSource db, bool array = false, boo
         return batch;
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask CompleteBatch(object read, CancellationToken ct)
     {
         var batch = (IOutboxReadBatch)read; var count = batch.Messages.Count;
         await using (batch) if ((await batch.SaveAsync(_ids.AsMemory(0, count), default, ct)).Completed != count) Program.Fail($"{Name}: completed count");
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         if (dispatcher is not null)
@@ -432,12 +439,14 @@ internal sealed class EricksonAdapter(NpgsqlDataSource db) : Adapter(db)
         var context = new EricksonLopez.Outbox.Persistence.DbTransactionContext(tx); if (rows.Length == 1) await _repository.InsertAsync(rows[0], context); else await _repository.InsertBatchAsync(rows, context); if (commit) await tx.CommitAsync();
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask<object> ReadBatch(int batchSize, CancellationToken ct)
     {
         var messages = await _repository.FetchPendingAsync(batchSize, ct); if (messages.Count != batchSize) Program.Fail($"{Name}: acquired count"); return messages;
     }
     public override ValueTask CompleteBatch(object batch, CancellationToken ct) => _repository.MarkAsDispatchedAsync((IReadOnlyList<EricksonMessage>)batch, ct);
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         var messages = await _repository.FetchPendingAsync(batchSize, ct); if (messages.Count != batchSize) Program.Fail($"{Name}: acquired count");
@@ -467,6 +476,7 @@ internal sealed class SlimAdapter(NpgsqlDataSource db) : Adapter(db)
         catch { await svc.RollbackTransaction(); throw; }
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask<object> ReadBatch(int batchSize, CancellationToken ct)
     {
         var conn = await Db.OpenConnectionAsync(ct); var svc = new PostgreSqlTransactionService(conn, _settings);
@@ -475,12 +485,14 @@ internal sealed class SlimAdapter(NpgsqlDataSource db) : Adapter(db)
         return (conn, repo, messages);
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask CompleteBatch(object batch, CancellationToken ct)
     {
         var (conn, repo, messages) = ((NpgsqlConnection, PostgreSqlOutboxMessageRepository, IReadOnlyCollection<PostgreSqlOutboxMessage>))batch;
         await using (conn) await repo.UpdateToSent(messages, ct);
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         await using var conn = await Db.OpenConnectionAsync(ct); var svc = new PostgreSqlTransactionService(conn, _settings);
@@ -514,12 +526,14 @@ internal sealed class WolverineAdapter(NpgsqlDataSource db, bool broker = false,
         await _store.StoreOutgoingAsync(tx, rows); if (commit) await tx.CommitAsync();
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask<object> ReadBatch(int batchSize, CancellationToken ct)
     {
         var messages = await _store.Outbox.LoadOutgoingAsync(Destination); if (messages.Count != batchSize) Program.Fail($"{Name}: loaded count {messages.Count}"); return messages;
     }
     public override ValueTask CompleteBatch(object batch, CancellationToken ct) => new(_store.Outbox.DeleteOutgoingAsync(AsArray((IReadOnlyList<Envelope>)batch)));
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask Dispatch(IPublishEndpoint publisher, int batchSize, CancellationToken ct)
     {
         var messages = await _store.Outbox.LoadOutgoingAsync(Destination); if (messages.Count != batchSize) Program.Fail($"{Name}: loaded count {messages.Count}, expected {batchSize}; store {_store.GetType().Name}");
@@ -560,6 +574,7 @@ internal sealed class MassTransitAdapter(NpgsqlDataSource db, bool broker = fals
     // MassTransit has no public single poll, so this replays its delivery service's statements through its public entities.
     internal sealed record ReplicaRead(AsyncServiceScope Scope, MassTransitContext Context, IDbContextTransaction Transaction, OutboxState State, List<OutboxMessage> Messages);
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask<object> ReadBatch(int batchSize, CancellationToken ct)
     {
         var scope = _services.CreateAsyncScope(); var ctx = scope.ServiceProvider.GetRequiredService<MassTransitContext>();
@@ -572,6 +587,7 @@ internal sealed class MassTransitAdapter(NpgsqlDataSource db, bool broker = fals
         return new ReplicaRead(scope, ctx, tx, state, messages);
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public override async ValueTask CompleteBatch(object batch, CancellationToken ct)
     {
         var read = (ReplicaRead)batch;

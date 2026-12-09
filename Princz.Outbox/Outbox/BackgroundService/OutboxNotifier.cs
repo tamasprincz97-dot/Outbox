@@ -25,6 +25,7 @@ public sealed class OutboxNotifier : IOutboxNotifier
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask WaitAsync(CancellationToken ct)
     {
         await _channel.Reader.ReadAsync(ct);

@@ -59,6 +59,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
     /// the unit open.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask CommitAsync(CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
@@ -74,6 +75,7 @@ public sealed class EFCoreOutboxUnitOfWork<T>(
 
     /// <summary>Waits for a running commit to end, then releases the transaction and the context once.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask DisposeAsync()
     {
         if (!await _lifetime.BeginDisposeAsync()) return;

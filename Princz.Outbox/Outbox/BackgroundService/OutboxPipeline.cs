@@ -53,6 +53,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
     /// instead. Await the returned value exactly once.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxDispatchResult> DispatchAsync(CancellationToken ct = default)
     {
         var count = _options.Value.ConcurrentBatches;
@@ -188,6 +189,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         private bool _fullWithoutProgress;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         internal async ValueTask<OutboxDrainResult> RunAsync(OutboxWakeRelay? relay, CancellationToken ct)
         {
             _settings = pipeline._options.Value;
@@ -228,6 +230,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         /// lane while batches come back full, and the drain ends when the last lane does.
         /// </summary>
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private async ValueTask RunWaveAsync(int count)
         {
             // One read first: a partial batch without releases needs no follow-up reads. After an outage the lanes
@@ -261,6 +264,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         /// serves it. The drain ends when no lane runs; a wake still waiting then goes back to the worker.
         /// </summary>
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private async ValueTask RunRelayedAsync(int count)
         {
             _freeWakesLeft = FreeWakes;
@@ -345,6 +349,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private async ValueTask CollectEndedLanesAsync(int count)
         {
             for (var i = 0; i < count; i++)
@@ -365,6 +370,7 @@ public sealed class OutboxPipeline(IServiceScopeFactory scopeFactory, IOptions<O
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private async ValueTask RunLaneAsync(int slot, bool relayed)
         {
             var chain = _settings.ClaimWithSave ? _chains[slot] ??= new OutboxChainedRead() : null;

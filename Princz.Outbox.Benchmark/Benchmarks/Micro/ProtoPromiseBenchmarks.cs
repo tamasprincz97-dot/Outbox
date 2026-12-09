@@ -217,6 +217,7 @@ public class P01_PublishStateMachine : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PooledAt(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -226,6 +227,7 @@ public class P01_PublishStateMachine : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> PooledAtT(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -235,6 +237,7 @@ public class P01_PublishStateMachine : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> SharedAtT(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -371,6 +374,7 @@ public class P03_PublisherLayers : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> PooledPublisher(int i)
     {
         try
@@ -382,6 +386,7 @@ public class P03_PublisherLayers : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PooledChannel(int i)
     {
         await LockAsync(i);
@@ -405,6 +410,7 @@ public class P03_PublisherLayers : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> MixedPublisher(int i)
     {
         try
@@ -596,6 +602,7 @@ public class P04_CrossThreadCompletion : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask PooledAt(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -605,6 +612,7 @@ public class P04_CrossThreadCompletion : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> PooledAtT(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -614,6 +622,7 @@ public class P04_CrossThreadCompletion : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> SharedAtT(DeliverySource source, int index)
     {
         OutboxPublishResult result;
@@ -871,6 +880,7 @@ public class P07_ResumeCost : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> PooledAtT(ValueTask<OutboxPublishResult> wait, int index)
     {
         OutboxPublishResult result;
@@ -880,6 +890,7 @@ public class P07_ResumeCost : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<int> SharedAtT(ValueTask<OutboxPublishResult> wait, int index)
     {
         OutboxPublishResult result;

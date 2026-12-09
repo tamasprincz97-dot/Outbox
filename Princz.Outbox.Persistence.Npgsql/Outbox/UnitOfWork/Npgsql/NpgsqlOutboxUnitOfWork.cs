@@ -88,6 +88,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask CommitAsync(CancellationToken ct = default)
     {
         // A canceled token leaves the unit active, as it did when commits waited on a semaphore.
@@ -130,6 +131,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     /// <paramref name="content"/>, stored with the row's own format and encoding.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask WriteCopyAsync(NpgsqlConnection connection, OutboxLayoutSql sql,
         ReadOnlyMemory<OutboxContentMetadata> rows, ReadOnlyMemory<byte> content, CancellationToken ct)
     {
@@ -156,6 +158,7 @@ public sealed class NpgsqlOutboxUnitOfWork(
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask DisposeAsync()
     {
         // Waits for a commit in progress, which still writes the payloads.

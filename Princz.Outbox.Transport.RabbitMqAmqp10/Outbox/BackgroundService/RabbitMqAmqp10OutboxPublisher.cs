@@ -204,6 +204,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// replaces the call into the client.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask<RabbitMqAmqp10OutboxPublisher> CreateAsync(Func<CancellationToken, Task<IConnection>> connect,
         RabbitMqAmqp10OutboxPublisherOptions options, Func<IPublisher, IMessage, Task<PublishResult>>? send = null,
         CancellationToken ct = default)
@@ -354,7 +355,12 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         PublishCoreAsync(message, alone: true, ct);
 
     /// <summary>Both publish paths: they differ only in how they pass the gate, counted in or alone.</summary>
+#if OUTBOX_PUBLISHER_BCL
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+#else
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+#endif
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PublisherRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> PublishCoreAsync(OutboxStoredMessage message, bool alone, CancellationToken ct)
     {
         // The client ignores a canceled token and would send the message anyway.
@@ -490,6 +496,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// counts this one in. Null once it may send; otherwise what it reports, with the gate opened again.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult?> IsolateAsync(CancellationToken ct)
     {
         Task? quiet;
@@ -552,6 +559,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// sent, so it is neither charged nor an outage.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask<bool> WaitHeldBackAsync(Task other, CancellationToken ct)
     {
         try
@@ -621,6 +629,7 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
     /// An open that failed on a connection the publisher then replaced is tried once more, on the new connection.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<(Sender? Sender, FailedOpen? Failed)> OpenAsync(Link link, CancellationToken ct)
     {
         if (RecentFailure(link) is { } recent) return (null, recent);

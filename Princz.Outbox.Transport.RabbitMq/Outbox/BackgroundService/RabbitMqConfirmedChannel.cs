@@ -94,6 +94,7 @@ internal sealed class RabbitMqConfirmedChannel
     /// unless the client holds it through the message's lease.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
         string type, RabbitMqWireFormat? wire, OutboxStoredMessage message, CancellationToken ct)
     {
@@ -169,6 +170,7 @@ internal sealed class RabbitMqConfirmedChannel
     /// <paramref name="waiter"/> is null, otherwise from the publish. It holds the send lock until the frames are out.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask FinishSendAsync(ValueTask<ulong> sequence, ValueTask publishing, ConfirmWaiter? waiter, CachedString exchange,
         CachedString routingKey, string contentType, string? contentEncoding, string type, RabbitMqWireFormat? wire, OutboxStoredMessage message,
         CancellationToken ct)

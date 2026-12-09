@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>$(OutboxTargetFramework)</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RunAnalyzers>false</RunAnalyzers>
@@ -21,6 +21,7 @@
     <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMq/Princz.Outbox.Transport.RabbitMq.csproj" />
     <ProjectReference Include="../../Princz.Outbox.Transport.RabbitMqAmqp10/Princz.Outbox.Transport.RabbitMqAmqp10.csproj" />
     <Compile Include="../Experiments/Shared/PgDiagnostics.cs" Link="Shared/PgDiagnostics.cs" />
+    <Compile Include="../net11-runtime-async/ArmCheck.cs" Link="Shared/ArmCheck.cs" />
     <Content Include="../../Princz.Outbox.Persistence.Npgsql/outbox.sql" Link="outbox.sql" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../Princz.Outbox.Persistence.Npgsql/outbox-split.sql" Link="outbox-split.sql" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>

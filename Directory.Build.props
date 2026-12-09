@@ -4,6 +4,18 @@
     <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
   </PropertyGroup>
 
+  <!-- Build switches of the .NET 11 runtime-async benchmark (docs/performance/net11-runtime-async-plan-2026-12-09.md).
+       OutboxTargetFramework: the TargetFramework of the library, the tests, Princz.Outbox.Benchmark and the harness hosts.
+       A global -p:TargetFramework does not reach single-target project references (NETSDK1005), so the projects read this.
+       OutboxPublisherBuilder: Shared | Bcl, the builder on the three shared-pool publisher methods.
+       OutboxRuntimeAsync: off | all | keepPooled | keepPooledButPublishers. Directory.Build.targets turns them into
+       constants and the runtime-async feature, after the project body has set TargetFramework. -->
+  <PropertyGroup>
+    <OutboxTargetFramework Condition="'$(OutboxTargetFramework)' == ''">net10.0</OutboxTargetFramework>
+    <OutboxPublisherBuilder Condition="'$(OutboxPublisherBuilder)' == ''">Shared</OutboxPublisherBuilder>
+    <OutboxRuntimeAsync Condition="'$(OutboxRuntimeAsync)' == ''">off</OutboxRuntimeAsync>
+  </PropertyGroup>
+
   <!-- NuGet metadata shared by the fourteen Princz.Outbox.* packages. Each csproj keeps its own PackageId, Version,
        Description and PackageTags. License and repository URL are the owner's decision and are not set here.
        Directory.Build.targets packs the README and turns sibling project references into exact dependencies. -->

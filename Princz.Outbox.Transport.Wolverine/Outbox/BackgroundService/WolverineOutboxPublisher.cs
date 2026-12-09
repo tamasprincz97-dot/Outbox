@@ -20,6 +20,7 @@ public sealed class WolverineOutboxPublisher : IOutboxPublisher
     /// Waits for the endpoint to confirm the send. Cancellation ends the wait, while Wolverine may still finish the send.
     /// </summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<OutboxPublishResult> PublishAsync(OutboxStoredMessage message, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();

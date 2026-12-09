@@ -42,6 +42,7 @@ public sealed class NpgsqlLaneOutboxStore : NpgsqlOutboxStore
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private protected override async ValueTask<(NpgsqlConnection Connection, IOutboxDispatchSession Session)> AcquireAsync(CancellationToken ct)
     {
         while (_idle.Reader.TryRead(out var idle))

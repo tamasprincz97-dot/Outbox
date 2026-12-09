@@ -96,6 +96,7 @@ public static class InboxProcessor
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask AttemptAsync<TState>(Attempt<TState> attempt, CancellationToken ct)
     {
         using (OutboxLogger.BeginMessageScope(attempt.Logger, attempt.MessageId))
@@ -177,6 +178,7 @@ public static class InboxProcessor
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask AttemptBatchAsync<TState>(BatchAttempt<TState> attempt, CancellationToken ct)
     {
         await using var session = await attempt.Repository.BeginBatchProcessingAsync(attempt.MessageIds, attempt.ConsumerId, ct);

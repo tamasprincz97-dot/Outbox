@@ -168,6 +168,7 @@ internal static class BrokerComparison
         finally { await bus.StopAsync(); }
     }
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask Operation(Adapter adapter, int count, ChannelReader<Delivery> receiver, IPublishEndpoint publisher, CancellationTokenSource deadline, Delivery[] delivered)
     {
         deadline.CancelAfter(OperationTimeout);

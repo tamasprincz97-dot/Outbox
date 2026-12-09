@@ -14,6 +14,8 @@ namespace Princz.Outbox.Test.TestCases;
 /// Each case runs a twin pair of async methods with the same body, one per builder attribute, and expects the same
 /// observations from both. Each test has its own methods, so it reads only its own pool's counters, keyed by the
 /// generated state machine's name. The operations are completed by the test, on threads it names, never by timing.
+/// Every twin carries <c>[RuntimeAsyncMethodGeneration(false)]</c>: the subject is the builder, which runtime async
+/// would bypass (docs/performance/net11-runtime-async-plan-2026-12-09.md).
 /// </summary>
 public sealed class SharedPoolBuilderTests
 {
@@ -41,6 +43,7 @@ public sealed class SharedPoolBuilderTests
         bool continueOnCapturedContext, LoggerExternalScopeProvider scopes, ConcurrentQueue<string> seen);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> AmbientBcl(ControlledValueTaskSource first, ControlledValueTaskSource second,
         bool continueOnCapturedContext, LoggerExternalScopeProvider scopes, ConcurrentQueue<string> seen)
     {
@@ -58,6 +61,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> AmbientShared(ControlledValueTaskSource first, ControlledValueTaskSource second,
         bool continueOnCapturedContext, LoggerExternalScopeProvider scopes, ConcurrentQueue<string> seen)
     {
@@ -123,6 +127,7 @@ public sealed class SharedPoolBuilderTests
     // ---- Suppressed flow -------------------------------------------------------------------------------------------
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> SuppressedBcl(ControlledValueTaskSource source)
     {
         await source.Task;
@@ -130,6 +135,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> SuppressedShared(ControlledValueTaskSource source)
     {
         await source.Task;
@@ -163,6 +169,7 @@ public sealed class SharedPoolBuilderTests
     // ---- Synchronization context and task scheduler ----------------------------------------------------------------
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> ContextBcl(ControlledValueTaskSource source, bool continueOnCapturedContext, ConcurrentQueue<string> seen)
     {
         var value = await source.Task.ConfigureAwait(continueOnCapturedContext);
@@ -171,6 +178,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> ContextShared(ControlledValueTaskSource source, bool continueOnCapturedContext, ConcurrentQueue<string> seen)
     {
         var value = await source.Task.ConfigureAwait(continueOnCapturedContext);
@@ -256,6 +264,7 @@ public sealed class SharedPoolBuilderTests
     private delegate ValueTask<int> SyncMethod(ControlledValueTaskSource? pending, Exception? fault, int value);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> SyncBcl(ControlledValueTaskSource? pending, Exception? fault, int value)
     {
         if (fault is not null) throw fault;
@@ -264,6 +273,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> SyncShared(ControlledValueTaskSource? pending, Exception? fault, int value)
     {
         if (fault is not null) throw fault;
@@ -328,6 +338,7 @@ public sealed class SharedPoolBuilderTests
     private delegate ValueTask<int> DelayedMethod(ControlledValueTaskSource source, Exception? fault, CancellationToken cancellationToken);
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> DelayedBcl(ControlledValueTaskSource source, Exception? fault, CancellationToken cancellationToken)
     {
         var value = await source.Task;
@@ -337,6 +348,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> DelayedShared(ControlledValueTaskSource source, Exception? fault, CancellationToken cancellationToken)
     {
         var value = await source.Task;
@@ -403,9 +415,11 @@ public sealed class SharedPoolBuilderTests
     // Shared builder only: the BCL box recycles even on a bad read, which would hand a live box to the next rent.
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> StaleShared(ControlledValueTaskSource source) => await source.Task + 1;
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> PrematureShared(ControlledValueTaskSource source) => await source.Task + 1;
 
     [Fact]
@@ -447,9 +461,11 @@ public sealed class SharedPoolBuilderTests
     // ---- Read inside the continuation ------------------------------------------------------------------------------
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> InsideBcl(ControlledValueTaskSource source) => await source.Task + 1;
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> InsideShared(ControlledValueTaskSource source) => await source.Task + 1;
 
     [Fact]
@@ -497,6 +513,7 @@ public sealed class SharedPoolBuilderTests
     private const int ConcurrentIterations = 500;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> ConcurrentBcl(ControlledValueTaskSource source)
     {
         await source.Task;
@@ -504,6 +521,7 @@ public sealed class SharedPoolBuilderTests
     }
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> ConcurrentShared(ControlledValueTaskSource source)
     {
         await source.Task;
@@ -557,9 +575,11 @@ public sealed class SharedPoolBuilderTests
     // ---- Burst -----------------------------------------------------------------------------------------------------
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> BurstBcl(ControlledValueTaskSource source) => await source.Task;
 
     [AsyncMethodBuilder(typeof(SharedPoolValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     private static async ValueTask<int> BurstShared(ControlledValueTaskSource source) => await source.Task;
 
     [Fact]

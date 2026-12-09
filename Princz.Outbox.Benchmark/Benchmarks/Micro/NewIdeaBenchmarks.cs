@@ -617,6 +617,7 @@ public class N14_ForwardingStateMachine : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask<OutboxPublishResult> Wrapped(DeliverySource source, OutboxStoredMessage message)
     {
         if (message.TypeId < 0) return OutboxPublishResult.Rejected("no type");
@@ -667,6 +668,7 @@ public class N15_NestedStateMachines : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> Outer(DeliverySource source, OutboxStoredMessage message)
     {
         Interlocked.Increment(ref _active);
@@ -675,6 +677,7 @@ public class N15_NestedStateMachines : MicroBenchmark
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> Counted(DeliverySource source, OutboxStoredMessage message)
     {
         Interlocked.Increment(ref _active);

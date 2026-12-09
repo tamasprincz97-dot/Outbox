@@ -141,6 +141,7 @@ internal sealed class OutboxBackgroundService(
 
     /// <summary>Feeds the outbox.oldest_pending_age and outbox.dead_letters gauges with one cheap query, at most every 5 seconds.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal async ValueTask RefreshOldestPendingAgeAsync(CancellationToken ct)
     {
         if (store is null) return;

@@ -13,6 +13,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
     where T : DbContext, IOutboxDbContext
 {
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IInboxProcessingSession?> BeginProcessingAsync(Guid messageId, int consumerId, CancellationToken ct = default)
     {
         EnsureOwnTransaction();
@@ -38,6 +39,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     public async ValueTask<IInboxBatchProcessingSession?> BeginBatchProcessingAsync(Guid[] messageIds, int consumerId,
         CancellationToken ct = default)
     {
@@ -97,6 +99,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
         public DbTransaction Transaction => transaction.GetDbTransaction();
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         public async ValueTask CommitAsync(CancellationToken ct = default)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -120,6 +123,7 @@ internal sealed class EFCoreInboxRepository<T>(T dbContext, bool ownsContext = t
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         public async ValueTask DisposeAsync()
         {
             if (_disposed)

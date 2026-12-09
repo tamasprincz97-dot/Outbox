@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Serialization.MessagePack</PackageId><Version>0.1.0</Version></PropertyGroup>
+  <PropertyGroup><TargetFramework>$(OutboxTargetFramework)</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><GenerateDocumentationFile>true</GenerateDocumentationFile><PackageId>Princz.Outbox.Serialization.MessagePack</PackageId><Version>0.1.0</Version></PropertyGroup>
   <PropertyGroup>
     <Description>MessagePack serializer for Princz.Outbox: plain MessagePack by default with LZ4 opt-in, public POCOs without attributes, and reads existing JSON rows. AddRabbitMqOutboxSerializer() registers it for the direct RabbitMQ publisher.</Description>
     <PackageTags>outbox;transactional;messaging;messagepack;serialization;rabbitmq;dotnet</PackageTags>

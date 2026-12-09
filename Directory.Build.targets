@@ -9,6 +9,25 @@
        Princz.Outbox/Global.cs), so a Princz.Outbox.* project reference packs as an exact dependency, [version], instead of
        NuGet's default minimum (>= version). A mixed-version install then fails at restore, not at run time with
        MissingMethodException. ci/pack-release.sh checks every packed nuspec for it. -->
+  <!-- The .NET 11 runtime-async switches (Directory.Build.props), appended, never replacing what a project set. The
+       feature is on only for the three runtime-async modes and only on net11.0; OutboxAsyncLowering
+       (Princz.Outbox/Threading) turns the constants into the [RuntimeAsyncMethodGeneration] arguments. -->
+  <PropertyGroup>
+    <DefineConstants Condition="'$(OutboxPublisherBuilder)' == 'Bcl'">$(DefineConstants);OUTBOX_PUBLISHER_BCL</DefineConstants>
+    <DefineConstants Condition="'$(OutboxRuntimeAsync)' == 'all'">$(DefineConstants);OUTBOX_POOLED_RUNTIME_ASYNC;OUTBOX_PUBLISHER_RUNTIME_ASYNC</DefineConstants>
+    <DefineConstants Condition="'$(OutboxRuntimeAsync)' == 'keepPooledButPublishers'">$(DefineConstants);OUTBOX_PUBLISHER_RUNTIME_ASYNC</DefineConstants>
+    <Features Condition="'$(OutboxRuntimeAsync)' != 'off' and '$(TargetFramework)' == 'net11.0'">$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="OutboxRuntimeAsync" Value="$(OutboxRuntimeAsync)" />
+    <AssemblyMetadata Include="OutboxPublisherBuilder" Value="$(OutboxPublisherBuilder)" />
+  </ItemGroup>
+  <Target Name="CheckOutboxSwitches" BeforeTargets="CoreCompile">
+    <Error Condition="'$(OutboxPublisherBuilder)' != 'Shared' and '$(OutboxPublisherBuilder)' != 'Bcl'" Text="OutboxPublisherBuilder must be Shared or Bcl, not '$(OutboxPublisherBuilder)'." />
+    <Error Condition="'$(OutboxRuntimeAsync)' != 'off' and '$(OutboxRuntimeAsync)' != 'all' and '$(OutboxRuntimeAsync)' != 'keepPooled' and '$(OutboxRuntimeAsync)' != 'keepPooledButPublishers'" Text="OutboxRuntimeAsync must be off, all, keepPooled or keepPooledButPublishers, not '$(OutboxRuntimeAsync)'." />
+    <Error Condition="'$(OutboxRuntimeAsync)' != 'off' and '$(TargetFramework)' != 'net11.0'" Text="OutboxRuntimeAsync=$(OutboxRuntimeAsync) needs OutboxTargetFramework=net11.0; $(MSBuildProjectName) targets $(TargetFramework)." />
+  </Target>
+
   <Target Name="PinSiblingPackageVersions" AfterTargets="_GetProjectReferenceVersions">
     <ItemGroup>
       <_ProjectReferencesWithVersions Condition="'%(Filename)' == 'Princz.Outbox' or $([System.String]::Copy('%(Filename)').StartsWith('Princz.Outbox.'))">

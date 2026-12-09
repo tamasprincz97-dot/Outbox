@@ -59,6 +59,7 @@ public class N23_WolverineSendWait : MicroBenchmark
     private static class WhenAnyWait
     {
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         internal static async ValueTask WaitForSendAsync(ValueTask send, CancellationToken ct)
         {
             var cancellation = new CancellationSignal();
@@ -76,6 +77,7 @@ public class N23_WolverineSendWait : MicroBenchmark
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
         private static async ValueTask<Exception?> ObserveSendAsync(ValueTask send)
         {
             try

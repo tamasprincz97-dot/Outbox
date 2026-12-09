@@ -2,7 +2,7 @@
 
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>$(OutboxTargetFramework)</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<!-- The library projects run every rule (Directory.Packages.props); tests and benchmarks keep the defaults. -->
@@ -37,6 +37,8 @@
 	<ItemGroup>
 		<Folder Include="Benchmarks\Inbox\" />
 		<None Update="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+		<!-- The .NET 11 runtime-async arm check (benchmarks/net11-runtime-async). -->
+		<Compile Include="..\benchmarks\net11-runtime-async\ArmCheck.cs" Link="Benchmarks\Utils\ArmCheck.cs" />
 	</ItemGroup>
 
 	<ItemGroup>

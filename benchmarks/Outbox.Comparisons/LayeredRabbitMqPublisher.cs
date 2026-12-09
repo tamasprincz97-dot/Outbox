@@ -69,6 +69,7 @@ internal sealed class LayeredRabbitMqPublisher : IOutboxPublisher, IAsyncDisposa
 
     // The publisher's layer, -layers.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private async ValueTask<OutboxPublishResult> SendAsync(MirrorConfirmedChannel channel, OutboxStoredMessage message, CancellationToken ct)
     {
         try
@@ -156,6 +157,7 @@ internal sealed class MirrorConfirmedChannel
 
     // The channel's layer, -layers.
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal async ValueTask SendAsync(CachedString exchange, CachedString routingKey, string contentType, string? contentEncoding,
         string type, OutboxStoredMessage message, CancellationToken ct)
     {

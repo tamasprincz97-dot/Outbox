@@ -32,6 +32,7 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
 
     /// <summary>True when the marker was inserted; false when a committed marker already exists. Await it once.</summary>
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask<bool> TryInsertAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid messageId, int consumerId, CancellationToken ct)
     {
@@ -68,6 +69,7 @@ internal sealed class NpgsqlInboxInsert : IPooledResettable
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     internal static async ValueTask<TResult> WithLockWaitAsync<TState, TResult>(NpgsqlConnection connection, NpgsqlTransaction transaction,
         int lockWaitMilliseconds, Func<NpgsqlConnection, NpgsqlTransaction, TState, CancellationToken, ValueTask<TResult>> insert,
         TState state, CancellationToken ct)

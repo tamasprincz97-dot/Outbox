@@ -255,15 +255,18 @@ internal static class PublisherComparison
                 });
                 for (var sample = 0; sample < samples; sample++)
                 {
-                    var times = new double[iterations]; long allocated = 0;
+                    var times = new double[iterations]; long allocated = 0; var cpu = TimeSpan.Zero;
                     for (var iteration = 0; iteration < iterations; iteration++)
                     {
                         var input = Program.CreateMessages(batchSize, bytes, sizingCodec);
                         store.Messages = Stored(input, codec);
+                        // Process CPU time (all threads: dispatcher, client, consumer) around the same window; CpuUsage allocates nothing.
+                        var cpuBefore = Environment.CpuUsage.TotalTime;
                         var before = GC.GetTotalAllocatedBytes(true); var start = Stopwatch.GetTimestamp();
                         await Publish(dispatcher, batchSize, receiver.Reader, deadline, delivered);
                         times[iteration] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
                         allocated += GC.GetTotalAllocatedBytes(true) - before;
+                        cpu += Environment.CpuUsage.TotalTime - cpuBefore;
                         var ids = input.Select(x => x.OutboxMessageId).ToHashSet();
                         foreach (var delivery in delivered.AsSpan(0, batchSize))
                             Program.Assert(delivery.Intact && ids.Remove(delivery.Id), $"{name}: duplicate, unexpected identity or corrupt body");
@@ -272,7 +275,8 @@ internal static class PublisherComparison
                     var row = new { Library = name, Boundary = codec is null ? "stored-bytes-dispatched-confirmed-publish-and-consumer-arrival" : "stored-bytes-dispatched-confirmed-kafka-publish-and-consumer-decode", PayloadBytes = bytes, SerializedPayloadBytes = serializedPayloadBytes,
                         BatchSize = batchSize, SampleNumber = sample, Iterations = iterations,
                         MessagesPerSecond = iterations * batchSize / (times.Sum() / 1000), MeanMilliseconds = times.Average(),
-                        P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations };
+                        P95Milliseconds = times[(int)Math.Ceiling(iterations * .95) - 1], AllocatedBytesPerOperation = (double)allocated / iterations,
+                        CpuMicrosecondsPerOperation = cpu.TotalMicroseconds / iterations };
                     rows.Add(row);
                     Console.WriteLine($"{name} {bytes}B batch={batchSize} sample={sample}: {row.MessagesPerSecond:N0} msg/s, {row.AllocatedBytesPerOperation:N0} B/op");
                     await File.WriteAllTextAsync(Path.Combine(output, "samples.json"), JsonSerializer.Serialize(rows, new JsonSerializerOptions { WriteIndented = true }));
@@ -292,6 +296,7 @@ internal static class PublisherComparison
         })];
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    [RuntimeAsyncMethodGeneration(OutboxAsyncLowering.PooledRuntimeAsync)]
     private static async ValueTask Publish(OutboxDispatcher dispatcher, int count, ChannelReader<Delivery> receiver, CancellationTokenSource deadline, Delivery[] delivered)
     {
         deadline.CancelAfter(BrokerComparison.OperationTimeout);
