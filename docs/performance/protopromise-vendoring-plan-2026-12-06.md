@@ -64,6 +64,10 @@ detected for RabbitMQ 0.9.1 and Confluent Kafka. See [Step 0 results](protopromi
 
 The [Stage 1 plan](protopromise-stage1-plan-2026-12-07.md) narrows this section to the three methods Step 0 found.
 
+**Result (2026-12-08):** RabbitMQ AMQP 1.0 (291 B/message saved, 3,000/s) and Dekaf (169 B/message, 1,500/s) adopt
+the shared-pool builder; NATS JetStream falls back to `PoolingAsyncValueTaskMethodBuilder<>` after failing the time
+screen and the pool rule. See the [Stage 1 plan](protopromise-stage1-plan-2026-12-07.md) for the per-rule results.
+
 **What:** an internal `AsyncMethodBuilder` for `ValueTask` and `ValueTask<T>`, adapted from the .NET 10
 `PoolingAsyncValueTaskMethodBuilder` (box, reset and consumption paths, continuation registration) with its pool
 replaced by a shared per-type pool modeled on ProtoPromise's `PoolInternal.cs`. Follow the BCL's execution-context
