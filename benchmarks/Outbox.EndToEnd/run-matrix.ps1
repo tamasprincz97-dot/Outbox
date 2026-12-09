@@ -580,6 +580,10 @@ function Read-Result($Case) {
         $groups += $count
         $groupMessages += $size * $count
     }
+    # Reports from an older binary lack these, and an unpaced run reports no offer-to-commit summary: empty cells.
+    $producerTransaction = $report['producerTransactionMs']
+    $batchSizes = $report['dispatchBatchSizes']
+    $offerToCommit = $report['scheduledToProducerCommitMs']
     $result = @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
@@ -595,6 +599,10 @@ function Read-Result($Case) {
         producerTransactions = $(if ($report.Contains('producerTransactions')) { Read-Metric $report 'producerTransactions' })
         producerBusinessRows = $(if ($report.Contains('producerBusinessRows')) { Read-Metric $report 'producerBusinessRows' })
         meanInboxGroupSize = $(if ($groups -gt 0) { $groupMessages / $groups })
+        producerTransactionMeanMs = $report['producerTransactionMeanMs']
+        producerTransactionP99Ms = $(if ($producerTransaction -is [Collections.IDictionary]) { Read-Metric $producerTransaction 'p99' })
+        meanDispatchBatchSize = $(if ($batchSizes -is [Collections.IDictionary]) { $batchSizes['meanRows'] })
+        offerToCommitP99Ms = $(if ($offerToCommit -is [Collections.IDictionary]) { Read-Metric $offerToCommit 'p99' })
         offered = $offered; admitted = $admitted; dropped = $dropped; firstHandlerEntries = $handlers
         measurementSeconds = $measurementSeconds; handlerEntriesInWindow = $windowEntries; offersInWindow = $offersInWindow
         producerMessagesCommittedInWindow = $commitsInWindow; firstHalfP99Ms = $firstHalfP99; secondHalfP99Ms = $secondHalfP99
@@ -674,6 +682,8 @@ $rows = @(
             claimWithSave = $null; batchPublish = $null; publishParallelism = $null
             wakeMode = $null; pollMs = $null; separateConnection = $null
             meanInboxGroupSize = $null
+            producerTransactionMeanMs = $null; producerTransactionP99Ms = $null; meanDispatchBatchSize = $null
+            offerToCommitP99Ms = $null
             offered = $null; admitted = $null; dropped = $null; firstHandlerEntries = $null
             measurementSeconds = $null; handlerEntriesInWindow = $null; offersInWindow = $null
             producerMessagesCommittedInWindow = $null; firstHalfP99Ms = $null; secondHalfP99Ms = $null
@@ -703,7 +713,7 @@ try {
     }
     if (Get-Process -Name testhost -ErrorAction SilentlyContinue) { throw 'A test host is running.' }
     if (-not $IsWindows) {
-        $processList = Get-Command ps -CommandType Application
+        $processList = Get-Command ps -CommandType Application -TotalCount 1
         if (& $processList -eo args | Where-Object { $_ -match '(^|\s|[/\\])testhost(?:[.]dll)?(\s|$)' }) {
             throw 'A test host is running.'
         }
