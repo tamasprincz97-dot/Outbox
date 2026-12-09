@@ -803,6 +803,7 @@ internal static class Program
     private sealed class TimedStore(NpgsqlOutboxStore inner) : IOutboxStore, IAsyncDisposable
     {
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(false)]
         public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
             var start = Stopwatch.GetTimestamp();
@@ -831,6 +832,7 @@ internal static class Program
         public IReadOnlyList<OutboxStoredMessage> Messages => inner.Messages;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(false)]
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
             CancellationToken ct = default)
         {
@@ -841,6 +843,7 @@ internal static class Program
         }
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+        [RuntimeAsyncMethodGeneration(false)]
         public async ValueTask DisposeAsync()
         {
             var start = Stopwatch.GetTimestamp();

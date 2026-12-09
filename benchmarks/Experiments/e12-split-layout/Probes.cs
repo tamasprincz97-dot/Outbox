@@ -177,6 +177,7 @@ internal sealed class TimedStore(NpgsqlOutboxStore inner, Rec rec) : IOutboxStor
     public NpgsqlOutboxStore Inner => inner;
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    [RuntimeAsyncMethodGeneration(false)]
     public async ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
     {
         var start = Stopwatch.GetTimestamp();
@@ -208,6 +209,7 @@ internal sealed class TimedStore(NpgsqlOutboxStore inner, Rec rec) : IOutboxStor
         public IReadOnlyList<OutboxStoredMessage> Messages => batch.Messages;
 
         [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+        [RuntimeAsyncMethodGeneration(false)]
         public async ValueTask<OutboxSavedOutcomes> SaveAsync(ReadOnlyMemory<Guid> confirmed, ReadOnlyMemory<OutboxRetry> failures,
             CancellationToken ct = default)
         {
