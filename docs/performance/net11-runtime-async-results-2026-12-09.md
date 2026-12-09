@@ -5,6 +5,8 @@ Plan: [net11-runtime-async-plan-2026-12-09.md](net11-runtime-async-plan-2026-12-
 WSL2 host in `~/net11-runs/2026-12-09/` (seed 2136893452). Session 10:09-13:49, 378 runs, SDK 11.0.100, runtimes
 10.0.15 and 11.0.0.
 
+> **Corrections (2026-12-09, second pass):** see [net11-runtime-async-analysis-2026-12-09.md](net11-runtime-async-analysis-2026-12-09.md) section 2. The decisions stand, but the .NET 11 runtime raises NATS CPU by about 10% (hidden by the noise rule), the C2/C3 AMQP 1.0 lane B allocation verdicts are stall artefacts, most screen failures coincide with WAL fsync excursions, and the opt-outs are needed at the library's TFM bump rather than at the .NET 12 runtime default.
+
 ## Answers
 
 1. **Stage 1 still pays on .NET 11 without runtime async.** The shared pool saves 262 B/message on AMQP 1.0,
