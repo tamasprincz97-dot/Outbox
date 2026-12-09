@@ -9,19 +9,33 @@ namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
-    private sealed record Latency(int Samples, double Min, double P50, double P95, double P99);
+    private sealed record Latency(int Samples, double Min, double P50, double P95, double P99, double Max);
     private sealed record WindowCounts(int Offered, int ProducerCommitted, int FirstHandlerEntries, int BusinessCommitted,
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
-    // The shared-pool builder's counters (Stage 1), the GC's counts and the whole process's CPU time and allocated bytes
-    // (the .NET 11 runtime-async plan), read together at the edges of the measured window.
+    // The shared-pool builder's counters (Stage 1), the GC's counts, the whole process's CPU time and allocated bytes
+    // (the .NET 11 runtime-async plan), and the JIT's time and method count, user and kernel CPU, thread-pool work items
+    // and lock contentions (review B16, so the window's CPU can be split from tiering), read together at the edges of the
+    // measured window.
     private sealed record RunSnapshot(BoxPoolSnapshot BoxPools, int Gen0, int Gen1, int Gen2, TimeSpan GcPause, TimeSpan Cpu,
-        long AllocatedBytes)
+        long AllocatedBytes, TimeSpan UserCpu, TimeSpan KernelCpu, TimeSpan JitTime, long JitMethods, long ThreadPoolWorkItems,
+        long LockContentions)
     {
-        public static RunSnapshot Take() => new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
-            GC.CollectionCount(2), GC.GetTotalPauseDuration(), Process.GetCurrentProcess().TotalProcessorTime,
-            GC.GetTotalAllocatedBytes(true));
+        public static RunSnapshot Take()
+        {
+            var usage = Environment.CpuUsage;
+            return new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
+                GC.CollectionCount(2), GC.GetTotalPauseDuration(), Process.GetCurrentProcess().TotalProcessorTime,
+                GC.GetTotalAllocatedBytes(true), usage.UserTime, usage.PrivilegedTime, JitInfo.GetCompilationTime(),
+                JitInfo.GetCompiledMethodCount(), ThreadPool.CompletedWorkItemCount, Monitor.LockContentionCount);
+        }
     }
+
+    /// <summary>One second of the measured run, from its start: what was offered, dropped, committed and entered, and the
+    /// two latency legs of the messages scheduled (first leg) or committed (second leg) in it.</summary>
+    private sealed record StallSecond(int Second, int Offered, int Dropped, int ProducerCommitted, int FirstHandlerEntries,
+        double? ScheduledToProducerCommitP99Ms, double? ScheduledToProducerCommitMaxMs, double? ProducerCommitToFirstHandlerP99Ms,
+        double? ProducerCommitToFirstHandlerMaxMs);
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
@@ -91,6 +105,14 @@ internal static partial class Program
                 && secondHalf?.EntryLatencyByCommitCohort?.P99 <= settings.P99BudgetMilliseconds;
         }
 
+        var stall = MeasureStall(workload.Measured, admitted, startedAt, end, settings, paced);
+        var scheduledToProducerCommit = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.ProducerCommitAt))) : null;
+        bool? stallFlag = paced ? scheduledToProducerCommit?.P99 > settings.StallP99Milliseconds : null;
+        var inboxGroups = workload.InboxGroupSizes.Sum();
+        var inboxMeanGroup = inboxGroups == 0 ? (double?)null
+            : (double)workload.InboxGroupSizes.Select(static (count, size) => (long)count * size).Sum() / inboxGroups;
+
         var report = new
         {
             resourceName,
@@ -117,6 +139,8 @@ internal static partial class Program
             consumers = settings.Consumers,
             inboxBatch = settings.InboxBatch,
             inboxGroupHistogram = workload.InboxGroupSizes.Select((count, size) => new { size, count }).Where(static group => group.count > 0),
+            inboxMeanGroup,
+            inboxLingerMs = settings.InboxLingerMilliseconds,
             inboxLockTimeoutMs = settings.InboxLockTimeoutMilliseconds,
             prefetch = settings.Prefetch,
             concurrentBatches = settings.ConcurrentBatches,
@@ -132,6 +156,7 @@ internal static partial class Program
             pollMs = settings.PollMilliseconds,
             producers = settings.Producers,
             producerQueueGroups = settings.ProducerQueue,
+            producerQueueMs = settings.ProducerQueueMilliseconds,
             channels = settings.Channels,
             separateConnection = settings.SeparateConnection,
             rabbitQueue = settings.RabbitQueue,
@@ -152,6 +177,8 @@ internal static partial class Program
             postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
             settings.AsyncCommit,
             postgresDisk,
+            // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
+            commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,
@@ -174,8 +201,11 @@ internal static partial class Program
             sustainableScreen,
             producerScheduleLagMs = paced
                 ? Summarize(workload.Measured.Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt))) : null,
-            scheduledToProducerCommitMs = paced
-                ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.ProducerCommitAt))) : null,
+            scheduledToProducerCommitMs = scheduledToProducerCommit,
+            // A paced run whose scheduled-to-producer-commit p99 is above --stall-p99-ms (default 25): the review's N3 found
+            // undisturbed runs at most 10.5 ms and disturbed ones at least 25.1 ms, with nothing in between.
+            stallFlag,
+            stall,
             firstBusinessHandlerEntries = results.Length,
             firstBusinessHandlerMessagesPerSecond = paced ? windowEntries / seconds : cohortEntryRate,
             firstBusinessHandlerCohortMessagesPerSecond = cohortEntryRate,
@@ -229,7 +259,14 @@ internal static partial class Program
                 cpuMicrosecondsPerMessage = admitted.Length == 0 ? (double?)null
                     : (afterFinal.Cpu - afterWarmup.Cpu).TotalMicroseconds / admitted.Length,
                 allocatedBytesPerMessage = admitted.Length == 0 ? (double?)null
-                    : (double)(afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes) / admitted.Length
+                    : (double)(afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes) / admitted.Length,
+                userCpuMs = (afterFinal.UserCpu - afterWarmup.UserCpu).TotalMilliseconds,
+                kernelCpuMs = (afterFinal.KernelCpu - afterWarmup.KernelCpu).TotalMilliseconds,
+                // Tiering inside the window: its share of cpuMs is JIT work, not the steady path.
+                jitMs = (afterFinal.JitTime - afterWarmup.JitTime).TotalMilliseconds,
+                jitMethods = afterFinal.JitMethods - afterWarmup.JitMethods,
+                threadPoolWorkItems = afterFinal.ThreadPoolWorkItems - afterWarmup.ThreadPoolWorkItems,
+                lockContentions = afterFinal.LockContentions - afterWarmup.LockContentions
             },
             arm = ArmCheck.Collect(),
             dispatchTrace = dispatchTrace is null ? null : new
@@ -324,6 +361,67 @@ internal static partial class Program
     {
         var sorted = observations.Order().ToArray();
         return sorted.Length == 0 ? null
-            : new Latency(sorted.Length, sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99));
+            : new Latency(sorted.Length, sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99), sorted[^1]);
+    }
+
+    /// <summary>
+    /// The evidence of a stall that a run-mean dilutes (review B16): the longest gap between two producer commits, the
+    /// longest schedule lag, and a one-second timeline from the start of the measured run to the last handler entry.
+    /// </summary>
+    private static object MeasureStall(Observation[] measured, Observation[] admitted, long startedAt, long end, Settings settings,
+        bool paced)
+    {
+        var commits = admitted.Select(static row => row.ProducerCommitAt).Order().ToArray();
+        double longestGap = 0, longestGapStartMs = 0;
+        for (var i = 1; i < commits.Length; i++)
+        {
+            var gap = Elapsed(commits[i - 1], commits[i]);
+            if (gap > longestGap) (longestGap, longestGapStartMs) = (gap, Elapsed(startedAt, commits[i - 1]));
+        }
+
+        // A paced producer commits a group about every producerBatch / rate seconds; the gap in those intervals is
+        // comparable across rates.
+        double? expectedGap = paced ? 1000.0 * settings.ProducerBatch / settings.OfferedRate : null;
+        var last = Math.Max(end, admitted.Length == 0 ? end : admitted.Max(static row => row.FirstHandlerAt));
+        var seconds = Math.Max(1, (int)Math.Ceiling(Elapsed(startedAt, last) / 1000));
+        int Second(long timestamp) => timestamp < startedAt ? -1 : (int)(Elapsed(startedAt, timestamp) / 1000);
+        var offered = new int[seconds]; var dropped = new int[seconds]; var committed = new int[seconds]; var entered = new int[seconds];
+        var firstLeg = new List<double>[seconds]; var secondLeg = new List<double>[seconds];
+        foreach (var row in measured)
+        {
+            if (row.OfferedAt != 0 && Second(row.OfferedAt) is var o and >= 0 && o < seconds)
+            {
+                offered[o]++;
+                if (row.ProducerCommitAt == 0) dropped[o]++;
+            }
+
+            if (row.ProducerCommitAt == 0) continue;
+            if (Second(row.ProducerCommitAt) is var c and >= 0 && c < seconds)
+            {
+                committed[c]++;
+                if (row.FirstHandlerAt != 0) (secondLeg[c] ??= []).Add(Elapsed(row.ProducerCommitAt, row.FirstHandlerAt));
+            }
+
+            if (row.FirstHandlerAt != 0 && Second(row.FirstHandlerAt) is var h and >= 0 && h < seconds) entered[h]++;
+            if (row.ScheduledAt != 0 && Second(row.ScheduledAt) is var s and >= 0 && s < seconds)
+                (firstLeg[s] ??= []).Add(Elapsed(row.ScheduledAt, row.ProducerCommitAt));
+        }
+
+        var timeline = Enumerable.Range(0, seconds).Select(i =>
+        {
+            var first = firstLeg[i] is { } a ? Summarize(a) : null;
+            var second = secondLeg[i] is { } b ? Summarize(b) : null;
+            return new StallSecond(i, offered[i], dropped[i], committed[i], entered[i], first?.P99, first?.Max, second?.P99, second?.Max);
+        }).ToArray();
+        return new
+        {
+            stallP99BudgetMs = settings.StallP99Milliseconds,
+            longestProducerCommitGapMs = commits.Length < 2 ? (double?)null : longestGap,
+            longestProducerCommitGapStartMs = commits.Length < 2 ? (double?)null : longestGapStartMs,
+            expectedProducerCommitGapMs = expectedGap,
+            maxScheduleLagMs = paced ? measured.Where(static row => row.ScheduledAt != 0 && row.OfferedAt != 0)
+                .Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt)).DefaultIfEmpty().Max() : (double?)null,
+            timeline
+        };
     }
 }
