@@ -181,29 +181,64 @@ class FsyncProbe(threading.Thread):
         return done, pending
 
 
-def sample(out, probe_dir, interval=1.0, every=0.25, duration=None):
-    stop = threading.Event()
-    previous = {}
-    if threading.current_thread() is threading.main_thread():
+class Shutdown:
+    """Signal-safe stop request. The handler only sets a plain attribute (and, on a second signal, leaves at once): a
+    threading.Event.set() inside a signal handler can deadlock when the signal lands while the main thread holds the
+    Event's lock (in its own wait() or set()). The sampling loop polls `requested` between short sleeps instead.
+    On the first signal a SIGALRM watchdog is armed (default action: terminate), so the process ends within
+    `grace` seconds even when a write or a /proc read hangs."""
+
+    def __init__(self, grace=5):
+        self.requested, self.grace, self.previous = False, grace, {}
+
+    def handler(self, signum, frame):
+        if self.requested: os._exit(128 + signum)  # a second signal: leave now (async-signal-safe)
+        self.requested = True
+        if hasattr(signal, "alarm") and self.grace: signal.alarm(self.grace)
+
+    def install(self):
+        if threading.current_thread() is not threading.main_thread(): return self
         for sig in (signal.SIGTERM, signal.SIGINT):
-            previous[sig] = signal.signal(sig, lambda *_: stop.set())
-    whole = set(os.listdir("/sys/block")) if os.path.isdir("/sys/block") else None
-    Path(probe_dir).mkdir(parents=True, exist_ok=True)
-    probe = FsyncProbe(probe_dir, every); probe.start()
-    started = time.time()
-    prev = snapshot(whole)
-    with open(out, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=COLUMNS); w.writeheader(); f.flush()
-        nxt = time.monotonic() + interval
-        while not stop.is_set():
-            stop.wait(max(0.0, nxt - time.monotonic()))
-            nxt += interval
-            cur = snapshot(whole)
-            w.writerow(row_of(prev, cur, probe.take(), time.time(), started)); f.flush()
-            prev = cur
-            if duration is not None and time.time() - started >= duration: break
-    probe.stop.set(); probe.join(timeout=5)
-    for sig, handler in previous.items(): signal.signal(sig, handler)
+            self.previous[sig] = signal.signal(sig, self.handler)
+        if hasattr(signal, "SIGALRM"): self.previous[signal.SIGALRM] = signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        return self
+
+    def restore(self):
+        if hasattr(signal, "alarm") and self.previous: signal.alarm(0)
+        for sig, handler in self.previous.items(): signal.signal(sig, handler)
+        self.previous = {}
+
+    def sleep_until(self, deadline, step=0.05):
+        """Sleeps until the monotonic deadline in slices of at most `step` seconds; returns early on a stop request."""
+        while not self.requested:
+            left = deadline - time.monotonic()
+            if left <= 0: return
+            time.sleep(min(step, left))
+
+
+def sample(out, probe_dir, interval=1.0, every=0.25, duration=None, shutdown=None):
+    shutdown = (shutdown or Shutdown()).install()
+    probe = None
+    try:
+        whole = set(os.listdir("/sys/block")) if os.path.isdir("/sys/block") else None
+        Path(probe_dir).mkdir(parents=True, exist_ok=True)
+        probe = FsyncProbe(probe_dir, every); probe.start()
+        started = time.time()
+        prev = snapshot(whole)
+        with open(out, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=COLUMNS); w.writeheader(); f.flush()
+            nxt = time.monotonic() + interval
+            while not shutdown.requested:
+                shutdown.sleep_until(nxt)
+                nxt += interval
+                cur = snapshot(whole)
+                w.writerow(row_of(prev, cur, probe.take(), time.time(), started)); f.flush()
+                prev = cur
+                if duration is not None and time.time() - started >= duration: break
+    finally:
+        if probe is not None:
+            probe.stop.set(); probe.join(timeout=2)  # a daemon thread: a hung fdatasync does not hold the exit
+        shutdown.restore()
 
 
 def main():

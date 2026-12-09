@@ -25,7 +25,7 @@ Sections:
   4c  lane C launch-to-launch table over the identical-code pairs, beside the ra-keep - n11 deltas (F8)
   5   step-down events from matrix.log
 """
-import argparse, itertools, json, re, statistics, sys
+import argparse, itertools, json, re, statistics, sys, traceback
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -35,6 +35,7 @@ from analyze import (ARMS, COMPARISONS, METRICS, RULES, TRANSPORTS, ROUNDS, b_ru
                      run_id, value)
 
 REFERENCE = "n10-shared"
+REFERENCE_ARMS = (REFERENCE, "n10-shared#2")
 med = statistics.median
 CLEAN = "s2c"
 EXTRA = [("ra-all - ra-keep-pubra", "ra-all", "ra-keep-pubra"), ("n11-bcl - n10-bcl", "n11-bcl", "n10-bcl"),
@@ -46,6 +47,17 @@ BURST, OUTLIER_B = 1.2, 200.0
 
 
 def stalled(s): return disturbed(s, CLEAN)
+
+
+def na(reason): return f"not applicable: {reason}"
+
+
+def num(v, spec, dash="-"):
+    """v formatted with spec, or the dash when v is None."""
+    return dash if v is None else format(v, spec)
+
+
+def present(xs): return [x for x in xs if x is not None]
 
 
 def fmt(effects, digits=1): return stats.format_paired(effects, digits)
@@ -83,18 +95,23 @@ def conditional(runs, rule, t=None):
 
 
 def section1(runs, data):
+    head = ["## 1. Lane B disturbances, screen failures and WAL sync", ""]
+    if not runs: return head + [na("no lane B runs in this session")]
     final = {t: d["rate"] for t, d in data.get("B", {}).items()}
     arms = sorted({r["arm"] for r in runs})
-    L = ["## 1. Lane B disturbances, screen failures and WAL sync", "",
+    L = head + [
          "Screen failures per arm at the final rate (rounds + A/A, final attempts). The reference arm cannot fail at the "
          "final rate by construction (a failure steps the rate down), so its cell is not a failure rate:", "",
          "| Transport | Rate | " + " | ".join(arms) + " |", "| --- | --- |" + " --- |" * len(arms)]
     for t in TRANSPORTS:
+        if final.get(t) is None: continue  # no lane B rounds on this transport (not run, or soak runs only)
         cells = []
         for a in arms:
             rs = [r for r in runs if r["transport"] == t and r["arm"] == a and r["rate"] == final.get(t) and r["final"] and r["phase"] in ("round", "aa")]
-            cells.append(f"{sum(1 for r in rs if r['screen'] is False)}/{len(rs)}" + (" (ref.)" if a == REFERENCE else ""))
+            cells.append(f"{sum(1 for r in rs if r['screen'] is False)}/{len(rs)}" + (" (ref.)" if a in REFERENCE_ARMS else ""))
         L.append(f"| {t} | {final.get(t)} | " + " | ".join(cells) + " |")
+    if not any(final.get(t) is not None for t in TRANSPORTS):
+        L.append(f"| - | - | {na('no lane B rounds (soak or warm-up runs only)')} |" + " |" * (len(arms) - 1))
     fails = [r for r in runs if r["screen"] is False]
     passing = [r for r in runs if r["screen"] is True]
     L += ["", f"All lane B runs (every rate, phase and attempt): {len(runs)}, failed the screen {len(fails)}.", "",
@@ -105,46 +122,65 @@ def section1(runs, data):
         hidden = [r for r in fl if r["screen"] is True]
         aa = [r["run"] for r in hidden if r["phase"] == "aa"]
         L.append(f"| {rule} | {len(fl)} | {len(hidden)} | {len(aa)}" + (f" ({', '.join(aa)})" if aa else "") + " |")
-    pc = sorted(r["producerCommitP99"] for r in runs)
+    pc = sorted(present(r["producerCommitP99"] for r in runs))
     low = [v for v in pc if v <= 20]
     high = [v for v in pc if v > 20]
-    L += ["", f"Producer-commit p99 splits the runs with an empty gap: {len(low)} runs at or below {max(low):.1f} ms, "
-          f"{len(high)} at or above {min(high):.1f} ms" + (f"; {sum(1 for r in runs if (r['dropped'] or 0) > 0)} runs dropped offers." if runs else "."), "",
+    dropped = f"; {sum(1 for r in runs if (r['dropped'] or 0) > 0)} runs dropped offers." if runs else "."
+    if low and high:
+        split = (f"Producer-commit p99 splits the runs with an empty gap: {len(low)} runs at or below {max(low):.1f} ms, "
+                 f"{len(high)} at or above {min(high):.1f} ms" + dropped)
+    else:
+        split = (f"Producer-commit p99: {len(low)} runs at or below 20 ms" + (f" (max {max(low):.1f} ms)" if low else "")
+                 + f", {len(high)} above" + (f" (min {min(high):.1f} ms)" if high else "")
+                 + f"; the split is not applicable: {'no' if not pc else 'only one'} side populated" + dropped)
+    L += ["", split, "",
           "| Run | Transport | Rate | Phase | Arm | Screen | p99 ms | Prod.-commit p99 | Dropped | 1st/2nd half p99 | Sched. lag p99 | ms/WAL sync |",
           "| --- |" + " --- |" * 11]
     for r in runs:
         if not (disturbed(r, "s2c") or r["screen"] is False): continue
         L.append(f"| {r['run']} | {r['transport']} | {r['rate']} | {r['phase']}{r['slot']} | {r['arm']} | {'pass' if r['screen'] else 'FAIL'} | "
-                 f"{r['p99']:.1f} | {r['producerCommitP99']:.1f} | {r['dropped']} | {r['firstHalfP99']:.1f} / {r['secondHalfP99']:.1f} | "
-                 f"{r['scheduleLagP99']:.1f} | {r['msPerWalSync']:.2f} |")
-    session_med = med(r["msPerWalSync"] for r in runs)
-    pw = sorted(r["msPerWalSync"] for r in passing)
-    L += ["", f"ms/WAL sync median: passing {med(pw):.2f} (max {pw[-1]:.2f}, run "
-          f"{max(passing, key=lambda r: r['msPerWalSync'])['run']}), failed {med(r['msPerWalSync'] for r in fails):.2f}, session {session_med:.2f}.", "",
-          "| Threshold | Failures flagged | Passing runs flagged | Flagged among p99 <= 15 ms |", "| --- | --- | --- | --- |"]
-    for label, cut in (("> 1.0 ms", 1.0), (f"> 1.3 x session median ({1.3 * session_med:.2f} ms)", 1.3 * session_med)):
-        lowp = [r for r in runs if r["p99"] <= 15]
-        L.append(f"| {label} | {sum(r['msPerWalSync'] > cut for r in fails)}/{len(fails)} | {sum(r['msPerWalSync'] > cut for r in passing)}/{len(passing)} | "
-                 f"{sum(r['msPerWalSync'] > cut for r in lowp)}/{len(lowp)} |")
+                 f"{num(r['p99'], '.1f')} | {num(r['producerCommitP99'], '.1f')} | {r['dropped']} | "
+                 f"{num(r['firstHalfP99'], '.1f')} / {num(r['secondHalfP99'], '.1f')} | "
+                 f"{num(r['scheduleLagP99'], '.1f')} | {num(r['msPerWalSync'], '.2f')} |")
+    walled = [r for r in runs if r["msPerWalSync"] is not None]
+    if not walled:
+        L += ["", "ms/WAL sync: " + na("no run reports msPerWalSync")]
+    else:
+        session_med = med(r["msPerWalSync"] for r in walled)
+        pwr = [r for r in passing if r["msPerWalSync"] is not None]
+        fw = [r["msPerWalSync"] for r in fails if r["msPerWalSync"] is not None]
+        pw = sorted(r["msPerWalSync"] for r in pwr)
+        passing_text = (f"passing {med(pw):.2f} (max {pw[-1]:.2f}, run {max(pwr, key=lambda r: r['msPerWalSync'])['run']})" if pw
+                        else "passing - (no passing run)")
+        L += ["", f"ms/WAL sync median: {passing_text}, failed {num(med(fw) if fw else None, '.2f')}, session {session_med:.2f}.", "",
+              "| Threshold | Failures flagged | Passing runs flagged | Flagged among p99 <= 15 ms |", "| --- | --- | --- | --- |"]
+        wf, wp = [r for r in fails if r["msPerWalSync"] is not None], pwr
+        for label, cut in (("> 1.0 ms", 1.0), (f"> 1.3 x session median ({1.3 * session_med:.2f} ms)", 1.3 * session_med)):
+            lowp = [r for r in walled if r["p99"] is not None and r["p99"] <= 15]
+            L.append(f"| {label} | {sum(r['msPerWalSync'] > cut for r in wf)}/{len(fails)} | {sum(r['msPerWalSync'] > cut for r in wp)}/{len(passing)} | "
+                     f"{sum(r['msPerWalSync'] > cut for r in lowp)}/{len(lowp)} |")
     eps = episodes(runs, CLEAN if CLEAN != "none" else "s2c")
     rule = CLEAN if CLEAN != "none" else "s2c"
     L += ["", f"### Disturbance episodes (rule {rule}: consecutive disturbed runs in sequence order)", "",
           "| # | Transport | Runs | Length | Max prod.-commit p99 | Escalates | Arms |", "| --- |" + " --- |" * 6]
+    if not eps: L.append(f"| - | {na('no disturbed lane B run under rule ' + rule)} | | | | | |")
     for i, e in enumerate(eps, 1):
         rs = e["runs"]
-        esc = len(rs) > 1 and rs[-1]["producerCommitP99"] > rs[0]["producerCommitP99"]
-        L.append(f"| {i} | {e['transport']} | {rs[0]['run']}-{rs[-1]['run']} | {len(rs)} | {max(r['producerCommitP99'] for r in rs):.1f} | "
+        esc = len(rs) > 1 and (rs[-1]["producerCommitP99"] or 0) > (rs[0]["producerCommitP99"] or 0)
+        L.append(f"| {i} | {e['transport']} | {rs[0]['run']}-{rs[-1]['run']} | {len(rs)} | {num(max(present(r['producerCommitP99'] for r in rs), default=None), '.1f')} | "
                  f"{'yes' if esc else '-' if len(rs) == 1 else 'no'} | {', '.join(r['arm'] for r in rs)} |")
     L += ["", "| Transport | Runs | Disturbed | Runs test: runs (expected) | p (clustering, exact) | P(disturbed \\| previous disturbed) | Base rate |",
           "| --- |" + " --- |" * 6]
     for t in TRANSPORTS + [None]:
         seq = [disturbed(r, rule) for r in sorted((r for r in runs if t is None or r["transport"] == t), key=lambda r: r["seq"])]
+        if t is not None and not seq: continue  # a transport this session did not run in lane B
         cp, base = conditional(runs, rule, t)
         if t is None:
-            L.append(f"| all | {len(seq)} | {sum(seq)} | - | - | {cp:.2f} | {base:.2f} |"); continue
+            L.append(f"| all | {len(seq)} | {sum(seq)} | - | - | {num(cp, '.2f')} | {num(base, '.2f')} |"); continue
         rt = stats.runs_test(seq)
-        L.append(f"| {t} | {len(seq)} | {sum(seq)} | {rt['runs']} ({rt['expected']:.1f}) | {rt['p']:.4f} | "
-                 + (f"{cp:.2f}" if cp is not None else "-") + f" | {base:.2f} |")
+        test = (f"{rt['runs']} ({rt['expected']:.1f}) | {rt['p']:.4f}" if rt.get("expected") is not None
+                else f"{rt['runs']} (-) | {na('every run ' + ('disturbed' if all(seq) else 'undisturbed'))}")
+        L.append(f"| {t} | {len(seq)} | {sum(seq)} | {test} | " + num(cp, ".2f") + f" | {num(base, '.2f')} |")
     return L
 
 
@@ -173,7 +209,13 @@ def section2(data):
          f"Columns per block: {HEAD}. Exact intervals are Walsh intervals for the HL estimate (95.3% at n = 7); "
          "\"n too small\" below a 90% achieved level. Dropped = run ids removed by the rule. Rel. = median of undisturbed "
          "arm/against - 1. Lane A is never filtered.", ""]
+    lanes = [data.get(lane, {}).get(t) for lane in ("A", "B") for t in TRANSPORTS]
+    have = {a for d in lanes if d for a in d["rounds"]}
+    if not have: return L + [na("no lane A or lane B rounds in this session"), ""]
     for cid, arm, against, _ in COMPARISONS + [(x, a, b, "") for x, a, b in EXTRA[:1]]:
+        if arm not in have or against not in have:
+            L += [f"### {cid}: {arm} - {against}", "", na(f"{arm if arm not in have else against} has no rounds in this session"), ""]
+            continue
         L += [f"### {cid}: {arm} - {against}", "",
               f"| Transport | Metric | All: {HEAD} | Undisturbed: {HEAD} | Dropped | Rel. |", "| --- |" + " --- |" * 15]
         for t in TRANSPORTS:
@@ -236,17 +278,22 @@ def section2b(data):
          "(difference in mean commits per message), with the slope fitted on undisturbed runs and on all final-rate rounds; "
          "for cross-runtime contrasts (n11 - n10, C2) commits per message is a mediator, so read the unadjusted value. "
          "\"+ wal\" adds msPerWalSync as a covariate.", ""]
+    if not any((data.get("B", {}).get(t) or {}).get("rounds") for t in TRANSPORTS):
+        return L + [na("no lane B rounds in this session"), ""]
     for metric, label in (("allocBytesPerMsg", "alloc B/msg"), ("cpuMicrosecondsPerMsg", "CPU us/msg")):
         for t in TRANSPORTS:
             d = data.get("B", {}).get(t)
-            if not d: continue
+            if not d or not d.get("rounds"): continue
             rows = model_rows(d, metric, rule)
             fit, fit_r = model_fit(d, metric, rule), model_fit(d, metric, rule, block="round")
             fit_cu = model_fit(d, metric, rule, covariates=["cpm"])
             fit_ca = model_fit(d, metric, rule, covariates=["cpm"], include_disturbed=True)
             fit_w = model_fit(d, metric, rule, covariates=["wal"])
-            if not fit: continue
-            ns = {a: sum(1 for r in rows if r["arm"] == a) for a in ARMS}
+            if not fit:
+                L += [f"### {t} {label}", "", na(f"the model has no residual degrees of freedom ({len(rows)} undisturbed runs, "
+                                                 f"{len({r['arm'] for r in rows})} arm(s))"), ""]
+                continue
+            ns = {a: sum(1 for r in rows if r["arm"] == a) for a in ARMS + sorted({r["arm"] for r in rows} - set(ARMS))}
             resid = [e for _, e in sorted(zip([r["seq"] for r in rows], fit["residuals"]))]
             ac = stats.lag1_autocorrelation(resid)
             slope_u = fit_cu["slopes"]["cpm"] if fit_cu else None
@@ -281,18 +328,25 @@ def section2b(data):
 
 
 # ---------- 3. medians ----------
+def mid(ss, field, spec):
+    vs = present(s.get(field) for s in ss)
+    return num(med(vs) if vs else None, spec)
+
+
 def section3(data):
-    L = [f"## 3. Undisturbed lane B medians (final rate, rounds, rule: {CLEAN})", "",
-         "| Transport | Arm | n | alloc B/msg | CPU us/msg | p99 ms | commits/msg | inbox mean group |", "| --- |" + " --- |" * 7]
+    L = [f"## 3. Undisturbed lane B medians (final rate, rounds, rule: {CLEAN})", ""]
+    if not any((data.get("B", {}).get(t) or {}).get("rounds") for t in TRANSPORTS):
+        return L + [na("no lane B rounds in this session"), ""]
+    L += ["| Transport | Arm | n | alloc B/msg | CPU us/msg | p99 ms | commits/msg | inbox mean group |", "| --- |" + " --- |" * 7]
     for t in TRANSPORTS:
         d = data.get("B", {}).get(t)
         if not d: continue
         for a in sorted(d["rounds"]):
             ss = [s for s in d["rounds"][a].values() if s and s.get("screen") is not None and not stalled(s)]
             if ss:
-                L.append(f"| {t} | {a} | {len(ss)} | {med(s['allocBytesPerMsg'] for s in ss):,.0f} | "
-                         f"{med(s['cpuMicrosecondsPerMsg'] for s in ss):.1f} | {med(s['p99'] for s in ss):.2f} | "
-                         f"{med(s['commitsPerMessage'] for s in ss):.3f} | {med(s['inboxMeanGroup'] for s in ss):.2f} |")
+                L.append(f"| {t} | {a} | {len(ss)} | {mid(ss, 'allocBytesPerMsg', ',.0f')} | "
+                         f"{mid(ss, 'cpuMicrosecondsPerMsg', '.1f')} | {mid(ss, 'p99', '.2f')} | "
+                         f"{mid(ss, 'commitsPerMessage', '.3f')} | {mid(ss, 'inboxMeanGroup', '.2f')} |")
     return L + [""]
 
 
@@ -300,14 +354,21 @@ def section3(data):
 def section4(data):
     arms = ["n10-bcl", "n10-shared", "n11-bcl", "n11-shared"]
     L = ["## 4. Lane A CPU us/msg per round, .NET 10 vs .NET 11", ""]
+    ds = {t: data.get("A", {}).get(t) for t in TRANSPORTS}
+    if not any(d and d.get("rounds") for d in ds.values()): return L + [na("no lane A rounds in this session"), ""]
+    if not any(d and set(arms) & set(d["rounds"]) for d in ds.values()):
+        return L + [na(f"none of {', '.join(arms)} ran lane A rounds in this session"), ""]
     for t in TRANSPORTS:
-        d = data.get("A", {}).get(t)
-        if not d: continue
+        d = ds[t]
+        if not d or not d.get("rounds"): continue
         L += [f"### {t}", "", "| Arm | " + " | ".join(f"r{r}" for r in range(1, ROUNDS + 1)) + " |", "| --- |" + " --- |" * ROUNDS]
         for a in arms:
+            if a not in d["rounds"]: L.append(f"| {a} |" + " - |" * ROUNDS); continue
             L.append(f"| {a} | " + " | ".join(f"{value(d['rounds'].get(a, {}).get(r), 'cpuMicrosecondsPerMsg') or 0:.1f}" for r in range(1, ROUNDS + 1)) + " |")
         L += ["", f"| Pair | {HEAD} |", "| --- |" + " --- |" * 6]
         for new, old in (("n11-bcl", "n10-bcl"), ("n11-shared", "n10-shared")):
+            if new not in d["rounds"] or old not in d["rounds"]:
+                L.append(f"| {new} - {old} | {na((new if new not in d['rounds'] else old) + ' has no lane A rounds')} | | | | | |"); continue
             L.append(f"| {new} - {old} | {fmt(pairs(d, new, old, 'cpuMicrosecondsPerMsg', False)[0])} |")
         L.append("")
     return L
@@ -316,7 +377,7 @@ def section4(data):
 def lane_a_runs(out):
     """Every lane A run with its batch-100 and batch-1 sample rows (row of the transport, 8192 B payload)."""
     rows = []
-    for line in open(Path(out) / "runs.jsonl"):
+    for line in (Path(out) / "runs.jsonl").read_text().splitlines():
         e = json.loads(line)
         if e["lane"] != "A" or not e.get("raw"): continue
         samples = json.loads((local_path(out, e["path"]) / "samples.json").read_text())
@@ -331,6 +392,7 @@ def lane_a_outliers(out):
     n, hits = 0, []
     for r in lane_a_runs(out):
         vals = [s["AllocatedBytesPerOperation"] / 100 for s in r["b100"]]
+        if not vals: continue
         m = med(vals)
         n += len(vals)
         hits += [(r["run"], i, v - m) for i, v in enumerate(vals) if v - m > OUTLIER_B]
@@ -338,7 +400,9 @@ def lane_a_outliers(out):
 
 
 def section4b(out):
-    runs = lane_a_runs(out)
+    runs = [r for r in lane_a_runs(out) if r["b100"]]
+    if not runs:
+        return ["## 4b. Lane A batch-1 rows, per-sample CPU and outlier samples", "", na("no lane A runs with batch-100 samples in this session"), ""]
     final = [r for r in runs if r["final"] and r["phase"] == "round"]
     by = {(r["transport"], r["arm"], r["slot"]): r for r in final}
 
@@ -351,6 +415,7 @@ def section4b(out):
     for field, label, digits in (("AllocatedBytesPerOperation", "alloc B/dispatch", 0), ("MeanMilliseconds", "round trip ms", 4),
                                  ("CpuMicrosecondsPerOperation", "CPU us/dispatch", 1)):
         L += [f"### Batch 1: {label}", "", f"| Contrast | Transport | {HEAD} | Rel. median |", "| --- | --- |" + " --- |" * 7]
+        size = len(L)
         for cid, arm, against in model_contrasts():
             for t in TRANSPORTS:
                 e, rel = [], []
@@ -361,6 +426,7 @@ def section4b(out):
                     if a is None or c is None: continue
                     e.append(a - c); rel.append(a / c - 1 if c else 0.0)
                 if e: L.append(f"| {cname(cid, arm, against)} | {t} | {fmt(e, digits)} | {med(rel):+.1%} |")
+        if len(L) == size: L.append(f"| - | - | {na('no contrast has both arms in lane A rounds with batch-1 rows')} | | | | | | |")
         L.append("")
     L += ["### Lane A CPU per run under three statistics (batch 100, us/msg)", "",
           "Burst = a sample above 1.2 x the run's minimum sample. Statistics: median of the five samples (the summary), "
@@ -369,6 +435,7 @@ def section4b(out):
           "| --- |" + " --- |" * 6]
     for t in TRANSPORTS:
         rs = [r for r in runs if r["transport"] == t]
+        if not rs: continue  # a transport this session did not run in lane A
         idx, sizes, with_burst = {}, [], 0
         for r in rs:
             cpu = [s["CpuMicrosecondsPerOperation"] / 100 for s in r["b100"]]
@@ -389,8 +456,12 @@ def section4b(out):
         if which == "min": return min(cpu)
         return med([v for v in cpu if v <= BURST * min(cpu)])
 
+    ran = {r["arm"] for r in final}
+    lane_ts = [t for t in TRANSPORTS if any(r["transport"] == t for r in runs)]
     for new, old in (("n11-bcl", "n10-bcl"), ("n11-shared", "n10-shared"), ("ra-keep", "n11-shared"), ("ra-keep-pubra", "ra-keep")):
-        for t in TRANSPORTS:
+        if new not in ran or old not in ran:
+            L.append(f"| {new} - {old} | - | - | {na((new if new not in ran else old) + ' has no lane A rounds')} | | | | | |"); continue
+        for t in lane_ts:
             for which in ("median", "min", "non-burst median"):
                 e = [stat(by[(t, new, s)], which) - stat(by[(t, old, s)], which) for s in range(1, ROUNDS + 1)
                      if (t, new, s) in by and (t, old, s) in by]
@@ -438,10 +509,30 @@ def lane_c_signature(check, case):
     return major, library, own
 
 
+def lane_c_check(out, label):
+    """The lane C arm check that describes a label's launch: its own (a build arm or a roll-forward arm), else its build
+    arm's (n10-shared#2, every label of a null session); None when neither exists."""
+    for name in (label, build_of(out, label)):
+        p = Path(out) / "arms" / name / "arm-check-C.json"
+        if name and p.exists(): return json.loads(p.read_text())
+    return None
+
+
+def build_of(out, label):
+    """The build arm a label runs (matrix.spec), with session.json's null-session flag."""
+    try:
+        import matrix
+        meta = json.loads((Path(out) / "session.json").read_text()) if (Path(out) / "session.json").exists() else {}
+        return matrix.spec(label, null=bool((meta.get("options") or {}).get("nullSession")))["build"]
+    except (KeyError, ValueError):
+        return None
+
+
 def lane_c_pairs(out):
     """Identical-code launch pairs: for every case, every two arms with the same signature."""
     res = lane_c_results(out)
-    checks = {a: json.loads((Path(out) / "arms" / a / "arm-check-C.json").read_text()) for a in res}
+    checks = {a: lane_c_check(out, a) for a in res}
+    res = {a: v for a, v in res.items() if checks[a] is not None}
     out_pairs = []
     for a, b in itertools.combinations(sorted(res), 2):
         for case in sorted(set(res[a]) & set(res[b])):
@@ -456,10 +547,14 @@ def lane_c_pairs(out):
 
 
 def section4c(out):
+    head = ["## 4c. Lane C launch-to-launch spread over identical-code pairs", ""]
     res = lane_c_results(out)
-    if not res: return []
+    if not res: return head + [na("no lane C results in this session"), ""]
     ps = lane_c_pairs(out)
-    L = ["## 4c. Lane C launch-to-launch spread over identical-code pairs", "",
+    if not ps:
+        return head + [na(f"no identical-code pairs among the lane C arms ({', '.join(sorted(res))}): one arm, or no two arms "
+                          "run the same code"), ""]
+    L = head + [
          "A pair is two arms whose case runs the same code: same runtime, same lowering of the library's pooled methods and "
          "of the case's own methods (from arm-check-C.json). Relative = |difference| / smaller mean; SE = |difference| / "
          "combined BenchmarkDotNet standard error.", "",
@@ -492,19 +587,34 @@ def section4c(out):
 
 # ---------- 5. step-downs ----------
 def section5(out, runs):
-    L = ["## 5. Step-down events (matrix.log)", "", "| Time | Transport | From | To | Trigger | Run | p99 ms | Prod.-commit p99 | ms/WAL sync |",
-         "| --- |" + " --- |" * 8]
-    transport = None
-    for line in open(out / "matrix.log"):
+    L = ["## 5. Step-down events (matrix.log)", ""]
+    if not runs: return L + [na("no lane B runs in this session"), ""]
+    if not (Path(out) / "matrix.log").exists(): return L + [na("no matrix.log in this session"), ""]
+    L += ["| Time | Transport | From | To | Trigger | Run | p99 ms | Prod.-commit p99 | ms/WAL sync |", "| --- |" + " --- |" * 8]
+    transport, events = None, 0
+
+    def row(ts, rate, step, arm, phase, slot):
+        hit = [r for r in runs if (r["transport"], r["rate"], r["phase"], r["slot"], r["arm"]) == (transport, int(rate), phase, int(slot), arm)]
+        fails = [r for r in hit if r["screen"] is False]
+        r = (fails or hit)[-1] if hit else None
+        return (f"| {ts} | {transport} | {rate} | {int(rate) - int(step)} | {arm} {phase}{slot} | "
+                + (f"{r['run']} | {num(r['p99'], '.1f')} | {num(r['producerCommitP99'], '.1f')} | {num(r['msPerWalSync'], '.2f')} |" if r else "- | - | - | - |"))
+
+    for line in (Path(out) / "matrix.log").read_text().splitlines():
         m = re.search(r"== lane B (\S+) at", line)
         if m: transport = m.group(1); continue
         m = re.match(r"(\S+)\s+(\S+) fails the screen at (\d+) \((\D+)(\d+)\); stepping down by (\d+)", line)
-        if not m: continue
-        ts, arm, rate, phase, slot, step = m.groups()
-        hit = [r for r in runs if (r["transport"], r["rate"], r["phase"], r["slot"], r["arm"]) == (transport, int(rate), phase, int(slot), arm)]
-        r = hit[-1] if hit else None
-        L.append(f"| {ts} | {transport} | {rate} | {int(rate) - int(step)} | {arm} {phase}{slot} | "
-                 + (f"{r['run']} | {r['p99']:.1f} | {r['producerCommitP99']:.1f} | {r['msPerWalSync']:.2f} |" if r else "- | - | - | - |"))
+        if m:  # the 2026-12-09 format: one triggering run
+            ts, arm, rate, phase, slot, step = m.groups()
+            L.append(row(ts, rate, step, arm, phase, slot)); events += 1; continue
+        m = re.match(r"(\S+)\s+(\S+) fails the screen at (\d+) on \d+ clean attempts \((.*)\); stepping down by (\d+)", line)
+        if m:  # matrix.py's B14 format: the cell keys of the reference failures that triggered it
+            ts, _, rate, keys, step = m.groups()
+            for key in keys.split(", "):
+                parts = key.split("|")
+                if len(parts) == 6: L.append(row(ts, rate, step, parts[5], parts[3], parts[4]))
+            events += 1
+    if not events: L.append(f"| - | {na('no step-down in matrix.log')} | | | | | | | |")
     return L + [""]
 
 
@@ -524,16 +634,20 @@ def main(argv=None):
     out = Path(args.session).expanduser()
     data, runs = load(out), b_runs(out)
     L = [f"# Second-pass reanalysis ({out.name})", "", f"Lane B stall rule for sections 2 and 3: **{CLEAN}**.", ""]
-    if "1" in only: L += section1(runs, data) + [""]
-    if "2" in only: L += section2(data)
-    if "2b" in only: L += section2b(data)
-    if "3" in only: L += section3(data)
-    if "4" in only: L += section4(data)
-    if "4b" in only: L += section4b(out)
-    if "4c" in only: L += section4c(out)
-    if "5" in only: L += section5(out, runs)
+    failed = []
+    for name, make in (("1", lambda: section1(runs, data) + [""]), ("2", lambda: section2(data)), ("2b", lambda: section2b(data)),
+                       ("3", lambda: section3(data)), ("4", lambda: section4(data)), ("4b", lambda: section4b(out)),
+                       ("4c", lambda: section4c(out)), ("5", lambda: section5(out, runs))):
+        if name not in only: continue
+        try:
+            L += make()
+        except Exception as e:  # a section this session's data does not fit: say so, keep the others
+            traceback.print_exc()
+            failed.append(name)
+            L += [f"## Section {name}", "", na(f"the section failed on this session ({type(e).__name__}: {e}); see stderr"), ""]
     print("\n".join(L))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

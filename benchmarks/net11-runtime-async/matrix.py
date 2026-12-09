@@ -475,9 +475,32 @@ def gate_probe():
 
 
 # ---------- runs ----------
+def process_state(pid, proc="/proc"):
+    """The state letter of /proc/<pid>/stat (R, S, D, Z, ...), or None when the process is gone. The command name in
+    parentheses may hold spaces and parentheses, so the state is the first field after the last ')'."""
+    try:
+        text = Path(proc, str(pid), "stat").read_text()
+    except OSError:
+        return None
+    rest = text[text.rfind(")") + 1:].split()
+    return rest[0] if rest else None
+
+
+def live_dotnet(pgrep_output, proc="/proc"):
+    """The lines of `pgrep -af dotnet` whose process still runs: zombies ("[dotnet] <defunct>": exited, not reaped yet,
+    for example build nodes right after a build) and processes that are already gone are dropped."""
+    out = []
+    for line in pgrep_output.splitlines():
+        pid = line.split(maxsplit=1)[0] if line.strip() else ""
+        if not pid.isdigit(): continue
+        state = process_state(pid, proc)
+        if state not in (None, "Z", "X"): out.append(line)  # X: dead, being torn down
+    return out
+
+
 def preflight():
-    others = subprocess.run(["pgrep", "-af", "dotnet"], capture_output=True, text=True).stdout.strip()
-    if others: sys.exit(f"another dotnet process runs; stop it first:\n{others}")
+    others = live_dotnet(subprocess.run(["pgrep", "-af", "dotnet"], capture_output=True, text=True).stdout)
+    if others: sys.exit("another dotnet process runs; stop it first:\n" + "\n".join(others))
     for c in CONTAINERS:
         state = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", c], capture_output=True, text=True).stdout.strip()
         if state != "true": sys.exit(f"container {c} is not running; start the Stage 1 services first")
@@ -748,7 +771,8 @@ def load_state(seed_arg, options):
     """Reads runs.jsonl and session.json. Returns the seed. Exits when the session's options differ from the stored ones."""
     global SESSION
     if (OUT / "runs.jsonl").exists():
-        for line in open(OUT / "runs.jsonl"):
+        for line in (OUT / "runs.jsonl").read_text().splitlines():
+            if not line.strip(): continue
             e = json.loads(line)
             ENTRIES.append(e)
             ATTEMPTED[e["key"]] = max(ATTEMPTED.get(e["key"], 0), e["attempt"])

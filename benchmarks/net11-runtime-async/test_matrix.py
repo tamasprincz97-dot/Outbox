@@ -6,7 +6,7 @@
 The snapshot tests read docs/performance/data/net11-runtime-async-2026-12-09 and never write into it; they are skipped when
 the snapshot is absent. No Docker, no dotnet.
 """
-import copy, csv, json, os, re, statistics, tempfile, unittest
+import copy, csv, json, os, random, re, signal, statistics, subprocess, sys, tempfile, threading, time, types, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -467,6 +467,114 @@ class HostProbeTests(unittest.TestCase):
             self.assertGreaterEqual(s["rows"], 2)
             self.assertGreater(s["fsyncCount"], 3)
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()), ["run.host.csv"])
+
+
+# ---------- preflight (zombie dotnet processes) ----------
+class PreflightTests(unittest.TestCase):
+    def test_live_dotnet_drops_zombies_and_gone_processes(self):
+        with tempfile.TemporaryDirectory() as d:
+            for pid, stat in ((101, "101 (dotnet) S 1 101 101 0"), (102, "102 (dotnet) Z 1 102 102 0"),
+                              (103, "103 (dot) net) R 1 103 103 0"), (105, "105 (dotnet) X 1 105 105 0")):
+                (Path(d) / str(pid)).mkdir(); (Path(d) / str(pid) / "stat").write_text(stat)
+            pgrep = "101 dotnet build -nodeReuse:false\n102 [dotnet] <defunct>\n103 dotnet x.dll\n104 dotnet gone\n105 dotnet dying\n\n"
+            self.assertEqual(matrix.live_dotnet(pgrep, d), ["101 dotnet build -nodeReuse:false", "103 dotnet x.dll"])
+            self.assertEqual(matrix.process_state(103, d), "R")
+            self.assertIsNone(matrix.process_state(104, d))
+
+    @unittest.skipUnless(os.path.exists("/proc/self/stat"), "Linux only")
+    def test_preflight_ignores_a_real_zombie_and_stops_on_a_live_process(self):
+        child = subprocess.Popen(["true"])
+        try:
+            deadline = time.monotonic() + 10
+            while matrix.process_state(child.pid) != "Z" and time.monotonic() < deadline: time.sleep(0.01)
+            self.assertEqual(matrix.process_state(child.pid), "Z")
+
+            def fake(listing):
+                def run(cmd, **kw):
+                    if cmd[0] == "pgrep": return types.SimpleNamespace(returncode=0, stdout=listing, stderr="")
+                    return types.SimpleNamespace(returncode=0, stdout="true\n", stderr="")
+                return run
+            with mock.patch.object(matrix.subprocess, "run", fake(f"{child.pid} [dotnet] <defunct>\n")):
+                matrix.preflight()  # only a zombie: no exit
+            with mock.patch.object(matrix.subprocess, "run", fake(f"{child.pid} [dotnet] <defunct>\n{os.getpid()} dotnet run\n")):
+                with self.assertRaises(SystemExit) as e: matrix.preflight()
+                self.assertIn(f"{os.getpid()} dotnet run", str(e.exception.code))
+                self.assertNotIn("defunct", str(e.exception.code))
+        finally:
+            child.wait()
+
+
+# ---------- hostprobe shutdown ----------
+@unittest.skipUnless(os.path.exists("/proc/stat") and hasattr(signal, "SIGALRM"), "Linux only")
+class HostProbeShutdownTests(unittest.TestCase):
+    def start(self, d):
+        out = Path(d) / "run.host.csv"
+        p = subprocess.Popen([sys.executable, "-B", str(HERE / "hostprobe.py"), "--out", str(out), "--probe-dir", d,
+                              "--interval", "0.2", "--fsync-every", "0.05"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (out.exists() and out.read_text().count("\n") >= 2): time.sleep(0.02)
+        self.assertTrue(out.exists(), "the sampler did not start")
+        return p, out
+
+    def stop(self, p, sig, limit=5.0):
+        t0 = time.monotonic()
+        p.send_signal(sig)
+        try:
+            rc = p.wait(timeout=limit + 5)
+        except subprocess.TimeoutExpired:
+            p.kill(); p.wait(); self.fail(f"hostprobe did not exit after {sig!r}")
+        took = time.monotonic() - t0
+        err = p.stderr.read().decode(); p.stderr.close()
+        return rc, took, err
+
+    def test_sigterm_and_sigint_exit_within_seconds_and_clean_up(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sig=sig), tempfile.TemporaryDirectory() as d:
+                p, out = self.start(d)
+                rc, took, err = self.stop(p, sig)
+                self.assertEqual(rc, 0, err)
+                self.assertLess(took, 3.0)
+                self.assertEqual(sorted(x.name for x in Path(d).iterdir()), ["run.host.csv"])  # the fsync probe file is gone
+                self.assertGreaterEqual(hostprobe.summarize(out)["rows"], 1)
+
+    def test_signals_at_random_moments(self):
+        rng = random.Random(7)
+        with tempfile.TemporaryDirectory() as d:
+            procs = []
+            for i in range(6):
+                sub = Path(d) / str(i); sub.mkdir()
+                procs.append(self.start(str(sub)))
+            for p, _ in procs:
+                time.sleep(rng.uniform(0, 0.25))
+                p.send_signal(rng.choice((signal.SIGTERM, signal.SIGINT)))
+            for p, _ in procs:
+                try:
+                    rc = p.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    p.kill(); p.wait(); self.fail("a sampler hung after its signal")
+                err = p.stderr.read().decode(); p.stderr.close()
+                self.assertEqual(rc, 0, err)
+
+    def test_handler_only_sets_a_flag_and_the_sleep_returns(self):
+        sd = hostprobe.Shutdown(grace=0)
+        sd.handler(signal.SIGTERM, None)
+        self.assertTrue(sd.requested)
+        t0 = time.monotonic(); sd.sleep_until(time.monotonic() + 10)
+        self.assertLess(time.monotonic() - t0, 0.2)
+
+    def test_in_process_signal_stops_sample_and_restores_handlers(self):
+        before = signal.getsignal(signal.SIGTERM)
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "run.host.csv"
+            timer = threading.Timer(0.6, os.kill, (os.getpid(), signal.SIGTERM))
+            timer.start()
+            t0 = time.monotonic()
+            hostprobe.sample(out, d, interval=0.2, every=0.05)  # no duration: only the signal ends it
+            self.assertLess(time.monotonic() - t0, 3.0)
+            timer.join()
+            self.assertGreaterEqual(hostprobe.summarize(out)["rows"], 1)
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
+        self.assertEqual(signal.alarm(0), 0)  # the watchdog was cancelled
 
 
 if __name__ == "__main__":
