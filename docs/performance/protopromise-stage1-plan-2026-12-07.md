@@ -18,21 +18,23 @@ section 7 maps each finding to its change.
 
 All three return `ValueTask<OutboxPublishResult>` and use `PoolingAsyncValueTaskMethodBuilder<>`.
 
-**Result (2026-12-08):** AMQP 1.0 and Dekaf adopt the shared-pool builder; NATS falls back. The runs and their
-decisions are in the gates file and its revisions
-[b](protopromise-stage1-gates-2026-12-08b.md) (four producers in the time runs) and
+**Result (2026-12-08, NATS revised 2026-12-09):** all three publishers adopt the shared-pool builder. The runs and
+their decisions are in the gates file and its revisions
+[b](protopromise-stage1-gates-2026-12-08b.md) (four producers in the time runs),
 [c](protopromise-stage1-gates-2026-12-08c.md) (rule 2 counts a box for at least 99% of admitted messages, because a
-send that completes synchronously rents none).
+send that completes synchronously rents none) and [d](protopromise-stage1-gates-2026-12-09.md) (the NATS rerun under
+revision c).
 
 | Publisher | Rule 1: median saving | Time rate | Verdict |
 | --- | --- | --- | --- |
 | RabbitMQ AMQP 1.0 | 291 B/message (noise 6.6) | 3,000/s | Adopt: rules 2 and 3 pass, no screen failures |
 | Dekaf | 169 B/message (noise 8.5) | 1,500/s | Adopt: rules 2 and 3 pass, no screen failures; no waiter |
-| NATS JetStream | 131 B/message (noise 76.6) | 3,000/s | Fall back: 2 of 5 candidate runs failed the screen, and rule 2 |
+| NATS JetStream | 131 B/message (noise 76.6) | 3,000/s | Adopt (revision d): rules 2 and 3 pass, no screen failures |
 
-At least one candidate run had a gen1 collection for both adopted transports, so the gen2 limit was exercised. The
-NATS revert commit is on `perf/protopromise-stage1`. Multi-second stalls in 60,000-message runs are unexplained and
-may have affected the NATS screen; a NATS rerun is outside Stage 1.
+At least one candidate run had a gen1 collection for every transport, so the gen2 limit was exercised. Under revision
+b, NATS failed the screen in 2 of 5 candidate runs and fell back; the revision d rerun, same builds and command, had
+no failures, and the fall-back commit is reverted on `perf/protopromise-stage1`. Multi-second stalls in
+60,000-message runs remain unexplained and may explain revision b's NATS screen failures.
 
 ## 1. Why the BCL pool misses
 
