@@ -62,6 +62,8 @@
     <!-- Only in Princz.Outbox.Benchmark (the ProtoPromise evaluation, P01, P03, P04, P06) and benchmarks/Outbox.Comparisons
          (the -promise publisher row of decision D4, which reads this version). -->
     <PackageVersion Include="ProtoPromise" Version="3.5.2" />
+    <!-- Only in Princz.Outbox.Benchmark: Marc Gravell's MutexSlim as a reference arm of N26 (MIT); no library uses it. -->
+    <PackageVersion Include="Pipelines.Sockets.Unofficial" Version="2.3.1" />
     <PackageVersion Include="MessagePack" Version="3.1.12" />
     <PackageVersion Include="MessagePack.Experimental" Version="3.1.12" />
     <PackageVersion Include="Snappier" Version="1.3.1" />

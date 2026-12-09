@@ -27,6 +27,8 @@
 		<PackageReference Include="Ulid" />
 		<!-- Only for the ProtoPromise evaluation (P01, P03, P04, P06). -->
 		<PackageReference Include="ProtoPromise" />
+		<!-- Only for the MutexSlim reference arms of N26 (Marc Gravell, MIT); no library uses it. -->
+		<PackageReference Include="Pipelines.Sockets.Unofficial" />
 		<!-- Only for the WhenAny arm of N23, which keeps the rejected design measurable. -->
 		<PackageReference Include="ValueTaskSupplement" />
 		<!-- As in the test project: MassTransit.RabbitMQ's range starts at MassTransitTestVersion and lifts MassTransit to it.
