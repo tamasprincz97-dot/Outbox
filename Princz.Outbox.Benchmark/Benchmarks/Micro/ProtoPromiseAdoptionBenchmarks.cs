@@ -186,6 +186,13 @@ public class P08_WakeEvent : MicroBenchmark
 /// need Threads + 1 cores to be judged (micro.py's CONTENDED rule). The pool is unwired: nothing in the library uses
 /// <see cref="LinkedPool{T}"/> except <see cref="AsyncWakeEvent"/>'s per-event waiter pool.
 /// </para>
+/// <para>
+/// Threads are 1, 2, 4 and 8, the counts the LinkedPool decision rule reads
+/// (docs/performance/linkedpool-decision-brief-2026-12-09.md). A case runs on any machine: with more threads than cores the
+/// <see cref="Barrier"/> spins and then blocks, so the case only takes longer and measures the scheduler (and, for
+/// <c>LinkedPool</c>, a spin lock whose holder was preempted). micro.py reports such a case as oversubscribed and does not
+/// judge it: 8 threads need a runner with at least 9 cores (physical where BenchmarkDotNet records them), 4 threads 5.
+/// </para>
 /// </remarks>
 public class P09_IntrusivePool : MicroBenchmark
 {
@@ -205,7 +212,7 @@ public class P09_IntrusivePool : MicroBenchmark
     private Thread[] _workers = [];
     private volatile bool _stop;
 
-    [Params(1, 4)]
+    [Params(1, 2, 4, 8)]
     public int Threads { get; set; }
 
     [GlobalSetup(Targets = [nameof(Control), nameof(ControlAgain)])]

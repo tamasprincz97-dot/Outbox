@@ -365,6 +365,47 @@ class MicroTests(unittest.TestCase):
         text = micro.render(rows, [], failures, "shared")
         self.assertRegex(text, r"\| N27 \| Threads=4 \| Relayed \|.*\| 0 B to 64 B \|.*\| informational: the owner's decision stands \|")
 
+    def test_p09_runs_the_thread_counts_of_the_linkedpool_decision_rule(self):
+        # The LinkedPool brief reads 1, 2, 4 and 8 threads; a case above the runner's cores minus one is shown, not judged.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "ProtoPromiseAdoptionBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"\[Params\(1, 2, 4, 8\)\]\s+public int Threads")
+        self.assertEqual(micro.CONTENDED["P09"], "Threads")
+        benchmarks = [benchmark("P09_IntrusivePool", m, v, r, f"Threads={t}")
+                      for r in range(1, 11) for t in (1, 2, 4, 8) for m, v in (("Control", 1000), ("LinkedPool", 500))]
+        with tempfile.TemporaryDirectory() as directory:
+            cells, _ = micro.load(write(directory, benchmarks))
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05, processors=4)},
+                         {"Threads=1": micro.FASTER, "Threads=2": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED, "Threads=8": micro.OVERSUBSCRIBED})
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05, processors=9)},
+                         {f"Threads={t}": micro.FASTER for t in (1, 2, 4, 8)})
+
+    def test_n29_judges_the_deadline_wait_and_reports_the_direct_floor(self):
+        # B12: DeadlineWait (shipped) against WaitAsync and ContinueWith; Direct is the floor, never recommended.
+        self.assertEqual(micro.ITEMS["N29"][1], "applied")
+        self.assertIn(("N29", "Direct"), micro.INFORMATIONAL_ARMS)
+        benchmarks = [benchmark("N29_DeadlineWait", m, v, r, f"RunContinuationsAsynchronously={flag}", allocated=a)
+                      for r in range(1, 11) for flag in ("False", "True")
+                      for m, v, a in (("Control", 1000, 300), ("ControlAgain", 1001, 300), ("DeadlineWait", 800, 196), ("Direct", 600, 196))]
+        rows, failures = self.rows(benchmarks)
+        self.assertEqual({(row.case, row.arm) for row in rows},
+                         {(f"RunContinuationsAsynchronously={flag}", arm) for flag in ("False", "True") for arm in ("DeadlineWait", "Direct")})
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N29 \| RunContinuationsAsynchronously=False \| DeadlineWait \|.*\| 300 B to 196 B \|.*\| keep \|")
+        self.assertRegex(text, r"\| N29 \| RunContinuationsAsynchronously=False \| Direct \|.*\| informational: the owner's decision stands \|")
+        # run-quiet-host.sh finds the B12 micro by a class named *DeadlineWait*, and filters it with '*DeadlineWait*'.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "DeadlineWaitBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"class [A-Za-z0-9_]*DeadlineWait[A-Za-z0-9_]* : MicroBenchmark")
+
+    def test_n28_snapshot_is_a_candidate_the_library_does_not_have(self):
+        # 497df7a shipped GenericStatic and Direct; the snapshot was rejected, so it is judged as a candidate, never kept.
+        self.assertEqual(micro.ITEMS["N28"][1], "applied")
+        self.assertIn(("N28", "Snapshot"), micro.REFINEMENTS)
+        rows, failures = self.rows([benchmark("N28_InboxConsumerIdLookup", m, v, r, "Types=1")
+                                    for r in range(1, 11) for m, v in (("Control", 4.0), ("Snapshot", 1.5), ("GenericStatic", 1.4))])
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| GenericStatic \|.*\| keep \|")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| Snapshot \|.*\| apply \|")
+
     def test_shipped_items_are_applied_and_reverted_or_slower_ones_left_out(self):
         # Release notes of 0.1.0: these shipped; M03 was reverted, M12, M13 and M16 were slower and stay out.
         for item in ("M11", "M14", "M15", "M17", "M23", "N02", "N09", "N13", "N21", "N23", "N24", "N25"):
