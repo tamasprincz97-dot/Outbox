@@ -1,0 +1,17 @@
+run,counter,delta
+"0225-round3-ra-all-a1","io:autovacuum worker/relation/normal:extends",5
+"0225-round3-ra-all-a1","io:autovacuum worker/relation/normal:hits",7397
+"0225-round3-ra-all-a1","io:autovacuum worker/relation/vacuum:hits",6446
+"0225-round3-ra-all-a1","io:client backend/relation/bulkread:hits",943
+"0225-round3-ra-all-a1","io:client backend/relation/normal:extends",22713
+"0225-round3-ra-all-a1","io:client backend/relation/normal:hits",1117495
+"0225-round3-ra-all-a1","io:client backend/relation/normal:reads",10
+"0225-round3-ra-all-a1","slru:subtransaction:blks_zeroed",4
+"0225-round3-ra-all-a1","slru:transaction:blks_hit",37958
+"0225-round3-ra-all-a1","wal:wal_bytes",211209275
+"0225-round3-ra-all-a1","wal:wal_fpi",949
+"0225-round3-ra-all-a1","wal:wal_records",530840
+"0225-round3-ra-all-a1","wal:wal_sync",7757
+"0225-round3-ra-all-a1","wal:wal_sync_time",5458.432
+"0225-round3-ra-all-a1","wal:wal_write",7757
+"0225-round3-ra-all-a1","wal:wal_write_time",122.915

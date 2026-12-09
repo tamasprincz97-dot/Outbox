@@ -1,0 +1,13 @@
+run,counter,delta
+"0353-round5-n10-shared-a1","io:client backend/relation/normal:extends",22743
+"0353-round5-n10-shared-a1","io:client backend/relation/normal:hits",1293699
+"0353-round5-n10-shared-a1","io:client backend/relation/normal:reads",10
+"0353-round5-n10-shared-a1","slru:subtransaction:blks_zeroed",5
+"0353-round5-n10-shared-a1","slru:transaction:blks_hit",48045
+"0353-round5-n10-shared-a1","wal:wal_bytes",206505033
+"0353-round5-n10-shared-a1","wal:wal_fpi",12
+"0353-round5-n10-shared-a1","wal:wal_records",526643
+"0353-round5-n10-shared-a1","wal:wal_sync",6316
+"0353-round5-n10-shared-a1","wal:wal_sync_time",5052.765
+"0353-round5-n10-shared-a1","wal:wal_write",6316
+"0353-round5-n10-shared-a1","wal:wal_write_time",172.989

@@ -1,0 +1,477 @@
+2026-12-09T10:09:28 session /home/tamas/net11-runs/2026-12-09, seed 2136893452, lanes ['A', 'B', 'C'], transports ['amqp10', 'dekaf', 'nats'], src /home/tamas/net11-src, commit 7345cbb+worktree
+2026-12-09T10:09:28 build n10-bcl benchmarks/Outbox.Comparisons
+2026-12-09T10:09:46   arm check n10-bcl lane A: .NET 10.0.15, pooled {'stateMachine': 92}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:09:46 build n10-bcl benchmarks/Outbox.EndToEnd
+2026-12-09T10:09:50   arm check n10-bcl lane B: .NET 10.0.15, pooled {'stateMachine': 74}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:09:50 build n10-bcl Princz.Outbox.Benchmark
+2026-12-09T10:09:57   arm check n10-bcl lane C: .NET 10.0.15, pooled {'stateMachine': 90}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:09:57 build n10-shared benchmarks/Outbox.Comparisons
+2026-12-09T10:10:15   arm check n10-shared lane A: .NET 10.0.15, pooled {'stateMachine': 92}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:10:15 build n10-shared benchmarks/Outbox.EndToEnd
+2026-12-09T10:10:19   arm check n10-shared lane B: .NET 10.0.15, pooled {'stateMachine': 74}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:10:19 build n10-shared Princz.Outbox.Benchmark
+2026-12-09T10:10:26   arm check n10-shared lane C: .NET 10.0.15, pooled {'stateMachine': 90}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:10:26 build n11-bcl benchmarks/Outbox.Comparisons
+2026-12-09T10:10:43   arm check n11-bcl lane A: .NET 11.0.0, pooled {'stateMachine': 92}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:10:43 build n11-bcl benchmarks/Outbox.EndToEnd
+2026-12-09T10:10:47   arm check n11-bcl lane B: .NET 11.0.0, pooled {'stateMachine': 74}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:10:47 build n11-bcl Princz.Outbox.Benchmark
+2026-12-09T10:10:54   arm check n11-bcl lane C: .NET 11.0.0, pooled {'stateMachine': 90}, publishers stateMachine/PoolingAsyncValueTaskMethodBuilder`1
+2026-12-09T10:10:54 build n11-shared benchmarks/Outbox.Comparisons
+2026-12-09T10:11:10   arm check n11-shared lane A: .NET 11.0.0, pooled {'stateMachine': 92}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:10 build n11-shared benchmarks/Outbox.EndToEnd
+2026-12-09T10:11:14   arm check n11-shared lane B: .NET 11.0.0, pooled {'stateMachine': 74}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:14 build n11-shared Princz.Outbox.Benchmark
+2026-12-09T10:11:21   arm check n11-shared lane C: .NET 11.0.0, pooled {'stateMachine': 90}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:21 build ra-all benchmarks/Outbox.Comparisons
+2026-12-09T10:11:37   arm check ra-all lane A: .NET 11.0.0, pooled {'runtimeAsync': 92}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:37 build ra-all benchmarks/Outbox.EndToEnd
+2026-12-09T10:11:40   arm check ra-all lane B: .NET 11.0.0, pooled {'runtimeAsync': 74}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:40 build ra-all Princz.Outbox.Benchmark
+2026-12-09T10:11:47   arm check ra-all lane C: .NET 11.0.0, pooled {'runtimeAsync': 90}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:11:47 build ra-keep benchmarks/Outbox.Comparisons
+2026-12-09T10:12:04   arm check ra-keep lane A: .NET 11.0.0, pooled {'stateMachine': 92}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:04 build ra-keep benchmarks/Outbox.EndToEnd
+2026-12-09T10:12:07   arm check ra-keep lane B: .NET 11.0.0, pooled {'stateMachine': 74}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:07 build ra-keep Princz.Outbox.Benchmark
+2026-12-09T10:12:14   arm check ra-keep lane C: .NET 11.0.0, pooled {'stateMachine': 90}, publishers stateMachine/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:14 build ra-keep-pubra benchmarks/Outbox.Comparisons
+2026-12-09T10:12:30   arm check ra-keep-pubra lane A: .NET 11.0.0, pooled {'stateMachine': 92}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:30 build ra-keep-pubra benchmarks/Outbox.EndToEnd
+2026-12-09T10:12:34   arm check ra-keep-pubra lane B: .NET 11.0.0, pooled {'stateMachine': 74}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:34 build ra-keep-pubra Princz.Outbox.Benchmark
+2026-12-09T10:12:41   arm check ra-keep-pubra lane C: .NET 11.0.0, pooled {'stateMachine': 90}, publishers runtimeAsync/SharedPoolValueTaskMethodBuilder`1
+2026-12-09T10:12:41 == lane A amqp10
+2026-12-09T10:12:51   A amqp10 @3000 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11068.068000000001, 'cpuMicrosecondsPerMsg': 94.29350000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:12:57   A amqp10 @3000 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11337.511999999999, 'cpuMicrosecondsPerMsg': 93.3965, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:05   A amqp10 @3000 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11342.26, 'cpuMicrosecondsPerMsg': 86.4005, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:13   A amqp10 @3000 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11063.84, 'cpuMicrosecondsPerMsg': 88.845, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:21   A amqp10 @3000 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11072.18, 'cpuMicrosecondsPerMsg': 89.617, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:27   A amqp10 @3000 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11069.403999999999, 'cpuMicrosecondsPerMsg': 94.309, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:35   A amqp10 @3000 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11067.184, 'cpuMicrosecondsPerMsg': 91.44049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:44   A amqp10 @3000 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11070.696000000002, 'cpuMicrosecondsPerMsg': 89.816, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:51   A amqp10 @3000 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11066.96, 'cpuMicrosecondsPerMsg': 91.524, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:13:51   round 1 order ['n11-shared', 'n10-shared', 'ra-keep', 'n11-bcl', 'ra-all', 'ra-keep-pubra', 'n10-bcl'] (seed 2136893452)
+2026-12-09T10:13:59   A amqp10 @3000 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11071.88, 'cpuMicrosecondsPerMsg': 91.49549999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:07   A amqp10 @3000 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11065.988000000001, 'cpuMicrosecondsPerMsg': 82.9905, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:15   A amqp10 @3000 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11078.052, 'cpuMicrosecondsPerMsg': 90.41149999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:23   A amqp10 @3000 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11332.428, 'cpuMicrosecondsPerMsg': 91.527, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:31   A amqp10 @3000 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11608.28, 'cpuMicrosecondsPerMsg': 95.428, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:39   A amqp10 @3000 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11601.976, 'cpuMicrosecondsPerMsg': 89.088, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:47   A amqp10 @3000 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11365.383999999998, 'cpuMicrosecondsPerMsg': 90.73049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:14:47   round 2 order ['ra-all', 'ra-keep', 'ra-keep-pubra', 'n11-bcl', 'n10-bcl', 'n11-shared', 'n10-shared'] (seed 2136893452)
+2026-12-09T10:14:56   A amqp10 @3000 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11604.011999999999, 'cpuMicrosecondsPerMsg': 90.363, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:04   A amqp10 @3000 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11070.308, 'cpuMicrosecondsPerMsg': 90.26950000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:11   A amqp10 @3000 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11595.704, 'cpuMicrosecondsPerMsg': 97.26, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:18   A amqp10 @3000 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11331.923999999999, 'cpuMicrosecondsPerMsg': 89.26, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:26   A amqp10 @3000 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11363.184, 'cpuMicrosecondsPerMsg': 86.75049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:35   A amqp10 @3000 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11069.688, 'cpuMicrosecondsPerMsg': 90.4735, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:43   A amqp10 @3000 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11075.156, 'cpuMicrosecondsPerMsg': 86.429, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:43   round 3 order ['n11-shared', 'n11-bcl', 'ra-keep', 'n10-shared', 'n10-bcl', 'ra-keep-pubra', 'ra-all'] (seed 2136893452)
+2026-12-09T10:15:51   A amqp10 @3000 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11068.616000000002, 'cpuMicrosecondsPerMsg': 89.10549999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:15:59   A amqp10 @3000 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11328.223999999998, 'cpuMicrosecondsPerMsg': 86.7275, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:08   A amqp10 @3000 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11076.248, 'cpuMicrosecondsPerMsg': 94.81, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:16   A amqp10 @3000 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11062.232, 'cpuMicrosecondsPerMsg': 89.55, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:25   A amqp10 @3000 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11359.08, 'cpuMicrosecondsPerMsg': 86.579, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:34   A amqp10 @3000 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11610.856000000002, 'cpuMicrosecondsPerMsg': 94.99549999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:40   A amqp10 @3000 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11605.256000000001, 'cpuMicrosecondsPerMsg': 90.7915, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:40   round 4 order ['n10-bcl', 'ra-all', 'n11-bcl', 'n10-shared', 'ra-keep', 'ra-keep-pubra', 'n11-shared'] (seed 2136893452)
+2026-12-09T10:16:48   A amqp10 @3000 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11357.756000000001, 'cpuMicrosecondsPerMsg': 89.38, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:16:55   A amqp10 @3000 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11609.08, 'cpuMicrosecondsPerMsg': 93.88950000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:03   A amqp10 @3000 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11334.851999999999, 'cpuMicrosecondsPerMsg': 91.6325, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:10   A amqp10 @3000 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11077.756000000001, 'cpuMicrosecondsPerMsg': 89.446, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:18   A amqp10 @3000 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11067.192, 'cpuMicrosecondsPerMsg': 91.09049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:24   A amqp10 @3000 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11602.243999999999, 'cpuMicrosecondsPerMsg': 91.83200000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:31   A amqp10 @3000 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11069.572, 'cpuMicrosecondsPerMsg': 90.17200000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:31   round 5 order ['ra-all', 'n11-bcl', 'ra-keep', 'n10-shared', 'n11-shared', 'ra-keep-pubra', 'n10-bcl'] (seed 2136893452)
+2026-12-09T10:17:39   A amqp10 @3000 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11612.456, 'cpuMicrosecondsPerMsg': 95.507, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:46   A amqp10 @3000 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11331.668, 'cpuMicrosecondsPerMsg': 88.9795, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:17:53   A amqp10 @3000 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11063.292, 'cpuMicrosecondsPerMsg': 86.666, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:01   A amqp10 @3000 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11071.24, 'cpuMicrosecondsPerMsg': 85.4645, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:07   A amqp10 @3000 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11067.236, 'cpuMicrosecondsPerMsg': 89.574, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:15   A amqp10 @3000 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11604.303999999998, 'cpuMicrosecondsPerMsg': 91.98899999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:23   A amqp10 @3000 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11358.011999999999, 'cpuMicrosecondsPerMsg': 87.4725, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:23   round 6 order ['ra-keep', 'n11-bcl', 'ra-keep-pubra', 'n10-shared', 'n10-bcl', 'ra-all', 'n11-shared'] (seed 2136893452)
+2026-12-09T10:18:30   A amqp10 @3000 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11067.008, 'cpuMicrosecondsPerMsg': 93.7415, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:38   A amqp10 @3000 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11332.431999999999, 'cpuMicrosecondsPerMsg': 88.1045, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:46   A amqp10 @3000 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11602.372, 'cpuMicrosecondsPerMsg': 94.39, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:18:55   A amqp10 @3000 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11072.216, 'cpuMicrosecondsPerMsg': 88.42, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:03   A amqp10 @3000 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11363.124, 'cpuMicrosecondsPerMsg': 88.085, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:09   A amqp10 @3000 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11614.228000000001, 'cpuMicrosecondsPerMsg': 88.7475, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:15   A amqp10 @3000 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11069.7, 'cpuMicrosecondsPerMsg': 77.8565, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:15   round 7 order ['n11-shared', 'n10-bcl', 'n11-bcl', 'n10-shared', 'ra-keep', 'ra-keep-pubra', 'ra-all'] (seed 2136893452)
+2026-12-09T10:19:21   A amqp10 @3000 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11066.011999999999, 'cpuMicrosecondsPerMsg': 92.13850000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:29   A amqp10 @3000 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11363.396, 'cpuMicrosecondsPerMsg': 89.052, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:36   A amqp10 @3000 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 11326.792, 'cpuMicrosecondsPerMsg': 91.58149999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:44   A amqp10 @3000 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 11074.968, 'cpuMicrosecondsPerMsg': 88.89, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:19:52   A amqp10 @3000 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 11064.62, 'cpuMicrosecondsPerMsg': 91.1625, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:20:00   A amqp10 @3000 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 11604.24, 'cpuMicrosecondsPerMsg': 93.42450000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:20:07   A amqp10 @3000 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 11604.864, 'cpuMicrosecondsPerMsg': 88.585, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:20:07 == lane B amqp10 at 3000 messages/s
+2026-12-09T10:20:21   B amqp10 @3000 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31987.1508, 'cpuMicrosecondsPerMsg': 716.55275, 'p99': 13.1478, 'screen': True, 'gen0': 41}
+2026-12-09T10:20:36   B amqp10 @3000 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31969.288, 'cpuMicrosecondsPerMsg': 756.0936, 'p99': 12.6845, 'screen': True, 'gen0': 42}
+2026-12-09T10:20:50   B amqp10 @3000 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31936.196, 'cpuMicrosecondsPerMsg': 687.7726, 'p99': 13.0731, 'screen': True, 'gen0': 41}
+2026-12-09T10:21:04   B amqp10 @3000 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32015.3572, 'cpuMicrosecondsPerMsg': 707.9001, 'p99': 12.4421, 'screen': True, 'gen0': 41}
+2026-12-09T10:21:19   B amqp10 @3000 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32023.7448, 'cpuMicrosecondsPerMsg': 722.6072, 'p99': 12.4964, 'screen': True, 'gen0': 42}
+2026-12-09T10:21:33   B amqp10 @3000 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31628.012, 'cpuMicrosecondsPerMsg': 739.31525, 'p99': 12.9187, 'screen': True, 'gen0': 42}
+2026-12-09T10:21:48   B amqp10 @3000 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31642.7176, 'cpuMicrosecondsPerMsg': 746.37025, 'p99': 13.5431, 'screen': True, 'gen0': 42}
+2026-12-09T10:22:02   B amqp10 @3000 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 31703.208, 'cpuMicrosecondsPerMsg': 730.36955, 'p99': 12.4068, 'screen': True, 'gen0': 42}
+2026-12-09T10:22:16   B amqp10 @3000 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 31679.1204, 'cpuMicrosecondsPerMsg': 735.6929, 'p99': 13.643, 'screen': True, 'gen0': 42}
+2026-12-09T10:22:16   round 1 order ['n10-shared', 'n11-shared', 'n10-bcl', 'ra-keep', 'n11-bcl', 'ra-all', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:22:31   B amqp10 @3000 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31905.8748, 'cpuMicrosecondsPerMsg': 704.097, 'p99': 49.6253, 'screen': False, 'gen0': 42}
+2026-12-09T10:22:31   n10-shared fails the screen at 3000 (round1); stepping down by 500
+2026-12-09T10:22:31 == lane B amqp10 at 2500 messages/s
+2026-12-09T10:22:47   B amqp10 @2500 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31063.2608, 'cpuMicrosecondsPerMsg': 562.1752, 'p99': 45.7527, 'screen': True, 'gen0': 41}
+2026-12-09T10:23:06   B amqp10 @2500 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31066.595324675323, 'cpuMicrosecondsPerMsg': 607.8765367965368, 'p99': 83.9708, 'screen': False, 'gen0': 24}
+2026-12-09T10:23:21   B amqp10 @2500 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32380.774, 'cpuMicrosecondsPerMsg': 775.0003, 'p99': 8.7756, 'screen': True, 'gen0': 41}
+2026-12-09T10:23:37   B amqp10 @2500 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32223.3732, 'cpuMicrosecondsPerMsg': 757.48965, 'p99': 8.1247, 'screen': True, 'gen0': 42}
+2026-12-09T10:23:53   B amqp10 @2500 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32221.9108, 'cpuMicrosecondsPerMsg': 756.4636, 'p99': 7.9958, 'screen': True, 'gen0': 41}
+2026-12-09T10:24:09   B amqp10 @2500 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31595.0324, 'cpuMicrosecondsPerMsg': 744.74635, 'p99': 55.9342, 'screen': True, 'gen0': 41}
+2026-12-09T10:24:25   B amqp10 @2500 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 30839.9592, 'cpuMicrosecondsPerMsg': 564.469, 'p99': 60.0368, 'screen': True, 'gen0': 40}
+2026-12-09T10:24:43   B amqp10 @2500 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 30549.158561151078, 'cpuMicrosecondsPerMsg': 591.0604316546762, 'p99': 76.0155, 'screen': False, 'gen0': 28}
+2026-12-09T10:24:59   B amqp10 @2500 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 32127.0144, 'cpuMicrosecondsPerMsg': 793.12645, 'p99': 8.2286, 'screen': True, 'gen0': 41}
+2026-12-09T10:24:59   round 1 order ['ra-keep', 'n10-bcl', 'n11-shared', 'n10-shared', 'ra-all', 'n11-bcl', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:25:14   B amqp10 @2500 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 31930.8992, 'cpuMicrosecondsPerMsg': 684.3489, 'p99': 8.099, 'screen': True, 'gen0': 41}
+2026-12-09T10:25:30   B amqp10 @2500 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32348.4852, 'cpuMicrosecondsPerMsg': 719.6286, 'p99': 9.3167, 'screen': True, 'gen0': 41}
+2026-12-09T10:25:46   B amqp10 @2500 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32036.3228, 'cpuMicrosecondsPerMsg': 790.48815, 'p99': 8.8507, 'screen': True, 'gen0': 41}
+2026-12-09T10:26:01   B amqp10 @2500 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32181.6312, 'cpuMicrosecondsPerMsg': 754.7636, 'p99': 8.6103, 'screen': True, 'gen0': 40}
+2026-12-09T10:26:17   B amqp10 @2500 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 33026.1964, 'cpuMicrosecondsPerMsg': 768.1403, 'p99': 9.3116, 'screen': True, 'gen0': 42}
+2026-12-09T10:26:33   B amqp10 @2500 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31234.5804, 'cpuMicrosecondsPerMsg': 582.0123, 'p99': 37.3117, 'screen': True, 'gen0': 41}
+2026-12-09T10:26:49   B amqp10 @2500 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 32328.258, 'cpuMicrosecondsPerMsg': 752.11255, 'p99': 9.9594, 'screen': True, 'gen0': 41}
+2026-12-09T10:26:49   round 2 order ['ra-keep', 'ra-all', 'n10-shared', 'ra-keep-pubra', 'n11-shared', 'n10-bcl', 'n11-bcl'] (seed 2136893452)
+2026-12-09T10:27:05   B amqp10 @2500 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 32057.0696, 'cpuMicrosecondsPerMsg': 735.85365, 'p99': 8.0209, 'screen': True, 'gen0': 40}
+2026-12-09T10:27:20   B amqp10 @2500 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 33071.5988, 'cpuMicrosecondsPerMsg': 777.02785, 'p99': 9.5153, 'screen': True, 'gen0': 42}
+2026-12-09T10:27:36   B amqp10 @2500 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32142.8396, 'cpuMicrosecondsPerMsg': 741.37075, 'p99': 7.619, 'screen': True, 'gen0': 40}
+2026-12-09T10:27:52   B amqp10 @2500 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 31663.8756, 'cpuMicrosecondsPerMsg': 656.2925, 'p99': 42.1347, 'screen': True, 'gen0': 41}
+2026-12-09T10:28:08   B amqp10 @2500 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 30840.9276, 'cpuMicrosecondsPerMsg': 606.54295, 'p99': 40.073, 'screen': True, 'gen0': 40}
+2026-12-09T10:28:23   B amqp10 @2500 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32519.8312, 'cpuMicrosecondsPerMsg': 728.6349, 'p99': 8.0003, 'screen': True, 'gen0': 41}
+2026-12-09T10:28:39   B amqp10 @2500 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32366.834, 'cpuMicrosecondsPerMsg': 768.1265, 'p99': 8.7838, 'screen': True, 'gen0': 42}
+2026-12-09T10:28:39   round 3 order ['ra-keep-pubra', 'n10-shared', 'n10-bcl', 'n11-shared', 'ra-all', 'ra-keep', 'n11-bcl'] (seed 2136893452)
+2026-12-09T10:28:55   B amqp10 @2500 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 32512.6416, 'cpuMicrosecondsPerMsg': 770.9883, 'p99': 8.1372, 'screen': True, 'gen0': 42}
+2026-12-09T10:29:11   B amqp10 @2500 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31833.836, 'cpuMicrosecondsPerMsg': 694.42945, 'p99': 48.9351, 'screen': True, 'gen0': 41}
+2026-12-09T10:29:27   B amqp10 @2500 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31422.0896, 'cpuMicrosecondsPerMsg': 573.09415, 'p99': 46.9375, 'screen': True, 'gen0': 41}
+2026-12-09T10:29:45   B amqp10 @2500 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 30718.59870036101, 'cpuMicrosecondsPerMsg': 573.8590613718411, 'p99': 76.843, 'screen': False, 'gen0': 28}
+2026-12-09T10:30:01   B amqp10 @2500 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 32728.35, 'cpuMicrosecondsPerMsg': 691.59485, 'p99': 9.3113, 'screen': True, 'gen0': 41}
+2026-12-09T10:30:16   B amqp10 @2500 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 31996.2936, 'cpuMicrosecondsPerMsg': 774.45945, 'p99': 7.8747, 'screen': True, 'gen0': 40}
+2026-12-09T10:30:32   B amqp10 @2500 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32410.1652, 'cpuMicrosecondsPerMsg': 790.02845, 'p99': 8.5004, 'screen': True, 'gen0': 41}
+2026-12-09T10:30:32   round 4 order ['ra-all', 'n10-shared', 'n11-bcl', 'n11-shared', 'n10-bcl', 'ra-keep', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:30:48   B amqp10 @2500 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 33067.4236, 'cpuMicrosecondsPerMsg': 769.14615, 'p99': 8.1512, 'screen': True, 'gen0': 42}
+2026-12-09T10:31:03   B amqp10 @2500 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31980.896, 'cpuMicrosecondsPerMsg': 717.89205, 'p99': 8.9605, 'screen': True, 'gen0': 41}
+2026-12-09T10:31:19   B amqp10 @2500 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31320.6832, 'cpuMicrosecondsPerMsg': 635.90775, 'p99': 53.1828, 'screen': True, 'gen0': 41}
+2026-12-09T10:31:37   B amqp10 @2500 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 30765.6832, 'cpuMicrosecondsPerMsg': 564.9683, 'p99': 74.8098, 'screen': False, 'gen0': 41}
+2026-12-09T10:31:53   B amqp10 @2500 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31507.700122699385, 'cpuMicrosecondsPerMsg': 574.1653374233128, 'p99': 73.7077, 'screen': False, 'gen0': 32}
+2026-12-09T10:32:09   B amqp10 @2500 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 32007.6484, 'cpuMicrosecondsPerMsg': 740.10005, 'p99': 8.7133, 'screen': True, 'gen0': 40}
+2026-12-09T10:32:25   B amqp10 @2500 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 32687.5504, 'cpuMicrosecondsPerMsg': 787.0858, 'p99': 8.9878, 'screen': True, 'gen0': 42}
+2026-12-09T10:32:25   round 5 order ['ra-keep', 'ra-all', 'n10-bcl', 'ra-keep-pubra', 'n11-shared', 'n10-shared', 'n11-bcl'] (seed 2136893452)
+2026-12-09T10:32:40   B amqp10 @2500 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 32104.8512, 'cpuMicrosecondsPerMsg': 777.55385, 'p99': 8.1884, 'screen': True, 'gen0': 41}
+2026-12-09T10:32:56   B amqp10 @2500 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 32896.4528, 'cpuMicrosecondsPerMsg': 756.0768, 'p99': 8.7296, 'screen': True, 'gen0': 42}
+2026-12-09T10:33:12   B amqp10 @2500 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32488.466, 'cpuMicrosecondsPerMsg': 732.3167, 'p99': 16.7546, 'screen': True, 'gen0': 41}
+2026-12-09T10:33:28   B amqp10 @2500 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 31777.0104, 'cpuMicrosecondsPerMsg': 664.05385, 'p99': 26.4418, 'screen': True, 'gen0': 41}
+2026-12-09T10:33:43   B amqp10 @2500 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32094.9044, 'cpuMicrosecondsPerMsg': 791.51125, 'p99': 8.1192, 'screen': True, 'gen0': 41}
+2026-12-09T10:33:59   B amqp10 @2500 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32101.5588, 'cpuMicrosecondsPerMsg': 733.86475, 'p99': 8.6201, 'screen': True, 'gen0': 41}
+2026-12-09T10:34:15   B amqp10 @2500 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32447.6204, 'cpuMicrosecondsPerMsg': 780.51785, 'p99': 6.5166, 'screen': True, 'gen0': 42}
+2026-12-09T10:34:15   round 6 order ['n10-bcl', 'n10-shared', 'ra-keep', 'ra-all', 'n11-bcl', 'n11-shared', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:34:30   B amqp10 @2500 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32596.292, 'cpuMicrosecondsPerMsg': 749.5617, 'p99': 6.7601, 'screen': True, 'gen0': 42}
+2026-12-09T10:34:46   B amqp10 @2500 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32171.7456, 'cpuMicrosecondsPerMsg': 727.2481, 'p99': 7.3065, 'screen': True, 'gen0': 40}
+2026-12-09T10:35:02   B amqp10 @2500 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 32148.192, 'cpuMicrosecondsPerMsg': 785.2299, 'p99': 7.4319, 'screen': True, 'gen0': 41}
+2026-12-09T10:35:18   B amqp10 @2500 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 32767.3828, 'cpuMicrosecondsPerMsg': 706.03095, 'p99': 18.7323, 'screen': True, 'gen0': 41}
+2026-12-09T10:35:33   B amqp10 @2500 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 31312.3272, 'cpuMicrosecondsPerMsg': 617.8748, 'p99': 33.6092, 'screen': True, 'gen0': 41}
+2026-12-09T10:35:51   B amqp10 @2500 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 30552.02328288708, 'cpuMicrosecondsPerMsg': 520.2453434225844, 'p99': 89.9205, 'screen': False, 'gen0': 34}
+2026-12-09T10:36:07   B amqp10 @2500 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 32651.5152, 'cpuMicrosecondsPerMsg': 839.01495, 'p99': 13.6697, 'screen': True, 'gen0': 42}
+2026-12-09T10:36:07   round 7 order ['n10-shared', 'n10-bcl', 'n11-shared', 'ra-all', 'n11-bcl', 'ra-keep', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:36:23   B amqp10 @2500 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 32196.6316, 'cpuMicrosecondsPerMsg': 746.25015, 'p99': 6.6436, 'screen': True, 'gen0': 40}
+2026-12-09T10:36:39   B amqp10 @2500 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32512.9208, 'cpuMicrosecondsPerMsg': 738.21615, 'p99': 8.7994, 'screen': True, 'gen0': 42}
+2026-12-09T10:36:54   B amqp10 @2500 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 31687.1924, 'cpuMicrosecondsPerMsg': 737.2882, 'p99': 8.9219, 'screen': True, 'gen0': 40}
+2026-12-09T10:37:10   B amqp10 @2500 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 33144.314, 'cpuMicrosecondsPerMsg': 785.8525, 'p99': 7.4091, 'screen': True, 'gen0': 42}
+2026-12-09T10:37:26   B amqp10 @2500 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 32441.006, 'cpuMicrosecondsPerMsg': 784.5931, 'p99': 7.2412, 'screen': True, 'gen0': 41}
+2026-12-09T10:37:41   B amqp10 @2500 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 31858.8728, 'cpuMicrosecondsPerMsg': 746.64855, 'p99': 9.3114, 'screen': True, 'gen0': 41}
+2026-12-09T10:37:57   B amqp10 @2500 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 32159.4176, 'cpuMicrosecondsPerMsg': 723.76775, 'p99': 34.0958, 'screen': True, 'gen0': 41}
+2026-12-09T10:37:57 == lane A dekaf
+2026-12-09T10:38:25   A dekaf @1500 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9120.68, 'cpuMicrosecondsPerMsg': 59.511, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:38:34   A dekaf @1500 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9306.368, 'cpuMicrosecondsPerMsg': 59.541000000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:38:46   A dekaf @1500 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9299.996, 'cpuMicrosecondsPerMsg': 60.657, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:38:56   A dekaf @1500 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9121.856, 'cpuMicrosecondsPerMsg': 62.323, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:06   A dekaf @1500 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9120.671999999999, 'cpuMicrosecondsPerMsg': 61.92850000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:16   A dekaf @1500 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9122.836, 'cpuMicrosecondsPerMsg': 60.163000000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:33   A dekaf @1500 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9122.931999999999, 'cpuMicrosecondsPerMsg': 57.868500000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:44   A dekaf @1500 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.18, 'cpuMicrosecondsPerMsg': 59.191, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:58   A dekaf @1500 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.228000000001, 'cpuMicrosecondsPerMsg': 59.3325, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:39:58   round 1 order ['n10-shared', 'n11-shared', 'ra-keep', 'n10-bcl', 'ra-all', 'n11-bcl', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:40:08   A dekaf @1500 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9121.308, 'cpuMicrosecondsPerMsg': 62.3085, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:40:19   A dekaf @1500 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.66, 'cpuMicrosecondsPerMsg': 59.823, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:40:29   A dekaf @1500 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.676, 'cpuMicrosecondsPerMsg': 60.2105, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:40:38   A dekaf @1500 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9356.155999999999, 'cpuMicrosecondsPerMsg': 66.1445, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:40:49   A dekaf @1500 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9672.632, 'cpuMicrosecondsPerMsg': 60.163000000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:41:07   A dekaf @1500 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9309.404, 'cpuMicrosecondsPerMsg': 60.09, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:41:16   A dekaf @1500 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9631.02, 'cpuMicrosecondsPerMsg': 57.2075, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:41:16   round 2 order ['ra-all', 'n10-bcl', 'ra-keep-pubra', 'n11-shared', 'n10-shared', 'ra-keep', 'n11-bcl'] (seed 2136893452)
+2026-12-09T10:41:25   A dekaf @1500 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9680.168, 'cpuMicrosecondsPerMsg': 60.398, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:41:37   A dekaf @1500 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9342.804, 'cpuMicrosecondsPerMsg': 64.013, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:41:51   A dekaf @1500 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9640.572, 'cpuMicrosecondsPerMsg': 58.81399999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:02   A dekaf @1500 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.56, 'cpuMicrosecondsPerMsg': 58.652, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:12   A dekaf @1500 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9120.624, 'cpuMicrosecondsPerMsg': 60.303000000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:21   A dekaf @1500 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9122.828000000001, 'cpuMicrosecondsPerMsg': 56.14, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:34   A dekaf @1500 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9325.016, 'cpuMicrosecondsPerMsg': 61.048500000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:34   round 3 order ['n10-bcl', 'n11-bcl', 'ra-keep-pubra', 'ra-keep', 'n11-shared', 'n10-shared', 'ra-all'] (seed 2136893452)
+2026-12-09T10:42:46   A dekaf @1500 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9366.296, 'cpuMicrosecondsPerMsg': 62.0885, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:42:54   A dekaf @1500 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9319.424, 'cpuMicrosecondsPerMsg': 56.8405, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:06   A dekaf @1500 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9640.036, 'cpuMicrosecondsPerMsg': 60.57149999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:15   A dekaf @1500 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.584, 'cpuMicrosecondsPerMsg': 57.4025, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:26   A dekaf @1500 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.416, 'cpuMicrosecondsPerMsg': 58.568000000000005, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:37   A dekaf @1500 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9121.56, 'cpuMicrosecondsPerMsg': 59.9705, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:47   A dekaf @1500 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9679.868, 'cpuMicrosecondsPerMsg': 58.513000000000005, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:43:47   round 4 order ['n11-bcl', 'ra-all', 'n10-shared', 'ra-keep-pubra', 'n11-shared', 'ra-keep', 'n10-bcl'] (seed 2136893452)
+2026-12-09T10:44:06   A dekaf @1500 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9336.384, 'cpuMicrosecondsPerMsg': 59.3205, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:44:19   A dekaf @1500 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9680.456, 'cpuMicrosecondsPerMsg': 61.2675, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:44:28   A dekaf @1500 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9120.956, 'cpuMicrosecondsPerMsg': 60.332, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:44:37   A dekaf @1500 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9639.748, 'cpuMicrosecondsPerMsg': 59.6125, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:44:47   A dekaf @1500 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.124, 'cpuMicrosecondsPerMsg': 59.833999999999996, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:02   A dekaf @1500 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.22, 'cpuMicrosecondsPerMsg': 58.7705, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:11   A dekaf @1500 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9336.564, 'cpuMicrosecondsPerMsg': 61.5745, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:11   round 5 order ['n11-shared', 'ra-keep-pubra', 'ra-all', 'n10-shared', 'n10-bcl', 'n11-bcl', 'ra-keep'] (seed 2136893452)
+2026-12-09T10:45:21   A dekaf @1500 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.516, 'cpuMicrosecondsPerMsg': 57.702, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:31   A dekaf @1500 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9639.6, 'cpuMicrosecondsPerMsg': 61.7135, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:40   A dekaf @1500 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9680.088, 'cpuMicrosecondsPerMsg': 61.659, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:45:49   A dekaf @1500 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9121.844000000001, 'cpuMicrosecondsPerMsg': 62.838, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:46:00   A dekaf @1500 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9369.608, 'cpuMicrosecondsPerMsg': 62.561499999999995, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:46:12   A dekaf @1500 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9326.972, 'cpuMicrosecondsPerMsg': 59.239, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:46:25   A dekaf @1500 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.036, 'cpuMicrosecondsPerMsg': 61.2875, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:46:25   round 6 order ['ra-keep', 'n11-shared', 'n10-bcl', 'ra-all', 'n10-shared', 'n11-bcl', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T10:46:38   A dekaf @1500 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.376, 'cpuMicrosecondsPerMsg': 58.255500000000005, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:00   A dekaf @1500 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.372, 'cpuMicrosecondsPerMsg': 56.906000000000006, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:11   A dekaf @1500 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9344.664, 'cpuMicrosecondsPerMsg': 64.804, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:22   A dekaf @1500 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9680.204, 'cpuMicrosecondsPerMsg': 60.4715, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:32   A dekaf @1500 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9128.832, 'cpuMicrosecondsPerMsg': 60.865, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:43   A dekaf @1500 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9327.868, 'cpuMicrosecondsPerMsg': 61.74, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:53   A dekaf @1500 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9639.44, 'cpuMicrosecondsPerMsg': 56.394, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:47:53   round 7 order ['ra-keep', 'n10-shared', 'ra-keep-pubra', 'n11-bcl', 'ra-all', 'n10-bcl', 'n11-shared'] (seed 2136893452)
+2026-12-09T10:48:05   A dekaf @1500 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 9123.268, 'cpuMicrosecondsPerMsg': 59.585, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:48:15   A dekaf @1500 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9121.404, 'cpuMicrosecondsPerMsg': 62.607, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:48:24   A dekaf @1500 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 9639.964, 'cpuMicrosecondsPerMsg': 60.4475, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:48:39   A dekaf @1500 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9323.832, 'cpuMicrosecondsPerMsg': 61.173500000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:48:49   A dekaf @1500 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 9680.516, 'cpuMicrosecondsPerMsg': 58.083999999999996, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:48:58   A dekaf @1500 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 9349.74, 'cpuMicrosecondsPerMsg': 62.2845, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:49:11   A dekaf @1500 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 9122.648000000001, 'cpuMicrosecondsPerMsg': 59.423500000000004, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T10:49:11 == lane B dekaf at 1500 messages/s
+2026-12-09T10:49:32   B dekaf @1500 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29147.9576, 'cpuMicrosecondsPerMsg': 675.85515, 'p99': 12.2866, 'screen': True, 'gen0': 36}
+2026-12-09T10:49:55   B dekaf @1500 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29083.7472, 'cpuMicrosecondsPerMsg': 548.3783, 'p99': 78.0719, 'screen': False, 'gen0': 36}
+2026-12-09T10:50:17   B dekaf @1500 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29225.55002602811, 'cpuMicrosecondsPerMsg': 540.091671004685, 'p99': 92.1034, 'screen': False, 'gen0': 34}
+2026-12-09T10:50:39   B dekaf @1500 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29194.7928, 'cpuMicrosecondsPerMsg': 673.6019, 'p99': 10.66, 'screen': True, 'gen0': 36}
+2026-12-09T10:51:00   B dekaf @1500 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29188.4936, 'cpuMicrosecondsPerMsg': 679.2098, 'p99': 10.4584, 'screen': True, 'gen0': 36}
+2026-12-09T10:51:22   B dekaf @1500 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29094.11, 'cpuMicrosecondsPerMsg': 681.06895, 'p99': 11.0133, 'screen': True, 'gen0': 36}
+2026-12-09T10:51:44   B dekaf @1500 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29069.66, 'cpuMicrosecondsPerMsg': 675.6792, 'p99': 10.8595, 'screen': True, 'gen0': 36}
+2026-12-09T10:52:05   B dekaf @1500 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29071.974, 'cpuMicrosecondsPerMsg': 676.67015, 'p99': 10.7436, 'screen': True, 'gen0': 36}
+2026-12-09T10:52:27   B dekaf @1500 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29042.3112, 'cpuMicrosecondsPerMsg': 679.45575, 'p99': 12.6656, 'screen': True, 'gen0': 36}
+2026-12-09T10:52:27   round 1 order ['n11-bcl', 'n10-bcl', 'n10-shared', 'ra-all', 'ra-keep-pubra', 'n11-shared', 'ra-keep'] (seed 2136893452)
+2026-12-09T10:52:49   B dekaf @1500 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29488.38, 'cpuMicrosecondsPerMsg': 670.1477, 'p99': 10.3927, 'screen': True, 'gen0': 36}
+2026-12-09T10:53:10   B dekaf @1500 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29557.816, 'cpuMicrosecondsPerMsg': 663.9602, 'p99': 10.3672, 'screen': True, 'gen0': 36}
+2026-12-09T10:53:32   B dekaf @1500 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29059.6104, 'cpuMicrosecondsPerMsg': 621.6081, 'p99': 62.145, 'screen': False, 'gen0': 36}
+2026-12-09T10:53:32   n10-shared fails the screen at 1500 (round1); stepping down by 500
+2026-12-09T10:53:32 == lane B dekaf at 1000 messages/s
+2026-12-09T10:54:01   B dekaf @1000 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29068.2584, 'cpuMicrosecondsPerMsg': 626.5056, 'p99': 86.6943, 'screen': False, 'gen0': 35}
+2026-12-09T10:54:29   B dekaf @1000 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29640.2576, 'cpuMicrosecondsPerMsg': 727.1866, 'p99': 18.658, 'screen': True, 'gen0': 37}
+2026-12-09T10:54:58   B dekaf @1000 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29692.6584, 'cpuMicrosecondsPerMsg': 730.99545, 'p99': 8.885, 'screen': True, 'gen0': 37}
+2026-12-09T10:55:26   B dekaf @1000 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29388.4788, 'cpuMicrosecondsPerMsg': 758.14295, 'p99': 8.6094, 'screen': True, 'gen0': 36}
+2026-12-09T10:55:54   B dekaf @1000 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29368.4436, 'cpuMicrosecondsPerMsg': 763.3553, 'p99': 8.5834, 'screen': True, 'gen0': 36}
+2026-12-09T10:56:23   B dekaf @1000 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29206.8232, 'cpuMicrosecondsPerMsg': 715.48025, 'p99': 26.6339, 'screen': True, 'gen0': 36}
+2026-12-09T10:56:51   B dekaf @1000 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29088.376, 'cpuMicrosecondsPerMsg': 680.75535, 'p99': 44.7616, 'screen': True, 'gen0': 36}
+2026-12-09T10:57:19   B dekaf @1000 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29272.1244, 'cpuMicrosecondsPerMsg': 731.61415, 'p99': 9.1587, 'screen': True, 'gen0': 36}
+2026-12-09T10:57:48   B dekaf @1000 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29273.2772, 'cpuMicrosecondsPerMsg': 740.5571, 'p99': 9.2294, 'screen': True, 'gen0': 36}
+2026-12-09T10:57:48   round 1 order ['n11-bcl', 'ra-keep-pubra', 'ra-keep', 'n10-bcl', 'ra-all', 'n11-shared', 'n10-shared'] (seed 2136893452)
+2026-12-09T10:58:16   B dekaf @1000 round1 n11-bcl attempt 1: exit 0, disturbed, {'allocBytesPerMsg': 29639.5828, 'cpuMicrosecondsPerMsg': 728.90375, 'p99': 8.9532, 'screen': True, 'gen0': 36}
+2026-12-09T10:58:45   B dekaf @1000 round1 n11-bcl attempt 2: exit 0, complete, {'allocBytesPerMsg': 29694.1204, 'cpuMicrosecondsPerMsg': 739.0903, 'p99': 8.9755, 'screen': True, 'gen0': 37}
+2026-12-09T10:59:13   B dekaf @1000 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29845.884, 'cpuMicrosecondsPerMsg': 720.10265, 'p99': 8.863, 'screen': True, 'gen0': 37}
+2026-12-09T10:59:41   B dekaf @1000 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29165.7932, 'cpuMicrosecondsPerMsg': 700.96485, 'p99': 29.7414, 'screen': True, 'gen0': 36}
+2026-12-09T11:00:10   B dekaf @1000 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29347.318, 'cpuMicrosecondsPerMsg': 604.84065, 'p99': 82.4362, 'screen': True, 'gen0': 36}
+2026-12-09T11:00:39   B dekaf @1000 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 29482.63095104108, 'cpuMicrosecondsPerMsg': 554.6196398424311, 'p99': 149.6714, 'screen': False, 'gen0': 32}
+2026-12-09T11:01:07   B dekaf @1000 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29319.3956, 'cpuMicrosecondsPerMsg': 740.36645, 'p99': 8.845, 'screen': True, 'gen0': 36}
+2026-12-09T11:01:35   B dekaf @1000 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29351.316, 'cpuMicrosecondsPerMsg': 758.8705, 'p99': 8.5742, 'screen': True, 'gen0': 36}
+2026-12-09T11:01:35   round 2 order ['n10-bcl', 'n10-shared', 'n11-shared', 'ra-keep', 'n11-bcl', 'ra-all', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:02:04   B dekaf @1000 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29774.8772, 'cpuMicrosecondsPerMsg': 764.5013, 'p99': 8.5908, 'screen': True, 'gen0': 37}
+2026-12-09T11:02:32   B dekaf @1000 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29350.568, 'cpuMicrosecondsPerMsg': 750.4374, 'p99': 8.5141, 'screen': True, 'gen0': 36}
+2026-12-09T11:03:01   B dekaf @1000 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29313.35, 'cpuMicrosecondsPerMsg': 736.6721, 'p99': 8.6893, 'screen': True, 'gen0': 36}
+2026-12-09T11:03:29   B dekaf @1000 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29290.822, 'cpuMicrosecondsPerMsg': 740.60035, 'p99': 8.9727, 'screen': True, 'gen0': 36}
+2026-12-09T11:03:57   B dekaf @1000 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29714.9172, 'cpuMicrosecondsPerMsg': 743.1409, 'p99': 8.8927, 'screen': True, 'gen0': 37}
+2026-12-09T11:04:26   B dekaf @1000 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 29908.484, 'cpuMicrosecondsPerMsg': 676.37835, 'p99': 54.2225, 'screen': True, 'gen0': 37}
+2026-12-09T11:04:55   B dekaf @1000 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29319.6844, 'cpuMicrosecondsPerMsg': 563.68715, 'p99': 86.8236, 'screen': True, 'gen0': 36}
+2026-12-09T11:04:55   round 3 order ['n10-shared', 'ra-keep-pubra', 'n10-bcl', 'n11-shared', 'ra-all', 'n11-bcl', 'ra-keep'] (seed 2136893452)
+2026-12-09T11:05:23   B dekaf @1000 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29371.0624, 'cpuMicrosecondsPerMsg': 753.87345, 'p99': 8.5876, 'screen': True, 'gen0': 36}
+2026-12-09T11:05:51   B dekaf @1000 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29819.1192, 'cpuMicrosecondsPerMsg': 733.2379, 'p99': 9.0266, 'screen': True, 'gen0': 37}
+2026-12-09T11:06:20   B dekaf @1000 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29761.5072, 'cpuMicrosecondsPerMsg': 751.66245, 'p99': 8.5943, 'screen': True, 'gen0': 37}
+2026-12-09T11:06:48   B dekaf @1000 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29262.4428, 'cpuMicrosecondsPerMsg': 730.8102, 'p99': 9.0659, 'screen': True, 'gen0': 36}
+2026-12-09T11:07:16   B dekaf @1000 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 30089.448, 'cpuMicrosecondsPerMsg': 727.55605, 'p99': 8.9912, 'screen': True, 'gen0': 37}
+2026-12-09T11:07:45   B dekaf @1000 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29672.752, 'cpuMicrosecondsPerMsg': 732.12875, 'p99': 8.9953, 'screen': True, 'gen0': 37}
+2026-12-09T11:08:13   B dekaf @1000 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29250.5904, 'cpuMicrosecondsPerMsg': 715.87385, 'p99': 10.0223, 'screen': True, 'gen0': 36}
+2026-12-09T11:08:13   round 4 order ['n11-shared', 'ra-all', 'n10-shared', 'n11-bcl', 'n10-bcl', 'ra-keep-pubra', 'ra-keep'] (seed 2136893452)
+2026-12-09T11:08:42   B dekaf @1000 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29054.3536, 'cpuMicrosecondsPerMsg': 667.3601, 'p99': 67.8043, 'screen': True, 'gen0': 36}
+2026-12-09T11:09:10   B dekaf @1000 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 29781.145617977527, 'cpuMicrosecondsPerMsg': 635.0249438202247, 'p99': 92.4552, 'screen': False, 'gen0': 33}
+2026-12-09T11:09:39   B dekaf @1000 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29321.1628, 'cpuMicrosecondsPerMsg': 750.92815, 'p99': 8.4824, 'screen': True, 'gen0': 36}
+2026-12-09T11:10:07   B dekaf @1000 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29668.5004, 'cpuMicrosecondsPerMsg': 722.9658, 'p99': 8.9984, 'screen': True, 'gen0': 37}
+2026-12-09T11:10:35   B dekaf @1000 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29775.8428, 'cpuMicrosecondsPerMsg': 755.97745, 'p99': 8.5902, 'screen': True, 'gen0': 37}
+2026-12-09T11:11:04   B dekaf @1000 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29821.5456, 'cpuMicrosecondsPerMsg': 733.7772, 'p99': 8.9868, 'screen': True, 'gen0': 37}
+2026-12-09T11:11:32   B dekaf @1000 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29269.5544, 'cpuMicrosecondsPerMsg': 746.36265, 'p99': 8.9896, 'screen': True, 'gen0': 36}
+2026-12-09T11:11:32   round 5 order ['n11-bcl', 'ra-keep', 'ra-all', 'n11-shared', 'n10-shared', 'n10-bcl', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:12:01   B dekaf @1000 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29677.986, 'cpuMicrosecondsPerMsg': 729.55575, 'p99': 9.011, 'screen': True, 'gen0': 37}
+2026-12-09T11:12:29   B dekaf @1000 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29297.182, 'cpuMicrosecondsPerMsg': 743.4473, 'p99': 8.9665, 'screen': True, 'gen0': 36}
+2026-12-09T11:12:57   B dekaf @1000 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 29960.4884, 'cpuMicrosecondsPerMsg': 697.4142, 'p99': 26.6817, 'screen': True, 'gen0': 37}
+2026-12-09T11:13:26   B dekaf @1000 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 28972.086, 'cpuMicrosecondsPerMsg': 632.34165, 'p99': 72.4377, 'screen': True, 'gen0': 35}
+2026-12-09T11:13:55   B dekaf @1000 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29296.3292, 'cpuMicrosecondsPerMsg': 709.40485, 'p99': 49.1616, 'screen': True, 'gen0': 36}
+2026-12-09T11:14:23   B dekaf @1000 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29774.878, 'cpuMicrosecondsPerMsg': 752.63505, 'p99': 8.6255, 'screen': True, 'gen0': 37}
+2026-12-09T11:14:51   B dekaf @1000 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29837.8148, 'cpuMicrosecondsPerMsg': 740.1901, 'p99': 8.9866, 'screen': True, 'gen0': 37}
+2026-12-09T11:14:51   round 6 order ['ra-all', 'n10-shared', 'ra-keep', 'n10-bcl', 'ra-keep-pubra', 'n11-bcl', 'n11-shared'] (seed 2136893452)
+2026-12-09T11:15:20   B dekaf @1000 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 30092.3944, 'cpuMicrosecondsPerMsg': 712.29875, 'p99': 9.1537, 'screen': True, 'gen0': 37}
+2026-12-09T11:15:48   B dekaf @1000 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29342.4372, 'cpuMicrosecondsPerMsg': 754.78015, 'p99': 8.6043, 'screen': True, 'gen0': 36}
+2026-12-09T11:16:16   B dekaf @1000 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 29297.0644, 'cpuMicrosecondsPerMsg': 735.31855, 'p99': 8.9519, 'screen': True, 'gen0': 36}
+2026-12-09T11:16:45   B dekaf @1000 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29752.4932, 'cpuMicrosecondsPerMsg': 750.69715, 'p99': 8.5415, 'screen': True, 'gen0': 37}
+2026-12-09T11:17:13   B dekaf @1000 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29818.9904, 'cpuMicrosecondsPerMsg': 740.3751, 'p99': 9.0471, 'screen': True, 'gen0': 37}
+2026-12-09T11:17:41   B dekaf @1000 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29659.8068, 'cpuMicrosecondsPerMsg': 729.2479, 'p99': 13.3726, 'screen': True, 'gen0': 37}
+2026-12-09T11:18:10   B dekaf @1000 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29130.4176, 'cpuMicrosecondsPerMsg': 676.49485, 'p99': 76.0895, 'screen': True, 'gen0': 36}
+2026-12-09T11:18:10   round 7 order ['n10-bcl', 'n11-shared', 'n10-shared', 'ra-all', 'ra-keep', 'n11-bcl', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:18:39   B dekaf @1000 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29502.457234383342, 'cpuMicrosecondsPerMsg': 646.2209289909237, 'p99': 85.9593, 'screen': False, 'gen0': 34}
+2026-12-09T11:19:07   B dekaf @1000 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29258.7844, 'cpuMicrosecondsPerMsg': 737.11175, 'p99': 9.3841, 'screen': True, 'gen0': 36}
+2026-12-09T11:19:35   B dekaf @1000 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 29398.796, 'cpuMicrosecondsPerMsg': 751.64255, 'p99': 8.5131, 'screen': True, 'gen0': 36}
+2026-12-09T11:20:04   B dekaf @1000 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 29989.2792, 'cpuMicrosecondsPerMsg': 702.76995, 'p99': 28.1013, 'screen': True, 'gen0': 37}
+2026-12-09T11:20:33   B dekaf @1000 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 28637.306605922553, 'cpuMicrosecondsPerMsg': 541.4300113895216, 'p99': 150.6814, 'screen': False, 'gen0': 31}
+2026-12-09T11:21:01   B dekaf @1000 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 29674.2808, 'cpuMicrosecondsPerMsg': 681.5734, 'p99': 57.1718, 'screen': True, 'gen0': 36}
+2026-12-09T11:21:30   B dekaf @1000 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 29793.3468, 'cpuMicrosecondsPerMsg': 736.438, 'p99': 8.9608, 'screen': True, 'gen0': 37}
+2026-12-09T11:21:30 == lane A nats
+2026-12-09T11:21:39   A nats @3000 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12103.316, 'cpuMicrosecondsPerMsg': 77.818, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:21:50   A nats @3000 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12250.08, 'cpuMicrosecondsPerMsg': 87.008, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:00   A nats @3000 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12229.264, 'cpuMicrosecondsPerMsg': 92.294, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:08   A nats @3000 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12087.572, 'cpuMicrosecondsPerMsg': 80.01, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:20   A nats @3000 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12093.003999999999, 'cpuMicrosecondsPerMsg': 83.2025, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:27   A nats @3000 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12095.528, 'cpuMicrosecondsPerMsg': 88.65799999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:41   A nats @3000 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12134.548, 'cpuMicrosecondsPerMsg': 89.48299999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:46   A nats @3000 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12107.604, 'cpuMicrosecondsPerMsg': 134.5365, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:58   A nats @3000 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12135.252, 'cpuMicrosecondsPerMsg': 90.5315, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:22:58   round 1 order ['ra-all', 'n10-bcl', 'ra-keep', 'ra-keep-pubra', 'n11-bcl', 'n10-shared', 'n11-shared'] (seed 2136893452)
+2026-12-09T11:23:07   A nats @3000 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12520.712, 'cpuMicrosecondsPerMsg': 90.41850000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:23:17   A nats @3000 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12199.032, 'cpuMicrosecondsPerMsg': 80.494, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:23:22   A nats @3000 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12085.54, 'cpuMicrosecondsPerMsg': 138.05450000000002, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:23:34   A nats @3000 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12528.948, 'cpuMicrosecondsPerMsg': 86.68, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:23:44   A nats @3000 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12233.368, 'cpuMicrosecondsPerMsg': 85.5075, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:23:52   A nats @3000 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12074.26, 'cpuMicrosecondsPerMsg': 81.259, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:08   A nats @3000 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12119.32, 'cpuMicrosecondsPerMsg': 91.727, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:08   round 2 order ['n10-bcl', 'n11-shared', 'ra-keep', 'ra-all', 'n11-bcl', 'n10-shared', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:24:16   A nats @3000 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12226.771999999999, 'cpuMicrosecondsPerMsg': 79.708, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:24   A nats @3000 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12087.956, 'cpuMicrosecondsPerMsg': 91.109, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:32   A nats @3000 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12096.712, 'cpuMicrosecondsPerMsg': 88.1965, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:42   A nats @3000 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12523.648000000001, 'cpuMicrosecondsPerMsg': 89.2575, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:50   A nats @3000 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12202.652, 'cpuMicrosecondsPerMsg': 92.757, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:24:57   A nats @3000 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12070.063999999998, 'cpuMicrosecondsPerMsg': 82.20649999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:08   A nats @3000 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12486.428, 'cpuMicrosecondsPerMsg': 94.17450000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:08   round 3 order ['n10-bcl', 'n11-shared', 'n10-shared', 'ra-all', 'n11-bcl', 'ra-keep', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:25:16   A nats @3000 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12206.812, 'cpuMicrosecondsPerMsg': 81.8145, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:21   A nats @3000 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12101.136, 'cpuMicrosecondsPerMsg': 138.421, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:29   A nats @3000 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12074.812, 'cpuMicrosecondsPerMsg': 79.5575, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:43   A nats @3000 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12535.148000000001, 'cpuMicrosecondsPerMsg': 85.4385, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:25:52   A nats @3000 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12209.608, 'cpuMicrosecondsPerMsg': 86.61049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:02   A nats @3000 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12105.464, 'cpuMicrosecondsPerMsg': 93.1635, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:14   A nats @3000 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12518.22, 'cpuMicrosecondsPerMsg': 87.4745, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:14   round 4 order ['n11-bcl', 'n10-shared', 'ra-keep-pubra', 'n11-shared', 'n10-bcl', 'ra-all', 'ra-keep'] (seed 2136893452)
+2026-12-09T11:26:28   A nats @3000 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12225.156, 'cpuMicrosecondsPerMsg': 90.0565, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:36   A nats @3000 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12069.748, 'cpuMicrosecondsPerMsg': 80.5025, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:47   A nats @3000 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12517.212, 'cpuMicrosecondsPerMsg': 91.139, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:26:54   A nats @3000 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12093.876, 'cpuMicrosecondsPerMsg': 93.697, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:05   A nats @3000 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12187.816, 'cpuMicrosecondsPerMsg': 84.5555, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:10   A nats @3000 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12491.328000000001, 'cpuMicrosecondsPerMsg': 117.06049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:18   A nats @3000 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12102.68, 'cpuMicrosecondsPerMsg': 92.197, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:18   round 5 order ['n11-shared', 'n10-bcl', 'ra-all', 'n10-shared', 'n11-bcl', 'ra-keep', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:27:28   A nats @3000 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12102.444, 'cpuMicrosecondsPerMsg': 86.579, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:36   A nats @3000 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12216.96, 'cpuMicrosecondsPerMsg': 79.9475, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:42   A nats @3000 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12508.812, 'cpuMicrosecondsPerMsg': 91.779, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:49   A nats @3000 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12066.9, 'cpuMicrosecondsPerMsg': 85.84649999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:27:57   A nats @3000 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12210.112, 'cpuMicrosecondsPerMsg': 89.9455, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:11   A nats @3000 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12129.216, 'cpuMicrosecondsPerMsg': 90.346, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:21   A nats @3000 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12514.684, 'cpuMicrosecondsPerMsg': 98.939, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:21   round 6 order ['n10-shared', 'ra-all', 'n11-bcl', 'ra-keep', 'ra-keep-pubra', 'n10-bcl', 'n11-shared'] (seed 2136893452)
+2026-12-09T11:28:29   A nats @3000 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12063.784, 'cpuMicrosecondsPerMsg': 81.6965, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:37   A nats @3000 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12501.468, 'cpuMicrosecondsPerMsg': 94.18, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:50   A nats @3000 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12251.184, 'cpuMicrosecondsPerMsg': 85.90350000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:28:58   A nats @3000 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12096.784, 'cpuMicrosecondsPerMsg': 89.59450000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:06   A nats @3000 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12501.868, 'cpuMicrosecondsPerMsg': 94.161, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:14   A nats @3000 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12220.511999999999, 'cpuMicrosecondsPerMsg': 78.507, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:22   A nats @3000 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12104.072, 'cpuMicrosecondsPerMsg': 89.2315, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:22   round 7 order ['n10-shared', 'ra-keep', 'n11-bcl', 'n10-bcl', 'ra-all', 'n11-shared', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:29:30   A nats @3000 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12105.803999999998, 'cpuMicrosecondsPerMsg': 81.971, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:41   A nats @3000 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 12100.288, 'cpuMicrosecondsPerMsg': 96.8855, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:49   A nats @3000 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12214.24, 'cpuMicrosecondsPerMsg': 92.69200000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:29:58   A nats @3000 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 12189.176000000001, 'cpuMicrosecondsPerMsg': 84.39049999999999, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:30:11   A nats @3000 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 12536.668, 'cpuMicrosecondsPerMsg': 87.13600000000001, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:30:18   A nats @3000 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 12104.448, 'cpuMicrosecondsPerMsg': 94.9965, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:30:28   A nats @3000 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 12510.556, 'cpuMicrosecondsPerMsg': 90.7745, 'p99': None, 'screen': None, 'gen0': None}
+2026-12-09T11:30:28 == lane B nats at 3000 messages/s
+2026-12-09T11:30:42   B nats @3000 warmup0 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35057.2648, 'cpuMicrosecondsPerMsg': 833.3209, 'p99': 9.7236, 'screen': True, 'gen0': 47}
+2026-12-09T11:30:56   B nats @3000 aa1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35222.452, 'cpuMicrosecondsPerMsg': 908.10635, 'p99': 9.4052, 'screen': True, 'gen0': 48}
+2026-12-09T11:31:11   B nats @3000 aa2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35197.0128, 'cpuMicrosecondsPerMsg': 911.8612, 'p99': 10.0025, 'screen': True, 'gen0': 49}
+2026-12-09T11:31:25   B nats @3000 aa1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34962.4156, 'cpuMicrosecondsPerMsg': 825.02625, 'p99': 8.3634, 'screen': True, 'gen0': 46}
+2026-12-09T11:31:40   B nats @3000 aa2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35035.8248, 'cpuMicrosecondsPerMsg': 818.7813, 'p99': 8.6281, 'screen': True, 'gen0': 46}
+2026-12-09T11:31:54   B nats @3000 aa1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34877.3984, 'cpuMicrosecondsPerMsg': 903.5973, 'p99': 9.3884, 'screen': True, 'gen0': 47}
+2026-12-09T11:32:08   B nats @3000 aa2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34758.644, 'cpuMicrosecondsPerMsg': 844.12735, 'p99': 9.6052, 'screen': True, 'gen0': 47}
+2026-12-09T11:32:23   B nats @3000 aa1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34563.8492, 'cpuMicrosecondsPerMsg': 846.7658, 'p99': 35.7085, 'screen': True, 'gen0': 48}
+2026-12-09T11:32:38   B nats @3000 aa2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34049.6044, 'cpuMicrosecondsPerMsg': 737.27245, 'p99': 37.1995, 'screen': True, 'gen0': 49}
+2026-12-09T11:32:38   round 1 order ['ra-keep', 'n11-shared', 'n10-bcl', 'ra-keep-pubra', 'n10-shared', 'ra-all', 'n11-bcl'] (seed 2136893452)
+2026-12-09T11:32:55   B nats @3000 round1 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 33966.88818897638, 'cpuMicrosecondsPerMsg': 635.0127296587926, 'p99': 1216.9929, 'screen': False, 'gen0': 35}
+2026-12-09T11:33:09   B nats @3000 round1 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34921.3244, 'cpuMicrosecondsPerMsg': 907.22725, 'p99': 9.499, 'screen': True, 'gen0': 47}
+2026-12-09T11:33:23   B nats @3000 round1 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35304.1748, 'cpuMicrosecondsPerMsg': 805.3585, 'p99': 8.9016, 'screen': True, 'gen0': 46}
+2026-12-09T11:33:38   B nats @3000 round1 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35346.852, 'cpuMicrosecondsPerMsg': 905.08355, 'p99': 9.6708, 'screen': True, 'gen0': 49}
+2026-12-09T11:33:52   B nats @3000 round1 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35042.8052, 'cpuMicrosecondsPerMsg': 830.5787, 'p99': 9.2577, 'screen': True, 'gen0': 47}
+2026-12-09T11:34:07   B nats @3000 round1 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35587.0264, 'cpuMicrosecondsPerMsg': 903.8849, 'p99': 9.4957, 'screen': True, 'gen0': 48}
+2026-12-09T11:34:21   B nats @3000 round1 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35153.5704, 'cpuMicrosecondsPerMsg': 899.06695, 'p99': 9.9924, 'screen': True, 'gen0': 48}
+2026-12-09T11:34:21   round 2 order ['n11-shared', 'ra-keep', 'n10-shared', 'ra-keep-pubra', 'n11-bcl', 'ra-all', 'n10-bcl'] (seed 2136893452)
+2026-12-09T11:34:35   B nats @3000 round2 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34856.9908, 'cpuMicrosecondsPerMsg': 904.7121, 'p99': 9.3774, 'screen': True, 'gen0': 47}
+2026-12-09T11:34:50   B nats @3000 round2 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34897.172, 'cpuMicrosecondsPerMsg': 913.75815, 'p99': 10.3203, 'screen': True, 'gen0': 48}
+2026-12-09T11:35:04   B nats @3000 round2 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34998.6432, 'cpuMicrosecondsPerMsg': 823.00835, 'p99': 9.1561, 'screen': True, 'gen0': 47}
+2026-12-09T11:35:19   B nats @3000 round2 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35416.582, 'cpuMicrosecondsPerMsg': 908.21075, 'p99': 9.5712, 'screen': True, 'gen0': 48}
+2026-12-09T11:35:33   B nats @3000 round2 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35099.268, 'cpuMicrosecondsPerMsg': 907.7233, 'p99': 10.1262, 'screen': True, 'gen0': 48}
+2026-12-09T11:35:47   B nats @3000 round2 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35619.794, 'cpuMicrosecondsPerMsg': 851.526, 'p99': 9.2751, 'screen': True, 'gen0': 48}
+2026-12-09T11:36:02   B nats @3000 round2 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35263.3672, 'cpuMicrosecondsPerMsg': 814.3545, 'p99': 8.9618, 'screen': True, 'gen0': 47}
+2026-12-09T11:36:02   round 3 order ['ra-keep-pubra', 'n10-bcl', 'n11-shared', 'n11-bcl', 'ra-keep', 'n10-shared', 'ra-all'] (seed 2136893452)
+2026-12-09T11:36:16   B nats @3000 round3 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35356.3184, 'cpuMicrosecondsPerMsg': 893.32355, 'p99': 9.6471, 'screen': True, 'gen0': 49}
+2026-12-09T11:36:31   B nats @3000 round3 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 34813.238, 'cpuMicrosecondsPerMsg': 722.29545, 'p99': 37.0172, 'screen': True, 'gen0': 47}
+2026-12-09T11:36:45   B nats @3000 round3 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34126.7696, 'cpuMicrosecondsPerMsg': 761.67055, 'p99': 34.8243, 'screen': True, 'gen0': 48}
+2026-12-09T11:37:02   B nats @3000 round3 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 34083.37483443708, 'cpuMicrosecondsPerMsg': 598.7815673289183, 'p99': 1070.0581, 'screen': False, 'gen0': 42}
+2026-12-09T11:37:16   B nats @3000 round3 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 35011.2384, 'cpuMicrosecondsPerMsg': 914.4076, 'p99': 10.3512, 'screen': True, 'gen0': 48}
+2026-12-09T11:37:31   B nats @3000 round3 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35079.6448, 'cpuMicrosecondsPerMsg': 842.15225, 'p99': 8.7083, 'screen': True, 'gen0': 46}
+2026-12-09T11:37:45   B nats @3000 round3 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35560.9728, 'cpuMicrosecondsPerMsg': 889.99525, 'p99': 10.5563, 'screen': True, 'gen0': 48}
+2026-12-09T11:37:45   round 4 order ['ra-all', 'n11-shared', 'n11-bcl', 'ra-keep-pubra', 'n10-bcl', 'ra-keep', 'n10-shared'] (seed 2136893452)
+2026-12-09T11:38:00   B nats @3000 round4 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35604.2396, 'cpuMicrosecondsPerMsg': 892.63895, 'p99': 10.2409, 'screen': True, 'gen0': 49}
+2026-12-09T11:38:14   B nats @3000 round4 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34895.7296, 'cpuMicrosecondsPerMsg': 908.14425, 'p99': 10.263, 'screen': True, 'gen0': 49}
+2026-12-09T11:38:28   B nats @3000 round4 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35163.9764, 'cpuMicrosecondsPerMsg': 907.1937, 'p99': 9.4628, 'screen': True, 'gen0': 49}
+2026-12-09T11:38:43   B nats @3000 round4 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35322.6592, 'cpuMicrosecondsPerMsg': 892.76385, 'p99': 10.3612, 'screen': True, 'gen0': 48}
+2026-12-09T11:38:57   B nats @3000 round4 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35367.8272, 'cpuMicrosecondsPerMsg': 846.87535, 'p99': 8.1118, 'screen': True, 'gen0': 47}
+2026-12-09T11:39:12   B nats @3000 round4 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34988.0384, 'cpuMicrosecondsPerMsg': 907.2646, 'p99': 10.1087, 'screen': True, 'gen0': 48}
+2026-12-09T11:39:26   B nats @3000 round4 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35067.5376, 'cpuMicrosecondsPerMsg': 839.9246, 'p99': 8.6367, 'screen': True, 'gen0': 46}
+2026-12-09T11:39:26   round 5 order ['ra-all', 'n11-bcl', 'n10-shared', 'n11-shared', 'n10-bcl', 'ra-keep', 'ra-keep-pubra'] (seed 2136893452)
+2026-12-09T11:39:41   B nats @3000 round5 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35612.4576, 'cpuMicrosecondsPerMsg': 914.6226, 'p99': 9.8419, 'screen': True, 'gen0': 49}
+2026-12-09T11:39:55   B nats @3000 round5 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35079.544, 'cpuMicrosecondsPerMsg': 909.1557, 'p99': 10.4412, 'screen': True, 'gen0': 48}
+2026-12-09T11:40:09   B nats @3000 round5 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35018.112, 'cpuMicrosecondsPerMsg': 874.63005, 'p99': 13.2475, 'screen': True, 'gen0': 47}
+2026-12-09T11:40:24   B nats @3000 round5 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34805.3304, 'cpuMicrosecondsPerMsg': 843.32465, 'p99': 9.7129, 'screen': True, 'gen0': 47}
+2026-12-09T11:40:38   B nats @3000 round5 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35274.5268, 'cpuMicrosecondsPerMsg': 829.9206, 'p99': 8.4777, 'screen': True, 'gen0': 46}
+2026-12-09T11:40:53   B nats @3000 round5 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34945.8708, 'cpuMicrosecondsPerMsg': 902.41115, 'p99': 10.2481, 'screen': True, 'gen0': 48}
+2026-12-09T11:41:07   B nats @3000 round5 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35407.4624, 'cpuMicrosecondsPerMsg': 920.6904, 'p99': 9.488, 'screen': True, 'gen0': 48}
+2026-12-09T11:41:07   round 6 order ['n11-bcl', 'n10-shared', 'ra-keep-pubra', 'ra-all', 'n10-bcl', 'n11-shared', 'ra-keep'] (seed 2136893452)
+2026-12-09T11:41:21   B nats @3000 round6 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35137.6656, 'cpuMicrosecondsPerMsg': 898.10765, 'p99': 9.9447, 'screen': True, 'gen0': 48}
+2026-12-09T11:41:36   B nats @3000 round6 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 35004.1804, 'cpuMicrosecondsPerMsg': 821.018, 'p99': 8.6015, 'screen': True, 'gen0': 47}
+2026-12-09T11:41:50   B nats @3000 round6 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35341.0088, 'cpuMicrosecondsPerMsg': 889.79695, 'p99': 10.2447, 'screen': True, 'gen0': 49}
+2026-12-09T11:42:05   B nats @3000 round6 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 34617.8816, 'cpuMicrosecondsPerMsg': 757.1424, 'p99': 41.5002, 'screen': True, 'gen0': 49}
+2026-12-09T11:42:22   B nats @3000 round6 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 34326.03640424344, 'cpuMicrosecondsPerMsg': 582.7306532663316, 'p99': 1075.7127, 'screen': False, 'gen0': 40}
+2026-12-09T11:42:36   B nats @3000 round6 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34805.4032, 'cpuMicrosecondsPerMsg': 897.52545, 'p99': 10.8501, 'screen': True, 'gen0': 47}
+2026-12-09T11:42:51   B nats @3000 round6 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34970.85, 'cpuMicrosecondsPerMsg': 907.58255, 'p99': 10.4024, 'screen': True, 'gen0': 48}
+2026-12-09T11:42:51   round 7 order ['n11-bcl', 'ra-all', 'ra-keep', 'ra-keep-pubra', 'n10-shared', 'n10-bcl', 'n11-shared'] (seed 2136893452)
+2026-12-09T11:43:05   B nats @3000 round7 n11-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35157.972, 'cpuMicrosecondsPerMsg': 894.0105, 'p99': 10.3443, 'screen': True, 'gen0': 49}
+2026-12-09T11:43:19   B nats @3000 round7 ra-all attempt 1: exit 0, complete, {'allocBytesPerMsg': 35595.8956, 'cpuMicrosecondsPerMsg': 904.55975, 'p99': 9.6288, 'screen': True, 'gen0': 48}
+2026-12-09T11:43:34   B nats @3000 round7 ra-keep attempt 1: exit 0, complete, {'allocBytesPerMsg': 34903.8212, 'cpuMicrosecondsPerMsg': 893.1606, 'p99': 10.3132, 'screen': True, 'gen0': 48}
+2026-12-09T11:43:48   B nats @3000 round7 ra-keep-pubra attempt 1: exit 0, complete, {'allocBytesPerMsg': 35385.8576, 'cpuMicrosecondsPerMsg': 899.7023, 'p99': 9.2226, 'screen': True, 'gen0': 48}
+2026-12-09T11:44:03   B nats @3000 round7 n10-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34941.774, 'cpuMicrosecondsPerMsg': 813.48795, 'p99': 8.9107, 'screen': True, 'gen0': 48}
+2026-12-09T11:44:17   B nats @3000 round7 n10-bcl attempt 1: exit 0, complete, {'allocBytesPerMsg': 35205.1172, 'cpuMicrosecondsPerMsg': 810.4441, 'p99': 8.9324, 'screen': True, 'gen0': 46}
+2026-12-09T11:44:31   B nats @3000 round7 n11-shared attempt 1: exit 0, complete, {'allocBytesPerMsg': 34894.5384, 'cpuMicrosecondsPerMsg': 913.57655, 'p99': 9.6125, 'screen': True, 'gen0': 47}
+2026-12-09T11:44:31 == lane C order ['n11-shared', 'n10-bcl', 'n10-shared', 'ra-keep-pubra', 'n11-bcl', 'ra-all', 'ra-keep'] (seed 2136893452)
+2026-12-09T12:03:19   C n11-shared: exit 0, 1127 s
+2026-12-09T12:22:00   C n10-bcl: exit 0, 1121 s
+2026-12-09T12:40:53   C n10-shared: exit 0, 1133 s
+2026-12-09T12:57:04   C ra-keep-pubra: exit 0, 971 s
+2026-12-09T13:14:01   C n11-bcl: exit 0, 1017 s
+2026-12-09T13:31:30   C ra-all: exit 0, 1048 s
+2026-12-09T13:49:19   C ra-keep: exit 0, 1069 s
+2026-12-09T13:49:19 session done; run analyze.py /home/tamas/net11-runs/2026-12-09

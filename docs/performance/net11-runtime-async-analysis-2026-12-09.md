@@ -7,6 +7,24 @@ analyses were run: library code, harness, raw-data audit, and assumptions with n
 against `runs.jsonl`, the lane reports and the code by a separate verifier. Only claims that survived verification are
 listed below, in their corrected form.
 
+**How the "clean" lane B figures were computed.** Reproduce every number with
+`python -B benchmarks/net11-runtime-async/reanalyze.py docs/performance/data/net11-runtime-async-2026-12-09 --clean <rule>`.
+The rule matters, and this document mixes two:
+
+- The lane B allocation and CPU figures called "clean" (C2/C3/C4 AMQP 1.0 -121/-28/+990, C5 +574/+529/+398,
+  ra-all minus ra-keep-pubra +444/+271/+244, the NATS CPU 812-831 vs 893-907) are **differences of per-arm medians
+  over runs with p99 <= 25 ms** (`--clean p99`, section 3), not paired medians.
+- The Q2 AMQP 1.0 latency figure (2 of 7 pairs dropped, remaining 5 at median +23%) drops pairs with
+  **msPerWalSync > 1.0 ms** (`--clean wal`).
+- Dropping only screen-failed pairs (`--clean screen`, the default) gives different values: C3 AMQP 1.0 +91 (n=4),
+  C2 -327 (n=4), C4 +1,224 (n=4), C5 +397/+546/+416 paired; no C5 AMQP 1.0 pair fails the screen (+6.2 ms, 7/7).
+- Paired medians under `--clean p99`: C3 +10 (n=3), C2 -145 (n=3), C4 +990 (n=3), C5 +510/+546/+416,
+  ra-all minus ra-keep-pubra +298/+272/+208.
+
+The conclusions do not depend on the rule: C2/C3 AMQP 1.0 lane B allocation shrinks to small or inconclusive under
+every rule, C4 and C5 stay positive. The exact values do, so quote the rule with any lane B "clean" number. Lane A
+numbers are unfiltered and identical under every rule.
+
 ## 1. What holds
 
 - **The decisions hold under every statistic tried.** Lane A allocation effects are deterministic: same sign in every

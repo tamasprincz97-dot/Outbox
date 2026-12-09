@@ -1,0 +1,17 @@
+run,counter,delta
+"0109-round5-ra-keep-pubra-a1","io:autovacuum worker/relation/normal:extends",5
+"0109-round5-ra-keep-pubra-a1","io:autovacuum worker/relation/normal:hits",4720
+"0109-round5-ra-keep-pubra-a1","io:autovacuum worker/relation/vacuum:hits",3743
+"0109-round5-ra-keep-pubra-a1","io:client backend/relation/bulkread:hits",943
+"0109-round5-ra-keep-pubra-a1","io:client backend/relation/normal:extends",22734
+"0109-round5-ra-keep-pubra-a1","io:client backend/relation/normal:hits",1135945
+"0109-round5-ra-keep-pubra-a1","io:client backend/relation/normal:reads",10
+"0109-round5-ra-keep-pubra-a1","slru:subtransaction:blks_zeroed",6
+"0109-round5-ra-keep-pubra-a1","slru:transaction:blks_hit",53933
+"0109-round5-ra-keep-pubra-a1","wal:wal_bytes",211138157
+"0109-round5-ra-keep-pubra-a1","wal:wal_fpi",949
+"0109-round5-ra-keep-pubra-a1","wal:wal_records",531637
+"0109-round5-ra-keep-pubra-a1","wal:wal_sync",4634
+"0109-round5-ra-keep-pubra-a1","wal:wal_sync_time",6472.797
+"0109-round5-ra-keep-pubra-a1","wal:wal_write",4634
+"0109-round5-ra-keep-pubra-a1","wal:wal_write_time",136.449

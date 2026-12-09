@@ -1,0 +1,765 @@
+{
+  "framework": ".NET 11.0.0",
+  "assemblies": [
+    {
+      "name": "Outbox.Comparisons",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Abstractions",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Persistence.EFCore",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Persistence.Npgsql",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Serialization.MemoryPack",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Serialization.MessagePack",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.Kafka",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.KafkaDekaf",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.MassTransit",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.Nats",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.RabbitMq",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    },
+    {
+      "name": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "runtimeAsync": "all",
+      "publisherBuilder": "Shared"
+    }
+  ],
+  "publishers": [
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "type": "Princz.Outbox.Transport.RabbitMqAmqp10.RabbitMqAmqp10OutboxPublisher",
+      "method": "PublishCoreAsync",
+      "lowering": "runtimeAsync",
+      "builder": "SharedPoolValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "PublishAsync",
+      "lowering": "runtimeAsync",
+      "builder": "SharedPoolValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.Nats",
+      "type": "Princz.Outbox.Transport.Nats.NatsOutboxPublisher",
+      "method": "SendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "SharedPoolValueTaskMethodBuilder\u00601"
+    }
+  ],
+  "dispatcher": [
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishInWindowAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishAtAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    }
+  ],
+  "pooledLowerings": {
+    "runtimeAsync": 92
+  },
+  "pooled": [
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.BrokerComparison",
+      "method": "Operation",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.EricksonAdapter",
+      "method": "Dispatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.EricksonAdapter",
+      "method": "ReadBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.LayeredRabbitMqPublisher",
+      "method": "SendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.MassTransitAdapter",
+      "method": "CompleteBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.MassTransitAdapter",
+      "method": "ReadBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.MirrorConfirmedChannel",
+      "method": "SendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.PrinczAdapter",
+      "method": "CompleteBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.PrinczAdapter",
+      "method": "Dispatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.PrinczAdapter",
+      "method": "ReadBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.PublisherComparison",
+      "method": "Publish",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.SlimAdapter",
+      "method": "CompleteBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.SlimAdapter",
+      "method": "Dispatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.SlimAdapter",
+      "method": "ReadBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.WolverineAdapter",
+      "method": "Dispatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.WolverineAdapter",
+      "method": "ReadBatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Outbox.Comparisons",
+      "type": "Outbox.Comparisons.WolverineNativeAdapter",
+      "method": "Dispatch",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.InboxProcessor",
+      "method": "AttemptAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.InboxProcessor",
+      "method": "AttemptBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxBackgroundService",
+      "method": "RefreshOldestPendingAgeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxCleanupService",
+      "method": "CleanupAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "DispatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishAtAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxDispatcher",
+      "method": "PublishInWindowAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxNotifier",
+      "method": "WaitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline",
+      "method": "DispatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline\u002BDrain",
+      "method": "CollectEndedLanesAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline\u002BDrain",
+      "method": "RunAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline\u002BDrain",
+      "method": "RunLaneAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline\u002BDrain",
+      "method": "RunRelayedAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox",
+      "type": "Princz.Outbox.OutboxPipeline\u002BDrain",
+      "method": "RunWaveAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Abstractions",
+      "type": "Princz.Outbox.IOutboxReadBatch",
+      "method": "SaveAndReadNextAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreInboxRepository\u00601",
+      "method": "BeginBatchProcessingAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreInboxRepository\u00601",
+      "method": "BeginProcessingAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreInboxRepository\u00601\u002BProcessingSession",
+      "method": "CommitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreInboxRepository\u00601\u002BProcessingSession",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreOutboxUnitOfWork\u00601",
+      "method": "CommitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreOutboxUnitOfWork\u00601",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.EFCore",
+      "type": "Princz.Outbox.Persistence.EFCore.EFCoreOutboxUnitOfWorkProvider\u00601",
+      "method": "CreateUnitOfWorkAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlArrayOutboxUnitOfWork",
+      "method": "CommitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlArrayOutboxUnitOfWork",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlInboxInsert",
+      "method": "TryInsertAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlInboxInsert",
+      "method": "WithLockWaitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlInboxRepository",
+      "method": "BeginBatchProcessingAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlInboxRepository",
+      "method": "BeginProcessingAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlInboxRepository\u002BProcessingSession",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlLaneOutboxStore",
+      "method": "AcquireAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxReadBatch",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxReadBatch",
+      "method": "EndAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxReadBatch",
+      "method": "SaveAndReadNextAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxReadBatch",
+      "method": "SaveAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "GetBacklogAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "GetDeadLettersAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "OpenAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "PurgeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "PurgeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "ReadBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "ReadMessagesAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxStore",
+      "method": "ReplayAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWork",
+      "method": "CommitAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWork",
+      "method": "DisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWork",
+      "method": "WriteCopyAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlOutboxUnitOfWorkProvider",
+      "method": "CreateUnitOfWorkAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.NpgsqlPooledOutboxStore",
+      "method": "AcquireAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Persistence.Npgsql",
+      "type": "Princz.Outbox.Persistence.Npgsql.OutboxWriterLifetime",
+      "method": "BeginDisposeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.Kafka",
+      "type": "Princz.Outbox.Transport.Kafka.KafkaOutboxPublisher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.Kafka",
+      "type": "Princz.Outbox.Transport.Kafka.KafkaOutboxPublisher",
+      "method": "PublishWhenRoomAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.Kafka",
+      "type": "Princz.Outbox.Transport.Kafka.KafkaOutboxPublisher",
+      "method": "WaitForRoomAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "AppendedAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "FlushAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "PublishOneAtATimeAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.KafkaDekaf",
+      "type": "Princz.Outbox.Transport.KafkaDekaf.KafkaDekafOutboxPublisher",
+      "method": "StartAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.MassTransit",
+      "type": "Princz.Outbox.Transport.MassTransit.MassTransitOutboxPublisher",
+      "method": "PublishAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.Nats",
+      "type": "Princz.Outbox.Transport.Nats.NatsOutboxPublisher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqConfirmedChannel",
+      "method": "FinishSendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqConfirmedChannel",
+      "method": "SendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "CreateAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "EndSendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "PublishAloneAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "PublishBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "PublishHeldBackAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "ReplaceClosedChannelAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "SendAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "SendBatchAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "SendRunAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMq",
+      "type": "Princz.Outbox.Transport.RabbitMq.RabbitMqOutboxPublisher",
+      "method": "WaitHeldBackAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "type": "Princz.Outbox.Transport.RabbitMqAmqp10.RabbitMqAmqp10OutboxPublisher",
+      "method": "CreateAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "type": "Princz.Outbox.Transport.RabbitMqAmqp10.RabbitMqAmqp10OutboxPublisher",
+      "method": "IsolateAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "type": "Princz.Outbox.Transport.RabbitMqAmqp10.RabbitMqAmqp10OutboxPublisher",
+      "method": "OpenAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    },
+    {
+      "assembly": "Princz.Outbox.Transport.RabbitMqAmqp10",
+      "type": "Princz.Outbox.Transport.RabbitMqAmqp10.RabbitMqAmqp10OutboxPublisher",
+      "method": "WaitHeldBackAsync",
+      "lowering": "runtimeAsync",
+      "builder": "PoolingAsyncValueTaskMethodBuilder\u00601"
+    }
+  ]
+}
