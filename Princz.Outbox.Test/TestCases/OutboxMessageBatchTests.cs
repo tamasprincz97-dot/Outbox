@@ -393,7 +393,8 @@ public sealed class OutboxMessageBatchTests
         var perCopy = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
 
         Assert.Equal(200 * 10 * 512, seen);
-        // The batch object is 56 B; a second object of any size would exceed the bound.
-        Assert.True(perCopy <= 64, $"A warm CopyFrom of 10 messages allocated {perCopy:F1} bytes.");
+        // The batch object is 72 B on 64-bit (header, four references, five ints and a bool since the strict lease field);
+        // the smallest second object is 24 B, so 88 B still catches one.
+        Assert.True(perCopy <= 88, $"A warm CopyFrom of 10 messages allocated {perCopy:F1} bytes.");
     }
 }
