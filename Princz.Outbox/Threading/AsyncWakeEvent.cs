@@ -5,7 +5,8 @@
 //   instead of CancelationToken, and a canceled wait throws OperationCanceledException instead of resolving false.
 // - The signal stays taken until the woken waiter reads its result (state Delivered), so signals between the hand-off and
 //   the resume coalesce into it. ProtoPromise's event resets at the hand-off, so such a signal would make a second wake.
-// - Lock-free fast paths: a signal on an event that is already signaled or delivered is one volatile read, a wait on a
+// - Lock-free fast paths: a signal on an event that is already signaled or delivered is a full fence and one volatile read
+//   (the fence keeps the signaler's earlier store from passing the read; see Set), a wait on a
 //   signaled event one compare-exchange. ProtoPromise takes its spin lock for both.
 // - A doubly linked waiter queue, so a canceled waiter leaves it in O(1) (ProtoPromise walks its singly linked queue).
 // - System.Threading.Lock for the queue instead of SpinLocker: Set completes nothing under it, but a holder can be preempted.
@@ -57,6 +58,11 @@ internal sealed class AsyncWakeEvent
     /// signal is pending or a woken waiter has not resumed yet.</summary>
     public void Set()
     {
+        // A full fence before the state read (Dekker): the caller's store of the work it signals for must not move below
+        // this load. A volatile read only orders later accesses, so without it the store could become visible after the
+        // read saw Delivered, while the woken consumer, which resets the state with a full fence and then reads the work,
+        // reads it before the store: the signal is skipped and the work waits for the next one.
+        Interlocked.MemoryBarrier();
         if (Volatile.Read(ref _state) != Idle) return;
         Waiter waiter;
         lock (_lock)
