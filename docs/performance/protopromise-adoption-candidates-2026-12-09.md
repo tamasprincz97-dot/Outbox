@@ -122,6 +122,13 @@ allocates 288 B under `all` with the old notifier as well; it is one of the allo
 says fail under runtime async everywhere). That test also failed once in four runs of the same set under `keepPooled`
 (440 B) and passed alone and in the three reruns; it does not touch the notifier.
 
+Full `Princz.Outbox.Test` suite, net10.0 Release, Docker up: **1,631 of 1,639 passed**. The 8 failures, none in code this
+branch touches: four NATS tests (this VM cannot pull `nats:2.15.3-alpine`); two `OutboxSchemaScriptTests` (they look
+for `outbox.sql` above the test output, which the out-of-tree `--artifacts-path` used here moves away);
+`OutboxMessageBatchTests.CopyFrom_Warm_AllocatesOnlyTheBatchObject` (72 B, fails the same with the old notifier, so it
+predates this branch); and `OutboxPartitioningTests.TwoStoresPurgingAtOnce` (a Postgres syntax error in
+`OutboxPartitioning.GuardAsync`, which passed when rerun alone).
+
 ## 4. Similar libraries and authors
 
 A survey of comparable async, synchronization and pooling code, for later candidates. The repositories marked
@@ -177,4 +184,6 @@ times the wakes per message, so it is largest at low and medium rates.
 3. Add Marc Gravell's `MutexSlim` as a reference arm of N26 next to `Own`?
 4. Which author did "MDAV" mean?
 5. Two failures predate this branch and are left alone: `test_micro.py` reports a micro class `N28` with no item in
-   `micro.py`, and the allocation-budget tests under `OutboxRuntimeAsync=all`.
+   `micro.py`; the allocation-budget tests under `OutboxRuntimeAsync=all`; and `CopyFrom_Warm_AllocatesOnlyTheBatchObject`
+   (72 B on net10.0). `TwoStoresPurgingAtOnce` failed once with a Postgres syntax error near a number in the partition
+   guard and passed alone; worth a look.
