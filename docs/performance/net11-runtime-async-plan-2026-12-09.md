@@ -14,8 +14,8 @@ false.** A probe on SDK 11.0.100 (2026-12-09, `~/ra-probe-*` on WSL2) compiled t
 
 Roslyn decides runtime async from `[RuntimeAsyncMethodGeneration]`, the feature flag and the return type only; the BCL
 keeps its pooled methods classic by pairing the builder with `[RuntimeAsyncMethodGeneration(false)]` by hand. So
-turning on runtime async silently removes every builder attribute in the library (79 in the library projects, 138 in
-the repository), the Stage 1 pool included, unless each one is opted out. On .NET 11 with runtime async off (the
+turning on runtime async silently removes every builder attribute in the library (79 in the library projects at the time, 78 at HEAD after 155fb1f
+removed the builder from `OutboxNotifier.WaitAsync`; 138 in the repository), the Stage 1 pool included, unless each one is opted out. On .NET 11 with runtime async off (the
 default for user code), the attributes work as on .NET 10.
 
 The plan answers:
@@ -61,7 +61,10 @@ tests and both harness hosts (`Outbox.Comparisons`, `Outbox.EndToEnd`, not in th
 | `ra-keep-pubra` | net11.0 | on | classic, pooled | runtime async |
 
 Third-party clients (NATS, Dekaf, RabbitMQ AMQP 1.0, Npgsql) stay classic in every arm; `Microsoft.Extensions.*` stays
-at 10.0.0. All arms build with SDK 11.0.100, each into its own `--artifacts-path` with its own restore, so no arm reuses
+at 10.0.0. (Corrected 2026-12-09, review B9: false for Dekaf. Dekaf 1.29.0 ships a `lib/net11.0` asset compiled with
+runtime async, 599 runtime-async methods and 20 state machines against 619 state machines in `lib/net10.0`, and the
+net11.0 arms load it, so every Dekaf cross-TFM comparison also compares two client builds. NATS.Client.Core 3.3.2 has
+no net11.0 asset; RabbitMQ.AMQP.Client 1.4.1 ships net8.0 and netstandard2.0 only.) All arms build with SDK 11.0.100, each into its own `--artifacts-path` with its own restore, so no arm reuses
 another arm's `obj` (the probe showed an incremental build keeping the old lowering after the feature changed).
 
 **Arm check.** Each run records `RuntimeInformation.FrameworkDescription` and, by reflection over the loaded
@@ -134,7 +137,8 @@ Comparisons:
 
 - **Regression or improvement** (all comparisons): allocation per message (lane A) is the primary metric; lane A CPU and
   throughput and lane B p99, gen0, pause, CPU and screen failures are guard rails. A metric moves when its median effect
-  exceeds the noise and at least 6 of 7 paired effects share the sign (about 6% per test under no effect).
+  exceeds the noise and at least 6 of 7 paired effects share the sign (the 6-of-7 part alone is 12.5% per test, two-sided, under no effect; corrected 2026-12-09, review B9: was "about
+  6%").
 - **Q1 adopt rule** stays the Stage 1 rule: saving at least 50 B/message and above the noise, no guard rail regresses.
   **[Changed 2026-12-09: I10]**
 - **Q2 equivalence rule**, per transport: runtime async on the publishers is **at least as good** only when lane A's
@@ -169,7 +173,7 @@ the analysis `benchmarks/net11-runtime-async/analyze.py`, the arm check `benchma
 
 | Risk | Handling |
 | --- | --- |
-| Third-party clients stay classic | Stated in the result; the same holds in production |
+| Third-party clients stay classic (corrected 2026-12-09, review B9: not Dekaf, whose net11.0 asset is runtime async) | Stated in the result; in production a net11.0 app loads the same Dekaf net11.0 asset, even with today's net10.0 package |
 | Whole-process CPU and allocation dilute the three methods' effect | Lane A isolates the publisher; lane B is the guard |
 | Multi-second stalls seen in 60,000-message runs | 20,000-message runs, disturbed-run rule, screen recorded |
 | SDK 11 builds the net10 arms too | Same compiler everywhere; Stage 1's numbers (SDK 10.0.404) are not compared directly |
