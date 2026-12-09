@@ -13,9 +13,9 @@ namespace Princz.Outbox.Test.TestCases;
 /// </summary>
 /// <remarks>
 /// The loop's store completes at once, so the one thread hop per wake is the notifier's, and a pooled box is rented and
-/// returned on the same thread. The notifier still allocates a cancelable channel wait. With a
-/// store that suspends, a box can be returned to another thread's cache on every hop, and the pool then allocates now and
-/// then. On 2026-11-14 (Windows workstation, single runs, MeasureWakesAsync with suspend) that was 12-100 B per sparse wake,
+/// returned on the same thread. The notifier's wait is a pooled waiter on an <c>AsyncWakeEvent</c> since 2026-12-09: a warm
+/// wake measured 0-1.7 B on the cloud VM, against 97.7-98.0 B with the bounded channel it replaced. With a store that
+/// suspends, a box can be returned to another thread's cache on every hop, and the pool then allocates now and then. On 2026-11-14 (Windows workstation, single runs, MeasureWakesAsync with suspend) that was 12-100 B per sparse wake,
 /// 60-500 B per busy wake with one or two lanes, 2.6-3 KB with four lanes and 7-8 KB with eight, mostly the dispatcher's
 /// boxes; before, 495-537 B, 716-1,823 B, 3.7-3.8 KB and 8.9-9.4 KB.
 /// </remarks>
@@ -41,8 +41,9 @@ public sealed class OutboxWorkerAllocationTests
     public async Task WarmWakeAndDrain_StaysWithinTheCancelableWaitBudget(int concurrentBatches, bool busy, bool claimWithSave)
     {
         var perWake = await MeasureWakesAsync(concurrentBatches, busy, claimWithSave, suspend: false);
-        // Allow a cancelable channel wait. The bounds still catch a per-wake drain closure and lane task allocation.
-        Assert.True(perWake < 128, $"A warm wake allocated {perWake:F1} bytes.");
+        // The notifier's wait allocates nothing warm; the bound catches the channel's cancelable wait (about 98 B) coming back,
+        // a per-wake drain closure and a lane task allocation.
+        Assert.True(perWake < 16, $"A warm wake allocated {perWake:F1} bytes.");
     }
 
     internal static async Task<double> MeasureWakesAsync(int concurrentBatches, bool busy, bool claimWithSave, bool suspend, int wakes = Wakes)
