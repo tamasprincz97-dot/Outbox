@@ -265,7 +265,7 @@ Details: [Guarantees, ordering, tracing and correlation](docs/guide.md#guarantee
 
 ## Production checklist
 
-- **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's), ideally on a separate `dispatchDataSource`.
+- **Connections.** Size the dispatch pool for `ConcurrentBatches` + 1 connections (the extra one is the retry lane's; 3 with the default of 2), ideally on a separate `dispatchDataSource`.
 - **Timeouts.** Keep PostgreSQL's `idle_in_transaction_session_timeout` above `PublishBatchTimeout` (30 s) plus the 30 s save. Otherwise the server ends the batch's transaction and its messages are published again.
 - **Vacuum.** A batch keeps its transaction open while it publishes, which holds back vacuum in every table. Alert on the `outbox.transaction_duration` histogram when it nears that limit.
 - **Retention.** Register `AddOutboxCleanupService()` in one host (see the quick start).
@@ -288,7 +288,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
 | [`CommitWithInsert`](#commitwithinsert) | off | Single-message saves over a network, with idempotent retries |
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
-| [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 1 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
+| [`PublishParallelism` and `ConcurrentBatches`](#publishparallelism-and-concurrentbatches) | 16 and 2 | The broker's confirm latency or a backlog is the limit, and consumers tolerate more duplicates |
 
 ### End-to-end benchmark timing
 
@@ -544,7 +544,7 @@ builder.Services.Configure<OutboxOptions>(o => o.ClaimWithSave = true);
 
 ### PublishParallelism and ConcurrentBatches
 
-`PublishParallelism` (default 16) is how many messages of one batch wait for a broker confirm at once. `ConcurrentBatches` (default 1, at most 16) is how many batches run at once, each with its own transaction and connection. Up to `ConcurrentBatches × PublishParallelism` publishes are in flight per dispatcher.
+`PublishParallelism` (default 16) is how many messages of one batch wait for a broker confirm at once. `ConcurrentBatches` (default 2, at most 16) is how many batches run at once, each with its own transaction and connection. Up to `ConcurrentBatches × PublishParallelism` publishes are in flight per dispatcher.
 
 | RabbitMQ, end to end | 512 B | 8 KB |
 |---|---|---|
@@ -555,13 +555,13 @@ builder.Services.Configure<OutboxOptions>(o => o.ClaimWithSave = true);
 
 The risk grows with both. **Duplicates after a broker stall grow with `PublishParallelism`**: every message in flight when a stall ends the batch is published again, up to p messages, or 2p when the batch had already confirmed one and retries are charged. E3 measured 8 at p4, 16 at p16, 32 at p32 and 64 at p64. Consumers must deduplicate, for example with the [inbox](#consuming-with-the-inbox). The confirm tail grows too, as the table shows. Messages of a batch are published concurrently, so there is no per-key order (put a version in the event). Each concurrent batch holds a transaction, its row locks and a connection until its publishes end, which during a stall lasts up to `PublishBatchTimeout` plus 30 s and holds back vacuum in the whole database. Nothing caps the total across instances: `instances × ConcurrentBatches × PublishParallelism`.
 
-16 is the default because it doubles 4 with a small tail, while 32 and 64 add 1.2x and 1.4x for a ten times longer p99.9 and twice and four times the duplicates. `ConcurrentBatches` stays at 1 because its gain was measured only on Windows against a local database, and each step multiplies open transactions and connections.
+16 is the default because it doubles 4 with a small tail, while 32 and 64 add 1.2x and 1.4x for a ten times longer p99.9 and twice and four times the duplicates. `ConcurrentBatches` defaults to 2 because, in the WSL 2 quiet session of 2026-12-07 at 1,500 events/s with inbox groups of 4, two batches cut the p99 from 9.7 to 5.7 ms and the worst half-window p99 from 83.2 to 17.5 ms ([analysis](docs/performance/quiet-session-wsl-2026-12-07.md)). That gain was measured with inbox groups of 4 only; whether 2 batches also help without inbox groups is decided by the DispatchCheck phase of `benchmarks/Outbox.EndToEnd/run-quiet-session.ps1`, and the default goes back to 1 if it does not pass. Each further batch adds an open transaction, a connection and up to `PublishParallelism` more duplicates after a stall; set it to 1 to keep a single batch.
 
 ```csharp
 builder.Services.Configure<OutboxOptions>(o =>
 {
     o.PublishParallelism = 32; // default 16: more throughput, more duplicates after a stall, a longer confirm tail
-    o.ConcurrentBatches = 2;   // default 1: size the dispatch pool for ConcurrentBatches + 1
+    o.ConcurrentBatches = 4;   // default 2: size the dispatch pool for ConcurrentBatches + 1
 });
 ```
 

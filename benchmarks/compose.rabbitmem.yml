@@ -1,0 +1,15 @@
+# Override for the MemoryLadder phase of Outbox.EndToEnd/run-quiet-session.ps1: RabbitMQ's data directory in memory, so
+# its message store writes reach no disk either. A run on this broker is a diagnostic, never a result.
+#
+#   docker compose -f benchmarks/compose.yml -f benchmarks/compose.rabbitmem.yml up -d --force-recreate -V --wait rabbit
+#   docker compose -f benchmarks/compose.yml up -d --force-recreate --wait rabbit      back to the ordinary broker
+#
+# -V gives the container a fresh anonymous volume instead of the previous one, which would sit on the same path as the
+# tmpfs. The broker starts empty; the harness declares and deletes its queues per run.
+services:
+  rabbit:
+    tmpfs:
+      - /var/lib/rabbitmq:size=4g
+    # The tmpfs pages count against the container's memory limit.
+    mem_limit: 6g
+    memswap_limit: 6g

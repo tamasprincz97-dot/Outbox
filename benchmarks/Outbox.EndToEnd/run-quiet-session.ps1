@@ -29,6 +29,18 @@ Phases, in the order they run:
             8 GB shared_buffers (big-buffers, compose.bigbuffers.yml). Each round recreates PostgreSQL three times; the
             phase always leaves the ordinary server running. See docs/performance/disk-bottleneck-diagnosis-guide.md.
 
+Three more phases run only when named in -Phase:
+  DispatchCheck  The control with 1 or 2 dispatcher batches and inbox groups of up to 1 or 4, at 1,500 events/s
+            (-DispatchCheckCap1Rate for the arms with groups of 1). Writes dispatchcheck-pairs.csv.
+  Readiness Diagnostics, not results. The control (4 dispatcher batches, groups of up to 4) at 1,500 events/s once per
+            round. Adjacent runs pair under DispatchCheck's sync-cost rule; GO when the first 6 pairs are all clean.
+  MemoryLadder   Diagnostics, not results. The control topology with 8 producer workers on the tmpfs server at 3,000 to
+            8,000 events/s, to see where the application limit is once the disk is out of the way. Kafka is stopped
+            and RabbitMQ keeps its data in memory (compose.rabbitmem.yml) for the phase. Every run gets a fresh tmpfs
+            server (PG_TMPFS_SIZE=12g, PG_MEM_LIMIT=14g, PG_MAX_WAL_SIZE=16GB): ANALYZE, CHECKPOINT, a 2 s pause, a
+            check that the Docker VM has the memory the containers may use, the run, then a capacity stop once the
+            tmpfs is more than 75 % full. The phase always leaves the ordinary servers running.
+
 Every arm runs with track_wal_io_timing=on (PG_TRACK_WAL_IO_TIMING in compose.yml), and every run reports its WAL
 syncs, sync time and commits in session-arms.csv.
 
@@ -50,9 +62,11 @@ pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Smoke,Ladder,
 #>
 [CmdletBinding()]
 param(
-    # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof. Default: all of them.
+    # Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder,
+    # DispatchCheck, Readiness. Default: all of them except MemoryLadder, DispatchCheck and Readiness.
     [string[]] $Phase = @('Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof'),
-    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer), and of DiskProof.
+    # Rounds of the phases that carry a verdict (Ladder, Dispatch, Producer, DispatchCheck, Readiness), and of DiskProof
+    # and MemoryLadder.
     [ValidateRange(1, 20)]
     [int] $Rounds = 5,
     # Rounds of the screening phases (Topology, Tuning, Kafka).
@@ -61,6 +75,11 @@ param(
     [ValidateRange(10, 600)]
     [int] $WindowSeconds = 60,
     [string] $RunRoot,
+    # The shuffle seed run-matrix.ps1 gets for every matrix phase. Without it run-matrix.ps1 uses its own default.
+    [Nullable[int]] $Seed,
+    # Offered rate of DispatchCheck's arms with inbox groups of up to 1; the arms with groups of 4 stay at 1,500.
+    [ValidateRange(1, 1000000)]
+    [int] $DispatchCheckCap1Rate = 1500,
     # Prints every arm without building, starting a service or running anything.
     [switch] $PlanOnly
 )
@@ -68,8 +87,8 @@ param(
 $ErrorActionPreference = 'Stop'
 # pwsh -File passes "Ladder,Kafka" as one string.
 $Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
-$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof' })
-if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka or DiskProof." }
+$unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
+if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck or Readiness." }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $matrix = Join-Path $PSScriptRoot 'run-matrix.ps1'
 $stateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')) 'OutboxExperiments'
@@ -83,10 +102,17 @@ $failures = [Collections.Generic.List[string]]::new()
 $rows = [Collections.Generic.List[object]]::new()
 $traces = [Collections.Generic.List[object]]::new()
 $preflightSummary = @()
+# Readiness verdict and DispatchCheck tallies, repeated in session-summary.txt.
+$pairSummary = [Collections.Generic.List[string]]::new()
+# Session-wide start order of the runs in session-arms.csv.
+$seq = 0
 $random = [Random]::new(20261206)
 $compose = @('compose', '--project-name', 'outbox-benchmarks', '-f', (Join-Path $repo 'benchmarks/compose.yml'))
-# Which server the pg service runs: ordinary, tmpfs or bigbuffers (the compose.<name>.yml overrides). Only DiskProof changes it.
+# Which server the pg service runs: ordinary, tmpfs or bigbuffers (the compose.<name>.yml overrides). Only DiskProof and
+# MemoryLadder change it.
 $pgVariant = 'ordinary'
+# ordinary or rabbitmem (compose.rabbitmem.yml); only MemoryLadder changes it.
+$rabbitVariant = 'ordinary'
 # The PostgreSQL counters of a run's loaded window (report.postgresDisk); run-matrix.ps1 copies the same names into summary.csv.
 $diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
     'commitsPerWalSync', 'walSyncTimeShare', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
@@ -137,6 +163,14 @@ function Start-Docker {
 function Start-Services {
     & docker @compose up -d --no-recreate --wait --wait-timeout 120 pg rabbit kafka *> (Join-Path $RunRoot 'compose-up.log')
     if ($LASTEXITCODE) { throw "The benchmark services did not start. See $RunRoot/compose-up.log." }
+    # --no-recreate also keeps a memory-backed server or broker left over from an interrupted phase; its runs would be
+    # recorded as ordinary ones. compose.tmpfs.yml and compose.rabbitmem.yml are the only sources of a tmpfs mount.
+    foreach ($container in 'outbox-comparisons-pg', 'outbox-comparisons-rabbit') {
+        if (docker inspect -f '{{range $path, $size := .HostConfig.Tmpfs}}{{$path}}{{end}}' $container) {
+            throw ("$container still keeps its data in memory. Recreate the ordinary services first: " +
+                'docker compose -f benchmarks/compose.yml up -d --force-recreate --wait pg rabbit')
+        }
+    }
     Wait-PgReady
     # --no-recreate keeps the command line a running server was started with, so one started without sync timing is
     # recreated once here, before anything is measured.
@@ -174,6 +208,53 @@ function Set-PgVariant([string] $variant) {
     & docker @compose @override up -d --force-recreate --wait --wait-timeout 120 pg *>> (Join-Path $RunRoot 'compose-recreate.log')
     if ($LASTEXITCODE) { throw "PostgreSQL could not be recreated as $variant. See $RunRoot/compose-recreate.log." }
     Wait-PgReady
+    if ($variant -eq 'tmpfs') {
+        # The tmpfs server starts from a fresh initdb, so autovacuum would analyze its databases during the first run, and
+        # those row writes in other databases mark the run disturbed. vacuumdb --all covers every database that allows
+        # connections. The checkpoint writes those pages out before the run starts, not inside its window. The pause lets
+        # the statistics settle before the first run.
+        docker exec outbox-comparisons-pg vacuumdb -U postgres --all --analyze-only --quiet *>> (Join-Path $RunRoot 'compose-recreate.log')
+        if ($LASTEXITCODE) { throw "ANALYZE on the fresh tmpfs server failed. See $RunRoot/compose-recreate.log." }
+        docker exec outbox-comparisons-pg psql -U postgres -c CHECKPOINT *>> (Join-Path $RunRoot 'compose-recreate.log')
+        if ($LASTEXITCODE) { throw "CHECKPOINT on the fresh tmpfs server failed. See $RunRoot/compose-recreate.log." }
+        Start-Sleep -Seconds 2
+    }
+}
+
+# MemoryLadder calls this before every run, after the fresh tmpfs server starts. $required is the sum of the containers'
+# memory limits (PG_MEM_LIMIT for the tmpfs server, RabbitMQ's in compose.rabbitmem.yml) and 3 GiB for the harness. A
+# full tmpfs crashes PostgreSQL, so too little memory stops the phase. A container sees the Docker VM's /proc/meminfo, on
+# Windows and on Linux alike.
+function Assert-TmpfsMemory([Parameter(Mandatory)] [long] $required) {
+    if ($PlanOnly) { Write-Host "plan  check that the Docker VM has $($required / 1GB) GiB available"; return }
+    $line = docker exec outbox-comparisons-pg grep '^MemAvailable:' /proc/meminfo
+    if ($LASTEXITCODE -or "$line" -notmatch '(\d+)\s*kB') { throw 'Could not read MemAvailable of the Docker VM.' }
+    $available = [long] $Matches[1] * 1KB
+    if ($available -lt $required) {
+        throw ("The Docker VM has $([math]::Round($available / 1GB, 1)) GiB available; the containers' memory limits and the " +
+            "harness need $($required / 1GB) GiB. Give the VM more memory (on WSL: memory= in .wslconfig) and run again.")
+    }
+}
+
+# Recreates the rabbit service as the ordinary broker or with compose.rabbitmem.yml. The service has no health check, so
+# --wait returns as soon as the container runs; the loop waits until the broker accepts connections.
+function Set-RabbitVariant([string] $variant) {
+    # Recorded first, so a recreate that fails still sends MemoryLadder's finally block back to the ordinary broker.
+    $script:rabbitVariant = $variant
+    if ($PlanOnly) { Write-Host "plan  recreate rabbit as $variant"; return }
+    Write-Host "Recreating RabbitMQ as $variant."
+    # -V: a fresh anonymous volume, because the previous container's one would sit on the tmpfs path.
+    $override = @(if ($variant -ne 'ordinary') { '-f'; (Join-Path $repo "benchmarks/compose.$variant.yml") })
+    $renew = @(if ($variant -ne 'ordinary') { '-V' })
+    & docker @compose @override up -d --force-recreate @renew --wait --wait-timeout 120 rabbit *>> (Join-Path $RunRoot 'compose-recreate.log')
+    if ($LASTEXITCODE) { throw "RabbitMQ could not be recreated as $variant. See $RunRoot/compose-recreate.log." }
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        docker exec outbox-comparisons-rabbit rabbitmq-diagnostics -q check_port_connectivity *> $null
+        if ($LASTEXITCODE -eq 0) { return }
+        Start-Sleep -Seconds 1
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "RabbitMQ ($variant) did not accept connections within 60 seconds."
 }
 
 function Build-Snapshot {
@@ -229,11 +310,20 @@ function Invoke-Preflight {
         }
     }
     if ($IsLinux) {
+        # Changes on every boot, so a WSL restart between two sessions shows as a different id.
+        $probes['Boot id'] = { Get-Content -LiteralPath /proc/sys/kernel/random/boot_id }
         $probes['Clock source'] = { Get-Content -LiteralPath /sys/devices/system/clocksource/clocksource0/current_clocksource }
         $probes['Transparent huge pages'] = { Get-Content -LiteralPath /sys/kernel/mm/transparent_hugepage/enabled }
         $probes['Pressure'] = { foreach ($kind in 'cpu', 'io', 'memory') { Get-Content -LiteralPath "/proc/pressure/$kind" | ForEach-Object { "$kind $_" } } }
         $probes['Steal and governor (benchmarks/Outbox.Gates/host.sh check)'] = { bash (Join-Path $repo 'benchmarks/Outbox.Gates/host.sh') check }
+        # Mount options (discard) and discard support of the disks that hold the root and Docker's data.
+        $probes['Root mount (findmnt -no SOURCE,OPTIONS /)'] = { findmnt -no SOURCE,OPTIONS / }
+        $probes['Docker root mount (findmnt -no SOURCE,FSTYPE,OPTIONS -T DockerRootDir)'] = {
+            findmnt -no SOURCE,FSTYPE,OPTIONS -T (docker info --format '{{.DockerRootDir}}')
+        }
+        $probes['Discard support (lsblk -D)'] = { lsblk -D }
     }
+    else { $probes['Mounts and discard support'] = { 'not applicable on Windows' } }
     $probes['Docker server'] = { docker version --format 'server {{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}' }
     $probes['Docker engine'] = { docker info --format 'storage driver {{.Driver}}; operating system {{.OperatingSystem}}; kernel {{.KernelVersion}}' }
     $probes['File systems'] = {
@@ -325,15 +415,21 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
     $null = [IO.Directory]::CreateDirectory($directory)
     Write-Host "[$phaseName] round $round $arm"
     $row = [ordered] @{
-        phase = $phaseName; arm = $arm; rate = [int] $options['offered-rate']; round = $round; status = 'failed'; screen = $null
+        phase = $phaseName; arm = $arm; rate = [int] $options['offered-rate']; round = $round; seq = $null; startedUtc = $null
+        completedUtc = $null; status = 'failed'; screen = $null
         entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
-        offerToCommitP99Ms = $null
-        # A DiskProof arm or a run without synchronous commit shows where time goes; it is never a result.
-        diagnostic = ($phaseName -eq 'diskproof') -or ($options['async-commit'] -eq 1)
+        offerToCommitP99Ms = $null; producerTransactionMeanMs = $null; producerTransactionP99Ms = $null
+        meanDispatchBatchSize = $null; pgVariant = $script:pgVariant
+        # A DiskProof or MemoryLadder arm or a run without synchronous commit shows where time goes; it is never a result.
+        diagnostic = ($phaseName -in 'diskproof', 'memoryladder') -or ($options['async-commit'] -eq 1)
     }
     foreach ($column in $diskColumns) { $row[$column] = $null }
     try {
+        $script:seq++
+        $row.seq = $script:seq
+        $row.startedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         & dotnet $dll @arguments --output "$stem.json" *> "$stem.log"
+        $row.completedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         if ($LASTEXITCODE) { throw "exit code $LASTEXITCODE, see $stem.log" }
         $report = Read-Report "$stem.json"
         $halves = @($report.measuredFirstHalf, $report.measuredSecondHalf | Where-Object { $_ -and $_.entryLatencyByCommitCohort } |
@@ -346,6 +442,9 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         $row.dropped = $report.droppedBeforeCommit
         $row.producerPerSecond = $report.producerMessagesPerSecond
         $row.offerToCommitP99Ms = if ($report.scheduledToProducerCommitMs) { $report.scheduledToProducerCommitMs.p99 }
+        $row.producerTransactionMeanMs = $report.producerTransactionMeanMs
+        $row.producerTransactionP99Ms = if ($report.producerTransactionMs) { $report.producerTransactionMs.p99 }
+        $row.meanDispatchBatchSize = if ($report.dispatchBatchSizes) { $report.dispatchBatchSizes.meanRows }
         foreach ($column in $diskColumns) { $row[$column] = $report.postgresDisk.$column }
         $sidecar = "$stem.kafka-trace.json"
         if (Test-Path -LiteralPath $sidecar) {
@@ -370,35 +469,112 @@ $control = @{
 }
 
 # A matrix series on top of the control. run-matrix.ps1 throws when an arm does not reconcile; the session goes on.
+# $settings may set its own OutputRoot, for two series of one phase: the rows are read from every summary.csv below it.
 function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
-    $call = Merge-Options $control, $settings, @{ OutputRoot = (Join-Path $results $phaseName) }
-    if ($PlanOnly) { $call.PlanOnly = $true }
+    $since = [DateTimeOffset]::UtcNow
+    $call =Merge-Options $control, @{ OutputRoot = (Join-Path $results $phaseName) }, $settings
+    if ($null -ne $Seed) { $call.Seed = $Seed }
+    if ($PlanOnly) {
+        $call.PlanOnly = $true
+        Write-Host ("plan  $phaseName :: OfferedRate $($call.OfferedRate -join ','); InboxCap $($call.InboxCap -join ','); " +
+            "DispatcherBatches $($call.DispatcherBatches -join ','); Seed $(if ($null -ne $Seed) { $Seed } else { 'run-matrix default' })")
+    }
     try { & $matrix @call } catch { Add-Failure $phaseName $_.Exception.Message }
     if ($PlanOnly) { return }
     $number = { param($text) if ("$text" -ne '') { [double] $text } }
-    foreach ($csv in Get-ChildItem -LiteralPath $call.OutputRoot -Recurse -Filter summary.csv -File) {
+    $utc = { param($time) if ($time) { ([DateTimeOffset] $time).ToUniversalTime().ToString('o') } }
+    $new = foreach ($csv in Get-ChildItem -LiteralPath $call.OutputRoot -Recurse -Filter summary.csv -File) {
+        # The manifest.json beside each summary.csv holds the start and end of every case. A series that started before
+        # this call is an older run in a reused -RunRoot and is left out.
+        $cases = @{}
+        $manifestFile = Join-Path $csv.DirectoryName 'manifest.json'
+        if (-not (Test-Path -LiteralPath $manifestFile)) { continue }
+        $manifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
+        if (-not $manifest.startedUtc -or [DateTimeOffset] $manifest.startedUtc -lt $since) { continue }
+        foreach ($case in $manifest.cases) { $cases[$case.raw] = $case }
         foreach ($line in Import-Csv -LiteralPath $csv.FullName) {
             $halves = @($line.firstHalfP99Ms, $line.secondHalfP99Ms | Where-Object { $_ } | ForEach-Object { [double] $_ })
-            $row = [ordered] @{
+            $case = $cases["$($line.raw)"]
+            [ordered] @{
                 phase = $phaseName; arm = "$($line.lane) $($line.arm -replace '^rabbit-npgsql-|-single-array-mark-processed', '')"
-                rate = [int] $line.offeredRate; round = [int] $line.round; status = $line.status
+                rate = [int] $line.offeredRate; round = [int] $line.round; seq = $null; startedUtc = & $utc $case.startedUtc
+                completedUtc = & $utc $case.completedUtc; status = $line.status
                 screen = $(if ($line.sustainableScreen) { $line.sustainableScreen -eq 'True' })
                 entriesPerSecond = & $number $line.firstHandlerPerSecond; p99Ms = & $number $line.firstHandlerP99Ms
                 worstHalfP99Ms = $(if ($halves.Count) { ($halves | Measure-Object -Maximum).Maximum })
-                dropped = & $number $line.dropped; producerPerSecond = & $number $line.producerPerSecond; offerToCommitP99Ms = $null
-                diagnostic = $false
+                dropped = & $number $line.dropped; producerPerSecond = & $number $line.producerPerSecond
+                offerToCommitP99Ms = & $number $line.offerToCommitP99Ms
+                producerTransactionMeanMs = & $number $line.producerTransactionMeanMs
+                producerTransactionP99Ms = & $number $line.producerTransactionP99Ms
+                meanDispatchBatchSize = & $number $line.meanDispatchBatchSize; pgVariant = $script:pgVariant
+                # Readiness measures run-to-run noise; it is never a result.
+                diagnostic = $phaseName -eq 'readiness'
+            } | ForEach-Object {
+                foreach ($column in $diskColumns) {
+                    $_[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
+                }
+                $_
             }
-            foreach ($column in $diskColumns) {
-                $row[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
-            }
-            $rows.Add([pscustomobject] $row)
         }
+    }
+    # seq follows the start times, not the order of the files; a case that never started gets none.
+    foreach ($row in @($new | Sort-Object { if ($_.startedUtc) { [DateTimeOffset] $_.startedUtc } else { [DateTimeOffset]::MaxValue } })) {
+        if ($row.startedUtc) { $script:seq++; $row.seq = $script:seq }
+        $rows.Add([pscustomobject] $row)
     }
     Save-Rows
 }
 
 # disturbed is a bool from a report and the text True or False from a summary.csv.
 function Test-Disturbed($row) { "$($row.disturbed)" -eq 'True' }
+
+# The gate's sync-cost rule. A pair is clean only when both runs passed, neither is disturbed, both have msPerWalSync
+# and |a - b| / min(a, b) <= 0.15. Runs without seq never started and are left out. With -ByRoundAndCap the cb1 and cb2
+# run of each (round, cap) form a pair, and a run without its partner gives a missing-partner pair. Without it the runs
+# pair in seq order, 1-2, 3-4, ...: a failed or disturbed run keeps its slot, and an unpaired last run is left out.
+function Get-RunPairs($runs, [switch] $ByRoundAndCap) {
+    $number = { param($text) if ("$text" -ne '') { [double] $text } }
+    $first, $second = if ($ByRoundAndCap) { 'cb1', 'cb2' } else { 'first', 'second' }
+    $started = @($runs | Where-Object { "$($_.seq)" -ne '' } | Sort-Object { [int] $_.seq })
+    $pairs = @(
+        if ($ByRoundAndCap) {
+            $started | Group-Object { [int] $_.round }, { if ($_.arm -match 'cap(\d+)') { [int] $Matches[1] } } |
+                Sort-Object { $_.Values[0] }, { $_.Values[1] } |
+                ForEach-Object { , @(@($_.Group | Where-Object arm -Match '\bcb1-')[0], @($_.Group | Where-Object arm -Match '\bcb2-')[0]) }
+        }
+        else { for ($i = 0; $i + 1 -lt $started.Count; $i += 2) { , @($started[$i], $started[$i + 1]) } }
+    )
+    foreach ($pair in $pairs) {
+        $a, $b = $pair
+        $msA = & $number $a.msPerWalSync
+        $msB = & $number $b.msPerWalSync
+        # A value of 0 or less means no WAL sync was timed; 0/0 would pass as clean.
+        $gap = if ($null -ne $msA -and $null -ne $msB -and [math]::Min($msA, $msB) -gt 0) { [math]::Abs($msB - $msA) / [math]::Min($msA, $msB) }
+        $status, $detail = if (-not $a -or -not $b) { 'missing-partner', "no $(if ($a) { $second } else { $first }) run" }
+            elseif ($a.status -ne 'passed' -or $b.status -ne 'passed') {
+                'failed-run', (@(if ($a.status -ne 'passed') { $first }; if ($b.status -ne 'passed') { $second }) -join ', ')
+            }
+            elseif ((Test-Disturbed $a) -or (Test-Disturbed $b)) {
+                'disturbed', (@(if (Test-Disturbed $a) { "${first}: $($a.disturbedReason)" }
+                    if (Test-Disturbed $b) { "${second}: $($b.disturbedReason)" }) -join '; ')
+            }
+            elseif ($null -eq $gap) { 'null-msPerWalSync', '' }
+            elseif ($gap -gt 0.15) { 'gap>15%', '' }
+            else { 'clean', '' }
+        $any = @($a, $b | Where-Object { $_ })[0]
+        [pscustomobject] [ordered] @{
+            runRoot = $RunRoot; round = $any.round; cap = $(if ($any.arm -match 'cap(\d+)') { [int] $Matches[1] })
+            "${first}Seq" = $a.seq; "${second}Seq" = $b.seq; "${first}MsPerWalSync" = $msA; "${second}MsPerWalSync" = $msB
+            relativeGap = $gap; status = $status; detail = $detail
+            "signOf${second}Minus${first}MsPerWalSync" = $(if ($null -ne $gap) { [math]::Sign($msB - $msA) })
+            "${first}FirstHandlerP99Ms" = $a.p99Ms; "${second}FirstHandlerP99Ms" = $b.p99Ms
+            "${first}WorstHalfP99Ms" = $a.worstHalfP99Ms; "${second}WorstHalfP99Ms" = $b.worstHalfP99Ms
+            "${first}FirstHandlerPerSecond" = $a.entriesPerSecond; "${second}FirstHandlerPerSecond" = $b.entriesPerSecond
+            "${first}OfferToCommitP99Ms" = $a.offerToCommitP99Ms; "${second}OfferToCommitP99Ms" = $b.offerToCommitP99Ms
+            "${second}Dropped" = $b.dropped; "${second}Screen" = $b.screen
+        }
+    }
+}
 
 # Medians come from passed runs that nothing else disturbed; an arm whose runs were all disturbed keeps its line.
 function Format-Arms($selected) {
@@ -438,7 +614,8 @@ function Write-Summary {
         ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
         if ($diagnostics.Count) {
             'DIAGNOSTICS, NOT RESULTS. These arms turn synchronous commit off or change the database server (data directory'
-            'in memory, 8 GB shared_buffers) to show where the time goes. Never read them as rates the library reaches.'
+            'in memory, 8 GB shared_buffers) to show where the time goes, or (Readiness) repeat one arm to measure the'
+            'noise between runs. Never read them as rates the library reaches.'
             'See docs/performance/disk-bottleneck-diagnosis-guide.md.'
             (Format-Arms $diagnostics | Format-Table -Property * -AutoSize | Out-String -Width 250)
         }
@@ -446,6 +623,7 @@ function Write-Summary {
             'DISTURBED RUNS, left out of every median above:'
             ($disturbed | Format-Table -AutoSize | Out-String -Width 250)
         }
+        if ($pairSummary.Count) { $pairSummary }
         if ($traces.Count) { 'Kafka publish timing of the traced arms (sampled messages):'; ($traces | Format-Table -AutoSize | Out-String -Width 250) }
         if ($failures.Count) { 'FAILURES:'; $failures } else { 'No failures recorded.' }
     ) -join [Environment]::NewLine
@@ -453,13 +631,21 @@ function Write-Summary {
     Write-Host $text
 }
 
+$ladderRates = 3000, 4000, 5000, 6000, 8000
 $pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in $Phase) + 9 * $Rounds * ('Producer' -in $Phase) + 8 * $ScreenRounds * ('Topology' -in $Phase) +
-    16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase)
+    16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase) +
+    $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase)
 $burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
-# DiskProof recreates PostgreSQL three times a round. About 30 seconds each: shutdown checkpoint, initdb on tmpfs, start.
-$recreates = 3 * $Rounds * ('DiskProof' -in $Phase)
-$minutes = [math]::Ceiling(($pacedArms * ($WindowSeconds + 20) + $burstArms * 40 + $recreates * 30) / 60)
-Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates PostgreSQL recreates, about $minutes minutes, plus tests, preflight and smoke. Results in $RunRoot"
+# DiskProof recreates PostgreSQL three times a round; MemoryLadder before every run and once more at the end, and RabbitMQ
+# twice in all. About 30 seconds each: shutdown checkpoint, initdb on tmpfs, start.
+$recreates = 3 * $Rounds * ('DiskProof' -in $Phase) + ($ladderRates.Count * $Rounds + 1) * ('MemoryLadder' -in $Phase)
+$rabbitRecreates = 2 * ('MemoryLadder' -in $Phase)
+# A MemoryLadder arm may drain up to its drain timeout from New-PacedOptions, which grows with the rate, where the other
+# paced arms are counted with 20 s after the window.
+$ladderDrain = $Rounds * ('MemoryLadder' -in $Phase) *
+    ($ladderRates | ForEach-Object { (New-PacedOptions $_)['drain-timeout-seconds'] - 20 } | Measure-Object -Sum).Sum
+$minutes = [math]::Ceiling(($pacedArms * ($WindowSeconds + 20) + $ladderDrain + $burstArms * 40 + ($recreates + $rabbitRecreates) * 30) / 60)
+Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates PostgreSQL and $rabbitRecreates RabbitMQ recreates, about $minutes minutes, plus tests, preflight and smoke. Results in $RunRoot"
 
 $lease = $awake = $null
 # compose.yml reads this for the pg command line. Set for the whole session, so the matrix runs' compose calls see it too.
@@ -485,8 +671,13 @@ try {
         $snapshotHash = Get-SnapshotHash
         if ('Tests' -in $Phase) { Invoke-Tests }
         Start-Services
+        # One global reset before anything is measured: the view keeps dropped databases' entries across restarts
+        # (pg_stat_statements.save is on by default). The extension lives in outbox_compare; the reset covers every database.
+        docker exec outbox-comparisons-pg psql -U postgres -d outbox_compare -c 'SELECT pg_stat_statements_reset()' *>> (Join-Path $RunRoot 'compose-up.log')
+        if ($LASTEXITCODE) { Write-Warning "pg_stat_statements could not be reset. See $RunRoot/compose-up.log." }
         Assert-Quiet
     }
+    else { Write-Host 'plan  reset pg_stat_statements once, before anything is measured' }
 
     if ('Preflight' -in $Phase) { Invoke-Preflight }
 
@@ -499,6 +690,58 @@ try {
 
     # Only the dispatcher batch count moves; arm names carry cb1/cb2/cb4, so the summary groups per count and rate.
     if ('Dispatch' -in $Phase) { Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, 3000; DispatcherBatches = 1, 2, 4; Rounds = $Rounds } }
+
+    # 1 against 2 dispatcher batches, with and without inbox groups. Arm names carry cb and cap, so each pair is the two
+    # batch counts at the same round and inbox cap. Another rate for the cap-1 arms needs a second series in its own folder.
+    if ('DispatchCheck' -in $Phase) {
+        if ($DispatchCheckCap1Rate -eq 1500) {
+            Invoke-Matrix 'dispatchcheck' @{ OfferedRate = 1500; DispatcherBatches = 1, 2; InboxCap = 1, 4; Rounds = $Rounds }
+        }
+        else {
+            Invoke-Matrix 'dispatchcheck' @{
+                OfferedRate = $DispatchCheckCap1Rate; DispatcherBatches = 1, 2; InboxCap = 1; Rounds = $Rounds
+                OutputRoot = (Join-Path $results 'dispatchcheck/cap1')
+            }
+            Invoke-Matrix 'dispatchcheck' @{
+                OfferedRate = 1500; DispatcherBatches = 1, 2; InboxCap = 4; Rounds = $Rounds
+                OutputRoot = (Join-Path $results 'dispatchcheck/cap4')
+            }
+        }
+        # Reporting only: the registered gate rule decides, and a failed 2-batch run may fail the gate rather than call
+        # for a rerun.
+        if (-not $PlanOnly) {
+            $pairs = @(Get-RunPairs @($rows | Where-Object phase -EQ 'dispatchcheck') -ByRoundAndCap)
+            $pairs | Export-Csv -LiteralPath (Join-Path $RunRoot 'dispatchcheck-pairs.csv')
+            foreach ($cap in $pairs | Group-Object cap) {
+                $clean = @($cap.Group | Where-Object status -EQ 'clean')
+                $wins = @($clean | Where-Object { [double] $_.cb2FirstHandlerP99Ms -lt [double] $_.cb1FirstHandlerP99Ms }).Count
+                $line = ("DispatchCheck cap $($cap.Name), this session only: $($clean.Count) of $($cap.Count) pairs clean, " +
+                    "2 batches lower firstHandlerP99Ms in $wins of them (dispatchcheck-pairs.csv).")
+                $pairSummary.Add($line)
+                Write-Host $line
+            }
+        }
+    }
+
+    # Diagnostics, not results: run-to-run noise of one arm, judged by DispatchCheck's sync-cost rule on adjacent runs.
+    if ('Readiness' -in $Phase) {
+        Invoke-Matrix 'readiness' @{ OfferedRate = 1500; DispatcherBatches = 4; InboxCap = 4; Rounds = $Rounds }
+        if (-not $PlanOnly) {
+            $pairs = @(Get-RunPairs @($rows | Where-Object phase -EQ 'readiness'))
+            $first6 = @($pairs | Select-Object -First 6)
+            $verdict = if (@($first6 | Where-Object status -NE 'clean').Count) { 'NO-GO' }
+                elseif ($first6.Count -lt 6) { 'NO VERDICT (needs -Rounds >= 12)' }
+                else { 'GO' }
+            $lines = @(
+                foreach ($pair in $pairs) {
+                    $gap = if ($null -ne $pair.relativeGap) { '{0:N1} %' -f (100 * $pair.relativeGap) } else { '-' }
+                    "Readiness pair seq $($pair.firstSeq)-$($pair.secondSeq): gap $gap, $($pair.status) $($pair.detail)".TrimEnd()
+                }
+                "Readiness: $verdict (all of the first 6 pairs clean is GO)"
+            )
+            $lines | ForEach-Object { $pairSummary.Add($_); Write-Host $_ }
+        }
+    }
 
     # The Ladder's arm at 3,000 events/s as explicit options, because the matrix has no selector for producer workers or
     # queue length, and DiskProof changes the server between arms.
@@ -609,6 +852,64 @@ try {
         }
         catch { Add-Failure 'DiskProof' $_.Exception.Message }
         finally { if ($pgVariant -ne 'ordinary') { Set-PgVariant 'ordinary' } }
+    }
+
+    # Diagnostics, not results: the Ladder's control topology with the disk out of the way, to find where the application
+    # itself stops keeping up. Every run gets a fresh tmpfs server, so one run's rows and WAL never add to the next: at
+    # 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL. A tmpfs more than 75 % full
+    # after a run ends the phase as a capacity stop, before a fuller one crashes PostgreSQL. Kafka is stopped and RabbitMQ
+    # keeps its data in memory, so the memory limits fit the VM. A run with a checkpoint inside its window is disturbed.
+    if ('MemoryLadder' -in $Phase) {
+        # compose.tmpfs.yml reads them; restored below, so DiskProof's tmpfs server keeps its own defaults.
+        # The RabbitMQ figure is the mem_limit in compose.rabbitmem.yml; keep them in step.
+        $ladderPgLimitGB = 14
+        $ladderRabbitLimitGB = 6
+        $ladderEnv = [ordered] @{ PG_TMPFS_SIZE = '12g'; PG_MEM_LIMIT = "$($ladderPgLimitGB)g"; PG_MAX_WAL_SIZE = '16GB' }
+        $previousEnv = @{}
+        foreach ($name in $ladderEnv.Keys) { $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            foreach ($name in $ladderEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $ladderEnv[$name]) }
+            if ($PlanOnly) { Write-Host 'plan  stop kafka' }
+            else {
+                & docker @compose stop kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
+                if ($LASTEXITCODE) { throw "Kafka could not be stopped. See $RunRoot/compose-recreate.log." }
+            }
+            Set-RabbitVariant 'rabbitmem'
+            :ladder foreach ($round in 1..$Rounds) {
+                foreach ($rate in @($ladderRates) | Sort-Object { $random.Next() }) {
+                    # Set-PgVariant runs ANALYZE and a CHECKPOINT on the fresh server and pauses 2 s before the run.
+                    Set-PgVariant 'tmpfs'
+                    Assert-TmpfsMemory (($ladderPgLimitGB + $ladderRabbitLimitGB + 3) * 1GB)
+                    Invoke-Arm 'memoryladder' "control-$rate" $round (Merge-Options $rabbit, (New-PacedOptions $rate), @{ producers = 8 })
+                    if ($PlanOnly) { Write-Host 'plan  capacity stop when the PostgreSQL tmpfs is more than 75 % full'; continue }
+                    $use = docker exec outbox-comparisons-pg df -P /var/lib/postgresql/tmpfs
+                    if ($LASTEXITCODE -or "$use" -notmatch '(\d+)%') { throw 'Could not read the use of the PostgreSQL tmpfs.' }
+                    if ([int] $Matches[1] -gt 75) {
+                        Write-Warning ("MemoryLadder capacity stop: the PostgreSQL tmpfs was $($Matches[1]) % full after round $round " +
+                            "at $rate events/s. Not a failure and not a disturbance; the remaining runs were skipped.")
+                        break ladder
+                    }
+                }
+            }
+        }
+        catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
+        finally {
+            # Each step on its own, so one failure does not skip the others.
+            try { foreach ($name in $previousEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $previousEnv[$name]) } }
+            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
+            try { if ($pgVariant -ne 'ordinary') { Set-PgVariant 'ordinary' } }
+            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
+            try { if ($rabbitVariant -ne 'ordinary') { Set-RabbitVariant 'ordinary' } }
+            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
+            try {
+                if ($PlanOnly) { Write-Host 'plan  start kafka' }
+                else {
+                    & docker @compose up -d --no-recreate --wait --wait-timeout 120 kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
+                    if ($LASTEXITCODE) { throw "Kafka did not start again. See $RunRoot/compose-recreate.log." }
+                }
+            }
+            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
+        }
     }
 
     if (-not $PlanOnly -and (Get-SnapshotHash) -ne $snapshotHash) {
