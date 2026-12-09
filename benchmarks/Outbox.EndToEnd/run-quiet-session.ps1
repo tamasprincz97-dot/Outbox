@@ -44,6 +44,10 @@ Three more phases run only when named in -Phase:
 Every arm runs with track_wal_io_timing=on (PG_TRACK_WAL_IO_TIMING in compose.yml), and every run reports its WAL
 syncs, sync time and commits in session-arms.csv.
 
+Every run outside DiskProof and MemoryLadder gets a recreated PostgreSQL first (tmpfs under -InMemory, else the
+ordinary server) with ANALYZE, CHECKPOINT and a 2 s pause, so no run starts from what an earlier one left. Those two
+phases recreate their own. -SharedServer keeps one server per phase instead.
+
 Results go to a new folder under the OutboxExperiments folder of the local application data (on Linux
 ~/.local/share/OutboxExperiments). session-summary.txt has one line per arm, session-arms.csv one line per run,
 kafka-trace-summary.csv the publish timings.
@@ -80,6 +84,14 @@ param(
     # Offered rate of DispatchCheck's arms with inbox groups of up to 1; the arms with groups of 4 stay at 1,500.
     [ValidateRange(1, 1000000)]
     [int] $DispatchCheckCap1Rate = 1500,
+    # Runs Dispatch, Producer, Topology, Tuning and Kafka on the tmpfs PostgreSQL and the in-memory RabbitMQ, to compare
+    # variants; never production rates. Not with Ladder, DiskProof, MemoryLadder, DispatchCheck or Readiness.
+    [switch] $InMemory,
+    # Under -InMemory, the offered rate in place of 3,000 events/s; Dispatch keeps its 1,500 arm.
+    [ValidateRange(1, 1000000)]
+    [int] $InMemoryRate = 6000,
+    # One PostgreSQL server per phase, as before 2026-12-09, in place of a recreated one before every run.
+    [switch] $SharedServer,
     # Prints every arm without building, starting a service or running anything.
     [switch] $PlanOnly
 )
@@ -89,6 +101,12 @@ $ErrorActionPreference = 'Stop'
 $Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
 $unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
 if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck or Readiness." }
+$diskOnly = @($Phase | Where-Object { $_ -in 'Ladder', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
+if ($InMemory -and $diskOnly.Count) {
+    throw "-InMemory cannot run $($diskOnly -join ', '): those phases choose their own server or must run on disk. Name the phases in -Phase."
+}
+# The rate of Dispatch, Producer, Topology and Tuning.
+$comparisonRate = if ($InMemory) { $InMemoryRate } else { 3000 }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 $matrix = Join-Path $PSScriptRoot 'run-matrix.ps1'
 $stateRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData', 'DoNotVerify')) 'OutboxExperiments'
@@ -111,8 +129,20 @@ $compose = @('compose', '--project-name', 'outbox-benchmarks', '-f', (Join-Path 
 # Which server the pg service runs: ordinary, tmpfs or bigbuffers (the compose.<name>.yml overrides). Only DiskProof and
 # MemoryLadder change it.
 $pgVariant = 'ordinary'
-# ordinary or rabbitmem (compose.rabbitmem.yml); only MemoryLadder changes it.
+# ordinary or rabbitmem (compose.rabbitmem.yml); only MemoryLadder and -InMemory change it.
 $rabbitVariant = 'ordinary'
+# The tmpfs server and in-memory broker of MemoryLadder and -InMemory. compose.tmpfs.yml reads the variables; they are
+# restored on exit, so DiskProof's tmpfs server keeps its own defaults. The RabbitMQ figure is the mem_limit in
+# compose.rabbitmem.yml; keep them in step. Kafka has no limit: 1 GiB stands for its 512 MB heap and the JVM.
+$memoryPgLimitGB = 14
+$memoryRabbitLimitGB = 6
+$memoryKafkaGB = 1
+$memoryEnv = [ordered] @{ PG_TMPFS_SIZE = '12g'; PG_MEM_LIMIT = "$($memoryPgLimitGB)g"; PG_MAX_WAL_SIZE = '16GB' }
+# -InMemory -SharedServer keeps one tmpfs server for a whole phase, where 16GB of WAL cannot fit 12g; the 4GB of
+# compose.tmpfs.yml does, at the cost of a checkpoint inside most runs. A server per run keeps 16GB, as MemoryLadder.
+if ($InMemory -and $SharedServer) { $memoryEnv.PG_MAX_WAL_SIZE = '4GB' }
+$previousMemoryEnv = @{}
+$kafkaStopped = $false
 # The PostgreSQL counters of a run's loaded window (report.postgresDisk); run-matrix.ps1 copies the same names into summary.csv.
 $diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
     'commitsPerWalSync', 'walSyncTimeRatio', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
@@ -198,8 +228,9 @@ function Wait-PgReady {
     throw 'PostgreSQL did not accept TCP connections within 2 minutes.'
 }
 
-# Recreates the pg service as the ordinary server or with the compose.<variant>.yml override beside compose.yml.
-function Set-PgVariant([string] $variant) {
+# Recreates the pg service as the ordinary server or with the compose.<variant>.yml override beside compose.yml. The
+# tmpfs server, and any with -Settle, gets ANALYZE, CHECKPOINT and a 2 s pause.
+function Set-PgVariant([string] $variant, [switch] $Settle) {
     # Recorded first, so a recreate that fails still sends DiskProof's finally block back to the ordinary server.
     $script:pgVariant = $variant
     if ($PlanOnly) { Write-Host "plan  recreate pg as $variant"; return }
@@ -208,24 +239,25 @@ function Set-PgVariant([string] $variant) {
     & docker @compose @override up -d --force-recreate --wait --wait-timeout 120 pg *>> (Join-Path $RunRoot 'compose-recreate.log')
     if ($LASTEXITCODE) { throw "PostgreSQL could not be recreated as $variant. See $RunRoot/compose-recreate.log." }
     Wait-PgReady
-    if ($variant -eq 'tmpfs') {
+    if ($variant -eq 'tmpfs' -or $Settle) {
         # The tmpfs server starts from a fresh initdb, so autovacuum would analyze its databases during the first run, and
         # those row writes in other databases mark the run disturbed. vacuumdb --all covers every database that allows
         # connections. The checkpoint writes those pages out before the run starts, not inside its window. The pause lets
         # the statistics settle before the first run.
         docker exec outbox-comparisons-pg vacuumdb -U postgres --all --analyze-only --quiet *>> (Join-Path $RunRoot 'compose-recreate.log')
-        if ($LASTEXITCODE) { throw "ANALYZE on the fresh tmpfs server failed. See $RunRoot/compose-recreate.log." }
+        if ($LASTEXITCODE) { throw "ANALYZE on the fresh $variant server failed. See $RunRoot/compose-recreate.log." }
         docker exec outbox-comparisons-pg psql -U postgres -c CHECKPOINT *>> (Join-Path $RunRoot 'compose-recreate.log')
-        if ($LASTEXITCODE) { throw "CHECKPOINT on the fresh tmpfs server failed. See $RunRoot/compose-recreate.log." }
+        if ($LASTEXITCODE) { throw "CHECKPOINT on the fresh $variant server failed. See $RunRoot/compose-recreate.log." }
         Start-Sleep -Seconds 2
     }
 }
 
-# MemoryLadder calls this before every run, after the fresh tmpfs server starts. $required is the sum of the containers'
-# memory limits (PG_MEM_LIMIT for the tmpfs server, RabbitMQ's in compose.rabbitmem.yml) and 3 GiB for the harness. A
-# full tmpfs crashes PostgreSQL, so too little memory stops the phase. A container sees the Docker VM's /proc/meminfo, on
-# Windows and on Linux alike.
-function Assert-TmpfsMemory([Parameter(Mandatory)] [long] $required) {
+# New-TmpfsServer calls this after the fresh tmpfs server starts, Start-InMemoryPhase before each phase. The required
+# memory is the sum of the containers' memory limits (PG_MEM_LIMIT for the tmpfs server, RabbitMQ's in
+# compose.rabbitmem.yml, Kafka's while it runs) and 3 GiB for the harness. A full tmpfs crashes PostgreSQL, so too
+# little memory stops the phase. A container sees the Docker VM's /proc/meminfo, on Windows and on Linux alike.
+function Assert-TmpfsMemory {
+    $required = ($memoryPgLimitGB + $memoryRabbitLimitGB + $(if ($kafkaStopped) { 0 } else { $memoryKafkaGB }) + 3) * 1GB
     if ($PlanOnly) { Write-Host "plan  check that the Docker VM has $($required / 1GB) GiB available"; return }
     $line = docker exec outbox-comparisons-pg grep '^MemAvailable:' /proc/meminfo
     if ($LASTEXITCODE -or "$line" -notmatch '(\d+)\s*kB') { throw 'Could not read MemAvailable of the Docker VM.' }
@@ -250,11 +282,90 @@ function Set-RabbitVariant([string] $variant) {
     if ($LASTEXITCODE) { throw "RabbitMQ could not be recreated as $variant. See $RunRoot/compose-recreate.log." }
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
-        docker exec outbox-comparisons-rabbit rabbitmq-diagnostics -q check_port_connectivity *> $null
+        # As root the CLI writes a root-owned .erlang.cookie on a fresh volume, and the broker then fails to read it.
+        docker exec -u rabbitmq outbox-comparisons-rabbit rabbitmq-diagnostics -q check_port_connectivity *> $null
         if ($LASTEXITCODE -eq 0) { return }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "RabbitMQ ($variant) did not accept connections within 60 seconds."
+}
+
+# MemoryLadder and -InMemory: sets $memoryEnv, stops Kafka unless told to keep it, and recreates RabbitMQ in memory.
+function Enter-MemoryServers([switch] $KeepKafka) {
+    foreach ($name in $memoryEnv.Keys) {
+        $script:previousMemoryEnv[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $memoryEnv[$name])
+    }
+    if (-not $KeepKafka) {
+        # Recorded first, so a failed stop still starts Kafka again on exit.
+        $script:kafkaStopped = $true
+        if ($PlanOnly) { Write-Host 'plan  stop kafka' }
+        else {
+            & docker @compose stop kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
+            if ($LASTEXITCODE) { throw "Kafka could not be stopped. See $RunRoot/compose-recreate.log." }
+        }
+    }
+    Set-RabbitVariant 'rabbitmem'
+}
+
+# Restores the variables, the ordinary servers and Kafka. Each step on its own, so one failure does not skip the others.
+function Exit-MemoryServers([string] $phaseName) {
+    try { foreach ($name in @($previousMemoryEnv.Keys)) { [Environment]::SetEnvironmentVariable($name, $previousMemoryEnv[$name]) } }
+    catch { Add-Failure $phaseName $_.Exception.Message }
+    try { if ($pgVariant -ne 'ordinary') { Set-PgVariant 'ordinary' } }
+    catch { Add-Failure $phaseName $_.Exception.Message }
+    try { if ($rabbitVariant -ne 'ordinary') { Set-RabbitVariant 'ordinary' } }
+    catch { Add-Failure $phaseName $_.Exception.Message }
+    try {
+        if ($kafkaStopped) {
+            if ($PlanOnly) { Write-Host 'plan  start kafka' }
+            else {
+                & docker @compose up -d --no-recreate --wait --wait-timeout 120 kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
+                if ($LASTEXITCODE) { throw "Kafka did not start again. See $RunRoot/compose-recreate.log." }
+            }
+            $script:kafkaStopped = $false
+        }
+    }
+    catch { Add-Failure $phaseName $_.Exception.Message }
+}
+
+# A fresh tmpfs server (ANALYZE, CHECKPOINT and a 2 s pause in Set-PgVariant), then the memory check.
+function New-TmpfsServer {
+    Set-PgVariant 'tmpfs'
+    Assert-TmpfsMemory
+}
+
+# The recreated server before a run, without -SharedServer: tmpfs under -InMemory, else the ordinary one, both settled.
+# Also the matrix hook, which runs in run-matrix.ps1's scope: its $script:pgVariant write stays there, so the session's
+# variant is recorded before the phase (Start-InMemoryPhase), never here.
+function New-RunServer {
+    if ($InMemory) { New-TmpfsServer } else { Set-PgVariant 'ordinary' -Settle }
+}
+
+# Percent use of the PostgreSQL tmpfs; a full one crashes PostgreSQL.
+function Get-TmpfsUse {
+    $use = docker exec outbox-comparisons-pg df -P /var/lib/postgresql/tmpfs
+    if ($LASTEXITCODE -or "$use" -notmatch '(\d+)%') { throw 'Could not read the use of the PostgreSQL tmpfs.' }
+    [int] $Matches[1]
+}
+
+# -InMemory: the capacity check on what the previous phase left (a fresh server reads almost 0 %), then a fresh tmpfs
+# server for this phase, or with a server per run the memory check and the variant, recorded for the rows and the
+# restore. A failure or a capacity stop ends the session; its finally restores the ordinary servers.
+function Start-InMemoryPhase([string] $phaseName) {
+    if (-not $InMemory) { return }
+    try {
+        if ($pgVariant -eq 'tmpfs') { Assert-TmpfsRoom }
+        if ($SharedServer) { New-TmpfsServer } else { Assert-TmpfsMemory; $script:pgVariant = 'tmpfs' }
+    } catch { Add-Failure "InMemory $phaseName" $_.Exception.Message; throw }
+}
+
+function Assert-TmpfsRoom {
+    if ($PlanOnly) { Write-Host 'plan  capacity stop when the PostgreSQL tmpfs is more than 75 % full'; return }
+    $percent = Get-TmpfsUse
+    if ($percent -gt 75) {
+        throw "capacity stop: an in-memory phase left the PostgreSQL tmpfs $percent % full; the session stopped there."
+    }
 }
 
 function Build-Snapshot {
@@ -420,14 +531,17 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
         offerToCommitP99Ms = $null; producerTransactionMeanMs = $null; producerTransactionP99Ms = $null
         meanDispatchBatchSize = $null; pgVariant = $script:pgVariant
-        # A DiskProof or MemoryLadder arm or a run without synchronous commit shows where time goes; it is never a result.
-        diagnostic = ($phaseName -in 'diskproof', 'memoryladder') -or ($options['async-commit'] -eq 1)
+        # A DiskProof, MemoryLadder or -InMemory arm or a run without synchronous commit shows where time goes or
+        # compares variants; it is never a result.
+        diagnostic = ($phaseName -in 'diskproof', 'memoryladder') -or ($options['async-commit'] -eq 1) -or [bool] $InMemory
     }
     foreach ($column in $diskColumns) { $row[$column] = $null }
     try {
         $script:seq++
         $row.seq = $script:seq
         $row.startedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+        # A failed recreate fails this run, as in the matrix. DiskProof and MemoryLadder recreate their own.
+        if (-not $SharedServer -and $phaseName -notin 'diskproof', 'memoryladder') { New-RunServer }
         & dotnet $dll @arguments --output "$stem.json" *> "$stem.log"
         $row.completedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         if ($LASTEXITCODE) { throw "exit code $LASTEXITCODE, see $stem.log" }
@@ -467,6 +581,8 @@ $control = @{
     Profile = 'RabbitBatching'; Inbox = 'npgsql'; ProducerBatch = 5; InboxWorkers = 8; InboxCap = 4; DispatcherBatches = 4
     P99BudgetMs = 100; WindowSeconds = $WindowSeconds; NoBuild = $true; BinaryDirectory = $snapshot
 }
+# -InMemory runs 8 producer workers, as MemoryLadder; the Producer phase keeps its own counts.
+if ($InMemory) { $control.Producers = 8 }
 
 # A matrix series on top of the control. run-matrix.ps1 throws when an arm does not reconcile; the session goes on.
 # $settings may set its own OutputRoot, for two series of one phase: the rows are read from every summary.csv below it.
@@ -474,10 +590,12 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
     $since = [DateTimeOffset]::UtcNow
     $call =Merge-Options $control, @{ OutputRoot = (Join-Path $results $phaseName) }, $settings
     if ($null -ne $Seed) { $call.Seed = $Seed }
+    if (-not $SharedServer) { $call.BeforeEachCase = { New-RunServer } }
     if ($PlanOnly) {
         $call.PlanOnly = $true
         Write-Host ("plan  $phaseName :: OfferedRate $($call.OfferedRate -join ','); InboxCap $($call.InboxCap -join ','); " +
-            "DispatcherBatches $($call.DispatcherBatches -join ','); Seed $(if ($null -ne $Seed) { $Seed } else { 'run-matrix default' })")
+            "DispatcherBatches $($call.DispatcherBatches -join ','); Seed $(if ($null -ne $Seed) { $Seed } else { 'run-matrix default' })" +
+            $(if ($call.Producers) { "; Producers $($call.Producers)" }))
     }
     try { & $matrix @call } catch { Add-Failure $phaseName $_.Exception.Message }
     if ($PlanOnly) { return }
@@ -507,8 +625,8 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
                 producerTransactionMeanMs = & $number $line.producerTransactionMeanMs
                 producerTransactionP99Ms = & $number $line.producerTransactionP99Ms
                 meanDispatchBatchSize = & $number $line.meanDispatchBatchSize; pgVariant = $script:pgVariant
-                # Readiness measures run-to-run noise; it is never a result.
-                diagnostic = $phaseName -eq 'readiness'
+                # Readiness measures run-to-run noise and -InMemory compares variants; neither is a result.
+                diagnostic = $phaseName -eq 'readiness' -or [bool] $InMemory
             } | ForEach-Object {
                 foreach ($column in $diskColumns) {
                     $_[$column] = if ($column -in 'trackWalIoTiming', 'disturbed', 'disturbedReason') { $line.$column } else { & $number $line.$column }
@@ -605,6 +723,10 @@ function Write-Summary {
     $text = @(
         "Session $RunRoot"
         "Environment: $([Runtime.InteropServices.RuntimeInformation]::OSDescription)"
+        if ($InMemory) {
+            "IN MEMORY (-InMemory, $InMemoryRate events/s): PostgreSQL and RabbitMQ kept their data in memory. These runs compare"
+            'variants with each other; they are never production rates.'
+        }
         if ($preflightSummary.Count) { 'Preflight (all facts in preflight.txt), pg_test_fsync in ops/sec:'; $preflightSummary }
         'entries/s and p99 ms are medians over the runs of an arm; p99 is producer commit to first handler entry.'
         'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
@@ -637,15 +759,20 @@ $pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in
     $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase)
 $burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
 # DiskProof recreates PostgreSQL three times a round; MemoryLadder before every run and once more at the end, and RabbitMQ
-# twice in all. About 30 seconds each: shutdown checkpoint, initdb on tmpfs, start.
-$recreates = 3 * $Rounds * ('DiskProof' -in $Phase) + ($ladderRates.Count * $Rounds + 1) * ('MemoryLadder' -in $Phase)
-$rabbitRecreates = 2 * ('MemoryLadder' -in $Phase)
+# twice in all; -InMemory the same per phase with -SharedServer, else only at the end. About 30 seconds each: shutdown
+# checkpoint, initdb on tmpfs, start. Without -SharedServer every run of the other phases gets its own, about 20 s each.
+$inMemoryPhases = if ($InMemory) { @($Phase | Where-Object { $_ -in 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka' }).Count } else { 0 }
+$recreates = 3 * $Rounds * ('DiskProof' -in $Phase) + ($ladderRates.Count * $Rounds + 1) * ('MemoryLadder' -in $Phase) +
+    ($inMemoryPhases * [bool] $SharedServer + 1) * [bool] $inMemoryPhases
+$ownServerArms = 4 * $Rounds * ('DiskProof' -in $Phase) + $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase)
+$runServers = if ($SharedServer) { 0 } else { $pacedArms + $burstArms - $ownServerArms }
+$rabbitRecreates = 2 * ('MemoryLadder' -in $Phase) + 2 * [bool] $inMemoryPhases
 # A MemoryLadder arm may drain up to its drain timeout from New-PacedOptions, which grows with the rate, where the other
 # paced arms are counted with 20 s after the window.
 $ladderDrain = $Rounds * ('MemoryLadder' -in $Phase) *
     ($ladderRates | ForEach-Object { (New-PacedOptions $_)['drain-timeout-seconds'] - 20 } | Measure-Object -Sum).Sum
-$minutes = [math]::Ceiling(($pacedArms * ($WindowSeconds + 20) + $ladderDrain + $burstArms * 40 + ($recreates + $rabbitRecreates) * 30) / 60)
-Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates PostgreSQL and $rabbitRecreates RabbitMQ recreates, about $minutes minutes, plus tests, preflight and smoke. Results in $RunRoot"
+$minutes = [math]::Ceiling(($pacedArms * ($WindowSeconds + 20) + $ladderDrain + $burstArms * 40 + ($recreates + $rabbitRecreates) * 30 + $runServers * 20) / 60)
+Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates PostgreSQL and $rabbitRecreates RabbitMQ recreates$(if ($runServers) { ", a recreated PostgreSQL before each of $runServers runs (about 20 s each)" }), about $minutes minutes, plus tests, preflight and smoke. Results in $RunRoot"
 
 $lease = $awake = $null
 # compose.yml reads this for the pg command line. Set for the whole session, so the matrix runs' compose calls see it too.
@@ -686,10 +813,17 @@ try {
         try { & $matrix @smoke } catch { throw "The functional smoke failed, so no timing was taken. $($_.Exception.Message)" }
     }
 
+    if ($inMemoryPhases) {
+        try { Enter-MemoryServers -KeepKafka:('Kafka' -in $Phase) } catch { Add-Failure 'InMemory' $_.Exception.Message; throw }
+    }
+
     if ('Ladder' -in $Phase) { Invoke-Matrix 'ladder' @{ OfferedRate = 1500, 2000, 2500, 3000, 3500; Rounds = $Rounds } }
 
     # Only the dispatcher batch count moves; arm names carry cb1/cb2/cb4, so the summary groups per count and rate.
-    if ('Dispatch' -in $Phase) { Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, 3000; DispatcherBatches = 1, 2, 4; Rounds = $Rounds } }
+    if ('Dispatch' -in $Phase) {
+        Start-InMemoryPhase 'dispatch'
+        Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, $comparisonRate; DispatcherBatches = 1, 2, 4; Rounds = $Rounds }
+    }
 
     # 1 against 2 dispatcher batches, with and without inbox groups. Arm names carry cb and cap, so each pair is the two
     # batch counts at the same round and inbox cap. Another rate for the cap-1 arms needs a second series in its own folder.
@@ -749,9 +883,10 @@ try {
         broker = 'rabbitmq'; codec = 'json'; bytes = 8192; inbox = 'npgsql'; consumers = 8; prefetch = 256; 'inbox-batch' = 4
         'concurrent-batches' = 4; 'batch-size' = 100; 'publish-parallelism' = 16; producers = 4; 'producer-batch' = 5
         'producer-business-mode' = 'per-operation'; warmup = 500
-    }, (New-PacedOptions 3000)
+    }, (New-PacedOptions $comparisonRate)
 
     if ('Producer' -in $Phase) {
+        Start-InMemoryPhase 'producer'
         $variants = [ordered] @{
             'control' = @{}
             'producers8' = @{ producers = 8 }
@@ -771,18 +906,21 @@ try {
     }
 
     if ('Topology' -in $Phase) {
-        Invoke-Matrix 'topology' @{ OfferedRate = 3000; InboxWorkers = 8, 16; InboxCap = 4, 16; DispatcherBatches = 2, 4; Rounds = $ScreenRounds }
+        Start-InMemoryPhase 'topology'
+        Invoke-Matrix 'topology' @{ OfferedRate = $comparisonRate; InboxWorkers = 8, 16; InboxCap = 4, 16; DispatcherBatches = 2, 4; Rounds = $ScreenRounds }
     }
 
     if ('Tuning' -in $Phase) {
+        Start-InMemoryPhase 'tuning'
         Invoke-Matrix 'tuning' @{
-            OfferedRate = 3000; Rounds = $ScreenRounds
+            OfferedRate = $comparisonRate; Rounds = $ScreenRounds
             CompareOption = 'commit-with-insert', 'dispatch-source', 'async-dispatch-commit', 'no-reset-on-close',
                 'publisher-connection', 'publish-parallelism', 'claim-with-save', 'batch-publish'
         }
     }
 
     if ('Kafka' -in $Phase) {
+        Start-InMemoryPhase 'kafka'
         $clients = [ordered] @{ confluent = 'kafka'; dekaf = 'kafka-dekaf' }
         $kafka = @{
             bytes = 8192; codec = 'json'; inbox = 'npgsql'; warmup = 500; producers = 4; 'batch-size' = 100; 'concurrent-batches' = 4
@@ -833,6 +971,9 @@ try {
         }
     }
 
+    # The last in-memory phase gets the same capacity check as the others.
+    if ($inMemoryPhases) { try { Assert-TmpfsRoom } catch { Add-Failure 'InMemory' $_.Exception.Message } }
+
     # Diagnostics, not results: each arm removes one disk cost from the Ladder's arm at 3,000 events/s. Every round runs
     # all four arms, so drift over the session hits each of them alike. A failed recreate ends the phase; the finally
     # block always brings the ordinary server back, also after Ctrl+C.
@@ -860,32 +1001,17 @@ try {
     # after a run ends the phase as a capacity stop, before a fuller one crashes PostgreSQL. Kafka is stopped and RabbitMQ
     # keeps its data in memory, so the memory limits fit the VM. A run with a checkpoint inside its window is disturbed.
     if ('MemoryLadder' -in $Phase) {
-        # compose.tmpfs.yml reads them; restored below, so DiskProof's tmpfs server keeps its own defaults.
-        # The RabbitMQ figure is the mem_limit in compose.rabbitmem.yml; keep them in step.
-        $ladderPgLimitGB = 14
-        $ladderRabbitLimitGB = 6
-        $ladderEnv = [ordered] @{ PG_TMPFS_SIZE = '12g'; PG_MEM_LIMIT = "$($ladderPgLimitGB)g"; PG_MAX_WAL_SIZE = '16GB' }
-        $previousEnv = @{}
-        foreach ($name in $ladderEnv.Keys) { $previousEnv[$name] = [Environment]::GetEnvironmentVariable($name) }
         try {
-            foreach ($name in $ladderEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $ladderEnv[$name]) }
-            if ($PlanOnly) { Write-Host 'plan  stop kafka' }
-            else {
-                & docker @compose stop kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
-                if ($LASTEXITCODE) { throw "Kafka could not be stopped. See $RunRoot/compose-recreate.log." }
-            }
-            Set-RabbitVariant 'rabbitmem'
+            Enter-MemoryServers
             :ladder foreach ($round in 1..$Rounds) {
                 foreach ($rate in @($ladderRates) | Sort-Object { $random.Next() }) {
-                    # Set-PgVariant runs ANALYZE and a CHECKPOINT on the fresh server and pauses 2 s before the run.
-                    Set-PgVariant 'tmpfs'
-                    Assert-TmpfsMemory (($ladderPgLimitGB + $ladderRabbitLimitGB + 3) * 1GB)
+                    # New-TmpfsServer runs ANALYZE and a CHECKPOINT on the fresh server, pauses 2 s, checks memory.
+                    New-TmpfsServer
                     Invoke-Arm 'memoryladder' "control-$rate" $round (Merge-Options $rabbit, (New-PacedOptions $rate), @{ producers = 8 })
                     if ($PlanOnly) { Write-Host 'plan  capacity stop when the PostgreSQL tmpfs is more than 75 % full'; continue }
-                    $use = docker exec outbox-comparisons-pg df -P /var/lib/postgresql/tmpfs
-                    if ($LASTEXITCODE -or "$use" -notmatch '(\d+)%') { throw 'Could not read the use of the PostgreSQL tmpfs.' }
-                    if ([int] $Matches[1] -gt 75) {
-                        Write-Warning ("MemoryLadder capacity stop: the PostgreSQL tmpfs was $($Matches[1]) % full after round $round " +
+                    $percent = Get-TmpfsUse
+                    if ($percent -gt 75) {
+                        Write-Warning ("MemoryLadder capacity stop: the PostgreSQL tmpfs was $percent % full after round $round " +
                             "at $rate events/s. Not a failure and not a disturbance; the remaining runs were skipped.")
                         break ladder
                     }
@@ -893,23 +1019,7 @@ try {
             }
         }
         catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
-        finally {
-            # Each step on its own, so one failure does not skip the others.
-            try { foreach ($name in $previousEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $previousEnv[$name]) } }
-            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
-            try { if ($pgVariant -ne 'ordinary') { Set-PgVariant 'ordinary' } }
-            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
-            try { if ($rabbitVariant -ne 'ordinary') { Set-RabbitVariant 'ordinary' } }
-            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
-            try {
-                if ($PlanOnly) { Write-Host 'plan  start kafka' }
-                else {
-                    & docker @compose up -d --no-recreate --wait --wait-timeout 120 kafka *>> (Join-Path $RunRoot 'compose-recreate.log')
-                    if ($LASTEXITCODE) { throw "Kafka did not start again. See $RunRoot/compose-recreate.log." }
-                }
-            }
-            catch { Add-Failure 'MemoryLadder' $_.Exception.Message }
-        }
+        finally { Exit-MemoryServers 'MemoryLadder' }
     }
 
     if (-not $PlanOnly -and (Get-SnapshotHash) -ne $snapshotHash) {
@@ -917,6 +1027,7 @@ try {
     }
 }
 finally {
+    if ($inMemoryPhases) { Exit-MemoryServers 'InMemory' }
     if (-not $PlanOnly) { Write-Summary }
     if ($lease) { $lease.Dispose() }
     if ($awake) { Stop-Process -Id $awake.Id -ErrorAction SilentlyContinue }

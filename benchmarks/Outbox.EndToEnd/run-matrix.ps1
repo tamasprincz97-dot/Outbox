@@ -43,6 +43,9 @@ param(
     [string[]] $Inbox,
     [ValidateSet(1, 3, 5, 10)]
     [int[]] $ProducerBatch,
+    # Producer workers of every arm; without it 4.
+    [ValidateRange(1, 256)]
+    [int] $Producers,
     [ValidateSet('single', 'split')]
     [string[]] $OutboxLayout,
     [ValidateSet('array', 'batch', 'copy')]
@@ -62,7 +65,10 @@ param(
     [switch] $PlanOnly,
     [switch] $NoBuild,
     [string] $BinaryDirectory,
-    [string[]] $ResumeFrom
+    [string[]] $ResumeFrom,
+    # Runs before every case with the case, never under -PlanOnly. A throw fails that case and the matrix goes on.
+    # It runs in this script's scope: $script: there is this script's, and its names shadow the caller's.
+    [scriptblock] $BeforeEachCase
 )
 
 Set-StrictMode -Version Latest
@@ -96,9 +102,9 @@ if ($batching) {
         if ($cohort -gt 1000000) { throw "The $rate/s cohort exceeds the harness limit of 1,000,000 messages." }
     }
 }
-elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -or $Inbox -or $ProducerBatch -or
+elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -or $Inbox -or $ProducerBatch -or $Producers -or
     $OutboxLayout -or $OutboxWriter -or $OutboxCompletion -or $CompareOption -or $PollMs -or $IncludeBurst) {
-    throw 'Window, inbox, dispatcher, producer batch and storage selectors require -Profile RabbitBatching.'
+    throw 'Window, inbox, dispatcher, producer batch and count, and storage selectors require -Profile RabbitBatching.'
 }
 if ($P99BudgetMs -and -not $OfferedRate -and $Profile -ne 'Smoke') { throw '-P99BudgetMs requires a paced arm.' }
 $isWsl = $IsLinux -and ($env:WSL_DISTRO_NAME -or [Runtime.InteropServices.RuntimeInformation]::OSDescription -match 'WSL')
@@ -210,6 +216,7 @@ $arms = @(
                                     'concurrent-batches' = $batches; 'inbox-batch' = $cap
                                 }
                                 if ($PollMs) { $control['poll-ms'] = $PollMs }
+                                if ($Producers) { $control.producers = $Producers }
                                 foreach ($workers in $workerCounts) {
                                     $armName = "rabbit-$provider-cb$batches-cap$cap-events$eventsPerOperation-$suffix"
                                     if ($workers -ne $rabbitControl.consumers) { $armName += "-workers$workers" }
@@ -816,6 +823,7 @@ try {
         $case.startedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         Write-Host "[$($i + 1)/$($plan.Count)] $($case.lane) round $($case.round) $($case.arm) rate=$($case.offeredRate)"
         try {
+            if ($BeforeEachCase) { $null = & $BeforeEachCase $case }
             $case.exitCode = Write-CommandLog $case.command $case.arguments $case.log
             if ($case.exitCode -ne 0) { throw "Benchmark exited with code $($case.exitCode). See $($case.log)." }
             $metrics = Read-Result $case
