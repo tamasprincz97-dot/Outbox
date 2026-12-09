@@ -253,18 +253,33 @@ function Set-PgVariant([string] $variant, [switch] $Settle) {
 }
 
 # New-TmpfsServer calls this after the fresh tmpfs server starts, Start-InMemoryPhase before each phase. The required
-# memory is the sum of the containers' memory limits (PG_MEM_LIMIT for the tmpfs server, RabbitMQ's in
-# compose.rabbitmem.yml, Kafka's while it runs) and 3 GiB for the harness. A full tmpfs crashes PostgreSQL, so too
-# little memory stops the phase. A container sees the Docker VM's /proc/meminfo, on Windows and on Linux alike.
+# memory is the headroom the containers have left under their memory limits (PG_MEM_LIMIT for the tmpfs server,
+# RabbitMQ's in compose.rabbitmem.yml, Kafka's while it runs) and 3 GiB for the harness; MemAvailable already excludes
+# what they use. A full tmpfs crashes PostgreSQL, so too little memory stops the phase. A container sees the Docker
+# VM's /proc/meminfo, on Windows and on Linux alike; its own use is the cgroup v2 memory.current.
 function Assert-TmpfsMemory {
-    $required = ($memoryPgLimitGB + $memoryRabbitLimitGB + $(if ($kafkaStopped) { 0 } else { $memoryKafkaGB }) + 3) * 1GB
-    if ($PlanOnly) { Write-Host "plan  check that the Docker VM has $($required / 1GB) GiB available"; return }
+    $limits = [ordered] @{ 'outbox-comparisons-pg' = $memoryPgLimitGB; 'outbox-comparisons-rabbit' = $memoryRabbitLimitGB }
+    if (-not $kafkaStopped) { $limits['outbox-comparisons-kafka'] = $memoryKafkaGB }
+    if ($PlanOnly) {
+        $all = ($limits.Values | Measure-Object -Sum).Sum + 3
+        Write-Host "plan  check that the Docker VM has $all GiB available"
+        return
+    }
+    $required = 3GB
+    $parts = foreach ($container in $limits.Keys) {
+        # A missing or unreadable value counts as no use, which asks for the whole limit.
+        $current = docker exec $container cat /sys/fs/cgroup/memory.current 2>$null
+        $used = if ($LASTEXITCODE -eq 0 -and "$current" -match '^\s*(\d+)\s*$') { [long] $Matches[1] } else { 0 }
+        $required += [math]::Max([long] 0, $limits[$container] * 1GB - $used)
+        "$container $($limits[$container]) GiB limit, $([math]::Round($used / 1GB, 1)) GiB used"
+    }
     $line = docker exec outbox-comparisons-pg grep '^MemAvailable:' /proc/meminfo
     if ($LASTEXITCODE -or "$line" -notmatch '(\d+)\s*kB') { throw 'Could not read MemAvailable of the Docker VM.' }
     $available = [long] $Matches[1] * 1KB
     if ($available -lt $required) {
-        throw ("The Docker VM has $([math]::Round($available / 1GB, 1)) GiB available; the containers' memory limits and the " +
-            "harness need $($required / 1GB) GiB. Give the VM more memory (on WSL: memory= in .wslconfig) and run again.")
+        throw ("The Docker VM has $([math]::Round($available / 1GB, 1)) GiB available; the containers' remaining headroom " +
+            "($($parts -join '; ')) and 3 GiB for the harness need $([math]::Round($required / 1GB, 1)) GiB. Give the VM " +
+            'more memory (on WSL: memory= in .wslconfig) and run again.')
     }
 }
 
