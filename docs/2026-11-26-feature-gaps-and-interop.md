@@ -361,6 +361,35 @@ Lower priority because their audiences are smaller.
    replaces which, what to do with rows still in the old outbox, how to run both during the switch (consumers first,
    producers last, as the Wolverine docs advise for its own migration).
 
+**Status (2026-12-09).**
+
+- **Idea 2: done.** `AddOutboxWireFormats` registers a start-up check (`OutboxWireFormatsCheck` in
+  `Princz.Outbox/Interop/OutboxWireFormatsServiceCollectionExtensions.cs`). It fails the start when a formatted type has
+  no type id registered with `MessageTypeHelper.Add`, when its serializer is not `SystemTextJsonOutboxSerializer` (JSON
+  with no encoding), or when the registered built-in RabbitMQ, Kafka or NATS publisher does not carry the same
+  `WireFormats` registry. It logs a warning when a type's JSON options hold a `JsonStringEnumConverter`. The warning
+  holds for both consumers at their defaults: neither MassTransit 8's `SystemTextJsonMessageSerializer` (8.3.6 and
+  8.5.12) nor Wolverine 6.59.1's `SystemTextJsonSerializer.DefaultOptions()` adds a string-enum converter, so both read
+  enums as numbers only.
+- **Idea 3: option B verified, not built.** A spike (`WolverineInboxClaimTests`) shows that a Before middleware can
+  claim the marker with `TryClaimInboxAsync` on the handler's `DbContext` inside the transaction of Wolverine's EF Core
+  middleware, and return `HandlerContinuation.Stop` on a duplicate: the transaction is open when the middleware runs,
+  a duplicate is acknowledged without an error, a failing handler rolls the marker back, and an empty envelope id fails
+  the delivery. On RabbitMQ a message with no parsable message id gets a new envelope id on every delivery
+  (`RabbitMqEnvelopeMapper`), so such a producer's redeliveries are not deduplicated. Conditions: the EF middleware's Eager mode, database-backed Wolverine message persistence (Eager mode
+  needs it), and `AutoApplyTransactions()` called before `AddMiddleware`. Where the middleware ships is open. Users who
+  already run Wolverine's own persistence can use its durable inbox instead (`UseDurableInbox`); it keeps a second
+  inbox table and does not share markers with `InboxConsumer<T>`.
+- **Idea 4: done** as `InboxFilter<T>`, added per consumer with an explicit consumer id rather than through
+  `UseConsumeFilter`, which closes the filter over the message type only. See
+  [A MassTransit filter instead of the base class](guide.md#a-masstransit-filter-instead-of-the-base-class).
+- **Idea 1, presets: deferred.** The start-up check covers most misconfiguration, and an assembly scan registers types
+  no consumer reads. Revisit on a user request.
+- **Idea 5, samples: deferred.** A Wolverine consumer sample waits for the decision on idea 3; a Kafka consumer adds a
+  broker to the sample compose file and to `Outbox.SampleApps`.
+- **Idea 6, migration guide: deferred** until someone migrates; `docs/integrations.md` covers consuming today.
+- **G13, CloudEvents: deferred**; no user is asking for it.
+
 ### Replacing MassTransit's or Wolverine's outbox or inbox modules
 
 - **MassTransit bus outbox: feasible as a drop-in for the common subset.** MassTransit's bus outbox replaces the
