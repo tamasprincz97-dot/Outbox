@@ -112,6 +112,7 @@ For topology and compatibility rules, see [MassTransit and Wolverine consumers](
 ## Consume in an inbox transaction
 
 - **MassTransit.** Register `AddInboxServices<TContext>()` or `AddNpgsqlInboxServices(dataSource)`, then derive the consumer from `InboxConsumer<T>`. Write business changes through the session's context or transaction. The [shipping sample](../samples/Shipping.Consumer) uses EF. The [billing sample](../samples/Billing.Service) uses Npgsql.
+- **MassTransit, keeping `IConsumer<T>`.** Register `AddInboxServices()` and add `InboxFilter<T>` to the consumer's message pipe with the consumer's ID. The consumer writes through the scoped `OutboxDbContext`. EF only. See [A MassTransit filter instead of the base class](guide.md#a-masstransit-filter-instead-of-the-base-class).
 - **Another transport.** Call `InboxProcessor.ProcessAsync` with the message ID and a stable consumer ID. Acknowledge the delivery when the processor returns, including when it skipped a duplicate.
 - **Several deliveries at once.** Derive from `InboxBatchConsumer<T>` on MassTransit, or call `InboxProcessor.ProcessBatchAsync` elsewhere. One transaction claims every marker and commits them with the handler's writes. See [Processing deliveries in groups](guide.md#processing-deliveries-in-groups).
 - **An existing transaction.** Call `TryClaimInboxAsync` on an EF Core context or `NpgsqlInbox.TryClaimAsync` on an Npgsql transaction. Commit the marker with the handler's database writes.
