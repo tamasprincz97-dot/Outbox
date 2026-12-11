@@ -6,6 +6,8 @@
 #   bash benchmarks/run-quiet-host.sh --list               stages, steps, durations, what is not available yet
 #   bash benchmarks/run-quiet-host.sh --dry-run            every command, nothing runs
 #   bash benchmarks/run-quiet-host.sh --smoke              every stage at its smallest size (about 40 minutes)
+#   bash benchmarks/run-quiet-host.sh --short              the key benchmarks only (about 4.5 hours, an estimate; see
+#                                                          docs/performance/key-benchmarks-2026-12-10.md)
 #   bash benchmarks/run-quiet-host.sh                      the whole programme (about 16 hours)
 #   bash benchmarks/run-quiet-host.sh --resume             continue the newest run under ~/quiet-host-runs
 #
@@ -27,6 +29,7 @@ out=""
 resume=0
 dry=0
 smoke=0
+short=0
 force=0
 install_sdks=0
 only=""
@@ -64,6 +67,12 @@ EOF
 }
 
 stage_names="preflight micro matrix laneb analysis package"
+# --short: the key benchmarks of docs/performance/key-benchmarks-2026-12-10.md, reduced in micro_filters and matrix_args.
+# Estimate (sessions scaled from the full-size estimates): preflight 2 min, micro-p09-srv 15 min, matrix-main 25 min,
+# matrix-null 40 min, matrix-f1-rollforward 45 min, matrix-f1-tier-on 1 h, matrix-servergc 1 h 5 min, analysis and
+# package 10 min: about 4.5 hours.
+short_steps="preflight micro-p09-srv matrix-main matrix-null matrix-f1-rollforward matrix-f1-tier-on matrix-servergc analysis package"
+in_short() { [ "$short" = 0 ] || case " $short_steps " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 all_steps() { steps_table | cut -d'|' -f1; }
 step_field() { steps_table | awk -F'|' -v s="$1" -v f="$2" '$1 == s { print $f }'; }
 
@@ -98,6 +107,7 @@ Runs the pending quiet-host benchmark programme (stages 0-5) and collects every 
 Recommended (from the repository root, in WSL2 Ubuntu, clone under \$HOME, Docker Desktop quit, nothing else running):
   bash benchmarks/run-quiet-host.sh --dry-run        # read what will run
   bash benchmarks/run-quiet-host.sh --smoke          # prove the wiring, about 40 minutes, results in ~/quiet-host-runs/<time>-smoke
+  bash benchmarks/run-quiet-host.sh --short          # the key benchmarks only, about 4.5 hours (an estimate)
   bash benchmarks/run-quiet-host.sh                  # the real run, about 16 hours; Ctrl-C stops cleanly
   bash benchmarks/run-quiet-host.sh --resume         # after a stop, a crash or a reboot: continues where it stopped
 Over two nights: --skip matrix (about 4.5 hours), then --resume (about 12 hours).
@@ -105,12 +115,12 @@ Then send back the .tar.gz the last line names. Keep the WSL window open all nig
 a Ctrl-C (closing the last one can stop the whole distro); --resume continues it.
 
 Options:
-  --out DIR          results folder (default ~/quiet-host-runs/<YYYYmmdd-HHMM>, -smoke appended with --smoke); never inside
-                     the repository
+  --out DIR          results folder (default ~/quiet-host-runs/<YYYYmmdd-HHMM>, -smoke or -short appended with --smoke or
+                     --short); never inside the repository
   --resume           skip measuring steps already done in --out (default: the newest folder under ~/quiet-host-runs); an
                      interrupted matrix step continues inside its session, an interrupted micro step starts again;
-                     preflight, analysis and package always run again; --smoke, --micro-rounds, --host-class, --seed
-                     and --probe-seconds come from the run's options.env unless given again
+                     preflight, analysis and package always run again; --smoke, --short, --micro-rounds, --host-class,
+                     --seed and --probe-seconds come from the run's options.env unless given again
   --only LIST        run only these steps; LIST is comma-separated stage numbers (0-5), stage names
                      ($stage_names) or step names (see --list)
   --skip LIST        leave these out (same tokens)
@@ -118,7 +128,11 @@ Options:
   --smoke            every stage at its smallest size: 1 micro round of a short schedule with two arms per item (N26:
                      Control and both MutexSlim arms), one matrix lane A session at one transport and arm, one lane B
                      run per other session
-  --force            continue past a refusal of the preflight (noisy host, other dotnet processes, nested worktree, little
+  --short            the key benchmarks only (docs/performance/key-benchmarks-2026-12-10.md), about 4.5 hours (an
+                     estimate): $short_steps;
+                     P09 at Threads 1, 4 and 8, server GC; smaller matrix sessions (see --dry-run); the other steps are
+                     skipped and logged; --only and --skip narrow it further; not with --smoke
+  --force           continue past a refusal of the preflight (noisy host, other dotnet processes, nested worktree, little
                      disk, repository on /mnt, Docker Desktop); the reason is written into preflight.txt
   --install-sdks     install the missing .NET SDKs (channel 10.0 and 11.0.100) into ~/.dotnet with dotnet-install.sh
   --host-class C     micro.py --host-class (default dedicated: the tuned WSL2 distro counts as the Linux host since 2026-12-06)
@@ -130,7 +144,7 @@ Options:
 
 Stages and estimated durations on a 20-processor WSL2 host (the 2026-12-09 matrix session took 3 h 40 min):
 $(steps_table | awk -F'|' '{ printf "  %-24s %-2s %-9s %-12s\n", $1, $2, $3, $4 }')
-  total about 16 hours; the matrix stage alone about 12 hours.
+  total about 16 hours; the matrix stage alone about 12 hours. --short: about 4.5 hours (an estimate).
 
 To stop after the current run of a matrix step: touch <out>/2-matrix/<step>/STOP, then --resume later.
 EOF
@@ -139,6 +153,8 @@ EOF
 list_steps() {
   echo "step                     stage            estimate      what"
   steps_table | awk -F'|' '{ printf "%-24s %s %-14s %-13s %s\n", $1, $2, $3, $4, $5 }'
+  echo
+  echo "--short (about 4.5 hours, an estimate; reduced sizes in --short --dry-run): $short_steps"
   echo
   availability
 }
@@ -153,6 +169,7 @@ while [ $# -gt 0 ]; do
     --skip) skip=${2:?--skip needs a list}; shift ;;
     --dry-run) dry=1 ;;
     --smoke) smoke=1 ;;
+    --short) short=1 ;;
     --force) force=1 ;;
     --install-sdks) install_sdks=1 ;;
     --host-class) host_class=${2:?--host-class needs shared, dedicated or bare-metal}; shift ;;
@@ -166,6 +183,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+if [ "$smoke" = 1 ] && [ "$short" = 1 ]; then echo "--short and --smoke are two sizes; choose one" >&2; exit 2; fi
 [[ "$micro_rounds" =~ ^[1-9][0-9]*$ ]] || { echo "--micro-rounds must be a positive whole number" >&2; exit 2; }
 [[ "$probe_seconds" =~ ^[1-9][0-9]*$ ]] || { echo "--probe-seconds must be a positive whole number" >&2; exit 2; }
 [ -z "$seed" ] || [[ "$seed" =~ ^[0-9]+$ ]] || { echo "--seed must be a whole number" >&2; exit 2; }
@@ -206,6 +224,7 @@ if [ -z "$out" ]; then
   else
     out=$runs_root/$(date +%Y%m%d-%H%M)
     [ "$smoke" = 1 ] && out=$out-smoke
+    [ "$short" = 1 ] && out=$out-short
   fi
 fi
 mkdir_p() { if [ "$dry" = 0 ]; then mkdir -p "$@"; fi; }
@@ -237,6 +256,10 @@ if [ "$resume" = 1 ] && [ -e "$options_file" ]; then
   if [ "$(stored smoke)" = 0 ] && [ "$smoke" = 1 ]; then
     echo "--resume --smoke: $out is a full run; resume it without --smoke" >&2; exit 2
   fi
+  if [ "$(stored short)" = 1 ] && [ "$short" = 0 ]; then echo "resuming a --short run: --short applies"; short=1; fi
+  if [ "$(stored short)" != 1 ] && [ "$short" = 1 ]; then
+    echo "--resume --short: $out is not a --short run; resume it without --short" >&2; exit 2
+  fi
   case $given in *" --micro-rounds "*) ;; *) micro_rounds=$(stored micro_rounds) ;; esac
   case $given in *" --host-class "*) ;; *) host_class=$(stored host_class) ;; esac
   case $given in *" --seed "*) ;; *) seed=$(stored seed) ;; esac
@@ -244,8 +267,8 @@ if [ "$resume" = 1 ] && [ -e "$options_file" ]; then
 fi
 mkdir_p "$out/logs"
 if [ "$dry" = 0 ] && [ ! -e "$options_file" ]; then
-  printf 'smoke=%s\nmicro_rounds=%s\nhost_class=%s\nseed=%s\nprobe_seconds=%s\n' \
-    "$smoke" "$micro_rounds" "$host_class" "$seed" "$probe_seconds" > "$options_file"
+  printf 'smoke=%s\nshort=%s\nmicro_rounds=%s\nhost_class=%s\nseed=%s\nprobe_seconds=%s\n' \
+    "$smoke" "$short" "$micro_rounds" "$host_class" "$seed" "$probe_seconds" > "$options_file"
 fi
 if [ "$smoke" = 1 ] && [ "$probe_seconds" = 60 ]; then probe_seconds=5; fi
 if [ "$smoke" = 1 ]; then min_free_gb=5; fi
@@ -288,9 +311,24 @@ set_status() {  # set_status STEP STATE STARTED ENDED SECONDS EXIT
 }
 
 services_started=0
+# Before every `down -v`: the containers' logs and final state (a broker that died or was OOM-killed mid-session leaves
+# its cause here, not in the removed container), into logs/containers-<step, or the time outside a step>.log.
+save_container_logs() {
+  [ "$dry" = 1 ] && return 0
+  local service
+  {
+    echo "== $(date '+%F %T') before down -v"
+    docker compose -f "$compose" logs --no-color || true
+    for service in pg rabbit kafka nats; do
+      docker inspect -f "outbox-comparisons-$service status {{.State.Status}} exit {{.State.ExitCode}} OOMKilled {{.State.OOMKilled}} started {{.State.StartedAt}} finished {{.State.FinishedAt}}" \
+        "outbox-comparisons-$service" || true
+    done
+  } >> "$out/logs/containers-${current_step:-$(date +%Y%m%d-%H%M%S)}.log" 2>&1 || true
+}
 services_up() {
   # Fresh containers with their ports published, as benchmarks/remaining-runs.sh does; WAL timing on, as in the
   # 2026-12-09 session (lane B reads msPerWalSync).
+  save_container_logs
   x env PG_TRACK_WAL_IO_TIMING=on docker compose -f "$compose" down -v
   services_started=1
   x env PG_TRACK_WAL_IO_TIMING=on docker compose -f "$compose" up -d --wait pg rabbit kafka nats
@@ -303,6 +341,7 @@ services_up() {
   fi
 }
 services_down() {
+  save_container_logs
   x docker compose -f "$compose" down -v
   services_started=0
 }
@@ -324,7 +363,7 @@ on_interrupt() {
   fi
   # The step ran in a subshell, so ask Docker rather than a flag whether the benchmark containers are up.
   if [ "$dry" = 0 ] && docker ps -q --filter name=outbox-comparisons- 2> /dev/null | grep -q .; then
-    say "stopping the benchmark containers"; docker compose -f "$compose" down -v > /dev/null 2>&1 || true
+    say "stopping the benchmark containers"; save_container_logs; docker compose -f "$compose" down -v > /dev/null 2>&1 || true
   fi
   if [ "$dry" = 0 ]; then dotnet build-server shutdown > /dev/null 2>&1 || true; fi
   # hostprobe.py stops on SIGINT/SIGTERM within its 50 ms sleep slices (a 5 s alarm as watchdog); a sampler of this run
@@ -529,7 +568,7 @@ EOF
 
   {
     echo "Preflight $(date -Is) for $out"
-    echo "commit $commit$dirty, host class $host_class, smoke $smoke, force $force"
+    echo "commit $commit$dirty, host class $host_class, smoke $smoke, short $short, force $force"
     echo "$verdict"
     for line in "${warnings[@]}"; do echo "WARNING: $line"; done
     echo "details: host-info.txt, host-check.txt, hostprobe.csv, hostprobe-summary.json, unittest.txt, unittest-micro.txt"
@@ -548,6 +587,10 @@ micro_filters() {  # micro_filters ITEM: the --filter patterns of an item (two a
       n26) echo '*.N26_*.Control *.N26_*.MutexSlim *.N26_*.MutexSlimDirect' ;;
       deadlinewait) echo '*DeadlineWait*.Control *DeadlineWait*.DeadlineWait' ;;
     esac
+  elif [ "$short" = 1 ] && [ "$1" = p09 ]; then
+    # Threads 1, 4 and 8, every arm; the globs match the full case name "...P09_IntrusivePool.Control(Threads: 1, ...)",
+    # with ? for the space (the filters are split on white space).
+    echo '*.P09_*(Threads:?1,* *.P09_*(Threads:?4,* *.P09_*(Threads:?8,*'
   else
     case $1 in
       p08) echo '*.P08_*' ;; p09) echo '*.P09_*' ;; n26) echo '*.N26_*' ;; deadlinewait) echo '*DeadlineWait*' ;;
@@ -639,6 +682,16 @@ matrix_args() {  # matrix_args STEP: matrix.py options of a stage 2 or 3 step (s
     esac
     return 0
   fi
+  if [ "$short" = 1 ]; then  # matrix.py adds n10-shared#2 to every --arms list
+    case $1 in
+      matrix-main) echo "--lanes A,B --transports amqp10 --arms n10-bcl,n10-shared,n11-bcl,n11-shared" ;;
+      matrix-null) echo "--lanes A,B --transports nats,dekaf --null-session --arms n10-bcl,n10-shared,n11-bcl,n11-shared" ;;
+      matrix-f1-rollforward) echo "--lanes A --transports nats,dekaf --arms $f1_arms" ;;
+      matrix-f1-tier-on) echo "--lanes A --transports nats,dekaf --arms $f1_arms --env OUTBOX_COMPARISON_MIN_WARMUP_SECONDS=10" ;;
+      matrix-servergc) echo "--lanes A,B --arms n10-bcl,n10-shared,n11-bcl,n11-shared --env DOTNET_gcServer=1" ;;
+    esac
+    return 0
+  fi
   case $1 in
     matrix-main) echo "--lanes A,B,C" ;;
     matrix-null) echo "--lanes A,B --null-session" ;;
@@ -666,8 +719,10 @@ step_analysis() {
   local -a sessions=()
   local s
   if [ "$dry" = 1 ]; then
-    for s in main null f1-rollforward f1-tier-on f1-pgo-off f1-tier-off servergc; do sessions+=("$out/2-matrix/$s"); done
-    sessions+=("$out/3-laneb/notifier")
+    for s in main null f1-rollforward f1-tier-on f1-pgo-off f1-tier-off servergc; do
+      in_short "matrix-$s" && sessions+=("$out/2-matrix/$s")
+    done
+    in_short laneb-notifier && sessions+=("$out/3-laneb/notifier")
   else
     for s in "$out"/2-matrix/*/ "$out"/3-laneb/*/; do [ -e "$s/runs.jsonl" ] && sessions+=("${s%/}"); done
   fi
@@ -712,7 +767,7 @@ step_analysis() {
 
   # Stage 3's questions in one table: lane B n10-shared allocation, p99, CPU and BoxPool contention per transport, beside
   # the 2026-12-09 snapshot (before AsyncWakeEvent and DeadlineWait). Allocation is a result on any host; time is not.
-  if [ -e "$out/3-laneb/notifier/runs.jsonl" ] || [ "$dry" = 1 ]; then
+  if [ -e "$out/3-laneb/notifier/runs.jsonl" ] || { [ "$dry" = 1 ] && in_short laneb-notifier; }; then
     if [ "$dry" = 1 ]; then echo "  (inline python) lane B n10-shared summary of 3-laneb/notifier against $snapshot"
     else "$py" -B - "$out/3-laneb/notifier/runs.jsonl" "$repo/$snapshot/runs.jsonl" > "$dir/laneb-notifier-summary.md" << 'EOF' || failed=1
 import json, statistics, sys
@@ -780,7 +835,7 @@ step_package() {
     echo "# Quiet-host run $(basename "$out")"
     echo
     echo "- Script: benchmarks/run-quiet-host.sh, commit $(git rev-parse HEAD)$dirty ($(git rev-parse --abbrev-ref HEAD))"
-    echo "- Written: $(date -Is); smoke: $smoke; forced: $force; host class: $host_class; micro rounds: $([ "$smoke" = 1 ] && echo 1 || echo "$micro_rounds")"
+    echo "- Written: $(date -Is); smoke: $smoke; short: $short; forced: $force; host class: $host_class; micro rounds: $([ "$smoke" = 1 ] && echo 1 || echo "$micro_rounds")"
     echo "- Host: $(uname -sr), $(nproc) logical processors, $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
     echo "- WSL: $(grep -qi microsoft /proc/sys/kernel/osrelease && echo yes || echo no)"
     echo "- dotnet: default SDK $(dotnet --version 2> /dev/null); SDKs: $(dotnet --list-sdks 2> /dev/null | cut -d' ' -f1 | tr '\n' ' ')"
@@ -825,6 +880,7 @@ any_failed=0
 run_step() {
   local step=$1; shift
   selected "$step" || return 0
+  if ! in_short "$step"; then mark "skip $step (not in --short)"; return 0; fi
   # Preflight (a fresh quietness check for every sitting), analysis and package (they must see every result) always run.
   case $step in
     preflight|analysis|package) ;;
@@ -863,10 +919,10 @@ run_step() {
 }
 
 if [ "$dry" = 1 ]; then
-  echo "DRY RUN: nothing is executed. Results folder: $out (commit $commit$dirty, smoke $smoke)"
+  echo "DRY RUN: nothing is executed. Results folder: $out (commit $commit$dirty, smoke $smoke, short $short)"
 else
-  mark "run-quiet-host start: out $out, commit $commit$dirty, smoke $smoke, resume $resume, only '${only}', skip '${skip}'"
-  echo "$0 --out $out${only:+ --only $only}${skip:+ --skip $skip}$([ "$smoke" = 1 ] && echo ' --smoke')" >> "$out/invocations.txt"
+  mark "run-quiet-host start: out $out, commit $commit$dirty, smoke $smoke, short $short, resume $resume, only '${only}', skip '${skip}'"
+  echo "$0 --out $out${only:+ --only $only}${skip:+ --skip $skip}$([ "$smoke" = 1 ] && echo ' --smoke')$([ "$short" = 1 ] && echo ' --short')" >> "$out/invocations.txt"
 fi
 if ! selected preflight && [ "$resume" = 0 ] && [ "$dry" = 0 ]; then
   warn "preflight not selected: the quietness probe did not run in this invocation"
