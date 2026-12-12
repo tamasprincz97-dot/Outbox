@@ -77,6 +77,10 @@ public sealed class InboxFilterTests(TestDbInDockerFixture fixture) : IClassFixt
 
         Assert.Equal([(nameof(FirstConsumer), first.Name, true)], script.Calls);
         Assert.False(await bus.Harness.Published.Any<Fault<ProductAddedEvent>>());
+        // Delivered, or MassTransit's dead-letter filter moves the skipped delivery to inbox-filter_skipped. The harness
+        // records it after the message pipe, so the filter has finished by then.
+        var delivery = Assert.Single(bus.Harness.Consumed.Select<ProductAddedEvent>(x => x.Context.Message.Name == duplicate.Name));
+        Assert.True(delivery.Context.ReceiveContext.IsDelivered, "The duplicate was not reported consumed.");
         Assert.Equal(0, await ProductCountAsync(nameof(FirstConsumer), duplicate.Name));
         Assert.Equal([FirstId], await MarkersAsync(first.OutboxMessageId));
     }
@@ -136,15 +140,20 @@ public sealed class InboxFilterTests(TestDbInDockerFixture fixture) : IClassFixt
     }
 
     [Fact]
-    public async Task RetryingRepository_TransientFailure_RunsTheConsumerAgain_AndWritesItsRowOnce()
+    public async Task RetryingRepository_TransientFailures_RunTheConsumerAgain_PublishAFaultEach_AndWriteItsRowOnce()
     {
-        var script = new Script { TransientFailuresLeft = 1 };
+        var script = new Script { TransientFailuresLeft = 2 };
         await using var bus = await StartAsync(script, both: false, retrying: true);
         var message = Message("retried");
 
         await bus.PublishAndWaitAsync(message);
 
-        Assert.Equal([(nameof(FirstConsumer), message.Name, true), (nameof(FirstConsumer), message.Name, true)], script.Calls);
+        var call = (nameof(FirstConsumer), message.Name, true);
+        Assert.Equal([call, call, call], script.Calls);
+        // The consumer step notifies a fault per failed attempt, inside the execution strategy, although the delivery
+        // succeeds on the third attempt.
+        Assert.Equal(2, bus.Harness.Published
+            .Select<Fault<ProductAddedEvent>>(x => x.Context.Message.Message.Name == message.Name).Count());
         Assert.Equal(1, await ProductCountAsync(nameof(FirstConsumer), message.Name));
         Assert.Equal([FirstId], await MarkersAsync(message.OutboxMessageId));
     }

@@ -331,6 +331,9 @@ one consumer's message pipe and pass that consumer's id, because the message pip
 does not know the consumer type:
 
 ```csharp
+services.AddDbContext<ShippingDbContext>(o => o.UseNpgsql(connectionString)); // derives from OutboxDbContext
+// The consumer's context is the scope's OutboxDbContext, so the repository and the consumer share it.
+services.AddScoped<OutboxDbContext>(sp => sp.GetRequiredService<ShippingDbContext>());
 services.AddInboxServices(); // the EF repository on the scope's OutboxDbContext
 services.AddMassTransit(x => x.AddConsumer<ShipOrderConsumer>((context, c) =>
     c.Message<OrderPlaced>(m => m.UseFilter(
@@ -343,8 +346,15 @@ derived context registered as it) use one context, so the consumer's changes, in
 the claim's transaction and commit with the marker. `AddInboxServices<TContext>()` gives the repository a context of its
 own, so the consumer's writes would commit apart from the marker. The filter is EF only for business writes: with the
 Npgsql repository an `IConsumer<T>` cannot reach the session's transaction, so keep `InboxConsumer<T>` there. Two
-consumers of one message each need their own filter and id. Duplicates, `Guid.Empty` and retrying strategies behave as
-for `InboxConsumer<T>`.
+consumers of one message each need their own filter and id. `Guid.Empty` fails the delivery before any database work,
+as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
+
+- A duplicate skips the consumer, and the filter reports the delivery consumed itself (consumer type
+  `InboxFilter (duplicate)`), so MassTransit acknowledges it instead of moving it to the endpoint's `_skipped` queue.
+- A retrying execution strategy (`EnableRetryOnFailure()`) runs the consumer again after a transient failure, and
+  MassTransit's consumer step publishes a `Fault<T>` for every failed attempt, also when a later attempt succeeds. Use
+  MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
+  publishes one only when the last attempt fails.
 
 ### Claiming on your own transaction
 

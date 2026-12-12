@@ -376,10 +376,12 @@ Lower priority because their audiences are smaller.
   middleware, and return `HandlerContinuation.Stop` on a duplicate: the transaction is open when the middleware runs,
   a duplicate is acknowledged without an error, a failing handler rolls the marker back, and an empty envelope id fails
   the delivery. On RabbitMQ a message with no parsable message id gets a new envelope id on every delivery
-  (`RabbitMqEnvelopeMapper`), so such a producer's redeliveries are not deduplicated. Conditions: the EF middleware's Eager mode, database-backed Wolverine message persistence (Eager mode
-  needs it), and `AutoApplyTransactions()` called before `AddMiddleware`. Where the middleware ships is open. Users who
-  already run Wolverine's own persistence can use its durable inbox instead (`UseDurableInbox`); it keeps a second
-  inbox table and does not share markers with `InboxConsumer<T>`.
+  (`RabbitMqEnvelopeMapper`), so such a producer's redeliveries are not deduplicated. Conditions: the EF middleware's
+  Eager mode, database-backed Wolverine message persistence (Eager mode needs it), and `AutoApplyTransactions()` called
+  before `AddMiddleware`. Where the middleware ships is open. Wolverine's own durable inbox (`UseDurableInbox`) needs
+  the same database-backed persistence, so the choice between the two is not about that dependency: option B shares
+  its markers with `InboxConsumer<T>` and the other consumers of this library, and the durable inbox keeps a second
+  inbox table of its own.
 - **Idea 4: done** as `InboxFilter<T>`, added per consumer with an explicit consumer id rather than through
   `UseConsumeFilter`, which closes the filter over the message type only. See
   [A MassTransit filter instead of the base class](guide.md#a-masstransit-filter-instead-of-the-base-class).
