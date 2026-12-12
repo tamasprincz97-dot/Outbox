@@ -2,6 +2,14 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Added (API, MassTransit inbox): `InboxFilter<T>(IRegistrationContext context, int consumerId)`, an
+  `IFilter<ConsumeContext<T>>` for one consumer's message pipe that runs `InboxProcessor.ProcessAsync` around the rest of
+  the pipe, so a plain `IConsumer<T>` is deduplicated without deriving from `InboxConsumer<T>`. The consumer id is an
+  argument because the message pipe runs before the consumer factory and does not know the consumer type. The filter
+  creates or reuses the delivery's consume scope and resolves `IInboxRepository` from it; with `AddInboxServices()` a
+  consumer that injects the scoped `OutboxDbContext` writes in the claim's transaction. EF only for business writes;
+  Npgsql users keep `InboxConsumer<T>`. See the [guide](../guide.md#a-masstransit-filter-instead-of-the-base-class).
+  Tests: `InboxFilterTests`.
 - Added (health checks): a fifteenth package, `Princz.Outbox.Diagnostics.HealthChecks`.
   `AddHealthChecks().AddOutboxChecks(o => ...)` adds three checks that query neither the database nor the broker:
   `outbox-backlog` (tag `outbox`) is `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge`

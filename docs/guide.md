@@ -323,6 +323,39 @@ external effects need the same idempotency that redelivery already requires. Use
 `InboxProcessor` rather than `BeginProcessingAsync`; code that calls `BeginProcessingAsync`
 directly must do so inside `ExecuteProcessingAsync`.
 
+### A MassTransit filter instead of the base class
+
+`InboxFilter<T>` (`Princz.Outbox.Transport.MassTransit`) gives a plain `IConsumer<T>` the same deduplication without
+deriving from `InboxConsumer<T>`. It runs `InboxProcessor.ProcessAsync` around the rest of the consumer's pipe. Add it to
+one consumer's message pipe and pass that consumer's id, because the message pipe runs before the consumer factory and
+does not know the consumer type:
+
+```csharp
+services.AddDbContext<ShippingDbContext>(o => o.UseNpgsql(connectionString)); // derives from OutboxDbContext
+// The consumer's context is the scope's OutboxDbContext, so the repository and the consumer share it.
+services.AddScoped<OutboxDbContext>(sp => sp.GetRequiredService<ShippingDbContext>());
+services.AddInboxServices(); // the EF repository on the scope's OutboxDbContext
+services.AddMassTransit(x => x.AddConsumer<ShipOrderConsumer>((context, c) =>
+    c.Message<OrderPlaced>(m => m.UseFilter(
+        new InboxFilter<OrderPlaced>(context, InboxConsumerId.Of(typeof(ShipOrderConsumer)))))));
+```
+
+The filter gets the delivery's consume scope and resolves `IInboxRepository` from it, and the consumer factory reuses
+that scope. With `AddInboxServices()` the repository and a consumer that injects the scoped `OutboxDbContext` (or the
+derived context registered as it) use one context, so the consumer's changes, including its own `SaveChangesAsync`, join
+the claim's transaction and commit with the marker. `AddInboxServices<TContext>()` gives the repository a context of its
+own, so the consumer's writes would commit apart from the marker. The filter is EF only for business writes: with the
+Npgsql repository an `IConsumer<T>` cannot reach the session's transaction, so keep `InboxConsumer<T>` there. Two
+consumers of one message each need their own filter and id. `Guid.Empty` fails the delivery before any database work,
+as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
+
+- A duplicate skips the consumer, and the filter reports the delivery consumed itself (consumer type
+  `InboxFilter (duplicate)`), so MassTransit acknowledges it instead of moving it to the endpoint's `_skipped` queue.
+- A retrying execution strategy (`EnableRetryOnFailure()`) runs the consumer again after a transient failure, and
+  MassTransit's consumer step publishes a `Fault<T>` for every failed attempt, also when a later attempt succeeds. Use
+  MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
+  publishes one only when the last attempt fails.
+
 ### Claiming on your own transaction
 
 `InboxProcessor` opens the transaction and hands the handler a session. A handler that already runs in a unit of work of
