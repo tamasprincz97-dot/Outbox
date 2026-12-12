@@ -99,6 +99,14 @@ ITEMS = {
     # Informational: Control is the notifier before the wake relay, Relayed the shipped relay. Measurement plan B10 decides:
     # Relayed slower by 3% or more at 4 or 16 threads in 9 of 10 rounds, or allocating, moves the relay's re-arm point.
     "N27": ("A producer's signal while a relayed drain reads the notifier, against a notifier left pending", "informational"),
+    # N28 (497df7a) shipped both: GenericStatic in front of the dictionary for the per-delivery lookup, Direct for the first one.
+    "N28": ("Inbox consumer id: a static first-type cache and a string-free first hash", "applied"),
+    # B12 (bfc0bd0) shipped DeadlineWait; Direct, an await with no deadline, is the floor (INFORMATIONAL_ARMS).
+    "N29": ("AMQP 1.0: a pooled deadline wait instead of Task.WaitAsync and ContinueWith", "applied"),
+    # The review of 2026-12-09's three-arm notifier comparison: Control is the channel notifier before P08 (ab913e8),
+    # WakeEvent the shipped AsyncWakeEvent notifier, DotNext the external control (INFORMATIONAL_ARMS). Pending and
+    # Suspended wakes (one real suspension each) at 1 and 4 lanes, one notifier per lane; B/op is bytes per wake.
+    "N30": ("Notifier: the shipped wake event against the old channel, with DotNext's auto-reset event as control", "applied"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -112,16 +120,22 @@ ITEMS = {
     # Informational: diagnostic for Stage 1 (docs/performance/protopromise-stage1-plan-2026-12-07.md); the end-to-end
     # totals decide adoption.
     "P07": ("Stage 1: what a scheduled resume costs the pooling and the shared-pool ValueTask builders", "informational"),
+    # ProtoPromise adoption, 2026-12-09 (docs/performance/protopromise-adoption-candidates-2026-12-09.md). P08 shipped on its
+    # allocation (about 98 B less per worker wake); its time is for the owner's Linux run. P09's pool is not wired in.
+    "P08": ("ProtoPromise adoption: the notifier's wait on an auto-reset event instead of a bounded channel", "applied"),
+    "P09": ("ProtoPromise adoption: an intrusive spin-locked pool instead of a locked array or stack", "informational"),
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
-               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny")}
-# Diagnostic arms of a "new" item: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
-INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")}
+               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny"), ("N28", "Snapshot")}
+# Diagnostic arms: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
+# N29's Direct awaits the send with no deadline: the floor of both waits, not a change anyone would apply.
+# N30's DotNext is the review's external control for the notifier, a package the library does not use.
+INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric"), ("N29", "Direct"), ("N30", "DotNext")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
-CONTENDED = {"N25": "Threads", "N27": "Threads"}
+CONTENDED = {"N25": "Threads", "N27": "Threads", "P09": "Threads"}
 CONTROL = "Control"
 CALIBRATION = "ControlAgain"  # the A/A arm: the same code as Control
 FASTER, LEVEL, SLOWER, MISSING = "faster", "no difference shown", "slower", "not measured"

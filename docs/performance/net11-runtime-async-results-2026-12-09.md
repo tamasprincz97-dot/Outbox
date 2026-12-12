@@ -5,7 +5,7 @@ Plan: [net11-runtime-async-plan-2026-12-09.md](net11-runtime-async-plan-2026-12-
 WSL2 host in `~/net11-runs/2026-12-09/` (seed 2136893452). Session 10:09-13:49, 378 runs, SDK 11.0.100, runtimes
 10.0.15 and 11.0.0.
 
-> **Corrections (2026-12-09, second pass):** see [net11-runtime-async-analysis-2026-12-09.md](net11-runtime-async-analysis-2026-12-09.md) section 2. The decisions stand, but the .NET 11 runtime raises NATS CPU by about 10% (hidden by the noise rule), the C2/C3 AMQP 1.0 lane B allocation verdicts are stall artefacts, most screen failures coincide with WAL fsync excursions, and the opt-outs are needed at the library's TFM bump rather than at the .NET 12 runtime default.
+> **Corrections (2026-12-09, second pass):** see [net11-runtime-async-analysis-2026-12-09.md](net11-runtime-async-analysis-2026-12-09.md) section 2. The decisions stand, but the .NET 11 runtime raises NATS CPU by about 10% (hidden by the noise rule; corrected 2026-12-09, review B9: shown for lane A's start-up window, not shown to be NATS publish work), the C2/C3 AMQP 1.0 lane B allocation verdicts are stall artefacts, most screen failures coincide with WAL fsync excursions, and the opt-outs are needed when the library is compiled with `runtime-async=on` (corrected 2026-12-09, review B9: first said "at the library's TFM bump") rather than at the .NET 12 runtime default.
 
 ## Answers
 
@@ -37,7 +37,7 @@ reused box:
 
 Calls from runtime-async code into classic pooled methods are slow: in `ra-keep`, M2 through the shared-pool method
 takes 145 ns against 83 ns with runtime async throughout, and M3x4 406 ns against 152 ns. End to end, the publishers
-await third-party clients that stay classic, so the runtime-async frames allocate on each suspension without the
+await third-party clients that stay classic (except Dekaf's net11.0 asset; see Caveats), so the runtime-async frames allocate on each suspension without the
 fusion gains; the end-to-end CPU difference is below the noise.
 
 ## Recommendations
@@ -46,7 +46,8 @@ fusion gains; the end-to-end CPU difference is below the noise.
 - **Do not turn on runtime async for the library now.** No end-to-end gain was measured; the plain switch costs
   400-560 B/message.
 - **Before runtime async becomes the default** (expected in .NET 12), add `[RuntimeAsyncMethodGeneration(false)]` to
-  every method with `[AsyncMethodBuilder]` (79 in the library), or the pools silently stop working. On .NET 10 the
+  every method with `[AsyncMethodBuilder]` (every pooled method in the library: 79 at the time, 78 at HEAD; corrected
+  2026-12-09, review B9), or the pools silently stop working. On .NET 10 the
   internal polyfill attribute with `false` has no effect, so this can land early. This branch has the mechanical change.
 
 ## Caveats
@@ -57,6 +58,8 @@ fusion gains; the end-to-end CPU difference is below the noise.
   large (up to 600 ms for NATS); lane B decides nothing above, it only guards.
 - Lane B CPU and allocation cover the whole process; the publishers' share is diluted.
 - Third-party clients (NATS, Dekaf, RabbitMQ AMQP 1.0, Npgsql) stay classic in every arm, as in production.
+  (Corrected 2026-12-09, review B9/N1: not Dekaf. Dekaf 1.29.0's `lib/net11.0` asset is compiled with runtime async, so
+  the net11.0 arms load a different Dekaf build from the net10.0 arms, and a net11.0 app does too.)
 - All arms were built with SDK 11.0.100, so the net10 numbers are not directly comparable with the Stage 1 gates
   (SDK 10.0.404).
 - Lane C: one BenchmarkDotNet job per arm, in-process; it explains, it decides nothing.

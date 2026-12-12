@@ -181,25 +181,50 @@ internal static class Program
     internal static int WarmUpCapsReached;
 
     /// <summary>
-    /// Runs <paramref name="operation"/> for at least 2 s, then until the operations of the last second are within 2% of
-    /// the second before, so tiered compilation has optimized the cell's code; at most 10 s. On a noisy machine the 2% rule
-    /// may never hold, so each cap reached is printed and counted.
+    /// OUTBOX_COMPARISON_MIN_WARMUP_SECONDS: a longer minimum warm-up per cell, in whole seconds (2 to 600). Unset, a cell
+    /// warms up as before: at least 2 s, then until throughput is stable. Set, it also waits until the JIT has compiled no
+    /// method for a whole second, and its cap grows to the minimum plus 10 s (review B15: lane A's 2 s warm-up ended
+    /// inside tiering, so its CPU described start-up).
+    /// </summary>
+    internal static readonly int? MinWarmUpSeconds = ReadMinWarmUpSeconds();
+
+    private static int? ReadMinWarmUpSeconds()
+    {
+        var setting = Environment.GetEnvironmentVariable("OUTBOX_COMPARISON_MIN_WARMUP_SECONDS");
+        if (string.IsNullOrWhiteSpace(setting)) return null;
+        if (!int.TryParse(setting, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var seconds) || seconds is < 2 or > 600)
+            throw new ArgumentException($"OUTBOX_COMPARISON_MIN_WARMUP_SECONDS={setting}: a whole number of seconds from 2 to 600");
+        return seconds;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="operation"/> for at least 2 s (or OUTBOX_COMPARISON_MIN_WARMUP_SECONDS), then until the
+    /// operations of the last second are within 2% of the second before, so tiered compilation has optimized the cell's
+    /// code; with the minimum set, the JIT must also have compiled no method in the last second. At most 10 s (or the
+    /// minimum plus 10 s). On a noisy machine the 2% rule may never hold, so each cap reached is printed and counted.
     /// </summary>
     internal static async Task WarmUpAsync(string cell, Func<Task> operation)
     {
+        var minimum = MinWarmUpSeconds ?? 2;
+        var cap = TimeSpan.FromSeconds(MinWarmUpSeconds is { } set ? set + 10 : 10);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         long previous = 0, current = 0;
         var second = 1;
+        var compiled = System.Runtime.JitInfo.GetCompiledMethodCount();
         while (true)
         {
             await operation();
             current++;
             if (clock.Elapsed.TotalSeconds < second) continue;
-            if (second >= 2 && previous > 0 && Math.Abs(current - previous) <= previous * 0.02) return;
-            if (clock.Elapsed >= TimeSpan.FromSeconds(10))
+            var compiledNow = System.Runtime.JitInfo.GetCompiledMethodCount();
+            var jitQuiet = MinWarmUpSeconds is null || compiledNow == compiled;
+            compiled = compiledNow;
+            if (second >= minimum && previous > 0 && Math.Abs(current - previous) <= previous * 0.02 && jitQuiet) return;
+            if (clock.Elapsed >= cap)
             {
                 Interlocked.Increment(ref WarmUpCapsReached);
-                Console.WriteLine($"Warm-up of {cell} reached its 10 s cap: {current} operations in the last second, {previous} in the one before.");
+                Console.WriteLine($"Warm-up of {cell} reached its {cap.TotalSeconds:0} s cap: {current} operations in the last second, {previous} in the one before"
+                    + (MinWarmUpSeconds is null ? "." : $", JIT {(jitQuiet ? "quiet" : "still compiling")}."));
                 return;
             }
             (previous, current) = (current, 0);
@@ -606,3 +631,35 @@ internal sealed class MassTransitContext(DbContextOptions<MassTransitContext> op
 {
     protected override void OnModelCreating(ModelBuilder model) { model.HasDefaultSchema("masstransit"); model.AddInboxStateEntity(); model.AddOutboxMessageEntity(); model.AddOutboxStateEntity(); }
 }
+
+/// <summary>
+/// Process-wide counters read at the edges of a lane A sample, outside its allocation windows (review B15). None of the
+/// reads allocates. Subtracting two readings gives the sample's deltas.
+/// </summary>
+internal readonly record struct ProcessCounters(long Timestamp, TimeSpan UserCpu, TimeSpan KernelCpu, TimeSpan JitTime,
+    long JitMethods, int Gen0, int Gen1, int Gen2, TimeSpan GcPause, long ThreadPoolWorkItems, int ThreadPoolThreads,
+    long LockContentions)
+{
+    public static ProcessCounters Take()
+    {
+        var cpu = Environment.CpuUsage;
+        return new(Stopwatch.GetTimestamp(), cpu.UserTime, cpu.PrivilegedTime, System.Runtime.JitInfo.GetCompilationTime(),
+            System.Runtime.JitInfo.GetCompiledMethodCount(), GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2),
+            GC.GetTotalPauseDuration(), ThreadPool.CompletedWorkItemCount, ThreadPool.ThreadCount, Monitor.LockContentionCount);
+    }
+
+    /// <summary>The deltas from <paramref name="before"/> to <paramref name="after"/>; the thread count is the later reading.</summary>
+    public static SampleCounters operator -(ProcessCounters after, ProcessCounters before) => new(
+        Stopwatch.GetElapsedTime(before.Timestamp, after.Timestamp).TotalMilliseconds,
+        (after.UserCpu - before.UserCpu).TotalMilliseconds, (after.KernelCpu - before.KernelCpu).TotalMilliseconds,
+        (after.JitTime - before.JitTime).TotalMilliseconds, after.JitMethods - before.JitMethods,
+        after.Gen0 - before.Gen0, after.Gen1 - before.Gen1, after.Gen2 - before.Gen2, (after.GcPause - before.GcPause).TotalMilliseconds,
+        after.ThreadPoolWorkItems - before.ThreadPoolWorkItems, after.ThreadPoolThreads, after.LockContentions - before.LockContentions);
+}
+
+/// <summary>One lane A sample's process counters: whole-sample wall time and CPU split into user and kernel, JIT time and
+/// methods compiled, collections per generation, GC pause, thread-pool work items, the thread-pool size at its end and
+/// lock contentions. A sample with zero JIT methods and zero gen2 collections is free of tiering and full GCs.</summary>
+internal sealed record SampleCounters(double ElapsedMilliseconds, double UserCpuMilliseconds, double KernelCpuMilliseconds,
+    double JitMilliseconds, long JitMethods, int Gen0, int Gen1, int Gen2, double GcPauseMilliseconds, long ThreadPoolWorkItems,
+    int ThreadPoolThreads, long LockContentions);

@@ -1,5 +1,6 @@
 using BenchmarkDotNet.Attributes;
 using DotNext.Threading;
+using GravellMutex = Pipelines.Sockets.Unofficial.Threading.MutexSlim;
 
 namespace Princz.Outbox.Benchmark.Micro;
 
@@ -10,7 +11,10 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// <see cref="AsyncExclusiveLock"/> the channel used until D1. <c>Semaphore</c> is <see cref="SemaphoreSlim"/> with a count of
 /// one, which the channel uses since D1 (the transport no longer depends on DotNext.Threading). <c>Own</c> is option C,
 /// <see cref="OwnSendLock"/>, a benchmark-only lock. <c>PooledFifo</c> measures <see cref="PooledFifoAsyncLock"/> under
-/// the same cancellation token, contention and fast-path conditions. One operation is
+/// the same cancellation token, contention and fast-path conditions. <c>MutexSlim</c> and <c>MutexSlimDirect</c> are
+/// reference arms only (owner, 2026-12-09): Marc Gravell's <see cref="GravellMutex"/> from Pipelines.Sockets.Unofficial
+/// (MIT), the mutex StackExchange.Redis used before it moved to <see cref="SemaphoreSlim"/>. No library project references
+/// that package. One operation is
 /// <see cref="MicroBenchmark.Rows"/> acquire and release pairs spread over <see cref="Tasks"/> concurrent loops; every arm
 /// passes a cancelable token to its async acquire, as the publisher does.
 /// </summary>
@@ -29,6 +33,21 @@ namespace Princz.Outbox.Benchmark.Micro;
 /// real lock is taken once per send run, not per message, so a difference here is an upper bound per message. What decides
 /// between <c>Semaphore</c> and <c>Own</c> is a Linux run of this class and of the publishers lane row
 /// <c>RabbitMQ.Client-confirmed-raw-p16</c> (D1, option C); the shipped lock stays <see cref="SemaphoreSlim"/> until then.
+/// <para>
+/// The <c>MutexSlim</c> arms take <see cref="GravellMutex.TryWaitAsync"/> and release by disposing the returned
+/// <see cref="GravellMutex.LockToken"/>; the <c>Try</c> case first calls <see cref="GravellMutex.TryWait"/> with
+/// <see cref="GravellMutex.WaitOptions.NoDelay"/>. <c>MutexSlim</c> passes no options: a contended wait allocates a
+/// task-completion-source token per waiter. <c>MutexSlimDirect</c> passes
+/// <see cref="GravellMutex.WaitOptions.DisableAsyncContext"/>: waiters come from a 128-entry slab, with no
+/// ExecutionContext or SynchronizationContext flow, which the publisher would need to check before it could use it.
+/// MutexSlim has no infinite timeout (a negative value throws), so both use <see cref="int.MaxValue"/> milliseconds, and the
+/// first queued wait starts a <see cref="Task.Delay(int, CancellationToken)"/> timer that the arms pay for. A contended wait
+/// registers on the token and never disposes the registration. On the publisher's long-lived stopping token those
+/// registrations would pile up until shutdown, which is a further reason not to depend on MutexSlim. The arms allocate the
+/// registrations in every operation but do not model that retention: they swap their own token source every 16 operations,
+/// because one token for the whole run would grow the heap with the run's length and make later iterations slower than
+/// earlier ones.
+/// </para>
 /// </remarks>
 public class N26_RabbitMqSendLock : MicroBenchmark
 {
@@ -38,6 +57,11 @@ public class N26_RabbitMqSendLock : MicroBenchmark
     private readonly SemaphoreSlim _semaphore = new(1, 1);
     private readonly OwnSendLock _own = new();
     private readonly PooledFifoAsyncLock _pooledFifo = new();
+    private readonly GravellMutex _mutexSlim = new(int.MaxValue);
+    private readonly GravellMutex _mutexSlimDirect = new(int.MaxValue);
+    private const int MutexSlimTokenRenewal = 16;
+    private CancellationTokenSource _mutexSlimCts = new();
+    private int _mutexSlimOperations;
     private readonly CancellationTokenSource _cts = new();
     private Task[] _loops = [];
 
@@ -56,6 +80,7 @@ public class N26_RabbitMqSendLock : MicroBenchmark
         _semaphore.Dispose();
         _dotNext.Dispose();
         _cts.Dispose();
+        _mutexSlimCts.Dispose();
     }
 
     [Benchmark(Baseline = true)]
@@ -69,6 +94,49 @@ public class N26_RabbitMqSendLock : MicroBenchmark
 
     [Benchmark]
     public Task PooledFifo() => Run(PooledFifoLoop);
+
+    [Benchmark]
+    public Task MutexSlim() => RunMutexSlim(MutexSlimDefaultLoop);
+
+    [Benchmark]
+    public Task MutexSlimDirect() => RunMutexSlim(MutexSlimDirectLoop);
+
+    // MutexSlim never disposes its cancellation registrations. On one token source for the whole run they would stay
+    // reachable and grow the heap with the run's length, so later iterations would pay more GC than earlier ones. The arms
+    // therefore swap their token source every MutexSlimTokenRenewal operations (after the previous operation has finished,
+    // since BenchmarkDotNet awaits each one): every operation still allocates its registrations, but at most that many
+    // operations' worth stay reachable, and the swap costs a small fraction of a byte per acquire.
+    private Task RunMutexSlim(Func<int, Task> loop)
+    {
+        if (++_mutexSlimOperations % MutexSlimTokenRenewal == 0)
+        {
+            _mutexSlimCts.Dispose();
+            _mutexSlimCts = new CancellationTokenSource();
+        }
+        return Run(loop);
+    }
+
+    // Method groups, as the other arms pass, so every arm allocates the same delegate per operation.
+    private Task MutexSlimDefaultLoop(int count) => MutexSlimLoop(_mutexSlim, GravellMutex.WaitOptions.None, count);
+
+    private Task MutexSlimDirectLoop(int count) =>
+        MutexSlimLoop(_mutexSlimDirect, GravellMutex.WaitOptions.DisableAsyncContext, count);
+
+    private async Task MutexSlimLoop(GravellMutex mutex, GravellMutex.WaitOptions options, int count)
+    {
+        var ct = _mutexSlimCts.Token;
+        for (var i = 0; i < count; i++)
+        {
+            var token = Hold == HoldMode.Try ? mutex.TryWait(GravellMutex.WaitOptions.NoDelay) : default;
+            if (!token.Success) token = await mutex.TryWaitAsync(ct, options);
+            // A timeout of int.MaxValue milliseconds never expires within a run; a failed token would mean a broken arm.
+            if (!token.Success) throw new InvalidOperationException("MutexSlim did not grant the lock.");
+            using (token)
+            {
+                if (Hold == HoldMode.Yield) await Task.Yield();
+            }
+        }
+    }
 
     private async Task PooledFifoLoop(int count)
     {

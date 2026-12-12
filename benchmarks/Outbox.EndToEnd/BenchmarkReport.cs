@@ -9,24 +9,90 @@ namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
-    private sealed record Latency(int Samples, double Min, double P50, double P95, double P99);
+    private sealed record Latency(int Samples, double Min, double P50, double P95, double P99, double Max);
     private sealed record WindowCounts(int Offered, int ProducerCommitted, int FirstHandlerEntries, int BusinessCommitted,
         int Acknowledged, Latency? EntryLatencyByCommitCohort);
 
-    // The shared-pool builder's counters (Stage 1), the GC's counts and the whole process's CPU time and allocated bytes
-    // (the .NET 11 runtime-async plan), read together at the edges of the measured window.
+    // The shared-pool builder's counters (Stage 1), the GC's counts, the whole process's CPU time and allocated bytes
+    // (the .NET 11 runtime-async plan), and the JIT's time and method count, user and kernel CPU, thread-pool work items
+    // and lock contentions (review B16, so the window's CPU can be split from tiering), read together at the edges of the
+    // measured window.
     private sealed record RunSnapshot(BoxPoolSnapshot BoxPools, int Gen0, int Gen1, int Gen2, TimeSpan GcPause, TimeSpan Cpu,
-        long AllocatedBytes)
+        long AllocatedBytes, TimeSpan UserCpu, TimeSpan KernelCpu, TimeSpan JitTime, long JitMethods, long ThreadPoolWorkItems,
+        long LockContentions)
     {
-        public static RunSnapshot Take() => new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
-            GC.CollectionCount(2), GC.GetTotalPauseDuration(), Process.GetCurrentProcess().TotalProcessorTime,
-            GC.GetTotalAllocatedBytes(true));
+        public static RunSnapshot Take()
+        {
+            var usage = Environment.CpuUsage;
+            return new(BoxPoolDiagnostics.Snapshot(), GC.CollectionCount(0), GC.CollectionCount(1),
+                GC.CollectionCount(2), GC.GetTotalPauseDuration(), Process.GetCurrentProcess().TotalProcessorTime,
+                GC.GetTotalAllocatedBytes(true), usage.UserTime, usage.PrivilegedTime, JitInfo.GetCompilationTime(),
+                JitInfo.GetCompiledMethodCount(), ThreadPool.CompletedWorkItemCount, Monitor.LockContentionCount);
+        }
     }
+
+    /// <summary>A measurement boundary: when it was crossed and the process counters read there.</summary>
+    private sealed record ScopeBoundary(long At, RunSnapshot Snapshot)
+    {
+        public static ScopeBoundary Take()
+        {
+            var snapshot = RunSnapshot.Take();
+            return new(Stopwatch.GetTimestamp(), snapshot);
+        }
+    }
+
+    /// <summary>The process counters between two boundaries (review finding 4: load, drain and verification apart).</summary>
+    private sealed record ProcessScope(double Seconds, double CpuMs, long AllocatedBytes, int Gen0, int Gen1, int Gen2,
+        double GcPauseMs, double UserCpuMs, double KernelCpuMs, double JitMs, long JitMethods, long ThreadPoolWorkItems,
+        long LockContentions)
+    {
+        public static ProcessScope Between(ScopeBoundary from, ScopeBoundary to)
+        {
+            var (a, b) = (from.Snapshot, to.Snapshot);
+            return new(Stopwatch.GetElapsedTime(from.At, to.At).TotalSeconds, (b.Cpu - a.Cpu).TotalMilliseconds,
+                b.AllocatedBytes - a.AllocatedBytes, b.Gen0 - a.Gen0, b.Gen1 - a.Gen1, b.Gen2 - a.Gen2,
+                (b.GcPause - a.GcPause).TotalMilliseconds, (b.UserCpu - a.UserCpu).TotalMilliseconds,
+                (b.KernelCpu - a.KernelCpu).TotalMilliseconds, (b.JitTime - a.JitTime).TotalMilliseconds,
+                b.JitMethods - a.JitMethods, b.ThreadPoolWorkItems - a.ThreadPoolWorkItems,
+                b.LockContentions - a.LockContentions);
+        }
+    }
+
+    /// <summary>The report's cpu object, the same shape before and after the scopes were split.</summary>
+    private sealed record CpuWindow(double CpuMs, long AllocatedBytes, double? CpuMicrosecondsPerMessage,
+        double? AllocatedBytesPerMessage, double UserCpuMs, double KernelCpuMs, double JitMs, long JitMethods,
+        long ThreadPoolWorkItems, long LockContentions)
+    {
+        public static CpuWindow Between(RunSnapshot a, RunSnapshot b, int messages) => new((b.Cpu - a.Cpu).TotalMilliseconds,
+            b.AllocatedBytes - a.AllocatedBytes, messages == 0 ? null : (b.Cpu - a.Cpu).TotalMicroseconds / messages,
+            messages == 0 ? null : (double)(b.AllocatedBytes - a.AllocatedBytes) / messages,
+            (b.UserCpu - a.UserCpu).TotalMilliseconds, (b.KernelCpu - a.KernelCpu).TotalMilliseconds,
+            // Tiering inside the window: its share of cpuMs is JIT work, not the steady path.
+            (b.JitTime - a.JitTime).TotalMilliseconds, b.JitMethods - a.JitMethods,
+            b.ThreadPoolWorkItems - a.ThreadPoolWorkItems, b.LockContentions - a.LockContentions);
+    }
+
+    /// <summary>The report's gc object, the same shape before and after the scopes were split.</summary>
+    private sealed record GcWindow(int Gen0, int Gen1, int Gen2, double PauseMs)
+    {
+        public static GcWindow Between(RunSnapshot a, RunSnapshot b) =>
+            new(b.Gen0 - a.Gen0, b.Gen1 - a.Gen1, b.Gen2 - a.Gen2, (b.GcPause - a.GcPause).TotalMilliseconds);
+    }
+
+    /// <summary>One second of the measured run, from its start: what was offered, dropped, committed and entered, and the
+    /// two latency legs of the messages scheduled (first leg) or committed (second leg) in it.</summary>
+    private sealed record StallSecond(int Second, int Offered, int Dropped, int ProducerCommitted, int FirstHandlerEntries,
+        double? ScheduledToProducerCommitP99Ms, double? ScheduledToProducerCommitMaxMs, double? ProducerCommitToFirstHandlerP99Ms,
+        double? ProducerCommitToFirstHandlerMaxMs);
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
-        RunSnapshot afterWarmup, RunSnapshot afterFinal, CancellationToken ct)
+        ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd, CancellationToken ct)
     {
+        // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
+        // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
+        var afterWarmup = start.Snapshot;
+        var afterDrain = producerRun.DrainEnd.Snapshot;
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
             || admitted.Any(static row => row.FirstHandlerAt == 0 || row.BusinessCommitAt == 0 || row.AcknowledgedAt == 0))
@@ -81,15 +147,72 @@ internal static partial class Program
         var cohortEntryRate = lastHandler > firstCommit
             ? admitted.Length / Stopwatch.GetElapsedTime(firstCommit, lastHandler).TotalSeconds
             : (double?)null;
+        // The handler-entry screen. Each clause that fails is named in sustainableScreenReasons (review H4); the verdict is
+        // the conjunction of the same clauses as before, so it is unchanged.
         bool? sustainableScreen = null;
+        string[]? sustainableScreenReasons = null;
         if (paced && settings.P99BudgetMilliseconds > 0)
         {
-            sustainableScreen = dropped == 0 && offersInWindow >= workload.Measured.Length * 0.98
-                && windowCommits >= admitted.Length * 0.98 && windowEntries >= windowCommits * 0.98
-                && backlogSlopeFirstHalf <= settings.OfferedRate * 0.01 && backlogSlope <= settings.OfferedRate * 0.01
-                && firstHalf?.EntryLatencyByCommitCohort?.P99 <= settings.P99BudgetMilliseconds
-                && secondHalf?.EntryLatencyByCommitCohort?.P99 <= settings.P99BudgetMilliseconds;
+            var reasons = new List<string>();
+            var budget = settings.P99BudgetMilliseconds;
+            var slopeLimit = settings.OfferedRate * 0.01;
+            if (dropped != 0) reasons.Add($"droppedBeforeCommit: {dropped} > 0");
+            if (!(offersInWindow >= workload.Measured.Length * 0.98))
+                reasons.Add($"offersInWindow: {offersInWindow} < 98% of {workload.Measured.Length} offered");
+            if (!(windowCommits >= admitted.Length * 0.98))
+                reasons.Add($"windowCommits: {windowCommits} < 98% of {admitted.Length} admitted");
+            if (!(windowEntries >= windowCommits * 0.98))
+                reasons.Add($"windowEntries: {windowEntries} < 98% of {windowCommits} window commits");
+            if (!(backlogSlopeFirstHalf <= slopeLimit))
+                reasons.Add($"backlogSlopeFirstHalf: {backlogSlopeFirstHalf:0.##} > {slopeLimit:0.##} msg/s");
+            if (!(backlogSlope <= slopeLimit))
+                reasons.Add($"backlogSlopeSecondHalf: {backlogSlope:0.##} > {slopeLimit:0.##} msg/s");
+            if (!(firstHalf?.EntryLatencyByCommitCohort?.P99 <= budget))
+                reasons.Add($"firstHalfEntryP99: {Describe(firstHalf?.EntryLatencyByCommitCohort?.P99)} > {budget} ms");
+            if (!(secondHalf?.EntryLatencyByCommitCohort?.P99 <= budget))
+                reasons.Add($"secondHalfEntryP99: {Describe(secondHalf?.EntryLatencyByCommitCohort?.P99)} > {budget} ms");
+            sustainableScreenReasons = [.. reasons];
+            sustainableScreen = reasons.Count == 0;
         }
+
+        // The durable capacity screen (review finding 2): the handler-entry screen stops at handler entry, so a run can pass it
+        // while producer commits lag the schedule by a second. This one ends at the inbox's durable business commit and at
+        // the transport settlement. BusinessCommitAt is taken when the inbox processor has returned after the transaction
+        // holding the business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
+        // when the transport's settlement for that delivery returned: RabbitMQ ack submission, JetStream ack reply, or the
+        // Kafka offset commit that covers it.
+        var scheduledToBusinessCommit = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.BusinessCommitAt))) : null;
+        var scheduledToSettlement = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.AcknowledgedAt))) : null;
+        var windowBusinessCommits = (firstHalf?.BusinessCommitted ?? 0) + (secondHalf?.BusinessCommitted ?? 0);
+        var windowSettlements = (firstHalf?.Acknowledged ?? 0) + (secondHalf?.Acknowledged ?? 0);
+        bool? durableScreen = null;
+        string[]? durableScreenReasons = null;
+        if (paced && settings.DurableP99BudgetMilliseconds > 0)
+        {
+            var reasons = new List<string>();
+            var budget = settings.DurableP99BudgetMilliseconds;
+            if (dropped != 0) reasons.Add($"droppedBeforeCommit: {dropped} > 0");
+            if (!(windowBusinessCommits >= windowCommits * 0.98))
+                reasons.Add($"windowBusinessCommits: {windowBusinessCommits} < 98% of {windowCommits} window commits");
+            if (!(windowSettlements >= windowCommits * 0.98))
+                reasons.Add($"windowSettlements: {windowSettlements} < 98% of {windowCommits} window commits");
+            if (!(scheduledToBusinessCommit?.P99 <= budget))
+                reasons.Add($"scheduledToBusinessCommitP99: {Describe(scheduledToBusinessCommit?.P99)} > {budget} ms");
+            if (!(scheduledToSettlement?.P99 <= budget))
+                reasons.Add($"scheduledToSettlementP99: {Describe(scheduledToSettlement?.P99)} > {budget} ms");
+            durableScreenReasons = [.. reasons];
+            durableScreen = reasons.Count == 0;
+        }
+
+        var stall = MeasureStall(workload.Measured, admitted, startedAt, end, settings, paced);
+        var scheduledToProducerCommit = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.ProducerCommitAt))) : null;
+        bool? stallFlag = paced ? scheduledToProducerCommit?.P99 > settings.StallP99Milliseconds : null;
+        var inboxGroups = workload.InboxGroupSizes.Sum();
+        var inboxMeanGroup = inboxGroups == 0 ? (double?)null
+            : (double)workload.InboxGroupSizes.Select(static (count, size) => (long)count * size).Sum() / inboxGroups;
 
         var report = new
         {
@@ -117,6 +240,8 @@ internal static partial class Program
             consumers = settings.Consumers,
             inboxBatch = settings.InboxBatch,
             inboxGroupHistogram = workload.InboxGroupSizes.Select((count, size) => new { size, count }).Where(static group => group.count > 0),
+            inboxMeanGroup,
+            inboxLingerMs = settings.InboxLingerMilliseconds,
             inboxLockTimeoutMs = settings.InboxLockTimeoutMilliseconds,
             prefetch = settings.Prefetch,
             concurrentBatches = settings.ConcurrentBatches,
@@ -132,6 +257,7 @@ internal static partial class Program
             pollMs = settings.PollMilliseconds,
             producers = settings.Producers,
             producerQueueGroups = settings.ProducerQueue,
+            producerQueueMs = settings.ProducerQueueMilliseconds,
             channels = settings.Channels,
             separateConnection = settings.SeparateConnection,
             rabbitQueue = settings.RabbitQueue,
@@ -152,6 +278,11 @@ internal static partial class Program
             postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
             settings.AsyncCommit,
             postgresDisk,
+            // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
+            // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
+            postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
+            // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
+            commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,
@@ -172,10 +303,22 @@ internal static partial class Program
             committedToEntryBacklogSlopeInSecondHalf = backlogSlope,
             p99BudgetMs = settings.P99BudgetMilliseconds,
             sustainableScreen,
+            sustainableScreenReasons,
+            // Paced-window durable completions, counted with the same halves as the commits and entries above.
+            windowBusinessCommits = paced ? windowBusinessCommits : (int?)null,
+            windowSettlements = paced ? windowSettlements : (int?)null,
+            scheduledToBusinessCommitMs = scheduledToBusinessCommit,
+            scheduledToSettlementMs = scheduledToSettlement,
+            durableScreenBudgetMs = settings.DurableP99BudgetMilliseconds,
+            durableScreen,
+            durableScreenReasons,
             producerScheduleLagMs = paced
                 ? Summarize(workload.Measured.Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt))) : null,
-            scheduledToProducerCommitMs = paced
-                ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.ProducerCommitAt))) : null,
+            scheduledToProducerCommitMs = scheduledToProducerCommit,
+            // A paced run whose scheduled-to-producer-commit p99 is above --stall-p99-ms (default 25): the review's N3 found
+            // undisturbed runs at most 10.5 ms and disturbed ones at least 25.1 ms, with nothing in between.
+            stallFlag,
+            stall,
             firstBusinessHandlerEntries = results.Length,
             firstBusinessHandlerMessagesPerSecond = paced ? windowEntries / seconds : cohortEntryRate,
             firstBusinessHandlerCohortMessagesPerSecond = cohortEntryRate,
@@ -189,6 +332,12 @@ internal static partial class Program
             drainToAcknowledgementMs = Math.Max(0, Elapsed(lastProducerCommit, lastAck)),
             businessCommitted = results.Length,
             businessCommitBoundary = "inbox processor returned after durable commit and session disposal",
+            settlementBoundary = settings.Broker switch
+            {
+                "rabbitmq" or "rabbitmq-amqp10" => "consumer ack submission returned after the durable inbox commit",
+                "jetstream" => "consumer ack reply received after the durable inbox commit",
+                _ => "offset commit covering the message returned after the durable inbox commit"
+            },
             producerMessagesPerSecond = results.Length / Stopwatch.GetElapsedTime(startedAt, lastProducerCommit).TotalSeconds,
             businessCommittedMessagesPerSecond = results.Length / Stopwatch.GetElapsedTime(startedAt, lastBusinessCommit).TotalSeconds,
             ackBoundary = settings.Broker switch
@@ -201,36 +350,35 @@ internal static partial class Program
             insertToBusinessCommitMs = Summarize(results.Select(static row => row.insertToBusinessCommitMs)),
             businessCommitToAcknowledgementMs = Summarize(results.Select(static row => row.businessCommitToAcknowledgementMs)),
             duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck,
-            // Stage 1's shared-pool builder: every pool after the warm-up's database check, after the measured run's
-            // database check, and the measured window's share. Empty when no method uses the builder.
+            // What the process figures below cover. Reports without this field ended them after the database check, so they
+            // also held verification; their values are the ...IncludingVerification ones here.
+            measurementScope = "load+drain",
+            processScopes = new
+            {
+                load = ProcessScope.Between(start, producerRun.LoadEnd),
+                drain = ProcessScope.Between(producerRun.LoadEnd, producerRun.DrainEnd),
+                verification = ProcessScope.Between(producerRun.DrainEnd, verificationEnd)
+            },
+            processScopeBoundaries = "load: measured start to producer done (schedule offered, every admitted group committed); "
+                + "drain: to the last admitted measured settlement, observed in memory; "
+                + "verification: database check (waits for the dispatcher's outcome saves) and the optional probes",
+            // Stage 1's shared-pool builder: every pool after the warm-up's database check, at the end of the drain, and the
+            // load and drain's share. Empty when no method uses the builder.
             boxPools = new
             {
                 afterWarmup = afterWarmup.BoxPools,
-                afterFinal = afterFinal.BoxPools,
-                delta = new BoxPoolSnapshot(
-                    [.. afterFinal.BoxPools.Pools.Select(after =>
-                        Subtract(after, afterWarmup.BoxPools.Pools.FirstOrDefault(before => before.Name == after.Name)))],
-                    Subtract(afterFinal.BoxPools.Total, afterWarmup.BoxPools.Total))
+                afterFinal = afterDrain.BoxPools,
+                delta = Subtract(afterDrain.BoxPools, afterWarmup.BoxPools),
+                afterFinalIncludingVerification = afterDatabaseCheck.Snapshot.BoxPools,
+                deltaIncludingVerification = Subtract(afterDatabaseCheck.Snapshot.BoxPools, afterWarmup.BoxPools)
             },
-            // The measured window's collections and pause time, between the same two points.
-            gc = new
-            {
-                gen0 = afterFinal.Gen0 - afterWarmup.Gen0,
-                gen1 = afterFinal.Gen1 - afterWarmup.Gen1,
-                gen2 = afterFinal.Gen2 - afterWarmup.Gen2,
-                pauseMs = (afterFinal.GcPause - afterWarmup.GcPause).TotalMilliseconds
-            },
+            // The load and drain's collections and pause time, between the same two points.
+            gc = GcWindow.Between(afterWarmup, afterDrain),
+            gcIncludingVerification = GcWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot),
             // The whole process (producers, Npgsql, inbox, consumers, dispatcher) between the same two points, so a change in
             // the publishers alone is diluted by everything else.
-            cpu = new
-            {
-                cpuMs = (afterFinal.Cpu - afterWarmup.Cpu).TotalMilliseconds,
-                allocatedBytes = afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes,
-                cpuMicrosecondsPerMessage = admitted.Length == 0 ? (double?)null
-                    : (afterFinal.Cpu - afterWarmup.Cpu).TotalMicroseconds / admitted.Length,
-                allocatedBytesPerMessage = admitted.Length == 0 ? (double?)null
-                    : (double)(afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes) / admitted.Length
-            },
+            cpu = CpuWindow.Between(afterWarmup, afterDrain, admitted.Length),
+            cpuIncludingVerification = CpuWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot, admitted.Length),
             arm = ArmCheck.Collect(),
             dispatchTrace = dispatchTrace is null ? null : new
             {
@@ -298,6 +446,12 @@ internal static partial class Program
         }
     }
 
+    private static BoxPoolSnapshot Subtract(BoxPoolSnapshot after, BoxPoolSnapshot before) => new(
+        [.. after.Pools.Select(pool => Subtract(pool, before.Pools.FirstOrDefault(earlier => earlier.Name == pool.Name)))],
+        Subtract(after.Total, before.Total));
+
+    private static string Describe(double? milliseconds) => milliseconds is { } value ? $"{value:0.###}" : "none";
+
     // The counts of the measured phase. A pool first used in it has no earlier record (default, all zero). The peaks count
     // from process start, so they keep the later snapshot's values.
     private static BoxPoolCounters Subtract(BoxPoolCounters after, BoxPoolCounters before) => after with
@@ -324,6 +478,67 @@ internal static partial class Program
     {
         var sorted = observations.Order().ToArray();
         return sorted.Length == 0 ? null
-            : new Latency(sorted.Length, sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99));
+            : new Latency(sorted.Length, sorted[0], Percentile(sorted, .50), Percentile(sorted, .95), Percentile(sorted, .99), sorted[^1]);
+    }
+
+    /// <summary>
+    /// The evidence of a stall that a run-mean dilutes (review B16): the longest gap between two producer commits, the
+    /// longest schedule lag, and a one-second timeline from the start of the measured run to the last handler entry.
+    /// </summary>
+    private static object MeasureStall(Observation[] measured, Observation[] admitted, long startedAt, long end, Settings settings,
+        bool paced)
+    {
+        var commits = admitted.Select(static row => row.ProducerCommitAt).Order().ToArray();
+        double longestGap = 0, longestGapStartMs = 0;
+        for (var i = 1; i < commits.Length; i++)
+        {
+            var gap = Elapsed(commits[i - 1], commits[i]);
+            if (gap > longestGap) (longestGap, longestGapStartMs) = (gap, Elapsed(startedAt, commits[i - 1]));
+        }
+
+        // A paced producer commits a group about every producerBatch / rate seconds; the gap in those intervals is
+        // comparable across rates.
+        double? expectedGap = paced ? 1000.0 * settings.ProducerBatch / settings.OfferedRate : null;
+        var last = Math.Max(end, admitted.Length == 0 ? end : admitted.Max(static row => row.FirstHandlerAt));
+        var seconds = Math.Max(1, (int)Math.Ceiling(Elapsed(startedAt, last) / 1000));
+        int Second(long timestamp) => timestamp < startedAt ? -1 : (int)(Elapsed(startedAt, timestamp) / 1000);
+        var offered = new int[seconds]; var dropped = new int[seconds]; var committed = new int[seconds]; var entered = new int[seconds];
+        var firstLeg = new List<double>[seconds]; var secondLeg = new List<double>[seconds];
+        foreach (var row in measured)
+        {
+            if (row.OfferedAt != 0 && Second(row.OfferedAt) is var o and >= 0 && o < seconds)
+            {
+                offered[o]++;
+                if (row.ProducerCommitAt == 0) dropped[o]++;
+            }
+
+            if (row.ProducerCommitAt == 0) continue;
+            if (Second(row.ProducerCommitAt) is var c and >= 0 && c < seconds)
+            {
+                committed[c]++;
+                if (row.FirstHandlerAt != 0) (secondLeg[c] ??= []).Add(Elapsed(row.ProducerCommitAt, row.FirstHandlerAt));
+            }
+
+            if (row.FirstHandlerAt != 0 && Second(row.FirstHandlerAt) is var h and >= 0 && h < seconds) entered[h]++;
+            if (row.ScheduledAt != 0 && Second(row.ScheduledAt) is var s and >= 0 && s < seconds)
+                (firstLeg[s] ??= []).Add(Elapsed(row.ScheduledAt, row.ProducerCommitAt));
+        }
+
+        var timeline = Enumerable.Range(0, seconds).Select(i =>
+        {
+            var first = firstLeg[i] is { } a ? Summarize(a) : null;
+            var second = secondLeg[i] is { } b ? Summarize(b) : null;
+            return new StallSecond(i, offered[i], dropped[i], committed[i], entered[i], first?.P99, first?.Max, second?.P99, second?.Max);
+        }).ToArray();
+        return new
+        {
+            stallP99BudgetMs = settings.StallP99Milliseconds,
+            longestProducerCommitGapMs = commits.Length < 2 ? (double?)null : longestGap,
+            longestProducerCommitGapStartMs = commits.Length < 2 ? (double?)null : longestGapStartMs,
+            expectedProducerCommitGapMs = expectedGap,
+            maxScheduleLagMs = paced ? measured.Where(static row => row.ScheduledAt != 0 && row.OfferedAt != 0)
+                .Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt)).DefaultIfEmpty().Max() : (double?)null,
+            timeline
+        };
     }
 }

@@ -233,7 +233,8 @@ internal static partial class Program
         PgCounters countersBefore;
         ProducerRun producerRun;
         RunSnapshot afterWarmup;
-        RunSnapshot afterFinal;
+        ScopeBoundary afterDatabaseCheck;
+        ScopeBoundary verificationEnd;
         try
         {
             // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
@@ -258,14 +259,18 @@ internal static partial class Program
             dispatchTrace?.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
             await WaitOrThrowAsync(measured, receiver, stop);
+            // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
+            // verification: the same checks as before, measured as their own scope.
             producerRun = await measured;
             await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
                 settings, stop.Token);
-            afterFinal = RunSnapshot.Take();
+            // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
+            afterDatabaseCheck = ScopeBoundary.Take();
             if (settings.ProbeInboxReplay)
                 await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
             if (settings.ProbeBrokerRedelivery)
                 workload.VerifyBrokerReplay();
+            verificationEnd = ScopeBoundary.Take();
         }
         finally
         {
@@ -279,18 +284,23 @@ internal static partial class Program
             }
         }
 
+        // The PostgreSQL window is wider than the process scopes: from before the measured start until after the host stopped
+        // (load, drain, verification, probes and host shutdown), and MeasureDiskAsync reads the counters after closing the
+        // pools and a further pause. Its per-second figures divide by this span. The report says so in postgresDiskScope.
         var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
         var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
-            dispatchTrace?.Capture(startedAt), disk, afterWarmup, afterFinal, ct);
+            dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup), afterDatabaseCheck, verificationEnd, ct);
     }
 
     private sealed record PgCounters(Dictionary<string, double> Io, long Commits, long OtherClients, long OtherDatabaseWrites);
 
-    // Names and units match the session's result columns: times in milliseconds, the share against the loaded wall time.
+    // Names and units match the session's result columns: times in milliseconds, rates and the ratio against the wall time
+    // from the measured start until the host stopped. WalSyncTimeRatio is the cluster's cumulative WAL sync time over that
+    // wall time. Concurrent backends overlap their syncs, so it is a ratio, not a share, and can exceed 1 (review finding 4).
     // The last five say whether something outside the run shared the server during its window.
     private sealed record PostgresDisk(double WalSyncs, double WalSyncMs, double WalWrites, double WalWriteMs, double WalBytes,
-        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeShare,
+        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeRatio,
         string TrackWalIoTiming, long CheckpointsInWindow, long OtherClients, long OtherDatabaseWrites, bool Disturbed,
         string? DisturbedReason);
 

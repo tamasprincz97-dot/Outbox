@@ -9,7 +9,11 @@ namespace Outbox.EndToEnd;
 
 internal static partial class Program
 {
-    private sealed record ProducerRun(int AdmittedMessages, long OfferWindowEnd);
+    /// <summary>The measured run's producer side. <paramref name="LoadEnd"/> is when the producer finished: a paced schedule
+    /// offered its last group and every admitted group committed, or every closed-loop group committed.
+    /// <paramref name="DrainEnd"/> is when the last admitted measured message settled (its AcknowledgedAt), observed in memory
+    /// through the workload's settlement count, not through a database query.</summary>
+    private sealed record ProducerRun(int AdmittedMessages, long OfferWindowEnd, ScopeBoundary LoadEnd, ScopeBoundary DrainEnd);
 
     private static async Task ProduceWarmupAsync(IOutboxUnitOfWorkProvider provider, Workload workload, Settings settings,
         CancellationToken ct)
@@ -36,10 +40,13 @@ internal static partial class Program
             offerWindowEnd = startedAt + (long)Math.Ceiling((double)settings.Messages * Stopwatch.Frequency / settings.OfferedRate);
         }
 
+        var loadEnd = ScopeBoundary.Take();
         if (admitted == 0)
             throw new InvalidOperationException("The producer queue admitted no messages.");
+        // MeasuredDone completes when every admitted measured message has settled, so the drain ends on the pipeline's own
+        // in-memory boundary. The dispatcher's outcome saves can still be finishing; CheckDatabaseAsync waits for those.
         await DrainAsync(workload.MeasuredDone.Task, workload.Measured, settings, ct);
-        return new ProducerRun(admitted, offerWindowEnd);
+        return new ProducerRun(admitted, offerWindowEnd, loadEnd, ScopeBoundary.Take());
     }
 
     private static Task ProduceClosedAsync(IOutboxUnitOfWorkProvider provider, Observation[] rows, Settings settings,

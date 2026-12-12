@@ -89,7 +89,7 @@ $compose = @('compose', '--project-name', 'outbox-benchmarks', '-f', (Join-Path 
 $pgVariant = 'ordinary'
 # The PostgreSQL counters of a run's loaded window (report.postgresDisk); run-matrix.ps1 copies the same names into summary.csv.
 $diskColumns = 'walSyncs', 'walSyncMs', 'walWrites', 'walWriteMs', 'walBytes', 'commits', 'walSyncsPerSecond', 'msPerWalSync',
-    'commitsPerWalSync', 'walSyncTimeShare', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
+    'commitsPerWalSync', 'walSyncTimeRatio', 'trackWalIoTiming', 'checkpointsInWindow', 'otherClients', 'otherDatabaseWrites',
     'disturbed', 'disturbedReason'
 
 function Add-Failure([string] $what, [string] $why) {

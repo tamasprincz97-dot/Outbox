@@ -1,0 +1,5 @@
+Preflight 2026-12-10T23:42:33+01:00 for /home/tamas/quiet-host-runs/20261210-2341-short
+commit 159cd63+dirty, host class dedicated, smoke 0, short 1, force 0
+INFO steal max 0.0 %, CPU pressure some avg10 0.0, I/O pressure some avg10 max 0.18, fsync p50 1.054 ms, max 7.213 ms
+WARNING: the working tree has uncommitted changes (git-status.txt); the commit is recorded as 159cd63+dirty
+details: host-info.txt, host-check.txt, hostprobe.csv, hostprobe-summary.json, unittest.txt, unittest-micro.txt
