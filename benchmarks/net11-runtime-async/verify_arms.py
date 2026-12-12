@@ -32,6 +32,13 @@ Checks, each printed with its count; the exit code is 1 on any mismatch:
   6. the pooled-method lists against the working tree: [AsyncMethodBuilder] methods in the library source per
      assembly, against the methods the arm checks saw; differences explained by a later commit are listed in
      KNOWN_TREE_CHANGES and do not fail, assemblies no lane loads are reported as not covered
+  7. realized runtime and TFM per run, lanes A, B and C (review H7), against the arm table (matrix.spec), not against
+     the build's arm check: the runtime the process reported (environment.json, report.runtime, BenchmarkDotNet's
+     HostEnvironmentInfo.RuntimeVersion; runs.jsonl's own "runtime" must agree) has the arm's major version, and the
+     host and library assemblies' TargetFrameworkAttribute, where the arm record has it, is the arm's TFM
+  8. provenance (review finding 5, H7), for sessions whose session.json stores it: every arms/<arm>/provenance-<lane>.json
+     carries the stored id, the binaries still in the session hash to its outputs, and every run line carries the id
+     of its build arm and lane (or one a --force-resume replaced); older sessions report it as not recorded
 """
 import argparse, ast, json, random, re, sys
 from collections import Counter
@@ -381,6 +388,91 @@ def check_builds(out):
     return problems, sum(built.values()), sum(kept.values()), sum(resumed.values())
 
 
+def major_of(version): return version.split(".")[0] if version else None
+
+
+def run_record(s, e):
+    """The arm record a run reported (lane A arm.json, lane B report.arm, lane C its label's arm-check-C.json)."""
+    p = local_path(s.out, e["path"])
+    try:
+        if e["lane"] == "A": return json.loads((p / "arm.json").read_text())
+        if e["lane"] == "B": return json.loads(p.read_text())["report"].get("arm") or {}
+        return json.loads((s.out / "arms" / s.build_label(e["arm"]) / "arm-check-C.json").read_text())["arm"]
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def check_runtime_and_tfm(out, skip_c=False):
+    """(problems, counts): realized runtime and TFM of every run against the arm table, independently of the build's
+    arm check and of the runtime description alone (review H7)."""
+    s = session_of(out)
+    problems = []
+    n = {"runs": 0, "runtime": 0, "noRuntime": 0, "tfm": 0, "noTfm": 0}
+    for seq, e in enumerate(runs_of(s), 1):
+        arm, lane, key = e["arm"], e["lane"], e["key"]
+        if arm not in s.arms or (lane == "C" and skip_c): continue
+        n["runs"] += 1
+        sp = matrix.spec(arm, null=s.null)
+        desc, version = matrix.realized_runtime(lane, local_path(s.out, e["path"]))
+        if desc is not None and e.get("runtime") is not None and e["runtime"] != desc:
+            problems.append(f"line {seq} {key}: runs.jsonl says runtime {e['runtime']}, the run's own output says {desc}")
+        if desc is None: desc = e.get("runtime"); version = e.get("runtimeVersion") or matrix.runtime_version(desc)
+        if desc is None:
+            n["noRuntime"] += 1
+        else:
+            want = sp["framework"].split()[-1].rstrip(".")  # ".NET 11." -> "11"
+            got = major_of(version)
+            if got != want: problems.append(f"line {seq} {key}: realized runtime {desc} (major {got}), the arm table says .NET {want}")
+            else: n["runtime"] += 1
+        names = (matrix.DLLS.get(lane), "Princz.Outbox")
+        tfms = [(a.get("name"), a.get("targetFramework") or a.get("tfm")) for a in run_record(s, e).get("assemblies", []) if a.get("name") in names]
+        tfms = [(name, tf) for name, tf in tfms if tf]
+        if not tfms: n["noTfm"] += 1; continue
+        n["tfm"] += 1
+        for name, tf in tfms:
+            if not matrix.tfm_matches(sp["tfm"], tf): problems.append(f"line {seq} {key}: {name} targets {tf}, the arm table says {sp['tfm']}")
+    return problems, n
+
+
+def check_provenance(out):
+    """(problems, summary text)."""
+    s = session_of(out)
+    meta = json.loads((s.out / "session.json").read_text())
+    stored, runs = meta.get("provenance"), runs_of(s)
+    if stored is None:
+        tagged = [e["key"] for e in runs if e.get("provenance")]
+        return ([f"{len(tagged)} run(s) carry a provenance id, but session.json stores none"] if tagged else []), \
+            "not recorded (the session predates provenance)"
+    problems, files, rehashed = [], 0, 0
+    accepted = {}  # key -> ids a run may carry: the stored one and those a --force-resume replaced
+    for key, rec in stored.items():
+        accepted.setdefault(key, set()).add(rec.get("id"))
+    for forced in meta.get("provenanceForced") or []:
+        for key, rec in (forced.get("previous") or {}).items(): accepted.setdefault(key, set()).add(rec.get("id"))
+    for key, rec in sorted(stored.items()):
+        arm, _, lane = key.partition("|")
+        f = s.out / "arms" / arm / f"provenance-{lane}.json"
+        if not f.exists():
+            problems.append(f"arms/{arm}/provenance-{lane}.json missing"); continue
+        d = json.loads(f.read_text()); files += 1
+        if d.get("id") != rec.get("id"): problems.append(f"arms/{arm}/provenance-{lane}.json has id {d.get('id')}, session.json {rec.get('id')}")
+        bindir = s.out / "arms" / arm / "bin" / matrix.DLLS[lane] / "release"
+        if bindir.exists():
+            rehashed += 1
+            if matrix.hash_outputs(bindir, matrix.DLLS[lane])[1] != d.get("outputDigest"):
+                problems.append(f"arms/{arm} lane {lane}: the binaries no longer hash to their provenance record (changed after the build)")
+    tagged = 0
+    for seq, e in enumerate(runs, 1):
+        if e["arm"] not in s.arms: continue
+        key = f"{matrix.spec(e['arm'], null=s.null)['build']}|{e['lane']}"
+        if e.get("provenance") not in accepted.get(key, set()):
+            problems.append(f"line {seq} {e['key']}: provenance {e.get('provenance')}, the session's {key} is {sorted(map(str, accepted.get(key, {None})))}")
+        else: tagged += 1
+    forced = len(meta.get("provenanceForced") or [])
+    return problems, (f"{files} provenance file(s) match session.json, {rehashed} rehashed against the binaries, "
+                      f"{tagged}/{len(runs)} runs carry their build's id" + (f"; {forced} forced resume(s) recorded" if forced else ""))
+
+
 def tree_methods(tree):
     """Counter of (assembly, method) for every method with an [AsyncMethodBuilder] attribute in the library source;
     a method under #if/#else with two builder attributes counts once."""
@@ -458,6 +550,12 @@ def main(argv=None):
     report("matrix.log run lines", p, f"{n} lines")
     p, built, kept, resumed = check_builds(s)
     report("builds", p, f"{built} builds, {kept} 'present, kept'" + (f", {resumed} kept on resume" if resumed else ""))
+    p, n = check_runtime_and_tfm(s, a.skip_lane_c)
+    report("realized runtime and TFM", p, f"{n['runtime']}/{n['runs']} runs on the arm table's runtime major"
+           + (f" ({n['noRuntime']} without a runtime record)" if n["noRuntime"] else "")
+           + f"; TFM from assembly attributes in {n['tfm']} run(s), not recorded in {n['noTfm']}")
+    p, text = check_provenance(s)
+    report("provenance", p, text)
     p, notes, n_s, n_w = check_tree(s, a.tree)
     report("working tree", p, f"session arm checks saw {n_s} library pooled/publisher methods, the tree has {n_w}")
     for x in notes: print(f"    note: {x}")

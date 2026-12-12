@@ -19,6 +19,17 @@ Every run goes to OUT/runs.jsonl and OUT/matrix.log. Touch OUT/STOP to stop afte
 same --date to resume (finished cells are read back from runs.jsonl; the seed, the schedule and the session options from
 OUT/session.json).
 
+Provenance (independent review 2026-12-09, finding 5 and H7): every build arm and lane gets OUT/arms/<arm>/provenance-<lane>.json
+with its inputs (source commit from `git rev-parse HEAD`, a digest of `git status --porcelain`, `git diff HEAD --binary`
+and the untracked files' contents, `dotnet --version` and NETCoreSdkVersion resolved from the source directory so its
+global.json applies, the project and the build properties) and its outputs (sha256 of every DLL under the output
+directory, which covers resolved dependencies such as NATS.Client.*, of the deps.json and of the runtimeconfig.json).
+A DLL is kept only when its recorded inputs equal the current ones; otherwise it is rebuilt (--force-reuse keeps it and
+says so). A kept DLL whose output hashes differ from its record stops the driver. session.json stores every arm's
+provenance; a resume whose inputs differ from the stored ones, or a session with runs but no stored provenance, is
+refused unless --force-resume. Every runs.jsonl line carries its arm's provenance id and the realized runtime
+(environment.json, report.runtime, or BenchmarkDotNet's HostEnvironmentInfo.RuntimeVersion for lane C).
+
   python3 matrix.py --dry-run          the schedule, no build, no run
   python3 matrix.py --build-only       build and arm-check the arms, no run
   python3 matrix.py [--lanes A,B,C] [--transports amqp10,dekaf,nats] [--date YYYY-MM-DD] [--src ~/net11-src]
@@ -30,7 +41,7 @@ n10-shared@11 / n10-bcl@11 (the n10 DLLs on the .NET 11 runtime via DOTNET_ROLL_
 --null-session maps every arm label to the reference build, to measure the decision rule's false-positive rate.
 --soak N runs the reference arm N times back to back in lane B per transport, with no step-down (host-stall study, B22).
 """
-import argparse, json, os, random, shutil, statistics, subprocess, sys, time
+import argparse, hashlib, json, os, random, re, shutil, statistics, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -95,6 +106,9 @@ NULL_SESSION = False
 EXTRA_ENV: dict = {}
 LINGER_MS = 0
 HOSTPROBE = True
+FORCE_REUSE = False   # keep a DLL whose recorded inputs differ from the current source (or that has no record)
+FORCE_RESUME = False  # append to a session whose stored provenance differs from the current build
+PROVENANCE: dict = {}  # (build arm, lane) -> provenance record of the binaries this sitting runs
 
 
 class ArmMismatch(Exception): pass
@@ -311,28 +325,210 @@ def checked_arms(arms):
     return builds + [a for a in arms if a in DERIVED and spec(a)["env"]]
 
 
+# ---------- provenance (review finding 5, H7) ----------
+def sha256_text(text): return hashlib.sha256(text.encode()).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""): h.update(chunk)
+    return h.hexdigest()
+
+
+def command_output(cmd, cwd=None):
+    """A command's stripped stdout, or None when it cannot run or exits non-zero."""
+    try:
+        out = subprocess.run(cmd, cwd=cwd, env=ENV, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() if out.returncode == 0 and out.stdout is not None else None
+
+
+def source_state(src=None):
+    """The source tree's identity: commit, a digest of its uncommitted state and the SDK it resolves (global.json)."""
+    src = SRC if src is None else src
+    commit = command_output(["git", "rev-parse", "HEAD"], src)
+    status = command_output(["git", "status", "--porcelain=v1", "--untracked-files=all"], src)
+    diff = command_output(["git", "diff", "HEAD", "--binary"], src)
+    untracked = {}
+    for name in (command_output(["git", "ls-files", "--others", "--exclude-standard", "-z"], src) or "").split("\0"):
+        f = Path(src) / name
+        if name and f.is_file(): untracked[name] = sha256_file(f)
+    dirty = None if commit is None else sha256_text(json.dumps({"status": status, "diff": diff, "untracked": untracked}, sort_keys=True))
+    return {"commit": commit, "dirty": bool(status) if status is not None else None, "dirtyDigest": dirty,
+            "sdk": command_output(["dotnet", "--version"], src)}
+
+
+def build_properties(arm):
+    s = spec(arm)
+    return ["-c", "Release", f"-p:OutboxTargetFramework={s['tfm']}", f"-p:OutboxRuntimeAsync={s['mode']}",
+            f"-p:OutboxPublisherBuilder={s['builder']}", "-p:OutboxAllowRuntimeAsync=true", "-p:UseSharedCompilation=false",
+            "-nodeReuse:false"]
+
+
+def netcore_sdk_version(lane):
+    """NETCoreSdkVersion as MSBuild evaluates it for the lane's project from the source directory."""
+    return command_output(["dotnet", "msbuild", PROJECTS[lane], "-nologo", "-getProperty:NETCoreSdkVersion"], SRC)
+
+
+def build_inputs(arm, lane, source, sdk_versions):
+    inputs = {"commit": source["commit"], "dirtyDigest": source["dirtyDigest"], "sdk": source["sdk"],
+              "netCoreSdkVersion": sdk_versions.get(lane), "project": PROJECTS[lane], "properties": build_properties(arm)}
+    return inputs, sha256_text(json.dumps(inputs, sort_keys=True))
+
+
+def hash_outputs(directory, name):
+    """sha256 of every DLL under an output directory (dependencies included), of <name>.deps.json and of
+    <name>.runtimeconfig.json; with their digest."""
+    d = Path(directory)
+    dlls = {f.relative_to(d).as_posix(): sha256_file(f) for f in sorted(d.rglob("*.dll"))}
+    side = lambda suffix: sha256_file(d / f"{name}{suffix}") if (d / f"{name}{suffix}").exists() else None
+    out = {"dlls": dlls, "depsJson": side(".deps.json"), "runtimeConfig": side(".runtimeconfig.json")}
+    return out, sha256_text(json.dumps(out, sort_keys=True))
+
+
+def output_hashes(arm, lane): return hash_outputs(dll(arm, lane).parent, DLLS[lane])
+
+
+def provenance_path(arm, lane): return arm_dir(arm) / f"provenance-{lane}.json"
+
+
+def provenance_id(input_digest, output_digest): return sha256_text(f"{input_digest}|{output_digest}")[:16]
+
+
+def provenance_key(arm, lane): return f"{arm}|{lane}"
+
+
+def differing(a, b):
+    return sorted(k for k in set(a or {}) | set(b or {}) if (a or {}).get(k) != (b or {}).get(k))
+
+
+def check_session_provenance(planned):
+    """Refuses (unless --force-resume) to go on with a session whose stored provenance differs from the planned
+    inputs: {key: (inputs, input digest)}. Returns the problems found (logged as warnings when forced)."""
+    stored = SESSION.get("provenance")
+    problems = []
+    if stored is None and ENTRIES:
+        problems.append("the session has runs but session.json stores no provenance (it predates provenance)")
+    for key, (inputs, digest) in planned.items():
+        rec = (stored or {}).get(key)
+        if rec is not None and rec.get("inputDigest") != digest:
+            problems.append(f"{key}: inputs differ from the session's ({', '.join(differing(rec.get('inputs'), inputs)) or 'digest'})")
+    if problems and not FORCE_RESUME:
+        sys.exit("refusing to append to a session built from different inputs:\n  " + "\n  ".join(problems)
+                 + f"\nuse a new --date, or --force-resume to append anyway (recorded in {OUT / 'session.json'})")
+    for p in problems: log(f"  WARNING provenance (--force-resume): {p}")
+    return problems
+
+
 def build(lanes, arms):
     lane_set = sorted({"A", "B"} | ({"C"} & set(lanes)))
+    source = source_state()
+    if source["commit"] is None: log(f"  WARNING {SRC} is not a git work tree: the build inputs carry no commit or diff digest")
+    sdk_versions = {lane: netcore_sdk_version(lane) for lane in lane_set}
+    log(f"provenance: source {source['commit']} dirty {source['dirty']} ({source['dirtyDigest']}), sdk {source['sdk']}, "
+        f"NETCoreSdkVersion {sdk_versions}")
+    targets = [(arm, lane) for arm in checked_arms(arms) if arm == spec(arm)["build"] for lane in lane_set]
+    planned = {provenance_key(arm, lane): build_inputs(arm, lane, source, sdk_versions) for arm, lane in targets}
+    forced = check_session_provenance(planned)
     for arm in checked_arms(arms):
         s = spec(arm)
         for lane in lane_set:
             if arm == s["build"]:
-                if dll(arm, lane).exists():
-                    log(f"build {arm} {PROJECTS[lane]}: present, kept")
-                else:
-                    log(f"build {arm} {PROJECTS[lane]}")
-                    cmd = ["dotnet", "build", PROJECTS[lane], "-c", "Release", f"-p:OutboxTargetFramework={s['tfm']}",
-                           f"-p:OutboxRuntimeAsync={s['mode']}", f"-p:OutboxPublisherBuilder={s['builder']}",
-                           "-p:OutboxAllowRuntimeAsync=true", "-p:UseSharedCompilation=false",
-                           "-nodeReuse:false", "--artifacts-path", str(arm_dir(arm))]
-                    arm_dir(arm).mkdir(parents=True, exist_ok=True)
-                    with open(arm_dir(arm) / f"build-{lane}.log", "w") as console:
-                        code = subprocess.run(cmd, cwd=SRC, env=ENV, stdout=console, stderr=subprocess.STDOUT).returncode
-                    if code != 0: sys.exit(f"build of {arm} {PROJECTS[lane]} failed; see {arm_dir(arm)}/build-{lane}.log")
+                inputs, digest = planned[provenance_key(arm, lane)]
+                build_one(arm, lane, inputs, digest)
                 copy_deps(arm, lane)
             log(f"  arm check {arm} lane {lane}: {arm_check(arm, lane)}")
     subprocess.run(["dotnet", "build-server", "shutdown"], env=ENV, capture_output=True)
     for line in mvid_warnings(arms, lane_set): log("  WARNING " + line)
+    stored = SESSION.get("provenance") or {}
+    for arm, lane in targets:  # a kept binary must also be the one the session's earlier runs used
+        rec, prev = PROVENANCE[(arm, lane)], stored.get(provenance_key(arm, lane))
+        if prev is not None and prev.get("outputDigest") != rec["outputDigest"] and not FORCE_RESUME:
+            sys.exit(f"{arm} lane {lane}: output hashes differ from the session's ({prev.get('id')} -> {rec['id']}); "
+                     "use a new --date, or --force-resume")
+    if forced: SESSION.setdefault("provenanceForced", []).append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "problems": forced,
+                                                                   "previous": SESSION.get("provenance")})
+    SESSION["source"] = dict(source, netCoreSdkVersion=sdk_versions)
+    SESSION["provenance"] = dict(stored, **{provenance_key(a, l): {k: PROVENANCE[(a, l)][k] for k in ("id", "inputDigest", "outputDigest", "inputs")}
+                                            for a, l in targets})
+    save_session()
+
+
+def build_one(arm, lane, inputs, digest):
+    """Builds one arm and lane, or keeps its DLL when the recorded inputs match; writes or checks the provenance file."""
+    path, recorded = provenance_path(arm, lane), None
+    if path.exists(): recorded = json.loads(path.read_text())
+    keep = False
+    if dll(arm, lane).exists():
+        if recorded is not None and recorded.get("inputDigest") == digest: keep = True
+        elif FORCE_REUSE:
+            keep = True
+            why = "no provenance record" if recorded is None else "inputs differ: " + ", ".join(differing(recorded.get("inputs"), inputs))
+            log(f"  WARNING {arm} {PROJECTS[lane]}: kept by --force-reuse ({why})")
+        else:
+            why = "no provenance record" if recorded is None else "inputs differ: " + ", ".join(differing(recorded.get("inputs"), inputs))
+            log(f"  {arm} {PROJECTS[lane]}: present but not reusable ({why}); rebuilding")
+    if keep:
+        outputs, out_digest = output_hashes(arm, lane)
+        if recorded is not None and recorded.get("outputDigest") != out_digest:
+            changed = differing((recorded.get("outputs") or {}).get("dlls"), outputs["dlls"])
+            sys.exit(f"{arm} {PROJECTS[lane]}: output hashes differ from {path} ({', '.join(changed[:5]) or 'deps/runtimeconfig'}); "
+                     f"refusing to reuse it. Remove {arm_dir(arm)} to rebuild")
+        log(f"build {arm} {PROJECTS[lane]}: present, kept")
+        if recorded is None or recorded.get("inputDigest") != digest:  # forced: the record says what is known
+            recorded = dict(recorded or {"inputs": None, "inputDigest": None}, outputs=outputs, outputDigest=out_digest,
+                            forcedReuse={"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "currentInputs": inputs, "currentInputDigest": digest})
+            recorded["id"] = provenance_id(recorded["inputDigest"], out_digest)
+            path.write_text(json.dumps(recorded, indent=2))
+        PROVENANCE[(arm, lane)] = recorded
+        log(f"  provenance {arm} lane {lane}: {recorded['id']} (kept)")
+        return
+    log(f"build {arm} {PROJECTS[lane]}")
+    cmd = ["dotnet", "build", PROJECTS[lane], *build_properties(arm), "--artifacts-path", str(arm_dir(arm))]
+    arm_dir(arm).mkdir(parents=True, exist_ok=True)
+    with open(arm_dir(arm) / f"build-{lane}.log", "w") as console:
+        code = subprocess.run(cmd, cwd=SRC, env=ENV, stdout=console, stderr=subprocess.STDOUT).returncode
+    if code != 0: sys.exit(f"build of {arm} {PROJECTS[lane]} failed; see {arm_dir(arm)}/build-{lane}.log")
+    outputs, out_digest = output_hashes(arm, lane)
+    rec = {"arm": arm, "lane": lane, "builtAt": time.strftime("%Y-%m-%dT%H:%M:%S"), "inputs": inputs, "inputDigest": digest,
+           "outputs": outputs, "outputDigest": out_digest, "id": provenance_id(digest, out_digest)}
+    path.write_text(json.dumps(rec, indent=2))
+    PROVENANCE[(arm, lane)] = rec
+    log(f"  provenance {arm} lane {lane}: {rec['id']} ({len(outputs['dlls'])} DLLs hashed)")
+
+
+VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def realized_runtime(lane, path):
+    """(runtime description, version) of a finished run, from what the process itself reported: lane A
+    environment.json, lane B report.runtime, lane C BenchmarkDotNet's HostEnvironmentInfo.RuntimeVersion."""
+    desc = None
+    try:
+        p = Path(path)
+        if lane == "A" and (p / "environment.json").exists(): desc = json.loads((p / "environment.json").read_text()).get("runtime")
+        elif lane == "B" and p.is_file(): desc = json.loads(p.read_text())["report"].get("runtime")
+        elif lane == "C":
+            for f in sorted(p.glob("BenchmarkDotNet.Artifacts/results/*-report-full.json")):
+                desc = (json.loads(f.read_text()).get("HostEnvironmentInfo") or {}).get("RuntimeVersion"); break
+    except (OSError, ValueError, KeyError, TypeError):
+        desc = None
+    return desc, runtime_version(desc)
+
+
+def runtime_version(desc):
+    """"11.0.0" from ".NET 11.0.0 (11.0.0, 11.0.26.53018)" or ".NET 10.0.15"; None when there is none."""
+    m = VERSION.search(desc or "")
+    return ".".join(m.groups()) if m else None
+
+
+def run_identity(arm, lane, path):
+    """What a runs.jsonl line records about the binaries and the runtime that produced it."""
+    desc, version = realized_runtime(lane, path)
+    rec = PROVENANCE.get((spec(arm)["build"], lane))
+    return {"provenance": rec["id"] if rec else None, "runtime": desc, "runtimeVersion": version}
 
 
 def mvid_warnings(arms, lanes):
@@ -683,7 +879,7 @@ def attempt(lane, t, rate, phase, slot, arm, gate_limit=GATE_LIMIT_S, attempts=A
     final = decide(status, n, attempts) == "final"
     entry = {"key": key, "lane": lane, "transport": t, "rate": rate, "phase": phase, "slot": slot, "arm": arm,
              "build": spec(arm)["build"], "attempt": n, "status": status, "flags": flags, "gate": g, "final": final,
-             "exit": code, "path": path, "seconds": seconds,
+             "exit": code, "path": path, "seconds": seconds, **run_identity(arm, lane, path),
              "summary": summary if status == "complete" else None, "raw": summary}
     record(entry); ATTEMPTED[key] = n
     if g and g.get("value") is not None and g.get("clean") and status == "complete": GATE_HISTORY.append(g["value"])
@@ -773,7 +969,7 @@ def lane_c(seed, arms):
                                   cwd=out, env=run_env(arm), stdout=f, stderr=subprocess.STDOUT).returncode
         entry = {"key": key, "lane": "C", "arm": arm, "build": spec(arm)["build"], "attempt": 1,
                  "status": "complete" if code == 0 else "incomplete",
-                 "final": True, "exit": code, "path": str(out), "seconds": round(time.time() - started)}
+                 "final": True, "exit": code, "path": str(out), "seconds": round(time.time() - started), **run_identity(arm, "C", out)}
         record(entry); DONE[key] = entry
         log(f"  C {arm}: exit {code}, {entry['seconds']} s")
 
@@ -800,13 +996,13 @@ def load_state(seed_arg, options):
         return SESSION["seed"]
     seed = seed_arg if seed_arg is not None else random.SystemRandom().randrange(1 << 31)
     SESSION = {"seed": seed, "commit": COMMIT, "started": time.strftime("%Y-%m-%dT%H:%M:%S"), "options": options,
-               "schedules": {}, "stepDowns": []}
+               "schedules": {}, "stepDowns": [], "provenance": {}}
     save_session()
     return seed
 
 
 def main(argv=None):
-    global OUT, SRC, COMMIT, DRY, NULL_SESSION, EXTRA_ENV, LINGER_MS, HOSTPROBE
+    global OUT, SRC, COMMIT, DRY, NULL_SESSION, EXTRA_ENV, LINGER_MS, HOSTPROBE, FORCE_REUSE, FORCE_RESUME
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--date", default=time.strftime("%Y-%m-%d"))
     p.add_argument("--out", help="session directory (default ~/net11-runs/<date>)")
@@ -823,10 +1019,16 @@ def main(argv=None):
     p.add_argument("--seed", type=int)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--build-only", action="store_true")
+    p.add_argument("--force-reuse", action="store_true", help="keep an existing DLL whose recorded build inputs differ from the "
+                   "current source or that has no provenance record (logged, and recorded in its provenance file)")
+    p.add_argument("--force-resume", action="store_true", help="append to a session whose stored provenance differs from the "
+                   "current build (logged, and recorded in session.json)")
     a = p.parse_args(argv)
     OUT = Path(a.out).expanduser() if a.out else HOME / "net11-runs" / a.date
     SRC, COMMIT, DRY = Path(a.src).expanduser(), a.commit, a.dry_run
     NULL_SESSION, LINGER_MS, HOSTPROBE = a.null_session, a.inbox_linger_ms, not a.no_hostprobe
+    FORCE_REUSE, FORCE_RESUME = a.force_reuse, a.force_resume
+    PROVENANCE.clear()
     try:
         arms, EXTRA_ENV = parse_arms(a.arms), parse_env(a.env)
     except ValueError as e:

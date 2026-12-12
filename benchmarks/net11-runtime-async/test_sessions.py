@@ -25,7 +25,7 @@ import verify_arms  # noqa: E402
 SNAP = HERE.parents[1] / "docs" / "performance" / "data" / "net11-runtime-async-2026-12-09"
 SECTIONS = ["## 1. ", "## 2. ", "## 2b. ", "## 3. ", "## 4. ", "## 4b. ", "## 4c. ", "## 5. "]
 STATE = ("DONE", "ATTEMPTED", "ENTRIES", "GATE_HISTORY", "SESSION", "BUILD_CHECKS", "DRY", "NULL_SESSION", "EXTRA_ENV",
-         "LINGER_MS", "OUT", "SRC", "COMMIT", "HOSTPROBE")
+         "LINGER_MS", "OUT", "SRC", "COMMIT", "HOSTPROBE", "PROVENANCE", "FORCE_REUSE", "FORCE_RESUME")
 BASE_ALLOC = {"n10-bcl": 400.0, "n10-shared": 300.0, "n11-bcl": 380.0, "n11-shared": 290.0, "ra-all": 900.0, "ra-keep": 310.0,
               "ra-keep-pubra": 330.0}
 DLL_LANE = {v: k for k, v in matrix.DLLS.items()}
@@ -40,8 +40,9 @@ class FakeHost:
     """subprocess.run for matrix.py. screen_fail(t, rate, arm) and disturb(t, rate, arm, attempt) shape lane B;
     stop_after makes the session find OUT/STOP after that many lane runs."""
 
-    def __init__(self, out, screen_fail=None, disturb=None, stop_after=None, durable=True):
+    def __init__(self, out, screen_fail=None, disturb=None, stop_after=None, durable=True, commit="1" * 40, sdk="11.0.100", diff=""):
         self.out, self.runs, self.durable = Path(out), 0, durable
+        self.commit, self.sdk, self.diff = commit, sdk, diff  # what git and the SDK report for the source directory
         self.screen_fail = screen_fail or (lambda t, rate, arm: False)
         self.disturb = disturb or (lambda t, rate, arm, attempt: False)
         self.stop_after = stop_after
@@ -72,6 +73,12 @@ class FakeHost:
     def run(self, cmd, **kw):
         cmd, env = [str(c) for c in cmd], kw.get("env") or {}
         if cmd[0] == "pgrep": return result(1)
+        if cmd[0] == "git":
+            if cmd[1:3] == ["rev-parse", "HEAD"]: return result(0, self.commit + "\n")
+            if cmd[1] == "status": return result(0, " M Princz.Outbox/x.cs\n" if self.diff else "")
+            if cmd[1] == "diff": return result(0, self.diff)
+            return result(0, "")
+        if cmd[:2] in (["dotnet", "--version"], ["dotnet", "msbuild"]): return result(0, self.sdk + "\n")
         if cmd[0] == "docker":
             if "inspect" in cmd: return result(0, "true\n")
             if kw.get("input"): return result(0, "0.5000\n")  # the fsync gate
@@ -93,7 +100,7 @@ class FakeHost:
         check = self.arm_check(build, lane, rf)
         if lane == "A": return self.lane_a(Path(cmd[cmd.index("--output") + 1]), build, check, env)
         if lane == "B": return self.lane_b(cmd, build, label, check, env)
-        return self.lane_c(Path(cmd[cmd.index("--artifacts") + 1]), build)
+        return self.lane_c(Path(cmd[cmd.index("--artifacts") + 1]), build, rf)
 
     def lane_a(self, out, build, check, env):
         rng = random.Random(f"{out.name}")
@@ -143,11 +150,13 @@ class FakeHost:
         report.write_text(json.dumps({"report": data, "dispatchTrace": None}))
         return result(0)
 
-    def lane_c(self, artifacts, build):
+    def lane_c(self, artifacts, build, roll_forward=False):
         dest = artifacts / "results"
         dest.mkdir(parents=True, exist_ok=True)
         for f in (SNAP / "laneC" / build / "BenchmarkDotNet.Artifacts" / "results").glob("*-report-full.json"):
-            shutil.copy2(f, dest / f.name)
+            d = json.loads(f.read_text())
+            if roll_forward: d["HostEnvironmentInfo"]["RuntimeVersion"] = ".NET 11.0.0 (11.0.0, 11.0.26.53018)"
+            (dest / f.name).write_text(json.dumps(d))
         return result(0)
 
 
@@ -164,6 +173,7 @@ def run_matrix(out, args, host=None, seed=4242):
             matrix.main(["--out", str(out), "--src", str(out), "--commit", "abc1234", "--no-hostprobe", "--seed", str(seed), *args])
     except SystemExit as e:
         code = e.code if isinstance(e.code, int) else 1
+        if isinstance(e.code, str): buf.write(e.code + "\n")  # sys.exit(message): keep the message for the test
     finally:
         for k, v in saved.items(): setattr(matrix, k, v)
     return code, buf.getvalue()
@@ -333,16 +343,115 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("run arm record differs from arms/n10-shared/arm-check-A.json", text)
 
-    def test_reused_dll_from_outside_the_session_fails(self):
-        out = Path(self.tmp.name) / "prebuilt"
-        for lane in "AB":  # a DLL left over in the arm directory before the session started
+    def prebuilt(self, name):
+        out = Path(self.tmp.name) / name
+        for lane in "AB":  # a DLL left over in the arm directory before the session started, without a provenance record
             dll = out / "arms" / "n10-shared" / "bin" / matrix.DLLS[lane] / "release" / f"{matrix.DLLS[lane]}.dll"
-            dll.parent.mkdir(parents=True); dll.write_bytes(b"MZ")
-        code, _ = run_matrix(out, VARIANTS["lane-a-single"])
-        self.assertEqual(code, 0)
+            dll.parent.mkdir(parents=True); dll.write_bytes(b"MZ old")
+        return out
+
+    def test_dll_without_provenance_is_rebuilt(self):
+        out = self.prebuilt("prebuilt")
+        code, log = run_matrix(out, VARIANTS["lane-a-single"])
+        self.assertEqual(code, 0, log)
+        self.assertIn("n10-shared benchmarks/Outbox.Comparisons: present but not reusable (no provenance record); rebuilding", log)
+        self.assertNotIn("present, kept", log)
+        code, text = verify(out)
+        self.assertEqual(code, 0, text)
+
+    def test_reused_dll_from_outside_the_session_fails(self):
+        out = self.prebuilt("prebuilt-forced")
+        code, log = run_matrix(out, VARIANTS["lane-a-single"] + ["--force-reuse"])
+        self.assertEqual(code, 0, log)
+        self.assertIn("kept by --force-reuse (no provenance record)", log)
+        rec = json.loads((out / "arms" / "n10-shared" / "provenance-A.json").read_text())
+        self.assertIsNone(rec["inputDigest"]); self.assertIn("forcedReuse", rec)
         code, text = verify(out)
         self.assertEqual(code, 1)
         self.assertIn("reused a DLL ('present, kept')", text)
+
+    # ----- provenance (review finding 5, H7) -----
+    def test_provenance_is_recorded_per_arm_lane_and_run(self):
+        out = self.sessions["b13"]
+        meta = json.loads((out / "session.json").read_text())
+        self.assertEqual(len(meta["provenance"]), 7 * 3)
+        self.assertEqual((meta["source"]["commit"], meta["source"]["sdk"], meta["source"]["dirty"]), ("1" * 40, "11.0.100", False))
+        rec = json.loads((out / "arms" / "n11-shared" / "provenance-B.json").read_text())
+        self.assertEqual(rec["inputs"]["netCoreSdkVersion"], "11.0.100")
+        self.assertIn("-p:OutboxTargetFramework=net11.0", rec["inputs"]["properties"])
+        self.assertIn("Outbox.EndToEnd.dll", rec["outputs"]["dlls"])
+        self.assertIsNotNone(rec["outputs"]["depsJson"])
+        self.assertEqual(meta["provenance"]["n11-shared|B"]["id"], rec["id"])
+        for e in runs_of(out):
+            self.assertEqual(e["provenance"], meta["provenance"][f"{e['build']}|{e['lane']}"]["id"], e["key"])
+            if e["status"] != "incomplete": self.assertTrue(e["runtime"] and e["runtimeVersion"], e["key"])
+        c = next(e for e in runs_of(out) if e["lane"] == "C" and e["arm"] == "n11-shared")
+        self.assertEqual(c["runtimeVersion"], "11.0.0")
+        _, text = verify(out)
+        self.assertIn("- provenance: 21 provenance file(s) match session.json, 21 rehashed against the binaries", text)
+        self.assertIn("- realized runtime and TFM: ", text)
+
+    def test_resume_with_changed_source_is_refused(self):
+        out = self.copy("b13")
+        before = (out / "arms" / "ra-all" / "provenance-A.json").read_text()
+        code, log = run_matrix(out, VARIANTS["b13"], FakeHost(out, commit="2" * 40, diff="diff --git a/x b/x"))
+        self.assertEqual(code, 1, log)
+        self.assertIn("refusing to append to a session built from different inputs", log)
+        self.assertIn("ra-all|A: inputs differ from the session's (commit, dirtyDigest)", log)
+        self.assertEqual((out / "arms" / "ra-all" / "provenance-A.json").read_text(), before)  # nothing rebuilt
+        code, log = run_matrix(out, VARIANTS["b13"] + ["--force-resume"], FakeHost(out, commit="2" * 40))
+        self.assertEqual(code, 0, log)
+        self.assertIn("WARNING provenance (--force-resume)", log)
+        self.assertIn("present but not reusable (inputs differ: commit)", log)
+        meta = json.loads((out / "session.json").read_text())
+        self.assertEqual(len(meta["provenanceForced"]), 1)
+        code, text = verify(out)  # earlier runs keep their (replaced) ids; the rebuilds show as builds done twice
+        self.assertIn("built more than once", text)
+        self.assertNotIn("provenance: 21 provenance file(s) match session.json, 21 rehashed against the binaries, 0/", text)
+
+    def test_sdk_change_is_an_input_change(self):
+        out = self.copy("lane-a-single")
+        code, log = run_matrix(out, VARIANTS["lane-a-single"], FakeHost(out, sdk="11.0.101"))
+        self.assertEqual(code, 1, log)
+        self.assertIn("inputs differ from the session's (netCoreSdkVersion, sdk)", log)
+
+    def test_changed_binary_is_refused(self):
+        out = self.copy("lane-a-single")
+        dll = out / "arms" / "n10-shared" / "bin" / "Outbox.Comparisons" / "release" / "Outbox.Comparisons.dll"
+        dll.write_bytes(b"MZ patched")
+        code, text = verify(out)
+        self.assertEqual(code, 1)
+        self.assertIn("arms/n10-shared lane A: the binaries no longer hash to their provenance record", text)
+        code, log = run_matrix(out, VARIANTS["lane-a-single"])
+        self.assertEqual(code, 1, log)
+        self.assertIn("output hashes differ from", log)
+        self.assertIn("refusing to reuse it", log)
+
+    def test_session_without_provenance_is_not_resumed(self):
+        out = self.copy("lane-a-single")
+        meta = json.loads((out / "session.json").read_text()); meta.pop("provenance"); (out / "session.json").write_text(json.dumps(meta))
+        code, log = run_matrix(out, VARIANTS["lane-a-single"])
+        self.assertEqual(code, 1, log)
+        self.assertIn("the session has runs but session.json stores no provenance", log)
+        code, text = verify(out)
+        self.assertEqual(code, 1)  # its runs carry ids that session.json no longer explains
+        self.assertIn("carry a provenance id, but session.json stores none", text)
+
+    def test_realized_runtime_and_tfm_are_checked_against_the_arm_table(self):
+        out = self.copy("rollforward")
+        e = next(e for e in runs_of(out) if e["arm"] == "n10-bcl@11" and e["lane"] == "A" and e["status"] == "complete")
+        d = verify_arms.local_path(out, e["path"])
+        env = json.loads((d / "environment.json").read_text()); env["runtime"] = ".NET 10.0.15"
+        (d / "environment.json").write_text(json.dumps(env))
+        rec = json.loads((d / "arm.json").read_text())
+        next(a for a in rec["assemblies"] if a["name"] == "Princz.Outbox")["targetFramework"] = ".NETCoreApp,Version=v11.0"
+        (d / "arm.json").write_text(json.dumps(rec))
+        problems, n = verify_arms.check_runtime_and_tfm(out)
+        text = "\n".join(problems)
+        self.assertIn("realized runtime .NET 10.0.15 (major 10), the arm table says .NET 11", text)
+        self.assertIn("runs.jsonl says runtime .NET 11.0.0, the run's own output says .NET 10.0.15", text)
+        self.assertIn("Princz.Outbox targets .NETCoreApp,Version=v11.0, the arm table says net10.0", text)
+        self.assertEqual(n["noTfm"], 0)
 
     def test_soak_cells_outside_a_soak_session_fail(self):
         out = self.copy("lane-b-single")
