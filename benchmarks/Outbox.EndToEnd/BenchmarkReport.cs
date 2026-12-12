@@ -31,6 +31,54 @@ internal static partial class Program
         }
     }
 
+    /// <summary>A measurement boundary: when it was crossed and the process counters read there.</summary>
+    private sealed record ScopeBoundary(long At, RunSnapshot Snapshot)
+    {
+        public static ScopeBoundary Take()
+        {
+            var snapshot = RunSnapshot.Take();
+            return new(Stopwatch.GetTimestamp(), snapshot);
+        }
+    }
+
+    /// <summary>The process counters between two boundaries (review finding 4: load, drain and verification apart).</summary>
+    private sealed record ProcessScope(double Seconds, double CpuMs, long AllocatedBytes, int Gen0, int Gen1, int Gen2,
+        double GcPauseMs, double UserCpuMs, double KernelCpuMs, double JitMs, long JitMethods, long ThreadPoolWorkItems,
+        long LockContentions)
+    {
+        public static ProcessScope Between(ScopeBoundary from, ScopeBoundary to)
+        {
+            var (a, b) = (from.Snapshot, to.Snapshot);
+            return new(Stopwatch.GetElapsedTime(from.At, to.At).TotalSeconds, (b.Cpu - a.Cpu).TotalMilliseconds,
+                b.AllocatedBytes - a.AllocatedBytes, b.Gen0 - a.Gen0, b.Gen1 - a.Gen1, b.Gen2 - a.Gen2,
+                (b.GcPause - a.GcPause).TotalMilliseconds, (b.UserCpu - a.UserCpu).TotalMilliseconds,
+                (b.KernelCpu - a.KernelCpu).TotalMilliseconds, (b.JitTime - a.JitTime).TotalMilliseconds,
+                b.JitMethods - a.JitMethods, b.ThreadPoolWorkItems - a.ThreadPoolWorkItems,
+                b.LockContentions - a.LockContentions);
+        }
+    }
+
+    /// <summary>The report's cpu object, the same shape before and after the scopes were split.</summary>
+    private sealed record CpuWindow(double CpuMs, long AllocatedBytes, double? CpuMicrosecondsPerMessage,
+        double? AllocatedBytesPerMessage, double UserCpuMs, double KernelCpuMs, double JitMs, long JitMethods,
+        long ThreadPoolWorkItems, long LockContentions)
+    {
+        public static CpuWindow Between(RunSnapshot a, RunSnapshot b, int messages) => new((b.Cpu - a.Cpu).TotalMilliseconds,
+            b.AllocatedBytes - a.AllocatedBytes, messages == 0 ? null : (b.Cpu - a.Cpu).TotalMicroseconds / messages,
+            messages == 0 ? null : (double)(b.AllocatedBytes - a.AllocatedBytes) / messages,
+            (b.UserCpu - a.UserCpu).TotalMilliseconds, (b.KernelCpu - a.KernelCpu).TotalMilliseconds,
+            // Tiering inside the window: its share of cpuMs is JIT work, not the steady path.
+            (b.JitTime - a.JitTime).TotalMilliseconds, b.JitMethods - a.JitMethods,
+            b.ThreadPoolWorkItems - a.ThreadPoolWorkItems, b.LockContentions - a.LockContentions);
+    }
+
+    /// <summary>The report's gc object, the same shape before and after the scopes were split.</summary>
+    private sealed record GcWindow(int Gen0, int Gen1, int Gen2, double PauseMs)
+    {
+        public static GcWindow Between(RunSnapshot a, RunSnapshot b) =>
+            new(b.Gen0 - a.Gen0, b.Gen1 - a.Gen1, b.Gen2 - a.Gen2, (b.GcPause - a.GcPause).TotalMilliseconds);
+    }
+
     /// <summary>One second of the measured run, from its start: what was offered, dropped, committed and entered, and the
     /// two latency legs of the messages scheduled (first leg) or committed (second leg) in it.</summary>
     private sealed record StallSecond(int Second, int Offered, int Dropped, int ProducerCommitted, int FirstHandlerEntries,
@@ -39,8 +87,12 @@ internal static partial class Program
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
-        RunSnapshot afterWarmup, RunSnapshot afterFinal, CancellationToken ct)
+        ScopeBoundary start, ScopeBoundary afterDatabaseCheck, ScopeBoundary verificationEnd, CancellationToken ct)
     {
+        // The headline cpu, gc and boxPools figures cover load and drain only (measurementScope). Older reports have no
+        // measurementScope and ended after the database check; the ...IncludingVerification values reproduce that window.
+        var afterWarmup = start.Snapshot;
+        var afterDrain = producerRun.DrainEnd.Snapshot;
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
             || admitted.Any(static row => row.FirstHandlerAt == 0 || row.BusinessCommitAt == 0 || row.AcknowledgedAt == 0))
@@ -177,6 +229,9 @@ internal static partial class Program
             postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
             settings.AsyncCommit,
             postgresDisk,
+            // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
+            // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
+            postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
             // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
             commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
@@ -231,43 +286,35 @@ internal static partial class Program
             insertToBusinessCommitMs = Summarize(results.Select(static row => row.insertToBusinessCommitMs)),
             businessCommitToAcknowledgementMs = Summarize(results.Select(static row => row.businessCommitToAcknowledgementMs)),
             duplicateDeliveriesObservedThroughLastAck = workload.DuplicateDeliveriesObservedThroughLastAck,
-            // Stage 1's shared-pool builder: every pool after the warm-up's database check, after the measured run's
-            // database check, and the measured window's share. Empty when no method uses the builder.
+            // What the process figures below cover. Reports without this field ended them after the database check, so they
+            // also held verification; their values are the ...IncludingVerification ones here.
+            measurementScope = "load+drain",
+            processScopes = new
+            {
+                load = ProcessScope.Between(start, producerRun.LoadEnd),
+                drain = ProcessScope.Between(producerRun.LoadEnd, producerRun.DrainEnd),
+                verification = ProcessScope.Between(producerRun.DrainEnd, verificationEnd)
+            },
+            processScopeBoundaries = "load: measured start to producer done (schedule offered, every admitted group committed); "
+                + "drain: to the last admitted measured settlement, observed in memory; "
+                + "verification: database check (waits for the dispatcher's outcome saves) and the optional probes",
+            // Stage 1's shared-pool builder: every pool after the warm-up's database check, at the end of the drain, and the
+            // load and drain's share. Empty when no method uses the builder.
             boxPools = new
             {
                 afterWarmup = afterWarmup.BoxPools,
-                afterFinal = afterFinal.BoxPools,
-                delta = new BoxPoolSnapshot(
-                    [.. afterFinal.BoxPools.Pools.Select(after =>
-                        Subtract(after, afterWarmup.BoxPools.Pools.FirstOrDefault(before => before.Name == after.Name)))],
-                    Subtract(afterFinal.BoxPools.Total, afterWarmup.BoxPools.Total))
+                afterFinal = afterDrain.BoxPools,
+                delta = Subtract(afterDrain.BoxPools, afterWarmup.BoxPools),
+                afterFinalIncludingVerification = afterDatabaseCheck.Snapshot.BoxPools,
+                deltaIncludingVerification = Subtract(afterDatabaseCheck.Snapshot.BoxPools, afterWarmup.BoxPools)
             },
-            // The measured window's collections and pause time, between the same two points.
-            gc = new
-            {
-                gen0 = afterFinal.Gen0 - afterWarmup.Gen0,
-                gen1 = afterFinal.Gen1 - afterWarmup.Gen1,
-                gen2 = afterFinal.Gen2 - afterWarmup.Gen2,
-                pauseMs = (afterFinal.GcPause - afterWarmup.GcPause).TotalMilliseconds
-            },
+            // The load and drain's collections and pause time, between the same two points.
+            gc = GcWindow.Between(afterWarmup, afterDrain),
+            gcIncludingVerification = GcWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot),
             // The whole process (producers, Npgsql, inbox, consumers, dispatcher) between the same two points, so a change in
             // the publishers alone is diluted by everything else.
-            cpu = new
-            {
-                cpuMs = (afterFinal.Cpu - afterWarmup.Cpu).TotalMilliseconds,
-                allocatedBytes = afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes,
-                cpuMicrosecondsPerMessage = admitted.Length == 0 ? (double?)null
-                    : (afterFinal.Cpu - afterWarmup.Cpu).TotalMicroseconds / admitted.Length,
-                allocatedBytesPerMessage = admitted.Length == 0 ? (double?)null
-                    : (double)(afterFinal.AllocatedBytes - afterWarmup.AllocatedBytes) / admitted.Length,
-                userCpuMs = (afterFinal.UserCpu - afterWarmup.UserCpu).TotalMilliseconds,
-                kernelCpuMs = (afterFinal.KernelCpu - afterWarmup.KernelCpu).TotalMilliseconds,
-                // Tiering inside the window: its share of cpuMs is JIT work, not the steady path.
-                jitMs = (afterFinal.JitTime - afterWarmup.JitTime).TotalMilliseconds,
-                jitMethods = afterFinal.JitMethods - afterWarmup.JitMethods,
-                threadPoolWorkItems = afterFinal.ThreadPoolWorkItems - afterWarmup.ThreadPoolWorkItems,
-                lockContentions = afterFinal.LockContentions - afterWarmup.LockContentions
-            },
+            cpu = CpuWindow.Between(afterWarmup, afterDrain, admitted.Length),
+            cpuIncludingVerification = CpuWindow.Between(afterWarmup, afterDatabaseCheck.Snapshot, admitted.Length),
             arm = ArmCheck.Collect(),
             dispatchTrace = dispatchTrace is null ? null : new
             {
@@ -334,6 +381,10 @@ internal static partial class Program
             Console.Error.WriteLine($"The partial report could not be saved: {outputError.Message}");
         }
     }
+
+    private static BoxPoolSnapshot Subtract(BoxPoolSnapshot after, BoxPoolSnapshot before) => new(
+        [.. after.Pools.Select(pool => Subtract(pool, before.Pools.FirstOrDefault(earlier => earlier.Name == pool.Name)))],
+        Subtract(after.Total, before.Total));
 
     // The counts of the measured phase. A pool first used in it has no earlier record (default, all zero). The peaks count
     // from process start, so they keep the later snapshot's values.
