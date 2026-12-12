@@ -17,7 +17,9 @@ internal static partial class Program
               --producer-batch 100 --producer-business-mode per-message|per-operation
               --producers 1 --offered-rate 0 --producer-queue 256 | --producer-queue-ms N
                 (--producer-queue-ms: a paced run's queue holds N ms of offered groups, rate x N / 1000 / producer batch)
-              --p99-budget-ms 0 --stall-p99-ms 25 --run-timeout-seconds 180 --drain-timeout-seconds 60
+              --p99-budget-ms 0 --stall-p99-ms 25 --durable-p99-budget-ms 100 --run-timeout-seconds 180 --drain-timeout-seconds 60
+                (--durable-p99-budget-ms: a paced run's scheduled-to-business-commit and scheduled-to-settlement p99 budget
+                 for durableScreen; 0 leaves durableScreen out)
               --outbox-layout single|split --outbox-writer array|batch|copy
               --outbox-completion mark-processed|delete-message|delete-inline
               --publish-parallelism 16 --concurrent-batches 1 --batch-size 100
@@ -64,6 +66,9 @@ internal static partial class Program
         public int P99BudgetMilliseconds { get; init; }
         /// <summary>The scheduled-to-producer-commit p99 above which a paced run's report sets stallFlag.</summary>
         public int StallP99Milliseconds { get; init; }
+        /// <summary>The scheduled-to-business-commit and scheduled-to-settlement p99 budget of a paced run's durableScreen;
+        /// 0 disables the screen.</summary>
+        public int DurableP99BudgetMilliseconds { get; init; }
         /// <summary>--producer-queue-ms, when the queue was sized from it; 0 when --producer-queue (or its default) set it.</summary>
         public int ProducerQueueMilliseconds { get; init; }
         public int RunTimeoutSeconds { get; init; }
@@ -162,6 +167,7 @@ internal static partial class Program
                 ProducerQueueMilliseconds = producerQueueMs,
                 P99BudgetMilliseconds = Number("--p99-budget-ms", 0, 0, int.MaxValue),
                 StallP99Milliseconds = Number("--stall-p99-ms", 25, 1, int.MaxValue),
+                DurableP99BudgetMilliseconds = Number("--durable-p99-budget-ms", 100, 0, int.MaxValue),
                 RunTimeoutSeconds = Number("--run-timeout-seconds", 180, 1, 86_400),
                 DrainTimeoutSeconds = Number("--drain-timeout-seconds", 60, 1, 86_400),
                 PublishParallelism = Number("--publish-parallelism", 16, 1, 256),

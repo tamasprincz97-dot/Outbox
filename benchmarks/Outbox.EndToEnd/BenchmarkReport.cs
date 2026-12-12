@@ -147,14 +147,63 @@ internal static partial class Program
         var cohortEntryRate = lastHandler > firstCommit
             ? admitted.Length / Stopwatch.GetElapsedTime(firstCommit, lastHandler).TotalSeconds
             : (double?)null;
+        // The handler-entry screen. Each clause that fails is named in sustainableScreenReasons (review H4); the verdict is
+        // the conjunction of the same clauses as before, so it is unchanged.
         bool? sustainableScreen = null;
+        string[]? sustainableScreenReasons = null;
         if (paced && settings.P99BudgetMilliseconds > 0)
         {
-            sustainableScreen = dropped == 0 && offersInWindow >= workload.Measured.Length * 0.98
-                && windowCommits >= admitted.Length * 0.98 && windowEntries >= windowCommits * 0.98
-                && backlogSlopeFirstHalf <= settings.OfferedRate * 0.01 && backlogSlope <= settings.OfferedRate * 0.01
-                && firstHalf?.EntryLatencyByCommitCohort?.P99 <= settings.P99BudgetMilliseconds
-                && secondHalf?.EntryLatencyByCommitCohort?.P99 <= settings.P99BudgetMilliseconds;
+            var reasons = new List<string>();
+            var budget = settings.P99BudgetMilliseconds;
+            var slopeLimit = settings.OfferedRate * 0.01;
+            if (dropped != 0) reasons.Add($"droppedBeforeCommit: {dropped} > 0");
+            if (!(offersInWindow >= workload.Measured.Length * 0.98))
+                reasons.Add($"offersInWindow: {offersInWindow} < 98% of {workload.Measured.Length} offered");
+            if (!(windowCommits >= admitted.Length * 0.98))
+                reasons.Add($"windowCommits: {windowCommits} < 98% of {admitted.Length} admitted");
+            if (!(windowEntries >= windowCommits * 0.98))
+                reasons.Add($"windowEntries: {windowEntries} < 98% of {windowCommits} window commits");
+            if (!(backlogSlopeFirstHalf <= slopeLimit))
+                reasons.Add($"backlogSlopeFirstHalf: {backlogSlopeFirstHalf:0.##} > {slopeLimit:0.##} msg/s");
+            if (!(backlogSlope <= slopeLimit))
+                reasons.Add($"backlogSlopeSecondHalf: {backlogSlope:0.##} > {slopeLimit:0.##} msg/s");
+            if (!(firstHalf?.EntryLatencyByCommitCohort?.P99 <= budget))
+                reasons.Add($"firstHalfEntryP99: {Describe(firstHalf?.EntryLatencyByCommitCohort?.P99)} > {budget} ms");
+            if (!(secondHalf?.EntryLatencyByCommitCohort?.P99 <= budget))
+                reasons.Add($"secondHalfEntryP99: {Describe(secondHalf?.EntryLatencyByCommitCohort?.P99)} > {budget} ms");
+            sustainableScreenReasons = [.. reasons];
+            sustainableScreen = reasons.Count == 0;
+        }
+
+        // The durable capacity screen (review finding 2): the handler-entry screen stops at handler entry, so a run can pass it
+        // while producer commits lag the schedule by a second. This one ends at the inbox's durable business commit and at
+        // the transport settlement. BusinessCommitAt is taken when the inbox processor has returned after the transaction
+        // holding the business row and the inbox marker committed (and its session was disposed). AcknowledgedAt is taken
+        // when the transport's settlement for that delivery returned: RabbitMQ ack submission, JetStream ack reply, or the
+        // Kafka offset commit that covers it.
+        var scheduledToBusinessCommit = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.BusinessCommitAt))) : null;
+        var scheduledToSettlement = paced
+            ? Summarize(admitted.Select(static row => Elapsed(row.ScheduledAt, row.AcknowledgedAt))) : null;
+        var windowBusinessCommits = (firstHalf?.BusinessCommitted ?? 0) + (secondHalf?.BusinessCommitted ?? 0);
+        var windowSettlements = (firstHalf?.Acknowledged ?? 0) + (secondHalf?.Acknowledged ?? 0);
+        bool? durableScreen = null;
+        string[]? durableScreenReasons = null;
+        if (paced && settings.DurableP99BudgetMilliseconds > 0)
+        {
+            var reasons = new List<string>();
+            var budget = settings.DurableP99BudgetMilliseconds;
+            if (dropped != 0) reasons.Add($"droppedBeforeCommit: {dropped} > 0");
+            if (!(windowBusinessCommits >= windowCommits * 0.98))
+                reasons.Add($"windowBusinessCommits: {windowBusinessCommits} < 98% of {windowCommits} window commits");
+            if (!(windowSettlements >= windowCommits * 0.98))
+                reasons.Add($"windowSettlements: {windowSettlements} < 98% of {windowCommits} window commits");
+            if (!(scheduledToBusinessCommit?.P99 <= budget))
+                reasons.Add($"scheduledToBusinessCommitP99: {Describe(scheduledToBusinessCommit?.P99)} > {budget} ms");
+            if (!(scheduledToSettlement?.P99 <= budget))
+                reasons.Add($"scheduledToSettlementP99: {Describe(scheduledToSettlement?.P99)} > {budget} ms");
+            durableScreenReasons = [.. reasons];
+            durableScreen = reasons.Count == 0;
         }
 
         var stall = MeasureStall(workload.Measured, admitted, startedAt, end, settings, paced);
@@ -254,6 +303,15 @@ internal static partial class Program
             committedToEntryBacklogSlopeInSecondHalf = backlogSlope,
             p99BudgetMs = settings.P99BudgetMilliseconds,
             sustainableScreen,
+            sustainableScreenReasons,
+            // Paced-window durable completions, counted with the same halves as the commits and entries above.
+            windowBusinessCommits = paced ? windowBusinessCommits : (int?)null,
+            windowSettlements = paced ? windowSettlements : (int?)null,
+            scheduledToBusinessCommitMs = scheduledToBusinessCommit,
+            scheduledToSettlementMs = scheduledToSettlement,
+            durableScreenBudgetMs = settings.DurableP99BudgetMilliseconds,
+            durableScreen,
+            durableScreenReasons,
             producerScheduleLagMs = paced
                 ? Summarize(workload.Measured.Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt))) : null,
             scheduledToProducerCommitMs = scheduledToProducerCommit,
@@ -274,6 +332,12 @@ internal static partial class Program
             drainToAcknowledgementMs = Math.Max(0, Elapsed(lastProducerCommit, lastAck)),
             businessCommitted = results.Length,
             businessCommitBoundary = "inbox processor returned after durable commit and session disposal",
+            settlementBoundary = settings.Broker switch
+            {
+                "rabbitmq" or "rabbitmq-amqp10" => "consumer ack submission returned after the durable inbox commit",
+                "jetstream" => "consumer ack reply received after the durable inbox commit",
+                _ => "offset commit covering the message returned after the durable inbox commit"
+            },
             producerMessagesPerSecond = results.Length / Stopwatch.GetElapsedTime(startedAt, lastProducerCommit).TotalSeconds,
             businessCommittedMessagesPerSecond = results.Length / Stopwatch.GetElapsedTime(startedAt, lastBusinessCommit).TotalSeconds,
             ackBoundary = settings.Broker switch
@@ -385,6 +449,8 @@ internal static partial class Program
     private static BoxPoolSnapshot Subtract(BoxPoolSnapshot after, BoxPoolSnapshot before) => new(
         [.. after.Pools.Select(pool => Subtract(pool, before.Pools.FirstOrDefault(earlier => earlier.Name == pool.Name)))],
         Subtract(after.Total, before.Total));
+
+    private static string Describe(double? milliseconds) => milliseconds is { } value ? $"{value:0.###}" : "none";
 
     // The counts of the measured phase. A pool first used in it has no earlier record (default, all zero). The peaks count
     // from process start, so they keep the later snapshot's values.
