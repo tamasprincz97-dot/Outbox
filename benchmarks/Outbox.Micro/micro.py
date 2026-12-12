@@ -103,6 +103,10 @@ ITEMS = {
     "N28": ("Inbox consumer id: a static first-type cache and a string-free first hash", "applied"),
     # B12 (bfc0bd0) shipped DeadlineWait; Direct, an await with no deadline, is the floor (INFORMATIONAL_ARMS).
     "N29": ("AMQP 1.0: a pooled deadline wait instead of Task.WaitAsync and ContinueWith", "applied"),
+    # The review of 2026-12-09's three-arm notifier comparison: Control is the channel notifier before P08 (ab913e8),
+    # WakeEvent the shipped AsyncWakeEvent notifier, DotNext the external control (INFORMATIONAL_ARMS). Pending and
+    # Suspended wakes (one real suspension each) at 1 and 4 lanes, one notifier per lane; B/op is bytes per wake.
+    "N30": ("Notifier: the shipped wake event against the old channel, with DotNext's auto-reset event as control", "applied"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -126,7 +130,8 @@ REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf
                ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny"), ("N28", "Snapshot")}
 # Diagnostic arms: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
 # N29's Direct awaits the send with no deadline: the floor of both waits, not a change anyone would apply.
-INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric"), ("N29", "Direct")}
+# N30's DotNext is the review's external control for the notifier, a package the library does not use.
+INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric"), ("N29", "Direct"), ("N30", "DotNext")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.

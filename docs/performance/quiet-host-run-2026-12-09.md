@@ -14,7 +14,7 @@ From the repository root, in WSL2 Ubuntu (the clone under `$HOME`, for example `
 cd ~/Outbox && git pull                       # the branch with this script
 bash benchmarks/run-quiet-host.sh --dry-run   # read every command first; nothing runs
 bash benchmarks/run-quiet-host.sh --smoke     # about 40 minutes: proves Docker, the SDKs and every stage
-bash benchmarks/run-quiet-host.sh             # the real run, about 16 hours
+bash benchmarks/run-quiet-host.sh             # the real run, about 17 hours
 ```
 
 Results go to `~/quiet-host-runs/<time>` on the Linux file system. The script refuses an `--out` under `/mnt` (the
@@ -34,7 +34,7 @@ analysis and the archive are rebuilt from everything measured so far.
 To split the run over two nights:
 
 ```bash
-bash benchmarks/run-quiet-host.sh --skip matrix    # night 1, about 4.5 hours: preflight, micro, lane B, analysis, archive
+bash benchmarks/run-quiet-host.sh --skip matrix    # night 1, about 5 hours: preflight, micro, lane B, analysis, archive
 bash benchmarks/run-quiet-host.sh --resume         # night 2, about 12 hours: the matrix stage, then analysis and archive again
 ```
 
@@ -69,6 +69,7 @@ bash benchmarks/run-quiet-host.sh --resume         # night 2, about 12 hours: th
 | 1 | `micro-p09-wks`, `-srv` | 20 + 20 min | P09: `LinkedPool` against `BoxPool` and `Lock`+`Stack`, at `Threads` 1, 2, 4 and 8, with the A/A arm. This is the LinkedPool decision (linkedpool-decision-brief-2026-12-09.md) |
 | 1 | `micro-n26-wks`, `-srv` | 65 + 65 min | N26: the RabbitMQ 0.9.1 send lock, with DotNext, `SemaphoreSlim`, `Own` (arm C, D1), `PooledFifo`, and the two `MutexSlim` reference arms (`MutexSlim`, `MutexSlimDirect`), at `Tasks` 1, 4 and 8 and three hold modes |
 | 1 | `micro-deadlinewait-wks`, `-srv` | 10 + 10 min | B12 `DeadlineWait` micro, class `N29_DeadlineWait`: `Task.WaitAsync` with the `ContinueWith` abandon counter (the code before bfc0bd0), its A/A copy, `DeadlineWait`, and a plain await as the floor, each with `RunContinuationsAsynchronously` false and true. The step looks the class up and marks itself `not-available` in a checkout without it |
+| 1 | `micro-n30-wks`, `-srv` | 20 + 20 min | N30, the review's three-arm notifier comparison (`N30_NotifierArms`): the channel notifier before P08 (copied from ab913e8, `Control`), its A/A copy, DotNext.Threading 6.12.1's `AsyncAutoResetEvent` (the external control, reported and not recommended) and the shipped `AsyncWakeEvent` notifier (`WakeEvent`). Already-signaled (`Pending`) and parked (`Suspended`, exactly one real suspension per wake) reads with a cancelable token, at 1 and 4 lanes with one notifier each. B/op is bytes per wake. `micro.py` judges `WakeEvent` against `Control`: ahead in 9 of 10 rounds by at least 3% (dedicated host) and wider than the A/A arm, or level and allocating less, keeps it; behind or allocating more reverts it |
 | 2 | `matrix-main` | 4 h | Lanes A, B and C, all three transports, the seven arms plus `n10-shared#2` in every round (the review guide's design) |
 | 2 | `matrix-null` | 1 h 45 min | A null session, lanes A and B. Every arm label runs the reference build, which measures the rule's false-positive rate |
 | 2 | `matrix-f1-rollforward` | 1 h 15 min | F1, step 1 of N1: the n10 DLLs on .NET 11 (`n10-shared@11`, `n10-bcl@11`) beside the n10 and n11 builds, lanes A and B, NATS and Dekaf |
@@ -78,12 +79,13 @@ bash benchmarks/run-quiet-host.sh --resume         # night 2, about 12 hours: th
 | 4 | `analysis` | 5 min | For each session: `verify_arms.py`, `analyze.py --out` (exact rule) and `reanalyze.py --clean s2c`. Also `micro.py report` for each micro run, and a lane B table that sets this run's `n10-shared` beside the 2026-12-09 snapshot. `verify_arms.py` reads each session's shape from its `session.json` and `matrix.log` (the B13 schedules, arm subsets, `n10-shared#2`, the roll-forward arms, null and soak sessions) and is strict: any mismatch fails the step. `reanalyze.py` prints `not applicable: <reason>` for a section that does not fit a session (no lane B, one arm, a soak session); a section that raises is written as failed, and that fails the step too |
 | 5 | `package` | 5 min | `MANIFEST.md` (commit, SDKs, host, step status and timings) and `<results>.tar.gz` next to the results folder. Arm builds are left out |
 
-The total is about 16 hours, of which the matrix stage takes about 12. The 2026-12-09 matrix session alone took 3 h 40
+The total is about 17 hours, of which the matrix stage takes about 12. The 2026-12-09 matrix session alone took 3 h 40
 min. Each matrix step starts fresh containers (`docker compose down -v`, then `up --wait`, with WAL timing on, as in the
 2026-12-09 session) and stops them afterwards. Micro steps run with the containers stopped.
 
 Not available yet, so listed and not run: B18 `RuntimeAsyncWindowBenchmarks`, the B23 task-like builder probe, and an
-A/A arm for N26. The B12 `DeadlineWait` micro is available now (`N29_DeadlineWait`) and runs in stage 1.
+A/A arm for N26. The B12 `DeadlineWait` micro is available now (`N29_DeadlineWait`) and runs in stage 1, and so does
+the review's three-arm notifier micro (`N30_NotifierArms`).
 `benchmarks/remaining-runs.sh o1|capacity` also waits for a Linux host but is outside this programme.
 
 ## Stopping

@@ -396,6 +396,31 @@ class MicroTests(unittest.TestCase):
         source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "DeadlineWaitBenchmarks.cs").read_text(encoding="utf-8-sig")
         self.assertRegex(source, r"class [A-Za-z0-9_]*DeadlineWait[A-Za-z0-9_]* : MicroBenchmark")
 
+    def test_n30_judges_the_wake_event_against_the_channel_and_reports_dotnext(self):
+        # The review's three arms: WakeEvent (shipped, P08) against the channel notifier; DotNext is the external control.
+        self.assertEqual(micro.ITEMS["N30"][1], "applied")
+        self.assertIn(("N30", "DotNext"), micro.INFORMATIONAL_ARMS)
+        self.assertNotIn("N30", micro.CONTENDED)
+        cases = [f"Lanes={lanes}&Mode={mode}" for lanes in (1, 4) for mode in ("Pending", "Suspended")]
+        benchmarks = [benchmark("N30_NotifierArms", m, v, r, case, allocated=a)
+                      for r in range(1, 11) for case in cases
+                      for m, v, a in (("Control", 1000, 96), ("ControlAgain", 1002, 96), ("DotNext", 900, 0), ("WakeEvent", 850, 0))]
+        rows, failures = self.rows(benchmarks)
+        self.assertEqual({(row.case, row.arm) for row in rows},
+                         {(case.replace("&", ", "), arm) for case in cases for arm in ("DotNext", "WakeEvent")})
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N30 \| Lanes=4, Mode=Suspended \| WakeEvent \|.*\| 96 B to 0 B \|.*\| keep \|")
+        self.assertRegex(text, r"\| N30 \| Lanes=1, Mode=Pending \| DotNext \|.*\| informational: the owner's decision stands \|")
+        # Behind the channel in every round, or allocating more, reverts it.
+        slower = [benchmark("N30_NotifierArms", m, v, r, "Lanes=1&Mode=Suspended", allocated=96)
+                  for r in range(1, 11) for m, v in (("Control", 1000), ("WakeEvent", 1200))]
+        rows, failures = self.rows(slower)
+        self.assertRegex(micro.render(rows, [], failures, "shared"), r"\| N30 \| Lanes=1, Mode=Suspended \| WakeEvent \|.*\| revert \|")
+        # run-quiet-host.sh filters it with '*.N30_*'.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "NotifierArmsBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"public class N30_NotifierArms : MicroBenchmark")
+        self.assertRegex(source, r"\[Params\(1, 4\)\]\s+public int Lanes")
+
     def test_n28_snapshot_is_a_candidate_the_library_does_not_have(self):
         # 497df7a shipped GenericStatic and Direct; the snapshot was rejected, so it is judged as a candidate, never kept.
         self.assertEqual(micro.ITEMS["N28"][1], "applied")

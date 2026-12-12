@@ -8,7 +8,7 @@
 #   bash benchmarks/run-quiet-host.sh --smoke              every stage at its smallest size (about 40 minutes)
 #   bash benchmarks/run-quiet-host.sh --short              the key benchmarks only (about 4.5 hours, an estimate; see
 #                                                          docs/performance/key-benchmarks-2026-12-10.md)
-#   bash benchmarks/run-quiet-host.sh                      the whole programme (about 16 hours)
+#   bash benchmarks/run-quiet-host.sh                      the whole programme (about 17 hours)
 #   bash benchmarks/run-quiet-host.sh --resume             continue the newest run under ~/quiet-host-runs
 #
 # This script only calls the existing harnesses: benchmarks/net11-runtime-async/{matrix,hostprobe,analyze,reanalyze,
@@ -53,6 +53,8 @@ micro-n26-wks|1|micro|65 min|N26 send lock: DotNext, SemaphoreSlim, Own (arm C),
 micro-n26-srv|1|micro|65 min|N26 again with server GC
 micro-deadlinewait-wks|1|micro|10 min|B12 DeadlineWait micro N29 (WaitAsync+ContinueWith, its A/A copy, DeadlineWait, plain-await floor), workstation GC
 micro-deadlinewait-srv|1|micro|10 min|N29 again with server GC
+micro-n30-wks|1|micro|20 min|N30 notifier arms: old channel, DotNext AsyncAutoResetEvent, AsyncWakeEvent; pending and suspended wakes, 1 and 4 lanes, workstation GC, A/A arm
+micro-n30-srv|1|micro|20 min|N30 again with server GC
 matrix-main|2|matrix|4 h|lanes A, B, C, all transports, the seven arms plus n10-shared#2 in every round (the guide's design)
 matrix-null|2|matrix|1 h 45 min|null session, lanes A and B: every arm label runs the reference (false-positive rate of the rule)
 matrix-f1-rollforward|2|matrix|1 h 15 min|F1/N1 step 1: roll-forward arms (n10 DLLs on .NET 11), lanes A and B, NATS and Dekaf
@@ -108,9 +110,9 @@ Recommended (from the repository root, in WSL2 Ubuntu, clone under \$HOME, Docke
   bash benchmarks/run-quiet-host.sh --dry-run        # read what will run
   bash benchmarks/run-quiet-host.sh --smoke          # prove the wiring, about 40 minutes, results in ~/quiet-host-runs/<time>-smoke
   bash benchmarks/run-quiet-host.sh --short          # the key benchmarks only, about 4.5 hours (an estimate)
-  bash benchmarks/run-quiet-host.sh                  # the real run, about 16 hours; Ctrl-C stops cleanly
+  bash benchmarks/run-quiet-host.sh                  # the real run, about 17 hours; Ctrl-C stops cleanly
   bash benchmarks/run-quiet-host.sh --resume         # after a stop, a crash or a reboot: continues where it stopped
-Over two nights: --skip matrix (about 4.5 hours), then --resume (about 12 hours).
+Over two nights: --skip matrix (about 5 hours), then --resume (about 12 hours).
 Then send back the .tar.gz the last line names. Keep the WSL window open all night: a closed window stops the run like
 a Ctrl-C (closing the last one can stop the whole distro); --resume continues it.
 
@@ -144,7 +146,7 @@ Options:
 
 Stages and estimated durations on a 20-processor WSL2 host (the 2026-12-09 matrix session took 3 h 40 min):
 $(steps_table | awk -F'|' '{ printf "  %-24s %-2s %-9s %-12s\n", $1, $2, $3, $4 }')
-  total about 16 hours; the matrix stage alone about 12 hours. --short: about 4.5 hours (an estimate).
+  total about 17 hours; the matrix stage alone about 12 hours. --short: about 4.5 hours (an estimate).
 
 To stop after the current run of a matrix step: touch <out>/2-matrix/<step>/STOP, then --resume later.
 EOF
@@ -586,6 +588,7 @@ micro_filters() {  # micro_filters ITEM: the --filter patterns of an item (two a
       p09) echo '*.P09_*.Control *.P09_*.LinkedPool' ;;
       n26) echo '*.N26_*.Control *.N26_*.MutexSlim *.N26_*.MutexSlimDirect' ;;
       deadlinewait) echo '*DeadlineWait*.Control *DeadlineWait*.DeadlineWait' ;;
+      n30) echo '*.N30_*.Control *.N30_*.WakeEvent' ;;
     esac
   elif [ "$short" = 1 ] && [ "$1" = p09 ]; then
     # Threads 1, 4 and 8, every arm; the globs match the full case name "...P09_IntrusivePool.Control(Threads: 1, ...)",
@@ -594,6 +597,7 @@ micro_filters() {  # micro_filters ITEM: the --filter patterns of an item (two a
   else
     case $1 in
       p08) echo '*.P08_*' ;; p09) echo '*.P09_*' ;; n26) echo '*.N26_*' ;; deadlinewait) echo '*DeadlineWait*' ;;
+      n30) echo '*.N30_*' ;;
     esac
   fi
 }
@@ -929,7 +933,7 @@ if ! selected preflight && [ "$resume" = 0 ] && [ "$dry" = 0 ]; then
 fi
 
 run_step preflight step_preflight
-for item in p08 p09 n26 deadlinewait; do
+for item in p08 p09 n26 deadlinewait n30; do
   for gc in wks srv; do run_step "micro-$item-$gc" step_micro "$item" "$gc"; done
 done
 for step in matrix-main matrix-null matrix-f1-rollforward matrix-f1-tier-on matrix-f1-pgo-off matrix-f1-tier-off matrix-servergc laneb-notifier; do
