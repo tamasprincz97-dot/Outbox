@@ -40,8 +40,8 @@ class FakeHost:
     """subprocess.run for matrix.py. screen_fail(t, rate, arm) and disturb(t, rate, arm, attempt) shape lane B;
     stop_after makes the session find OUT/STOP after that many lane runs."""
 
-    def __init__(self, out, screen_fail=None, disturb=None, stop_after=None):
-        self.out, self.runs = Path(out), 0
+    def __init__(self, out, screen_fail=None, disturb=None, stop_after=None, durable=True):
+        self.out, self.runs, self.durable = Path(out), 0, durable
         self.screen_fail = screen_fail or (lambda t, rate, arm: False)
         self.disturb = disturb or (lambda t, rate, arm, attempt: False)
         self.stop_after = stop_after
@@ -131,6 +131,15 @@ class FakeHost:
                 "measuredFirstHalf": half, "measuredSecondHalf": half, "committedToEntryBacklogSlopeInFirstHalf": 0.0,
                 "committedToEntryBacklogSlopeInSecondHalf": 0.0, "inboxGroupHistogram": [{"size": 4, "count": 400}, {"size": 8, "count": 100}],
                 "commitsPerMessage": 0.105, "producerScheduleLagMs": {"p99": 1.0}, "stallFlag": False}
+        if self.durable:  # the harness after review findings 2 and 4: durable gate, measurement scope, WAL ratio
+            data["postgresDisk"]["walSyncTimeRatio"] = 0.42
+            data.update(measurementScope="load+drain", processScopes={"load": {}, "drain": {}, "verification": {}},
+                        durableScreen=not fail, durableScreenBudgetMs=100,
+                        sustainableScreenReasons=["handler p99 40 ms > budget"] if fail else [],
+                        durableScreenReasons=["business commit p99 1171.0 ms > 100 ms"] if fail else [],
+                        scheduledToBusinessCommitMs={"p50": 4.0, "p95": 9.0, "p99": 1171.0 if fail else 12.0, "max": 2000.0},
+                        scheduledToSettlementMs={"p50": 5.0, "p95": 10.0, "p99": 1250.0 if fail else 14.0, "max": 2100.0},
+                        windowBusinessCommits=19000 if fail else 20000, windowSettlements=18990 if fail else 20000)
         report.write_text(json.dumps({"report": data, "dispatchTrace": None}))
         return result(0)
 
@@ -387,6 +396,37 @@ class SessionTests(unittest.TestCase):
         rows = [l for l in text.splitlines() if l.startswith("| 20") and "| amqp10 | 3000 | 2500 |" in l]
         self.assertEqual(len(rows), 2, text)  # the two reference failures that triggered it
         self.assertTrue(all("round" in r for r in rows))
+
+    def test_reanalyze_prints_screen_failure_reasons(self):
+        _, text, _ = reanalyze_run(self.sessions["b13"], "--only", "1")
+        self.assertIn("### Screen failures with their reasons (reports with the durable gate)", text)
+        rows = [l for l in text.splitlines() if "business commit p99 1171.0 ms > 100 ms" in l]
+        self.assertTrue(rows and all("| FAIL | FAIL | 1171.0 | 1250.0 | 19000 / 18990 |" in r for r in rows), rows)
+
+    def test_analyze_reads_the_new_harness_fields(self):
+        import analyze
+        data = analyze.load(self.sessions["b13"])
+        s = data["B"]["amqp10"]["rounds"]["n11-shared"][1]
+        self.assertEqual((s["measurementScope"], s["durableScreen"], s["durableP99"], s["walSyncTimeRatio"]), ("load+drain", True, 12.0, 0.42))
+        res = analyze.analyze(data, "exact", "s2c")
+        r = res[("C1", "amqp10", "B.durableScreenFail")]
+        self.assertEqual((r["failsArm"], r["failsAgainst"], r["n"]), (0, 0, 7))
+        text = analyze.report(self.sessions["b13"], data, res, "exact", "s2c")
+        self.assertIn("- Lane B measurement scope: amqp10 load+drain", text)
+        self.assertIn("A alloc B/dispatch, batch 1 (info)", text)
+
+    def test_analyze_refuses_a_session_mixing_scopes(self):
+        import analyze
+        out = self.copy("b13")
+        runs = runs_of(out)
+        e = next(e for e in runs if e["lane"] == "B" and e["arm"] == "n11-shared" and e["phase"] == "round" and e["rate"] == 2500 and e["final"])
+        p = verify_arms.local_path(out, e["path"])  # one run from a harness before the scope change
+        d = json.loads(p.read_text()); d["report"].pop("measurementScope"); p.write_text(json.dumps(d))
+        for x in (e["summary"], e["raw"]): x.pop("measurementScope")
+        (out / "runs.jsonl").write_text("".join(json.dumps(x) + "\n" for x in runs))
+        res = analyze.analyze(analyze.load(out), "plan", "none")
+        self.assertEqual(res[("C1", "amqp10", "B.p99")]["verdict"], "scope mismatch")
+        self.assertEqual(analyze.q1(res, "amqp10", "plan")[0], "inconclusive")
 
     def test_reanalyze_lane_c_pairs_with_roll_forward_and_null_labels(self):
         pairs = reanalyze.lane_c_pairs(self.sessions["rollforward"])

@@ -565,7 +565,18 @@ def summarize_b(data):
             "inboxMeanGroup": inbox_mean_group(data), "commitsPerMessage": data.get("commitsPerMessage"),
             "stallFlag": data.get("stallFlag"),
             "stall": {k: v for k, v in stall.items() if not isinstance(v, (list, dict))} or None,
-            "pools": ((data.get("boxPools") or {}).get("delta") or {}).get("pools")}
+            "pools": ((data.get("boxPools") or {}).get("delta") or {}).get("pools"),
+            # review finding 4: a ratio of cumulative WAL sync time to load time (walSyncTimeShare before the rename)
+            "walSyncTimeRatio": disk["walSyncTimeRatio"] if "walSyncTimeRatio" in disk else disk.get("walSyncTimeShare"),
+            # review finding 2: the durable capacity gate, beside the handler-entry screen (None on older reports)
+            "durableScreen": data.get("durableScreen"), "durableScreenReasons": data.get("durableScreenReasons"),
+            "sustainableScreenReasons": data.get("sustainableScreenReasons"),
+            "durableP99": (data.get("scheduledToBusinessCommitMs") or {}).get("p99"),
+            "settlementP99": (data.get("scheduledToSettlementMs") or {}).get("p99"),
+            "windowBusinessCommits": data.get("windowBusinessCommits"), "windowSettlements": data.get("windowSettlements"),
+            "durableScreenBudgetMs": data.get("durableScreenBudgetMs"),
+            # review finding 4: what the CPU/alloc window covers; absent = load+drain+verification (analyze.LEGACY_SCOPE)
+            "measurementScope": data.get("measurementScope")}
 
 
 def producer_queue(rate, batch=PRODUCER_BATCH, seconds=QUEUE_SECONDS):

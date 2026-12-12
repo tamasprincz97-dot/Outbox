@@ -7,8 +7,7 @@
 The data tests read the committed snapshot docs/performance/data/net11-runtime-async-2026-12-09/ and must never
 write into it; the snapshot tests check that too.
 """
-import io, json, random, statistics, subprocess, sys, unittest
-from contextlib import redirect_stdout
+import json, statistics, subprocess, sys, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -203,10 +202,35 @@ class SnapshotInvariantTests(unittest.TestCase):
 @unittest.skipUnless(SNAPSHOT.exists() and TABLES.exists(), "snapshot not present")
 class AnalyzeTests(unittest.TestCase):
     def test_plan_rule_reproduces_committed_tables_from_line_2(self):
+        """The committed tables, apart from the intentional changes of the independent review (finding 1, H1, first
+        action 1): the binary screen rows, the new rows (durable screen, batch 1, scope), the rule text, the notes on
+        the Q1/Q2 lines, Q1 amqp10 (blocked by n11-shared's 3/7 screen failures) and the sections after lane C."""
         code, out, err = run_script("analyze.py", "--rule", "plan", "--no-write", SNAPSHOT)
         self.assertEqual(code, 0, err)
         want = TABLES.read_text().splitlines()[1:]
-        self.assertEqual(out.splitlines()[1:len(want) + 1], want)
+        got = out.splitlines()[1:]
+        got = got[:got.index("## Lane B screen outcomes (final rate, rounds and A/A; never filtered)") - 1]
+        screen_got = [l for l in got if "| B screen failures |" in l]
+        got = [l for l in got if "| B durable screen failures |" not in l and "batch 1 (info) |" not in l
+               and not l.startswith("- Lane B measurement scope:")]
+        notes = ("; not recorded in this session: B durable screen failures",)
+        normalized = []
+        for l in got:
+            if l.startswith("Rule:"): l = l[:l.index(" Binary guards")]
+            for n in notes: l = l.replace(n, "")
+            if l.startswith("- ") and "; scope: batch 100;" in l:
+                head, _, rest = l.partition("; scope: batch 100;")
+                l = head + "".join("; " + part for part in rest.split("; ")[1:])
+            normalized.append(l)
+        amqp_q1 = next(l for l in normalized if l.startswith("- amqp10: **do not adopt**; median saving 262.2"))
+        self.assertTrue(amqp_q1.endswith("; guard rails regress: B screen failures (n11-shared 3/7, n11-bcl 0/7 matched rounds)"), amqp_q1)
+        normalized[normalized.index(amqp_q1)] = "- amqp10: **adopt**; median saving 262.2 B/msg (rule >= 50), noise 4.7, 7/7 pairs save"
+        keep = lambda ls: [l for l in ls if "| B screen failures |" not in l]
+        self.assertEqual(keep(normalized), keep(want))
+        # the screen rows: failure counts over matched rounds instead of a median effect against an A/A noise floor
+        self.assertEqual(len(screen_got), 15)
+        self.assertEqual([l.split(" | ")[2] for l in screen_got][:3], ["fails 3/7 vs 0/7", "fails 0/7 vs 0/7", "fails 0/7 vs 1/7"])
+        self.assertTrue(screen_got[0].endswith("| REGRESSES (blocks) |"))
 
     def test_title_names_the_directory_not_the_absolute_path(self):
         code, out, _ = run_script("analyze.py", "--no-write", SNAPSHOT)

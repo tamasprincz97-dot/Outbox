@@ -31,8 +31,8 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stats  # noqa: E402
-from analyze import (ARMS, COMPARISONS, METRICS, RULES, TRANSPORTS, ROUNDS, b_runs, disturbed, load, local_path,  # noqa: E402
-                     run_id, value)
+from analyze import (ARMS, BINARY, COMPARISONS, METRICS, RULES, TRANSPORTS, ROUNDS, b_runs, disturbed, load, local_path,  # noqa: E402
+                     run_id, scope_error, value)
 
 REFERENCE = "n10-shared"
 REFERENCE_ARMS = (REFERENCE, "n10-shared#2")
@@ -142,6 +142,18 @@ def section1(runs, data):
                  f"{num(r['p99'], '.1f')} | {num(r['producerCommitP99'], '.1f')} | {r['dropped']} | "
                  f"{num(r['firstHalfP99'], '.1f')} / {num(r['secondHalfP99'], '.1f')} | "
                  f"{num(r['scheduleLagP99'], '.1f')} | {num(r['msPerWalSync'], '.2f')} |")
+    reasoned = [r for r in runs if (r.get("screen") is False or r.get("durableScreen") is False)
+                and (r.get("durableScreen") is not None or r.get("sustainableScreenReasons") is not None or r.get("durableScreenReasons") is not None)]
+    if reasoned:  # reports with the durable gate (review finding 2); older reports print nothing here
+        L += ["", "### Screen failures with their reasons (reports with the durable gate)", "",
+              "| Run | Transport | Rate | Phase | Arm | Sustainable | Durable | Durable p99 | Settlement p99 | Window commits / settlements | Reasons |",
+              "| --- |" + " --- |" * 10]
+        pf = lambda v: "-" if v is None else "pass" if v else "FAIL"
+        for r in reasoned:
+            why = list(r.get("sustainableScreenReasons") or []) + list(r.get("durableScreenReasons") or [])
+            L.append(f"| {r['run']} | {r['transport']} | {r['rate']} | {r['phase']}{r['slot']} | {r['arm']} | {pf(r.get('screen'))} | "
+                     f"{pf(r.get('durableScreen'))} | {num(r.get('durableP99'), '.1f')} | {num(r.get('settlementP99'), '.1f')} | "
+                     f"{num(r.get('windowBusinessCommits'), 'd')} / {num(r.get('windowSettlements'), 'd')} | {'; '.join(map(str, why)) or '-'} |")
     walled = [r for r in runs if r["msPerWalSync"] is not None]
     if not walled:
         L += ["", "ms/WAL sync: " + na("no run reports msPerWalSync")]
@@ -221,8 +233,12 @@ def section2(data):
         for t in TRANSPORTS:
             for lane, metric, label, _, _ in METRICS:
                 d = data.get(lane, {}).get(t)
-                if metric == "screenFail" or not d: continue
+                # binary guards are analyze.py's (never filtered); batch-1 rows are section 4b's
+                if metric in BINARY or metric.startswith("b1") or not d: continue
                 if cid.startswith("ra-all") and metric != "allocBytesPerMsg": continue
+                err = scope_error(d, arm, against, lane)
+                if err:
+                    L.append(f"| {t} | {label} | refused: {err} | | | | | | refused | | | | | | - | - |"); continue
                 allp, _ = pairs(d, arm, against, metric, False)
                 if lane == "A":
                     clean = "(not filtered) | | | | | | - | -"

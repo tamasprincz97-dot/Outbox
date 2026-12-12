@@ -19,7 +19,6 @@ Two groups and models:
 A percentile bootstrap of the median at n = 7 covers 87.5%, not 95% (review N2); nothing here resamples.
 """
 import math, statistics
-from itertools import combinations
 
 MIN_LEVEL = 0.90  # below this achieved level an interval is printed as "n too small"
 
