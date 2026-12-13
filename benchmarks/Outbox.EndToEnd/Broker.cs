@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Threading.Channels;
 using Princz.Outbox.Transport.RabbitMq;
 using Princz.Outbox.Transport.RabbitMqAmqp10;
@@ -120,6 +121,8 @@ internal static partial class Program
         Func<TDelivery, bool, CancellationToken, ValueTask> settle, TaskCompletionSource failure, CancellationToken token) =>
         Enumerable.Range(0, settings.Consumers).Select(_ => Task.Run(async () =>
         {
+            // --inbox-linger-ms: one timer per worker, re-armed per wait, so lingering allocates nothing per group.
+            CancellationTokenSource? linger = null;
             try
             {
                 var group = new List<Observation>(settings.InboxBatch);
@@ -128,14 +131,44 @@ internal static partial class Program
                 {
                     group.Clear();
                     deliveries.Clear();
-                    while (group.Count < settings.InboxBatch && pending.TryRead(out var item))
-                    {
-                        group.Add(item.Row);
-                        deliveries.Add(item.Delivery);
-                    }
-
+                    TakeQueued();
                     if (group.Count == 0)
                         continue;
+
+                    // Without a linger, a group is whatever is queued at this instant, so its size follows runtime timing
+                    // (review N8). With one, the worker waits up to the linger after its first delivery to fill the group.
+                    if (settings.InboxLingerMilliseconds > 0 && group.Count < settings.InboxBatch)
+                    {
+                        var lingerEnd = Stopwatch.GetTimestamp()
+                            + settings.InboxLingerMilliseconds * Stopwatch.Frequency / 1000;
+                        while (group.Count < settings.InboxBatch)
+                        {
+                            var remaining = Stopwatch.GetElapsedTime(Stopwatch.GetTimestamp(), lingerEnd);
+                            if (remaining <= TimeSpan.Zero)
+                                break;
+                            linger ??= CancellationTokenSource.CreateLinkedTokenSource(token);
+                            linger.CancelAfter(remaining);
+                            bool more;
+                            try { more = await pending.WaitToReadAsync(linger.Token); }
+                            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                            {
+                                // The linger ran out; a cancelled source cannot be reset, so the next wait takes a new one.
+                                linger.Dispose();
+                                linger = null;
+                                break;
+                            }
+
+                            if (!linger.TryReset())
+                            {
+                                linger.Dispose();
+                                linger = null;
+                            }
+
+                            if (!more)
+                                break;
+                            TakeQueued();
+                        }
+                    }
 
                     await workload.HandleAsync(services, group, token);
                     for (var index = 0; index < group.Count; index++)
@@ -147,9 +180,19 @@ internal static partial class Program
                             workload.Acknowledged(row);
                     }
                 }
+
+                void TakeQueued()
+                {
+                    while (group.Count < settings.InboxBatch && pending.TryRead(out var item))
+                    {
+                        group.Add(item.Row);
+                        deliveries.Add(item.Delivery);
+                    }
+                }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception ex) { failure.TrySetException(ex); }
+            finally { linger?.Dispose(); }
         }, CancellationToken.None)).ToArray();
 
     private static async Task CleanUpBrokerAsync(string operation, Func<CancellationToken, Task> cleanup)

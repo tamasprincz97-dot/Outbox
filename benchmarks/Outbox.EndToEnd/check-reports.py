@@ -1,0 +1,73 @@
+"""Run against disposable PostgreSQL and RabbitMQ services. See README.md."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+DLL = Path(__file__).resolve().parent / "bin/Release/net10.0/Outbox.EndToEnd.dll"
+
+
+class ReportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not DLL.is_file():
+            raise RuntimeError("Build Outbox.EndToEnd in Release first")
+        if not all(os.getenv(key) for key in ("OUTBOX_COMPARISON_CONNECTION", "OUTBOX_COMPARISON_AMQP")):
+            raise RuntimeError("Explicitly select disposable PostgreSQL and AMQP services")
+
+    def run_case(self, messages=16, asynchronous=False, unavailable=False):
+        env = dict(os.environ, OUTBOX_BENCHMARK_SOURCE_COMMIT="smoke")
+        if unavailable:
+            env["OUTBOX_COMPARISON_AMQP"] = "amqp://127.0.0.1:1/"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result.json"
+            # Two full batches settle. An optional last message waits longer than the drain deadline.
+            command = ["dotnet", str(DLL), "--broker", "rabbitmq-amqp10", "--messages", str(messages),
+                       "--warmup", "8", "--producer-batch", "8", "--inbox-batch", "8", "--consumers", "1",
+                       "--inbox-linger-ms", "10000", "--drain-timeout-seconds", "4", "--offered-rate", "50",
+                       "--p99-budget-ms", "100", "--async-commit", str(int(asynchronous)), "--output", str(output)]
+            result = subprocess.run(command, cwd=directory, env=env, timeout=90, capture_output=True, text=True)
+            partial = unavailable or messages == 17
+            self.assertEqual(result.returncode != 0, partial, result.stderr[-1000:])
+            if partial:
+                self.assertFalse(output.exists())
+                output = Path(str(output) + ".incomplete.json")
+            self.assertTrue(output.exists(), result.stderr[-1000:])
+            report = json.loads(output.read_text(encoding="utf-8"))["report"]
+            self.assertEqual(report["sourceCommit"], "smoke")
+            return report
+
+    def test_completed(self):
+        report = self.run_case()
+        self.assertEqual(report["measurementScope"], "load+drain")
+        scopes = report["processScopes"]
+        self.assertIn("verification", scopes)
+        self.assertEqual(report["cpu"]["allocatedBytes"],
+                         scopes["load"]["allocatedBytes"] + scopes["drain"]["allocatedBytes"])
+        self.assertTrue(report["scheduledToBusinessCommitMs"])
+        self.assertTrue(report["scheduledToSettlementMs"])
+        self.assertEqual(report["durableScreenStatus"], "evaluated")
+        self.assertIs(report["durableScreen"], not report["durableScreenReasons"])
+
+    def test_asynchronous_commit(self):
+        report = self.run_case(asynchronous=True)
+        self.assertEqual(report["durableScreenStatus"], "not-applicable-async-commit")
+        self.assertIsNone(report.get("durableScreen"))
+
+    def test_partial_drain(self):
+        report = self.run_case(messages=17)
+        self.assertEqual(report["incompleteReason"], "workloadDeadline")
+        self.assertEqual(report["workloadDeadline"], {"phase": "drain", "seconds": 4, "settled": 16, "unfinished": 1})
+
+    def test_unavailable_broker(self):
+        report = self.run_case(unavailable=True)
+        self.assertEqual(report["incompleteReason"], "error")
+        self.assertIn("BrokerUnreachable", report["errorType"])
+        self.assertIsNone(report.get("workloadDeadline"))
+
+
+if __name__ == "__main__":
+    unittest.main()
