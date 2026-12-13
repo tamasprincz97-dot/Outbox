@@ -92,6 +92,8 @@ param(
     [int] $InMemoryRate = 6000,
     # One PostgreSQL server per phase, as before 2026-12-09, in place of a recreated one before every run.
     [switch] $SharedServer,
+    # One paced Dispatch control and one small burst per Kafka client on fresh in-memory servers.
+    [switch] $Pilot,
     # Prints every arm without building, starting a service or running anything.
     [switch] $PlanOnly
 )
@@ -101,6 +103,14 @@ $ErrorActionPreference = 'Stop'
 $Phase = @($Phase -split ',' | ForEach-Object Trim | Where-Object { $_ })
 $unknown = @($Phase | Where-Object { $_ -notin 'Tests', 'Preflight', 'Smoke', 'Ladder', 'Dispatch', 'Producer', 'Topology', 'Tuning', 'Kafka', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
 if ($unknown.Count) { throw "Unknown phase: $($unknown -join ', '). Use Tests, Preflight, Smoke, Ladder, Dispatch, Producer, Topology, Tuning, Kafka, DiskProof, MemoryLadder, DispatchCheck or Readiness." }
+if ($Pilot) {
+    if (-not $InMemory -or $SharedServer) { throw '-Pilot requires -InMemory with fresh servers.' }
+    if (-not $PSBoundParameters.ContainsKey('Phase')) { $Phase = 'Preflight', 'Dispatch', 'Kafka' }
+    if (@($Phase | Where-Object { $_ -notin 'Preflight', 'Dispatch', 'Kafka' }).Count) {
+        throw '-Pilot only supports Preflight, Dispatch and Kafka.'
+    }
+    if (-not $PSBoundParameters.ContainsKey('WindowSeconds')) { $WindowSeconds = 10 }
+}
 $diskOnly = @($Phase | Where-Object { $_ -in 'Ladder', 'DiskProof', 'MemoryLadder', 'DispatchCheck', 'Readiness' })
 if ($InMemory -and $diskOnly.Count) {
     throw "-InMemory cannot run $($diskOnly -join ', '): those phases choose their own server or must run on disk. Name the phases in -Phase."
@@ -132,11 +142,14 @@ $pgVariant = 'ordinary'
 # ordinary or rabbitmem (compose.rabbitmem.yml); only MemoryLadder and -InMemory change it.
 $rabbitVariant = 'ordinary'
 # The tmpfs server and in-memory broker of MemoryLadder and -InMemory. compose.tmpfs.yml reads the variables; they are
-# restored on exit, so DiskProof's tmpfs server keeps its own defaults. The RabbitMQ figure is the mem_limit in
-# compose.rabbitmem.yml; keep them in step. Kafka has no limit: 1 GiB stands for its 512 MB heap and the JVM.
+# restored on exit, so DiskProof's tmpfs server keeps its own defaults. The RabbitMQ container limit stays at 6 GiB.
+# Reserve 2 GiB for its normal workload and use the full limit when usage reaches that budget or cannot be read.
+# Kafka has no limit: 1 GiB stands for its 512 MB heap and JVM overhead.
 $memoryPgLimitGB = 14
+$memoryRabbitGB = 2
 $memoryRabbitLimitGB = 6
 $memoryKafkaGB = 1
+$kafkaBurstMessages = if ($Pilot) { 2000 } else { 20000 }
 $memoryEnv = [ordered] @{ PG_TMPFS_SIZE = '12g'; PG_MEM_LIMIT = "$($memoryPgLimitGB)g"; PG_MAX_WAL_SIZE = '16GB' }
 # -InMemory -SharedServer keeps one tmpfs server for a whole phase, where 16GB of WAL cannot fit 12g; the 4GB of
 # compose.tmpfs.yml does, at the cost of a checkpoint inside most runs. A server per run keeps 16GB, as MemoryLadder.
@@ -252,35 +265,38 @@ function Set-PgVariant([string] $variant, [switch] $Settle) {
     }
 }
 
-# New-TmpfsServer calls this after the fresh tmpfs server starts, Start-InMemoryPhase before each phase. The required
-# memory is the headroom the containers have left under their memory limits (PG_MEM_LIMIT for the tmpfs server,
-# RabbitMQ's in compose.rabbitmem.yml, Kafka's while it runs) and 3 GiB for the harness; MemAvailable already excludes
-# what they use. A full tmpfs crashes PostgreSQL, so too little memory stops the phase. A container sees the Docker
-# VM's /proc/meminfo, on Windows and on Linux alike; its own use is the cgroup v2 memory.current.
+# Check after PostgreSQL starts, so MemAvailable and the cgroup readings describe the servers for this run.
+# Subtract existing container use from the budget, since MemAvailable already accounts for it. Keep 3 GiB for
+# the harness and record its current working set to help diagnose refusals.
 function Assert-TmpfsMemory {
-    $limits = [ordered] @{ 'outbox-comparisons-pg' = $memoryPgLimitGB; 'outbox-comparisons-rabbit' = $memoryRabbitLimitGB }
+    $limits = [ordered] @{ 'outbox-comparisons-pg' = $memoryPgLimitGB; 'outbox-comparisons-rabbit' = $memoryRabbitGB }
     if (-not $kafkaStopped) { $limits['outbox-comparisons-kafka'] = $memoryKafkaGB }
     if ($PlanOnly) {
         $all = ($limits.Values | Measure-Object -Sum).Sum + 3
-        Write-Host "plan  check that the Docker VM has $all GiB available"
+        Write-Host "plan  check fresh PostgreSQL after recreate: $all GiB normal budget before subtracting container use"
         return
     }
     $required = 3GB
     $parts = foreach ($container in $limits.Keys) {
         # A missing or unreadable value counts as no use, which asks for the whole limit.
         $current = docker exec $container cat /sys/fs/cgroup/memory.current 2>$null
-        $used = if ($LASTEXITCODE -eq 0 -and "$current" -match '^\s*(\d+)\s*$') { [long] $Matches[1] } else { 0 }
-        $required += [math]::Max([long] 0, $limits[$container] * 1GB - $used)
-        "$container $($limits[$container]) GiB limit, $([math]::Round($used / 1GB, 1)) GiB used"
+        $known = $LASTEXITCODE -eq 0 -and "$current" -match '^\s*(\d+)\s*$'
+        $used = if ($known) { [long] $Matches[1] } else { 0 }
+        $budget = $limits[$container]
+        if ($container -eq 'outbox-comparisons-rabbit' -and (-not $known -or $used -ge $budget * 1GB)) {
+            $budget = $memoryRabbitLimitGB
+        }
+        $required += [math]::Max([long] 0, $budget * 1GB - $used)
+        "$container $budget GiB budget, $([math]::Round($used / 1GB, 2)) GiB accounted"
     }
     $line = docker exec outbox-comparisons-pg grep '^MemAvailable:' /proc/meminfo
     if ($LASTEXITCODE -or "$line" -notmatch '(\d+)\s*kB') { throw 'Could not read MemAvailable of the Docker VM.' }
     $available = [long] $Matches[1] * 1KB
-    if ($available -lt $required) {
-        throw ("The Docker VM has $([math]::Round($available / 1GB, 1)) GiB available; the containers' remaining headroom " +
-            "($($parts -join '; ')) and 3 GiB for the harness need $([math]::Round($required / 1GB, 1)) GiB. Give the VM " +
-            'more memory (on WSL: memory= in .wslconfig) and run again.')
-    }
+    $workingSet = (Get-Process -Id $PID).WorkingSet64
+    $details = ('{0:N2} GiB available, {1:N2} GiB required, runner working set {2:N2} GiB ({3}; 3 GiB for the harness)' -f
+        ($available / 1GB), ($required / 1GB), ($workingSet / 1GB), ($parts -join '; '))
+    if ($available -lt $required) { throw "Docker VM memory check refused: $details." }
+    Write-Host "Docker VM memory check passed: $details."
 }
 
 # Recreates the rabbit service as the ordinary broker or with compose.rabbitmem.yml. The service has no health check, so
@@ -364,14 +380,32 @@ function Get-TmpfsUse {
     [int] $Matches[1]
 }
 
-# -InMemory: the capacity check on what the previous phase left (a fresh server reads almost 0 %), then a fresh tmpfs
-# server for this phase, or with a server per run the memory check and the variant, recorded for the rows and the
-# restore. A failure or a capacity stop ends the session; its finally restores the ordinary servers.
 function Start-InMemoryPhase([string] $phaseName) {
     if (-not $InMemory) { return }
     try {
-        if ($pgVariant -eq 'tmpfs') { Assert-TmpfsRoom }
-        if ($SharedServer) { New-TmpfsServer } else { Assert-TmpfsMemory; $script:pgVariant = 'tmpfs' }
+        if ($SharedServer) {
+            if ($pgVariant -eq 'tmpfs') { Assert-TmpfsRoom }
+            New-TmpfsServer
+            return
+        }
+
+        # Size the fresh server from the largest cohort in this phase. At 360,000 events the previous run used
+        # about 7 GiB of tmpfs; 10 GiB allows for growth and the container limit leaves room for shared buffers.
+        $cohort = [long] $comparisonRate * $WindowSeconds
+        if ($phaseName -eq 'dispatch' -and -not $Pilot) { $cohort = [math]::Max($cohort, 1500L * $WindowSeconds) }
+        if ($phaseName -eq 'kafka') {
+            $cohort = if ($Pilot) { $kafkaBurstMessages } else { [math]::Max($kafkaBurstMessages, 1500L * $WindowSeconds) }
+        }
+        $tmpfsGB = if ($phaseName -eq 'kafka' -and $cohort -le 180000) { 6 }
+            elseif ($cohort -le 360000) { 10 } else { 12 }
+        $script:memoryPgLimitGB = $tmpfsGB + 2
+        $env:PG_TMPFS_SIZE = "$($tmpfsGB)g"
+        $env:PG_MEM_LIMIT = "$($memoryPgLimitGB)g"
+        # Save the variant for cleanup and reporting. The matrix hook runs in the matrix script's scope.
+        $script:pgVariant = 'tmpfs'
+        Write-Host "[$phaseName] PostgreSQL tmpfs $tmpfsGB GiB, container limit $memoryPgLimitGB GiB"
+        # A previous phase's server may still hold data. Only the per-run check can admit or refuse a fresh server.
+        if ($PlanOnly) { Assert-TmpfsMemory }
     } catch { Add-Failure "InMemory $phaseName" $_.Exception.Message; throw }
 }
 
@@ -386,9 +420,15 @@ function Assert-TmpfsRoom {
 function Build-Snapshot {
     # A private copy of the Release output, so a rebuild in the checkout cannot change the binary mid-session.
     $artifacts = Join-Path $RunRoot 'build'
-    git -C $repo rev-parse HEAD > (Join-Path $RunRoot 'build-head.txt')
-    git -C $repo status --short > (Join-Path $RunRoot 'build-status.txt')
-    dotnet build (Join-Path $PSScriptRoot 'Outbox.EndToEnd.csproj') -c Release --nologo --artifacts-path $artifacts *> (Join-Path $RunRoot 'build.log')
+    $head = git -C $repo rev-parse HEAD
+    if ($LASTEXITCODE) { throw 'Could not identify the benchmark source commit.' }
+    $status = git -C $repo status --short
+    if ($LASTEXITCODE) { throw 'Could not read the benchmark source status.' }
+    $head > (Join-Path $RunRoot 'build-head.txt')
+    $status > (Join-Path $RunRoot 'build-status.txt')
+    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if ($status) { "$head-dirty" } else { $head }
+    $project = Join-Path $PSScriptRoot 'Outbox.EndToEnd.csproj'
+    dotnet build $project -c Release --nologo --disable-build-servers --artifacts-path $artifacts *> (Join-Path $RunRoot 'build.log')
     if ($LASTEXITCODE) { throw "The harness build failed. See $RunRoot/build.log." }
     $built = @(Get-ChildItem -LiteralPath (Join-Path $artifacts 'bin/Outbox.EndToEnd') -Recurse -Filter Outbox.EndToEnd.dll -File)
     if ($built.Count -ne 1) { throw 'Expected exactly one built Outbox.EndToEnd.dll.' }
@@ -415,6 +455,25 @@ function Invoke-Tests {
             if ($LASTEXITCODE) { Add-Failure "Tests ($layout)" "see $log/$layout.log" }
         }
     } finally { $env:OUTBOX_TEST_LAYOUT = $previous }
+}
+
+# Let the build and service startup leave the kernel's 10-second pressure average before measuring.
+function Wait-QuietCpu {
+    if (-not $IsLinux -or -not (Test-Path -LiteralPath /proc/pressure/cpu)) { return }
+    if ($PlanOnly) { Write-Host 'plan  wait up to 120 seconds for Linux CPU PSI some avg10 below 1.0'; return }
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $some = Get-Content -LiteralPath /proc/pressure/cpu -TotalCount 1
+        if ($some -notmatch '^some avg10=(\d+(?:\.\d+)?)\s') { throw 'Could not read Linux CPU pressure.' }
+        $pressure = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+        if ($pressure -lt 1.0) {
+            Write-Host ('CPU pressure some avg10={0:N2} after {1:N0} seconds' -f $pressure, $wait.Elapsed.TotalSeconds)
+            return
+        }
+        if ($wait.Elapsed.TotalSeconds -ge 120) { break }
+        Start-Sleep -Seconds 2
+    } while ($true)
+    throw "CPU pressure some avg10=$pressure remained at or above 1.0. No benchmark arms were started."
 }
 
 # Facts a reader needs to judge whether the session's numbers can be trusted. A failing probe writes one line.
@@ -527,7 +586,11 @@ function Read-Report([string] $path) {
 
 function Get-Quantile($values, [double] $quantile) {
     $sorted = @($values | Where-Object { $null -ne $_ } | ForEach-Object { [double] $_ } | Sort-Object)
-    if ($sorted.Count) { $sorted[[int] [math]::Floor(($sorted.Count - 1) * $quantile)] }
+    if ($sorted.Count) {
+        $index = [int] [math]::Floor(($sorted.Count - 1) * $quantile)
+        if ($quantile -eq .5 -and $sorted.Count % 2 -eq 0) { ($sorted[$index] + $sorted[$index + 1]) / 2 }
+        else { $sorted[$index] }
+    }
 }
 
 function Save-Rows { $rows | Export-Csv -LiteralPath (Join-Path $RunRoot 'session-arms.csv') }
@@ -546,6 +609,8 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
         offerToCommitP99Ms = $null; producerTransactionMeanMs = $null; producerTransactionP99Ms = $null
         meanDispatchBatchSize = $null; pgVariant = $script:pgVariant
+        producers = $options.producers; producerBatch = $options['producer-batch']; meanInboxGroupSize = $null
+        sourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT
         # A DiskProof, MemoryLadder or -InMemory arm or a run without synchronous commit shows where time goes or
         # compares variants; it is never a result.
         diagnostic = ($phaseName -in 'diskproof', 'memoryladder') -or ($options['async-commit'] -eq 1) -or [bool] $InMemory
@@ -574,6 +639,11 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         $row.producerTransactionMeanMs = $report.producerTransactionMeanMs
         $row.producerTransactionP99Ms = if ($report.producerTransactionMs) { $report.producerTransactionMs.p99 }
         $row.meanDispatchBatchSize = if ($report.dispatchBatchSizes) { $report.dispatchBatchSizes.meanRows }
+        $groups = ($report.inboxGroupHistogram | ForEach-Object { $_.count } | Measure-Object -Sum).Sum
+        if ($groups -gt 0) {
+            $messages = ($report.inboxGroupHistogram | ForEach-Object { $_.count * $_.size } | Measure-Object -Sum).Sum
+            $row.meanInboxGroupSize = $messages / $groups
+        }
         foreach ($column in $diskColumns) { $row[$column] = $report.postgresDisk.$column }
         $sidecar = "$stem.kafka-trace.json"
         if (Test-Path -LiteralPath $sidecar) {
@@ -640,6 +710,8 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
                 producerTransactionMeanMs = & $number $line.producerTransactionMeanMs
                 producerTransactionP99Ms = & $number $line.producerTransactionP99Ms
                 meanDispatchBatchSize = & $number $line.meanDispatchBatchSize; pgVariant = $script:pgVariant
+                producers = & $number $line.producers; producerBatch = & $number $line.producerBatch
+                meanInboxGroupSize = & $number $line.meanInboxGroupSize; sourceCommit = $line.sourceCommit
                 # Readiness measures run-to-run noise and -InMemory compares variants; neither is a result.
                 diagnostic = $phaseName -eq 'readiness' -or [bool] $InMemory
             } | ForEach-Object {
@@ -715,17 +787,21 @@ function Format-Arms($selected) {
         $passed = @($_.Group | Where-Object { $_.status -eq 'passed' -and -not (Test-Disturbed $_) })
         $scored = @($passed | Where-Object { $null -ne $_.screen })
         $worst = @($passed.worstHalfP99Ms | Where-Object { $null -ne $_ })
+        $runsWithDrops = @($passed | Where-Object { $_.dropped -gt 0 }).Count
+        $p99Suffix = if ($runsWithDrops) { '*' } else { '' }
         [pscustomobject] [ordered] @{
             phase = $_.Group[0].phase; arm = $_.Group[0].arm; rate = $_.Group[0].rate; runs = $_.Group.Count
             failed = @($_.Group | Where-Object status -ne 'passed').Count
             disturbed = @($_.Group | Where-Object { Test-Disturbed $_ }).Count
             'met screen' = $(if ($scored.Count) { "$(@($scored | Where-Object screen).Count)/$($scored.Count)" } else { '-' })
             'entries/s' = '{0:N0}' -f (Get-Quantile $passed.entriesPerSecond .5)
-            'p99 ms' = '{0:N1}' -f (Get-Quantile $passed.p99Ms .5)
-            'worst half p99' = $(if ($worst.Count) { '{0:N1}' -f ($worst | Measure-Object -Maximum).Maximum } else { '-' })
-            dropped = '{0:N0}' -f ($passed.dropped | Measure-Object -Sum).Sum
+            'p99 ms' = $(if ($passed.Count) { '{0:N1}{1}' -f (Get-Quantile $passed.p99Ms .5), $p99Suffix } else { '-' })
+            'half p99 med' = $(if ($worst.Count) { '{0:N1}' -f (Get-Quantile $worst .5) } else { '-' })
+            'half p99 max' = $(if ($worst.Count) { '{0:N1}' -f ($worst | Measure-Object -Maximum).Maximum } else { '-' })
+            'dropped med' = $(if ($passed.Count) { '{0:N0}' -f (Get-Quantile $passed.dropped .5) } else { '-' })
+            'runs with drops' = $(if ($passed.Count) { "$runsWithDrops/$($passed.Count)" } else { '-' })
             'syncs/s' = '{0:N0}' -f (Get-Quantile $passed.walSyncsPerSecond .5)
-            'ms/sync' = '{0:N2}' -f (Get-Quantile $passed.msPerWalSync .5)
+            'ms/sync' = '{0:G3}' -f (Get-Quantile $passed.msPerWalSync .5)
             'commits/sync' = '{0:N1}' -f (Get-Quantile $passed.commitsPerWalSync .5)
         }
     }
@@ -744,6 +820,8 @@ function Write-Summary {
         }
         if ($preflightSummary.Count) { 'Preflight (all facts in preflight.txt), pg_test_fsync in ops/sec:'; $preflightSummary }
         'entries/s and p99 ms are medians over the runs of an arm; p99 is producer commit to first handler entry.'
+        '* At least one included run dropped offers. Latency only covers admitted messages.'
+        'half p99 med/max summarize the worse half-window p99 per run. dropped med is the median number of dropped offers per run.'
         'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
         'syncs/s, ms/sync and commits/sync are medians of the WAL counters over the loaded part of each run.'
         'disturbed: runs during which another client, a checkpoint or another database shared the server; the medians leave them out.'
@@ -773,6 +851,10 @@ $pacedArms = 5 * $Rounds * ('Ladder' -in $Phase) + 6 * $Rounds * ('Dispatch' -in
     16 * $ScreenRounds * ('Tuning' -in $Phase) + 4 * $ScreenRounds * ('Kafka' -in $Phase) + 4 * $Rounds * ('DiskProof' -in $Phase) +
     $ladderRates.Count * $Rounds * ('MemoryLadder' -in $Phase) + 4 * $Rounds * ('DispatchCheck' -in $Phase) + 1 * $Rounds * ('Readiness' -in $Phase)
 $burstArms = (20 * $ScreenRounds + 6) * ('Kafka' -in $Phase)
+if ($Pilot) {
+    $pacedArms = [int] ('Dispatch' -in $Phase)
+    $burstArms = 2 * ('Kafka' -in $Phase)
+}
 # DiskProof recreates PostgreSQL three times a round; MemoryLadder before every run and once more at the end, and RabbitMQ
 # twice in all; -InMemory the same per phase with -SharedServer, else only at the end. About 30 seconds each: shutdown
 # checkpoint, initdb on tmpfs, start. Without -SharedServer every run of the other phases gets its own, about 20 s each.
@@ -792,6 +874,7 @@ Write-Host "Planned: $pacedArms paced and $burstArms burst arms, $recreates Post
 $lease = $awake = $null
 # compose.yml reads this for the pg command line. Set for the whole session, so the matrix runs' compose calls see it too.
 $previousTiming = $env:PG_TRACK_WAL_IO_TIMING
+$previousSourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT
 $env:PG_TRACK_WAL_IO_TIMING = 'on'
 try {
     if (-not $PlanOnly) {
@@ -821,6 +904,7 @@ try {
     }
     else { Write-Host 'plan  reset pg_stat_statements once, before anything is measured' }
 
+    if ($pacedArms -or $burstArms) { Wait-QuietCpu }
     if ('Preflight' -in $Phase) { Invoke-Preflight }
 
     if ('Smoke' -in $Phase) {
@@ -837,7 +921,11 @@ try {
     # Only the dispatcher batch count moves; arm names carry cb1/cb2/cb4, so the summary groups per count and rate.
     if ('Dispatch' -in $Phase) {
         Start-InMemoryPhase 'dispatch'
-        Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, $comparisonRate; DispatcherBatches = 1, 2, 4; Rounds = $Rounds }
+        if ($Pilot) {
+            Invoke-Matrix 'dispatch' @{ OfferedRate = $comparisonRate; DispatcherBatches = 2; Rounds = 1 }
+        } else {
+            Invoke-Matrix 'dispatch' @{ OfferedRate = 1500, $comparisonRate; DispatcherBatches = 1, 2, 4; Rounds = $Rounds }
+        }
     }
 
     # 1 against 2 dispatcher batches, with and without inbox groups. Arm names carry cb and cap, so each pair is the two
@@ -943,44 +1031,50 @@ try {
             'drain-timeout-seconds' = 300; 'run-timeout-seconds' = 480
         }
         # The burst of the matrix of 4 December 2026 (Confluent 6,821 and Dekaf 1,989 entries per second).
-        $burst = Merge-Options $kafka, @{ messages = 20000; 'producer-batch' = 100 }
-        $variants = [ordered] @{
-            'control' = @{}
-            'linger1' = @{ 'kafka-linger-ms' = 1 }
-            'linger5' = @{ 'kafka-linger-ms' = 5 }
-            'parallel1' = @{ 'publish-parallelism' = 1 }
-            'parallel4' = @{ 'publish-parallelism' = 4 }
-            'parallel64' = @{ 'publish-parallelism' = 64 }
-            'batch' = @{ 'batch-publish' = 1 }
-            'batch-parallel64' = @{ 'batch-publish' = 1; 'publish-parallelism' = 64 }
-            'partitions4' = @{ 'kafka-partitions' = 4 }
-            'partitions8' = @{ 'kafka-partitions' = 8 }
-        }
-        foreach ($round in 1..$ScreenRounds) {
-            $order = @($clients.Keys)
-            if ($round % 2 -eq 0) { [Array]::Reverse($order) }
-            foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
-                foreach ($client in $order) {
-                    Invoke-Arm 'kafka-burst' "$client-$name" $round (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client] })
+        $burst = Merge-Options $kafka, @{ messages = $kafkaBurstMessages; 'producer-batch' = 100 }
+        if ($Pilot) {
+            foreach ($client in $clients.Keys) {
+                Invoke-Arm 'kafka-burst' "$client-control" 1 (Merge-Options $burst, @{ broker = $clients[$client] })
+            }
+        } else {
+            $variants = [ordered] @{
+                'control' = @{}
+                'linger1' = @{ 'kafka-linger-ms' = 1 }
+                'linger5' = @{ 'kafka-linger-ms' = 5 }
+                'parallel1' = @{ 'publish-parallelism' = 1 }
+                'parallel4' = @{ 'publish-parallelism' = 4 }
+                'parallel64' = @{ 'publish-parallelism' = 64 }
+                'batch' = @{ 'batch-publish' = 1 }
+                'batch-parallel64' = @{ 'batch-publish' = 1; 'publish-parallelism' = 64 }
+                'partitions4' = @{ 'kafka-partitions' = 4 }
+                'partitions8' = @{ 'kafka-partitions' = 8 }
+            }
+            foreach ($round in 1..$ScreenRounds) {
+                $order = @($clients.Keys)
+                if ($round % 2 -eq 0) { [Array]::Reverse($order) }
+                foreach ($name in @($variants.Keys) | Sort-Object { $random.Next() }) {
+                    foreach ($client in $order) {
+                        Invoke-Arm 'kafka-burst' "$client-$name" $round (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client] })
+                    }
                 }
             }
-        }
-        # Traced arms are diagnostic: the sidecar times each publish call. Keep them out of rate comparisons.
-        foreach ($name in 'control', 'linger1', 'batch') {
-            foreach ($client in $clients.Keys) {
-                Invoke-Arm 'kafka-traced' "$client-$name" 1 (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client]; 'dispatch-trace-every' = 10 })
+            # Traced arms are diagnostic: the sidecar times each publish call. Keep them out of rate comparisons.
+            foreach ($name in 'control', 'linger1', 'batch') {
+                foreach ($client in $clients.Keys) {
+                    Invoke-Arm 'kafka-traced' "$client-$name" 1 (Merge-Options $burst, $variants[$name], @{ broker = $clients[$client]; 'dispatch-trace-every' = 10 })
+                }
             }
-        }
-        # The realistic shape: 5 events per business transaction at a fixed 1,500 events per second.
-        $paced = Merge-Options $kafka, (New-PacedOptions 1500), @{
-            'producer-batch' = 5; 'producer-business-mode' = 'per-operation'; 'drain-timeout-seconds' = 300; 'run-timeout-seconds' = 480
-        }
-        foreach ($round in 1..$ScreenRounds) {
-            $order = @($clients.Keys)
-            if ($round % 2 -eq 0) { [Array]::Reverse($order) }
-            foreach ($name in 'control', 'linger1') {
-                foreach ($client in $order) {
-                    Invoke-Arm 'kafka-paced' "$client-$name" $round (Merge-Options $paced, $variants[$name], @{ broker = $clients[$client] })
+            # The realistic shape: 5 events per business transaction at a fixed 1,500 events per second.
+            $paced = Merge-Options $kafka, (New-PacedOptions 1500), @{
+                'producer-batch' = 5; 'producer-business-mode' = 'per-operation'; 'drain-timeout-seconds' = 300; 'run-timeout-seconds' = 480
+            }
+            foreach ($round in 1..$ScreenRounds) {
+                $order = @($clients.Keys)
+                if ($round % 2 -eq 0) { [Array]::Reverse($order) }
+                foreach ($name in 'control', 'linger1') {
+                    foreach ($client in $order) {
+                        Invoke-Arm 'kafka-paced' "$client-$name" $round (Merge-Options $paced, $variants[$name], @{ broker = $clients[$client] })
+                    }
                 }
             }
         }
@@ -1047,5 +1141,6 @@ finally {
     if ($lease) { $lease.Dispose() }
     if ($awake) { Stop-Process -Id $awake.Id -ErrorAction SilentlyContinue }
     $env:PG_TRACK_WAL_IO_TIMING = $previousTiming
+    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = $previousSourceCommit
 }
 if ($failures.Count) { exit 1 }
