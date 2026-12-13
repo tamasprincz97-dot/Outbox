@@ -321,6 +321,41 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
         Assert.Contains("cannot read uuid constant 1", error.MessageText, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// partition_guard on a table another instance dropped after the caller resolved it: the regclass then prints as a bare
+    /// OID, which used to make the guard's query a syntax error (42601) that ended the whole purge. It now raises 42P01, which
+    /// GuardAsync reads as "dropped meanwhile".
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task PartitionGuard_OfATableDroppedAfterItWasResolved_Raises42P01_NotASyntaxError(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true);
+        await ExecuteAsync(db.Source, "CREATE TABLE outbox.outbox_messages_p20261209100000 " +
+            "(processed_on_utc timestamptz, failed_permanently_on_utc timestamptz, next_retry_at timestamptz)");
+        var oid = await ScalarAsync<long>(db.Source, "SELECT 'outbox.outbox_messages_p20261209100000'::regclass::oid::bigint");
+        await ExecuteAsync(db.Source, "DROP TABLE outbox.outbox_messages_p20261209100000");
+
+        var error = await Assert.ThrowsAsync<PostgresException>(() =>
+            ScalarAsync<bool>(db.Source, "SELECT outbox.partition_guard($1::bigint::oid::regclass, now(), now())", oid));
+        Assert.Equal("42P01", error.SqlState);
+    }
+
+    /// <summary>The guard still reads a live table, also one whose name needs quoting: empty is safe to drop, a pending row is not.</summary>
+    [Theory]
+    [MemberData(nameof(Layouts))]
+    public async Task PartitionGuard_OfALiveTable_IsTrueWhenEmpty_AndFalseWithAPendingRow(OutboxStorageLayout layout)
+    {
+        var db = await CreateDatabaseAsync(layout, partitioned: true);
+        await ExecuteAsync(db.Source, "CREATE TABLE outbox.\"Guard Probe\" " +
+            "(processed_on_utc timestamptz, failed_permanently_on_utc timestamptz, next_retry_at timestamptz)");
+        const string Guard = "SELECT outbox.partition_guard('outbox.\"Guard Probe\"'::regclass, now(), now())";
+
+        Assert.True(await ScalarAsync<bool>(db.Source, Guard));
+        await ExecuteAsync(db.Source, "INSERT INTO outbox.\"Guard Probe\" DEFAULT VALUES");
+        Assert.False(await ScalarAsync<bool>(db.Source, Guard));
+    }
+
     [Theory]
     [MemberData(nameof(Layouts))]
     public async Task EnableSql_PartitionsEveryTable_Contiguously_WithTheMigrationsKeysAndIndexes_AndNoForeignKeyOrDefault(OutboxStorageLayout layout)

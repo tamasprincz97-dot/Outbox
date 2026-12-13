@@ -5,8 +5,8 @@ name: Build, test and pack
 # A run on a pull request costs about 35 runner minutes: two layouts, the MassTransit floor and the pack.
 on:
   pull_request:
-    paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
-            'ci/pack.sh', 'ci/test-masstransit-floor.sh', '.github/workflows/tests.yml']
+    paths: ['**/*.cs', '**/*.csproj', '**/*.props', '**/*.targets', '**/*.sln', '**/*.sql', '**/xunit.runner.json', 'nuget.config',
+            'ci/pack.sh', 'ci/test-masstransit-floor.sh', 'ci/check-async-optout.py', '.github/workflows/tests.yml']
   push:
     branches: [main]
   workflow_dispatch:
@@ -32,6 +32,10 @@ jobs:
       OUTBOX_TEST_LAYOUT: ${{ matrix.layout }}
     steps:
       - uses: actions/checkout@v4
+      # No build needed: every [AsyncMethodBuilder] method in the repository, hosts and experiments included, carries its
+      # [RuntimeAsyncMethodGeneration] opt-out (docs/performance/net11-runtime-async-review-2026-12-09.md, B11).
+      - name: Check the runtime-async opt-outs
+        run: python3 ci/check-async-optout.py
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'

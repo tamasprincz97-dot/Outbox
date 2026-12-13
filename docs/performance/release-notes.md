@@ -2,6 +2,12 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (partitioning, several instances): a partition dropped by another instance during cleanup no longer fails the
+  purge with `42601: syntax error at or near "<number>"`. `outbox.partition_guard` printed its `regclass` argument into
+  the query, and a dropped table prints as its bare OID. It now looks the name up first and raises 42P01 when the table
+  is gone, which the purge already reads as "dropped meanwhile". The function is installed with `CREATE OR REPLACE`:
+  run `OutboxPartitioning.FunctionsSql` (or `EnableSql`) again on existing partitioned databases to get the fix. See
+  [the issue write-up](../issue-drafts/partition-guard-postgres-syntax-error.md).
 - Added (inbox, groups of deliveries): `InboxProcessor.ProcessBatchAsync` processes a group of deliveries in one
   transaction, with one statement for every dedup marker and one commit, instead of three round trips and one durable
   commit per message. `IInboxRepository.BeginBatchProcessingAsync` (both built-in repositories; other implementations

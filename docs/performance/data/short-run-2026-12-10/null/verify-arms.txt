@@ -1,0 +1,9 @@
+- session: arms ['n10-bcl', 'n10-shared', 'n11-bcl', 'n11-shared', 'n10-shared#2'], null session yes, soak no, lanes built A,B, 4 stored schedule(s)
+- arm-check files: 2/2 match the arm table
+- runs (lanes A and B): 164/164 carry the arm, runtime, commit tag and sequence number of their build
+- schedules: 4 stored schedule(s) re-derived from the seed and the arms, 28 logged round orders match
+- matrix.log run lines: 164 lines
+- builds: 2 builds, 0 'present, kept'
+- working tree: session arm checks saw 77 library pooled/publisher methods, the tree has 78
+    note: Princz.Outbox.Transport.Wolverine.PublishAsync: not covered (no lane loads Princz.Outbox.Transport.Wolverine)
+OK

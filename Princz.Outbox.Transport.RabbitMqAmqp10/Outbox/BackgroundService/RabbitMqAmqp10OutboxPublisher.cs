@@ -70,7 +70,7 @@ namespace Princz.Outbox.Transport.RabbitMqAmqp10;
 public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisposable, IOutboxWireFormatsPublisher
 {
     /// <summary>One sender link of the client, with what this publisher knows about it.</summary>
-    private sealed class Sender(IPublisher publisher, IConnection connection)
+    private sealed class Sender(IPublisher publisher, IConnection connection) : IDeadlineWaitObserver
     {
         internal IPublisher Publisher => publisher;
         // The connection the link was opened on; its outcomes are classified against it.
@@ -79,6 +79,12 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
         internal int Abandoned;
         // Closed because its connection went down: what its sends meet is an outage, also once the connection is back.
         internal volatile bool ConnectionLost;
+
+        // A send's deadline won its wait: the client keeps the send until the broker answers.
+        void IDeadlineWaitObserver.OnAbandoned() => Interlocked.Increment(ref Abandoned);
+
+        // The broker answered an abandoned send; the wait has read its fault, if any.
+        void IDeadlineWaitObserver.OnAbandonedSettled() => Interlocked.Decrement(ref Abandoned);
     }
 
     /// <summary>An open that failed, kept for <see cref="RetryOpenAfter"/>.</summary>
@@ -422,22 +428,13 @@ public sealed class RabbitMqAmqp10OutboxPublisher : IOutboxPublisher, IAsyncDisp
             try { pending = Send(sender.Publisher, message, wire, deliverAt, length); }
             catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
             PublishResult result;
-            try { result = await pending.WaitAsync(ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // The deadline is ours: the client goes on with the send, and keeps it queued while the broker grants no
-                // credit. Its body is already encoded, so nothing of the batch is read after this. The send counts against
-                // the sender until its outcome arrives. A fault it ends with is read here, so it is not an unobserved task
-                // exception; .NET 10's WaitAsync happens to read it too, which is not documented.
-                Interlocked.Increment(ref sender.Abandoned);
-                _ = pending.ContinueWith(static (task, state) =>
-                {
-                    _ = task.Exception;
-                    // ! The state is the sender given below.
-                    Interlocked.Decrement(ref ((Sender)state!).Abandoned);
-                }, sender, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
-                throw;
-            }
+            // A pooled wait in place of WaitAsync's promise and the ContinueWith (N11, B12). When the deadline wins, the client
+            // goes on with the send and keeps it queued while the broker grants no credit; its body is already encoded, so
+            // nothing of the batch is read after this. The wait counts the send against the sender before the cancellation
+            // is thrown and until its outcome arrives, and reads a fault it ends with, so that is not an unobserved task
+            // exception. A send already completed, or a token that cannot fire, skips the wait.
+            try { result = await DeadlineWait<PublishResult>.WaitAsync(pending, ct, sender); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { return Amqp10Outcomes.Classify(ex, IsOpen(link, sender)); }
             var outcome = Amqp10Outcomes.Classify(result.Outcome, alone, IsOpen(link, sender), OnlyTarget,
                 _queueFullRetryDelay, out var linkDead, destination, sender.Connection.State == State.Open);

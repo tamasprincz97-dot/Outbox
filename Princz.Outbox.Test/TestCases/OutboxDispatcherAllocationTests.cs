@@ -162,18 +162,26 @@ public sealed class OutboxDispatcherAllocationTests
         // One message is published, so an unavailable one is charged as the failure it then is.
         var dispatcher = Dispatcher(store, new DelegatePublisher((message, _) =>
             new(message.Content.Span[0] == 0 ? OutboxPublishResult.Published : reported)), parallelism: 1);
-        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
-
-        var acknowledged = 0;
-        var retried = 0;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 200; i++)
+        // Warm means promoted by tiered compilation: its call counting starts about 100 ms after the methods are first called,
+        // so a run of this test alone can finish 50 dispatches in unoptimized code that allocates (96 B per failure on .NET
+        // 10.0.16). Measure again after waiting past that delay; a real per-message allocation stays in every round.
+        int acknowledged = 0, retried = 0;
+        var perBatch = double.MaxValue;
+        for (var round = 0; round < 10 && perBatch >= 24; round++)
         {
-            var result = dispatcher.DispatchAsync().Result;
-            acknowledged += result.Acknowledged;
-            retried += result.Retried;
+            if (round > 0) await Task.Delay(200);
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            acknowledged = 0;
+            retried = 0;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 200; i++)
+            {
+                var result = dispatcher.DispatchAsync().Result;
+                acknowledged += result.Acknowledged;
+                retried += result.Retried;
+            }
+            perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
         }
-        var perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
 
         Assert.Equal(200, acknowledged);
         // Every outcome but an unknown type is charged.
