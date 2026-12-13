@@ -477,10 +477,33 @@ function Read-HalfP99($Window) {
 function Read-Result($Case) {
     $path = Join-Path $outputDir $Case.raw
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing raw JSON $($Case.raw)." }
-    $raw = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
-    if ($raw -isnot [Collections.IDictionary] -or $raw['report'] -isnot [Collections.IDictionary] -or
-        $raw['results'] -isnot [array]) { throw 'Expected a JSON report object and results array.' }
-    $report = $raw['report']
+    # Keep event rows in the JSON document instead of allocating a PowerShell hashtable for each message.
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $document = [Text.Json.JsonDocument]::Parse($stream)
+        try {
+            $root = $document.RootElement
+            $reportElement = [Text.Json.JsonElement]::new()
+            $resultsElement = [Text.Json.JsonElement]::new()
+            if ($root.ValueKind -ne 'Object' -or -not $root.TryGetProperty('report', [ref] $reportElement) -or
+                $reportElement.ValueKind -ne 'Object' -or -not $root.TryGetProperty('results', [ref] $resultsElement) -or
+                $resultsElement.ValueKind -ne 'Array') {
+                throw 'Expected a JSON report object and results array.'
+            }
+            $report = $reportElement.GetRawText() | ConvertFrom-Json -AsHashtable
+            $resultCount = $resultsElement.GetArrayLength()
+            $resultIds = [Collections.Generic.HashSet[guid]]::new()
+            foreach ($result in $resultsElement.EnumerateArray()) {
+                $idElement = [Text.Json.JsonElement]::new()
+                $id = [guid]::Empty
+                if ($result.ValueKind -ne 'Object' -or -not $result.TryGetProperty('messageId', [ref] $idElement) -or
+                    $idElement.ValueKind -ne 'String' -or -not [guid]::TryParse($idElement.GetString(), [ref] $id) -or
+                    $id -eq [guid]::Empty -or -not $resultIds.Add($id)) {
+                    throw 'The raw result contains a missing, invalid or repeated message ID.'
+                }
+            }
+        } finally { $document.Dispose() }
+    } finally { $stream.Dispose() }
     $reportFields = @{
         broker = 'broker'; inbox = 'inbox'; messages = 'messages'; warmup = 'warmup'
         codec = 'codec'; bytes = 'encodedBodyBytes'; consumers = 'consumers'; prefetch = 'prefetch'
@@ -529,18 +552,10 @@ function Read-Result($Case) {
         throw 'The requested broker redelivery probe did not observe a duplicate.'
     }
     if ($offered -ne $Case.options.messages -or $offered -ne ($admitted + $dropped) -or $admitted -lt 1 -or
-        $admitted -ne $handlers -or $admitted -ne $committed -or $admitted -ne $raw['results'].Length) {
+        $admitted -ne $handlers -or $admitted -ne $committed -or $admitted -ne $resultCount) {
         throw 'Offered, admitted, dropped, handled and committed counts do not reconcile with raw results.'
     }
     if ($Case.offeredRate -eq 0 -and $dropped -ne 0) { throw 'A closed-loop arm dropped work before commit.' }
-    $resultIds = [Collections.Generic.HashSet[guid]]::new()
-    foreach ($result in $raw['results']) {
-        $id = [guid]::Empty
-        if ($result -isnot [Collections.IDictionary] -or -not [guid]::TryParse($result['messageId'], [ref] $id) -or
-            $id -eq [guid]::Empty -or -not $resultIds.Add($id)) {
-            throw 'The raw result contains a missing, invalid or repeated message ID.'
-        }
-    }
     if ($report['producerCommitToFirstHandlerMs'] -isnot [Collections.IDictionary] -or
         $report['insertToBusinessCommitMs'] -isnot [Collections.IDictionary]) {
         throw 'The report is missing latency percentiles.'
@@ -595,7 +610,8 @@ function Read-Result($Case) {
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
         inboxBatch = (Read-Metric $report 'inboxBatch'); dispatcherBatches = (Read-Metric $report 'concurrentBatches')
-        producerBatch = (Read-Metric $report 'producerBatch')
+        producers = $report['producers']; producerBatch = (Read-Metric $report 'producerBatch')
+        sourceCommit = $report['sourceCommit']
         producerBusinessMode = $report['producerBusinessMode']
         outboxLayout = $report['outboxLayout']; outboxWriter = $report['outboxWriter']; outboxCompletion = $report['outboxCompletion']
         dispatchDataSource = $report['dispatchDataSource']; dispatchNoReset = $report['dispatchNoReset']
@@ -682,7 +698,8 @@ $rows = @(
             status = 'pending'; executionEvidence = $executionEvidence; lane = $case.lane; round = $case.round; arm = $case.arm
             broker = $case.options.broker; inbox = $null; codec = $null; bytes = $null
             workers = $null; inboxBatch = $null; dispatcherBatches = $null; offeredRate = $case.offeredRate
-            producerBatch = $null; producerBusinessMode = $null; producerTransactions = $null; producerBusinessRows = $null
+            producers = $null; producerBatch = $null; sourceCommit = $null
+            producerBusinessMode = $null; producerTransactions = $null; producerBusinessRows = $null
             outboxLayout = $null; outboxWriter = $null; outboxCompletion = $null
             dispatchDataSource = $null; dispatchNoReset = $null; asyncDispatchCommit = $null
             dispatchSynchronousCommit = $null; commitWithInsert = $null
@@ -767,7 +784,7 @@ try {
         dotnet = 'dotnet-info.txt'; gcAndJitEnvironment = @(Get-ChildItem Env: | Where-Object Name -Match '^(DOTNET_|COMPlus_)(gc|Tiered|TC_|ReadyToRun)' | Sort-Object Name | Select-Object Name, Value)
     }
     if (-not $NoBuild) { $null = Invoke-Checked dotnet $buildArgs 'build.log' }
-    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if (-not $NoBuild) { $commit }
+    if (-not $NoBuild) { $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = $commit }
     if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Benchmark binary missing at $dll." }
     $manifest.binary = @{
         path = $dll; sha256 = (Get-FileHash -LiteralPath $dll).Hash
