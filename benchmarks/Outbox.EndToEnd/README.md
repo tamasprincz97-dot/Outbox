@@ -140,7 +140,7 @@ Neither phase is in the default list; name them in `-Phase`, for example `-Phase
 
 1. Stops Kafka, which no ladder arm uses, so its memory is free for the phase.
 2. Recreates RabbitMQ once with `benchmarks/compose.rabbitmem.yml`: its data directory `/var/lib/rabbitmq` on a 4 GB tmpfs with a 6 GB `mem_limit`. The recreate passes `-V`, so the container gets a fresh anonymous volume instead of the previous one on the same path. RabbitMQ has no health check, so after every recreate the script waits until `rabbitmq-diagnostics -q check_port_connectivity` succeeds in the container, and fails the phase after 60 s. The check runs as the `rabbitmq` user (`docker exec -u rabbitmq`): run as root on a fresh volume, the CLI writes a root-owned `.erlang.cookie` before the broker starts, and the broker then cannot read it.
-3. Before every run, recreates PostgreSQL on tmpfs with `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, runs `ANALYZE`, a `CHECKPOINT` and the 2 s pause described above, then checks that the Docker VM has the memory the containers may still take plus 3 GiB for the harness: for PostgreSQL's 14 GiB and RabbitMQ's 6 GiB `mem_limit`, the part each has not used yet (cgroup `memory.current`; an unreadable value counts as no use), so at most 23 GiB, and stops the phase with a message otherwise. A fresh server per run means one run's rows and WAL never add to the next: at 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL.
+3. Before every run, recreates PostgreSQL on tmpfs with `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, then runs the same memory check as the in-memory comparison session. With Kafka stopped, the normal budget is 19 GiB before subtracting container use. A memory refusal stops the ladder. A fresh server per run isolates rows and WAL from earlier arms. At 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL.
 4. After every run, reads `df` of the PostgreSQL tmpfs. Above 75 % it ends the phase with a capacity stop: a warning, not a failure and not a disturbance, because a full tmpfs crashes PostgreSQL. The remaining runs are skipped.
 5. In all cases at the end, restores the previous values of the three variables, the ordinary PostgreSQL server and the ordinary RabbitMQ broker, and starts Kafka again.
 
@@ -207,7 +207,6 @@ Use the short pilot to exercise a phase transition before a full run. It runs on
 pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -InMemory -Pilot -PlanOnly
 pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -InMemory -Pilot
 ~~~
-
 
 The rate rule: `-InMemoryRate` (default 6000) replaces the 3,000 events/s of `Dispatch`, `Producer`, `Topology` and `Tuning`; `Dispatch` keeps its 1,500 arm, and `Kafka` keeps its own burst and 1,500 events/s shapes. Set it from the ceiling MemoryLadder found. The matrix phases run 8 producer workers, as MemoryLadder does (`run-matrix.ps1 -Producers 8`); the `Producer` phase varies the count itself and keeps its arms, and `Kafka` keeps 4.
 
