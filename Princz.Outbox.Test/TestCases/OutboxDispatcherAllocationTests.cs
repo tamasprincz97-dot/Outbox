@@ -162,24 +162,30 @@ public sealed class OutboxDispatcherAllocationTests
         // One message is published, so an unavailable one is charged as the failure it then is.
         var dispatcher = Dispatcher(store, new DelegatePublisher((message, _) =>
             new(message.Content.Span[0] == 0 ? OutboxPublishResult.Published : reported)), parallelism: 1);
-        for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
-
-        var acknowledged = 0;
-        var retried = 0;
-        var before = GC.GetAllocatedBytesForCurrentThread();
-        for (var i = 0; i < 200; i++)
+        // A single 50-dispatch warm-up can finish before tiered compilation promotes this path.
+        const int Limit = 24;
+        var perBatch = await WarmAllocation.MeasureAsync(async () =>
         {
-            var result = dispatcher.DispatchAsync().Result;
-            acknowledged += result.Acknowledged;
-            retried += result.Retried;
-        }
-        var perBatch = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
+            for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
+            var acknowledged = 0;
+            var retried = 0;
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var i = 0; i < 200; i++)
+            {
+                var result = dispatcher.DispatchAsync().Result;
+                acknowledged += result.Acknowledged;
+                retried += result.Retried;
+            }
+            var measured = (GC.GetAllocatedBytesForCurrentThread() - before) / 200.0;
 
-        Assert.Equal(200, acknowledged);
-        // Every outcome but an unknown type is charged.
-        Assert.Equal(status == OutboxPublishStatus.UnknownType ? 0 : 200 * 99, retried);
+            Assert.Equal(200, acknowledged);
+            // Every outcome but an unknown type is charged.
+            Assert.Equal(status == OutboxPublishStatus.UnknownType ? 0 : 200 * 99, retried);
+            return measured;
+        }, Limit);
+
         // The smallest object is 24 B, so this allows none per batch.
-        Assert.True(perBatch < 24, $"A warm dispatch of 99 {status} outcomes allocated {perBatch:F1} bytes.");
+        Assert.True(perBatch < Limit, $"A warm dispatch of 99 {status} outcomes allocated {perBatch:F1} bytes.");
     }
 
     /// <summary>

@@ -400,8 +400,9 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
         await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString + ";Maximum Pool Size=1");
         var provider = Provider(source, OutboxWriterMode.Batch);
         // Many messages per large commit, so the process-wide count's noise is spread thin.
-        const int Small = 1, Large = 129, Rounds = 6;
-        var messages = new Queue<ProductAddedEvent>(Enumerable.Range(0, (Small + Large) * (Rounds + 2)).Select(Message));
+        const int Small = 1, Large = 129, Rounds = 6, Limit = 100;
+        var next = 0;
+        var messages = new Queue<ProductAddedEvent>();
 
         async Task<long> CommitAsync(int count)
         {
@@ -414,21 +415,29 @@ public abstract class OutboxWriterPerformanceContractTests(LayoutDatabases datab
             return GC.GetTotalAllocatedBytes(precise: true) - before;
         }
 
-        // Warm-up: the pool's buffer grows to Large cached inserts, and the JIT and connection settle.
-        await CommitAsync(Large);
-        await CommitAsync(Small);
-        var small = new List<long>();
-        var large = new List<long>();
-        for (var round = 0; round < Rounds; round++)
+        // One round: warm-up (the pool's buffer grows to Large cached inserts, and the JIT and connection settle), then the
+        // medians of six small and six large commits. The count is process-wide, so tiered recompilation and other work
+        // running at the time can land in a round; WarmAllocation repeats the round past the tier-up delay, and a real
+        // per-message allocation stays in every round.
+        var perMessage = await WarmAllocation.MeasureAsync(async () =>
         {
-            small.Add(await CommitAsync(Small));
-            large.Add(await CommitAsync(Large));
-        }
-        small.Sort();
-        large.Sort();
-        var perMessage = (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
+            // The round's messages are built before any measured commit, so their own allocations stay out of the count.
+            for (var i = 0; i < (Small + Large) * (Rounds + 1); i++) messages.Enqueue(Message(next++));
+            await CommitAsync(Large);
+            await CommitAsync(Small);
+            var small = new List<long>();
+            var large = new List<long>();
+            for (var round = 0; round < Rounds; round++)
+            {
+                small.Add(await CommitAsync(Small));
+                large.Add(await CommitAsync(Large));
+            }
+            small.Sort();
+            large.Sort();
+            return (large[Rounds / 2] - small[Rounds / 2]) / (double)(Large - Small);
+        }, Limit);
         // Renewed batch commands measured 360-660 B per message on the same test with 33 messages.
-        Assert.True(perMessage < 100, $"Each message beyond the first allocated {perMessage:F0} bytes.");
+        Assert.True(perMessage < Limit, $"Each message beyond the first allocated {perMessage:F0} bytes.");
     }
 
     public sealed record SelectorEvent(Guid OutboxMessageId, int Number) : IOutboxEvent;
