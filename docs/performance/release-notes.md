@@ -2,6 +2,10 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed a partition cleanup race when two instances purge at once. If another instance drops the partition first,
+  `outbox.partition_guard` now raises `42P01`, which cleanup already handles, instead of failing with SQL syntax
+  error `42601`. **Existing partitioned databases need a function refresh.** Execute
+  [`OutboxPartitioning.FunctionsSql`](../storage-layouts.md#sql-functions) from the updated package once per database.
 - Added (health checks): a fifteenth package, `Princz.Outbox.Diagnostics.HealthChecks`.
   `AddHealthChecks().AddOutboxChecks(o => ...)` adds three checks that query neither the database nor the broker:
   `outbox-backlog` (tag `outbox`) is `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge`
