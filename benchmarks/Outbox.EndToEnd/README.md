@@ -110,6 +110,74 @@ The session's last phase runs the Ladder's arm at 3,000 events/s in four arms pe
 
 These arms are diagnostics, not results. They show which disk cost limits the rate; none of them is a configuration the library runs in. The session summary lists them in a section of their own, and `session-arms.csv` marks them with `diagnostic = True`. How to read them is in `docs/performance/disk-bottleneck-diagnosis-guide.md`.
 
+After every recreate as tmpfs, the script runs `ANALYZE` in every database that allows connections (`vacuumdb --all --analyze-only`), then a `CHECKPOINT`, which returns before the run starts, and waits 2 s. Without the `ANALYZE`, autovacuum analyzes the fresh server's databases during the first run, and those row writes in other databases mark the run disturbed. The checkpoint writes the pages the `ANALYZE` changed before the measured window instead of inside it.
+
+### The MemoryLadder and DispatchCheck phases
+
+Neither phase is in the default list; name them in `-Phase`, for example `-Phase MemoryLadder` or `-Phase Smoke,DispatchCheck`.
+
+`MemoryLadder` runs the Ladder's control topology with 8 producer workers (the script's other arms use 4) on the tmpfs server at 3,000, 4,000, 5,000, 6,000 and 8,000 events/s, `-Rounds` rounds with the rates shuffled in each round. Its rows are diagnostics like DiskProof's: they show where the application stops keeping up once the disk is out of the way. The phase:
+
+1. Stops Kafka, which no ladder arm uses, so its memory is free for the phase.
+2. Recreates RabbitMQ once with `benchmarks/compose.rabbitmem.yml`: its data directory `/var/lib/rabbitmq` on a 4 GB tmpfs with a 6 GB `mem_limit`. The recreate passes `-V`, so the container gets a fresh anonymous volume instead of the previous one on the same path. RabbitMQ has no health check, so after every recreate the script waits until `rabbitmq-diagnostics -q check_port_connectivity` succeeds in the container, and fails the phase after 60 s.
+3. Before every run, recreates PostgreSQL on tmpfs with `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, runs `ANALYZE`, a `CHECKPOINT` and the 2 s pause described above, then checks that the Docker VM has at least 23 GiB available (PostgreSQL's 14 GiB and RabbitMQ's 6 GiB `mem_limit` plus 3 GiB for the harness) and stops the phase with a message otherwise. A fresh server per run means one run's rows and WAL never add to the next: at 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL.
+4. After every run, reads `df` of the PostgreSQL tmpfs. Above 75 % it ends the phase with a capacity stop: a warning, not a failure and not a disturbance, because a full tmpfs crashes PostgreSQL. The remaining runs are skipped.
+5. In all cases at the end, restores the previous values of the three variables, the ordinary PostgreSQL server and the ordinary RabbitMQ broker, and starts Kafka again.
+
+`compose.tmpfs.yml` reads `PG_TMPFS_SIZE` (default `12g`), `PG_MEM_LIMIT` (default `16g`, for `mem_limit` and `memswap_limit`) and `PG_MAX_WAL_SIZE` (default `4GB`); DiskProof keeps the defaults. A run with a checkpoint inside its window is reported as disturbed, not as a limit. The time estimate counts each ladder arm with its drain timeout from the paced options (`rate × window / 1500` seconds, at least 60) and 30 s for every recreate.
+
+`DispatchCheck` runs the control at 1,500 events/s with 1 and 2 dispatcher batches and inbox caps 1 and 4, `-Rounds` rounds, through `run-matrix.ps1`, which shuffles the arms within each round. `-DispatchCheckCap1Rate` (default 1500) sets the offered rate of the cap-1 arms; when it differs from 1,500 the phase runs two matrix series, in `results/dispatchcheck/cap1` and `results/dispatchcheck/cap4`. `-Seed` passes a shuffle seed to `run-matrix.ps1` for every matrix phase; without it `run-matrix.ps1` uses its own default.
+
+The merge gate for the `ConcurrentBatches` default reads DispatchCheck as follows:
+
+- Pilot, not counted: `-Phase DispatchCheck -Rounds 1 -Seed 20261208`. It runs all four arms; only `cb1-cap1` is read. If it fails the sustainable screen, the counted runs use a lower `-DispatchCheckCap1Rate`.
+- Counted: `-Phase Preflight,DispatchCheck` with the default 5 rounds. Reruns are `-Phase Preflight,DispatchCheck -Rounds 1` with a new run folder, the first with `-Seed 20261209` and the second with `-Seed 20261210`; at most two. `Preflight` adds `preflight.txt`, which a Readiness GO needs (below); it changes no arm.
+- A pair is the `cb1` and `cb2` arm with the same run folder, round and cap. A pair is disturbed, and dropped, when `|a - b| / min(a, b) > 0.15` on `msPerWalSync` from `session-arms.csv`, or when either value is empty (a run without WAL syncs). A run marked disturbed also drops its pair.
+
+After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folder: one line per `cb1` and `cb2` run with the same round and cap in that run folder. The split `cap1` and `cap4` series pair the same way, because arm names carry the cap. The file only reports: the gate is still decided by the rule above, and a failed 2-batch run may be a gate failure, not a reason for a rerun.
+
+| Column | Meaning |
+| --- | --- |
+| `runRoot`, `round`, `cap` | The pair's run folder, round and inbox cap. |
+| `cb1Seq`, `cb2Seq` | The runs' `seq` in `session-arms.csv`. |
+| `cb1MsPerWalSync`, `cb2MsPerWalSync`, `relativeGap` | Milliseconds per WAL sync of both runs and `\|cb2 - cb1\| / min(cb1, cb2)`. |
+| `status`, `detail` | `clean`, or the first that applies of `missing-partner` (detail: the missing side), `failed-run` (the failed side), `disturbed` (side and `disturbedReason`), `null-msPerWalSync` and `gap>15%`. |
+| `signOfcb2Minuscb1MsPerWalSync` | 1 when the 2-batch run's syncs were slower, -1 when faster, 0 when equal; empty without both values. |
+| `cb1FirstHandlerP99Ms`, `cb2FirstHandlerP99Ms` | `firstHandlerP99Ms` of both runs. |
+| `cb1WorstHalfP99Ms`, `cb2WorstHalfP99Ms` | The larger of `firstHalfP99Ms` and `secondHalfP99Ms` of both runs. |
+| `cb1FirstHandlerPerSecond`, `cb2FirstHandlerPerSecond` | `firstHandlerPerSecond` of both runs. |
+| `cb1OfferToCommitP99Ms`, `cb2OfferToCommitP99Ms` | `offerToCommitP99Ms` of both runs. |
+| `cb2Dropped`, `cb2Screen` | Dropped offers and `sustainableScreen` of the 2-batch run. |
+
+The console and `session-summary.txt` add one line per cap, marked as this session only: the number of clean pairs, and in how many of them 2 batches had the lower `firstHandlerP99Ms` (a tie is not a win).
+
+### The Readiness phase
+
+`Readiness` is not in the default list either. It runs the control (4 dispatcher batches, inbox groups of up to 4) at 1,500 events/s once per round, `-Rounds` rounds, through `run-matrix.ps1`. It asks whether the host's run-to-run noise lets DispatchCheck's sync-cost rule find clean pairs at all, before the counted gate runs. Its rows are diagnostics (`diagnostic = True`), not results. Run it as `-Phase Preflight,Readiness -Rounds 12`, about 14 to 18 minutes.
+
+The verdict rule, fixed before any Readiness run: the runs are ordered by `seq` and paired 1-2, 3-4 and so on. A failed or disturbed run keeps its slot; the runs are never paired again around it, and an unpaired last run is ignored. A pair is clean only when both runs passed, neither is disturbed, both have `msPerWalSync` and `|a - b| / min(a, b) <= 0.15`, the gate's rule and denominator. The script prints each pair's gap and status, then `GO` when all of the first 6 pairs are clean and `NO-GO` when any of them is not; with fewer than 6 pairs, all clean, it prints `NO VERDICT (needs -Rounds >= 12)`. The lines are repeated in `session-summary.txt`. `-PlanOnly` evaluates nothing.
+
+When each pair is clean with probability p, independently, GO has probability p^6: about 1.6 % at p = 0.5, 4.7 % at 0.6 and 33 % at 0.83. The phase assumes that the noise of the 4-batch arm stands for the noise of the 1- and 2-batch arms at both caps.
+
+GO means that the noise floor allows clean pairs, not that the gate will get 5 clean pairs. Readiness pairs adjacent runs, which is optimistic against the gate, whose `cb1` and `cb2` runs of a round lie further apart in the shuffled order, and identical arms cannot show a systematic difference between 1 and 2 batches. On 2026-12-07 all five `cb1` and `cb2` pairs of the Dispatch phase at 1,500 events/s differed by more than 15 % (16.5, 32.2, 22.2, 81.4 and 27.4 %), and the sign of (cb2 - cb1) `msPerWalSync` was mixed: lower in rounds 1, 4 and 5, higher in rounds 2 and 3. No arm effect is visible there.
+
+A GO counts only when the gate run's `preflight.txt` shows the same boot id and mount options as the Readiness run's; a different boot id means WSL was restarted in between. The gate run therefore includes the `Preflight` phase too. On Linux `preflight.txt` records `/proc/sys/kernel/random/boot_id`, `findmnt -no SOURCE,OPTIONS /`, `findmnt -no SOURCE,FSTYPE,OPTIONS -T` on Docker's root directory and `lsblk -D`; a missing tool or a failure writes one line and the preflight goes on. On Windows it writes one "not applicable" line.
+
+Optional steps before Readiness, by hand in the distro: `sudo fstrim -v /` trims the free blocks of the root file system, and `sudo mount -o remount,nodiscard /` turns online discard off until `sudo mount -o remount,discard /` or `wsl --shutdown`. The root mount of 2026-12-07 had `discard`. Whether WSL accepts the remount of its root is not yet tested, and discard as the cause of the slow syncs is a hypothesis.
+
+### Statements, producer transactions and dispatcher batch sizes
+
+Every run creates `pg_stat_statements` in its own database right after creating it (the library is already in `shared_preload_libraries`), resets that database's entries at the start of the measured window and reads them after the PostgreSQL counters at its end, all through the run's own connections. With `--output`, the result is a `*.statements.csv` file beside the run's JSON: `queryId`, `query`, `calls`, `rows`, `totalExecMs` and `meanExecMs` per statement, quoted as RFC 4180 describes (the query text keeps its commas, quotes and line breaks). The harness's own reconciliation and counter queries after the load are in the file too. After writing the file the run resets its database's entries again, because the view keeps a fixed number of entries across runs; when that reset fails, `statementsNote` says so and the file stays. When the extension cannot be created or reset, for example under a connection string without superuser rights, the run goes on without the file and the report's `statementsNote` says why. The view also keeps the entries of dropped databases across server restarts, because `pg_stat_statements.save` is on by default; `run-quiet-session.ps1` therefore clears the whole view once, right after starting the services.
+
+The report also carries:
+
+| Field | Meaning |
+| --- | --- |
+| `producerTransactionMs`, `producerTransactionMeanMs` | Percentiles and mean of the producer transaction time, from opening the unit of work to its commit, with one sample per transaction. Admitted events are grouped by their insert start and commit time; the first and last transaction of the measured cohort may be partial. |
+| `dispatchBatchSizes` | Rows per claimed dispatcher batch inside the measured window, which ends once every admitted message settled, before the replay probes: `batches`, `rows`, `meanRows` and a `histogram` of `size` and `count`. It listens to the `outbox.messages_acquired` counter, which leaves the dispatch path unchanged. That counter skips empty claims, so idle polls do not appear, and it also counts claims of the retry lane. |
+
+`summary.csv` and `session-arms.csv` add `producerTransactionMeanMs`, `producerTransactionP99Ms`, `meanDispatchBatchSize` and `offerToCommitP99Ms` (the p99 of `scheduledToProducerCommitMs`, from the scheduled offer to the producer commit). The cells stay empty when the report lacks the field: on burst arms for `offerToCommitP99Ms`, and for every column on reports from an older binary. `session-arms.csv` also records `pgVariant`, the server the run used: `ordinary`, `tmpfs` or `bigbuffers`. `seq` numbers the runs of the whole run folder in start order, and `startedUtc` and `completedUtc` hold each run's start and end: matrix rows take them from the `manifest.json` beside each `summary.csv`, the other arms stamp them around the harness process. A case that never started has no `seq` and no times.
+
 ## Run a single arm
 
 ```powershell

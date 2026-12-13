@@ -74,6 +74,9 @@ public class OutboxOptionsValidatorTests
     }
 
     [Fact]
+    public void Defaults_DispatchTwoBatchesAtOnce() => Assert.Equal(2, new OutboxOptions().ConcurrentBatches);
+
+    [Fact]
     public void Defaults_PollEveryFiveSeconds_AndCleanEveryFiveMinutes()
     {
         var options = new OutboxOptions();

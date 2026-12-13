@@ -122,7 +122,7 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 | `Compatibility` writer | Renamed `Batch`; `Array` is the default; the `useArrayInsert`/`useBinaryCopy` flags are gone | [options.md](options.md#producer-selection) |
 | One-trip producer commit | Shipped opt-in as `OutboxOptions.CommitWithInsert` | [options.md](options.md#committing-in-the-inserts-round-trip) |
 | Completion and next-claim batching | Shipped opt-in as `OutboxOptions.ClaimWithSave` | [options.md](options.md#save-and-next-claim-in-one-round-trip) |
-| Bounded overlapping dispatch cycles | Shipped as `ConcurrentBatches` (default 1) | [options.md](options.md#bounded-overlapping-dispatch-batches) |
+| Bounded overlapping dispatch cycles | Shipped as `ConcurrentBatches` (default 2) | [options.md](options.md#bounded-overlapping-dispatch-batches) |
 | Distributed wakeups over LISTEN/NOTIFY | Shipped as `NpgsqlOutboxNotifier`, with reconnect and backoff | `NpgsqlOutboxNotifier.cs` |
 | A batch's three time-limit token sources | One reused `OutboxPhaseDeadline` (2026-11-12, not measured in the lanes) | [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md) |
 | AMQP type string per publish | Made once per type id | 2026-11-12, same source |

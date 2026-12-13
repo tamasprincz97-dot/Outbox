@@ -21,7 +21,8 @@ internal static partial class Program
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
-        RunSnapshot afterWarmup, RunSnapshot afterFinal, CancellationToken ct)
+        RunSnapshot afterWarmup, RunSnapshot afterFinal, DispatchBatchSizeCapture dispatchBatchSizes, string? statementsNote,
+        CancellationToken ct)
     {
         var admitted = workload.Measured.Where(static row => row.ProducerCommitAt != 0).ToArray();
         if (admitted.Length != producerRun.AdmittedMessages
@@ -69,6 +70,10 @@ internal static partial class Program
         var dropped = workload.Measured.Length - admitted.Length;
         // The schedule drops entire groups. At most the final group of the measured cohort is partial.
         var producerTransactions = (admitted.Length + settings.ProducerBatch - 1) / settings.ProducerBatch;
+        // One sample per producer transaction. Every event of a transaction carries the same insert start and commit time,
+        // and the operation ID is empty in ordinary runs, so the pair of timestamps identifies the transaction.
+        var producerTransactionSamples = admitted.GroupBy(static row => (row.InsertStartedAt, row.ProducerCommitAt))
+            .Select(static group => Elapsed(group.Key.InsertStartedAt, group.Key.ProducerCommitAt)).ToArray();
         var firstCommit = admitted.Min(static row => row.ProducerCommitAt);
         var lastHandler = admitted.Max(static row => row.FirstHandlerAt);
         var lastProducerCommit = admitted.Max(static row => row.ProducerCommitAt);
@@ -99,6 +104,8 @@ internal static partial class Program
             includedProducerBusinessWrite = true,
             producerBusinessMode = settings.ProducerBusinessMode,
             producerTransactions,
+            producerTransactionMs = Summarize(producerTransactionSamples),
+            producerTransactionMeanMs = producerTransactionSamples.Average(),
             producerBusinessRows = settings.OneBusinessWritePerTransaction ? producerTransactions : admitted.Length,
             encodedBodyBytes = settings.Bytes,
             payloadProfile = workload.FixtureSha256 is null
@@ -116,6 +123,7 @@ internal static partial class Program
             inboxLockTimeoutMs = settings.InboxLockTimeoutMilliseconds,
             prefetch = settings.Prefetch,
             concurrentBatches = settings.ConcurrentBatches,
+            dispatchBatchSizes,
             batchSize = settings.BatchSize,
             batchPublish = settings.BatchPublish,
             claimWithSave = settings.ClaimWithSave,
@@ -148,6 +156,7 @@ internal static partial class Program
             postgresSynchronousCommit = settings.AsyncCommit ? "off" : "on",
             settings.AsyncCommit,
             postgresDisk,
+            statementsNote,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
             producerRollbackProbePassed = settings.ProbeProducerRollback,
             inboxReplayProbePassed = settings.ProbeInboxReplay,
