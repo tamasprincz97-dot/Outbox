@@ -15,8 +15,11 @@ internal static partial class Program
               --inbox npgsql|ef|ef-pooled|ef-raw --inbox-lock-timeout-ms N
               --codec json|messagepack [--bytes 512..16384 | --payload-file path] --messages 1000 --warmup 100
               --producer-batch 100 --producer-business-mode per-message|per-operation
-              --producers 1 --offered-rate 0 --producer-queue 256
-              --p99-budget-ms 0 --run-timeout-seconds 180 --drain-timeout-seconds 60
+              --producers 1 --offered-rate 0 --producer-queue 256 | --producer-queue-ms N
+                (--producer-queue-ms: a paced run's queue holds N ms of offered groups, rate x N / 1000 / producer batch)
+              --p99-budget-ms 0 --stall-p99-ms 25 --durable-p99-budget-ms 100 --run-timeout-seconds 180 --drain-timeout-seconds 60
+                (--durable-p99-budget-ms: a paced run's scheduled-to-business-commit and scheduled-to-settlement p99 budget
+                 for durableScreen; 0 leaves durableScreen out)
               --outbox-layout single|split --outbox-writer array|batch|copy
               --outbox-completion mark-processed|delete-message|delete-inline
               --publish-parallelism 16 --concurrent-batches 1 --batch-size 100
@@ -25,6 +28,7 @@ internal static partial class Program
               --async-commit 0|1  (diagnostic only: synchronous_commit=off for producer, dispatcher and inbox)
               --wake-mode in-process|poll|listen-notify|wal --poll-ms 5000
               --consumers 1 --inbox-batch 1 --prefetch N
+              --inbox-linger-ms 0  (RabbitMQ and JetStream: after the first delivery, wait up to N ms for --inbox-batch)
               --rabbit-queue classic|quorum --channels 4 --separate-connection 0|1
               --kafka-partitions 1 --kafka-replicas 1 --kafka-ordered 0|1 --kafka-linger-ms 0
               --kafka-commit-every 0 --kafka-commit-ms 100 --kafka-flush 0|1
@@ -60,6 +64,13 @@ internal static partial class Program
         public int OfferedRate { get; init; }
         public int ProducerQueue { get; init; }
         public int P99BudgetMilliseconds { get; init; }
+        /// <summary>The scheduled-to-producer-commit p99 above which a paced run's report sets stallFlag.</summary>
+        public int StallP99Milliseconds { get; init; }
+        /// <summary>The scheduled-to-business-commit and scheduled-to-settlement p99 budget of a paced run's durableScreen;
+        /// 0 disables the screen.</summary>
+        public int DurableP99BudgetMilliseconds { get; init; }
+        /// <summary>--producer-queue-ms, when the queue was sized from it; 0 when --producer-queue (or its default) set it.</summary>
+        public int ProducerQueueMilliseconds { get; init; }
         public int RunTimeoutSeconds { get; init; }
         public int DrainTimeoutSeconds { get; init; }
         public int PublishParallelism { get; init; }
@@ -67,6 +78,9 @@ internal static partial class Program
         public int BatchSize { get; init; }
         public int Consumers { get; init; }
         public int InboxBatch { get; init; }
+        /// <summary>How long an inbox worker keeps reading after its first delivery to fill --inbox-batch; 0 takes only what
+        /// is already queued, as before (grouping is then opportunistic and depends on runtime timing, review N8/B17).</summary>
+        public int InboxLingerMilliseconds { get; init; }
         public int InboxLockTimeoutMilliseconds { get; init; }
         public int Prefetch { get; init; }
         public int Channels { get; init; }
@@ -125,6 +139,9 @@ internal static partial class Program
             var inboxBatch = Number("--inbox-batch", 1, 1, 1000);
             var writer = Choice("--outbox-writer", "array", "array", "batch", "copy");
             var payloadFile = values.Remove("--payload-file", out var pathToFixture) ? pathToFixture : null;
+            if (values.ContainsKey("--producer-queue") && values.ContainsKey("--producer-queue-ms"))
+                throw new ArgumentException("Choose either --producer-queue or --producer-queue-ms.");
+            var producerQueueMs = Number("--producer-queue-ms", 0, 0, 60_000);
             if (payloadFile is not null && values.ContainsKey("--bytes"))
                 throw new ArgumentException("Choose either --bytes or --payload-file.");
             var settings = new Settings
@@ -147,7 +164,10 @@ internal static partial class Program
                 Producers = Number("--producers", 1, 1, 256),
                 OfferedRate = Number("--offered-rate", 0, 0, 1_000_000),
                 ProducerQueue = Number("--producer-queue", 256, 1, 10_000),
+                ProducerQueueMilliseconds = producerQueueMs,
                 P99BudgetMilliseconds = Number("--p99-budget-ms", 0, 0, int.MaxValue),
+                StallP99Milliseconds = Number("--stall-p99-ms", 25, 1, int.MaxValue),
+                DurableP99BudgetMilliseconds = Number("--durable-p99-budget-ms", 100, 0, int.MaxValue),
                 RunTimeoutSeconds = Number("--run-timeout-seconds", 180, 1, 86_400),
                 DrainTimeoutSeconds = Number("--drain-timeout-seconds", 60, 1, 86_400),
                 PublishParallelism = Number("--publish-parallelism", 16, 1, 256),
@@ -155,6 +175,7 @@ internal static partial class Program
                 BatchSize = Number("--batch-size", 100, 1, OutboxOptions.MaxBatchSize),
                 Consumers = consumers,
                 InboxBatch = inboxBatch,
+                InboxLingerMilliseconds = Number("--inbox-linger-ms", 0, 0, 10_000),
                 InboxLockTimeoutMilliseconds = Number("--inbox-lock-timeout-ms", 0, 0, int.MaxValue),
                 Prefetch = Number("--prefetch", Math.Clamp(2 * consumers * inboxBatch, 100, ushort.MaxValue), 1, ushort.MaxValue),
                 Channels = Number("--channels", 4, 1, 64),
@@ -183,6 +204,15 @@ internal static partial class Program
 
             if (values.Count != 0)
                 throw new ArgumentException($"Unknown options: {string.Join(", ", values.Keys)}. Use --help.");
+            if (producerQueueMs > 0)
+            {
+                // The queue's stall tolerance in time, not in groups, so it no longer shrinks as the rate rises (review N3).
+                if (settings.OfferedRate == 0)
+                    throw new ArgumentException("--producer-queue-ms requires a paced run (--offered-rate).");
+                var groups = (int)Math.Ceiling((double)settings.OfferedRate * producerQueueMs / 1000 / settings.ProducerBatch);
+                settings = settings with { ProducerQueue = Math.Clamp(groups, 1, 10_000) };
+            }
+
             if (settings.OfferedRate > 0 && (double)settings.Messages / settings.OfferedRate >= settings.RunTimeoutSeconds)
                 throw new ArgumentException("The paced measurement window must fit inside the run timeout.");
             if (settings.P99BudgetMilliseconds > 0 && settings.OfferedRate == 0)

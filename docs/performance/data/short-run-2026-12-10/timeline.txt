@@ -1,0 +1,30 @@
+2026-12-10 23:41:17 run-quiet-host start: out /home/tamas/quiet-host-runs/20261210-2341-short, commit 159cd63+dirty, smoke 0, short 1, resume 0, only '', skip ''
+2026-12-10 23:41:17 preflight start
+2026-12-10 23:42:33 preflight done in 1 min
+2026-12-10 23:42:33 skip micro-p08-wks (not in --short)
+2026-12-10 23:42:33 skip micro-p08-srv (not in --short)
+2026-12-10 23:42:33 skip micro-p09-wks (not in --short)
+2026-12-10 23:42:33 micro-p09-srv start
+2026-12-10 23:54:37 micro-p09-srv done in 12 min
+2026-12-10 23:54:37 skip micro-n26-wks (not in --short)
+2026-12-10 23:54:37 skip micro-n26-srv (not in --short)
+2026-12-10 23:54:37 skip micro-deadlinewait-wks (not in --short)
+2026-12-10 23:54:37 skip micro-deadlinewait-srv (not in --short)
+2026-12-10 23:54:37 matrix-main start
+2026-12-11 00:17:00 matrix-main done in 22 min
+2026-12-11 00:17:00 matrix-null start
+2026-12-11 01:04:05 matrix-null done in 47 min
+2026-12-11 01:04:05 matrix-f1-rollforward start
+2026-12-11 01:22:07 matrix-f1-rollforward done in 18 min
+2026-12-11 01:22:07 matrix-f1-tier-on start
+2026-12-11 02:15:19 matrix-f1-tier-on done in 53 min
+2026-12-11 02:15:19 skip matrix-f1-pgo-off (not in --short)
+2026-12-11 02:15:19 skip matrix-f1-tier-off (not in --short)
+2026-12-11 02:15:19 matrix-servergc start
+2026-12-11 03:16:42 matrix-servergc done in 61 min
+2026-12-11 03:16:42 skip laneb-notifier (not in --short)
+2026-12-11 03:16:42 analysis start
+2026-12-11 03:17:48 analysis FAILED (exit 1) after 1 min; see /home/tamas/quiet-host-runs/20261210-2341-short/logs/analysis.log
+2026-12-11 03:17:48 package start
+2026-12-11 03:18:17 package done in 0 min
+2026-12-11 03:18:17 run-quiet-host end, any failed: 1

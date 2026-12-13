@@ -90,7 +90,13 @@ public sealed class OutboxDrainAndMetricsTests
         {
             // Rows 1-2 and the partial lane's row are saved; the hung batch's two rows are not.
             await store.WaitForCompletedAsync(3);
-            Assert.Equal(3, store.Reads);
+            // The partial lane may have numbered its batch before the hung batch's full read asked for the free slots and
+            // still have reached the store after it. It cannot tell that it took the last row, so the drain keeps the fan-out
+            // and its freed slot reads once more and finds nothing (DropFanOutReadBefore). Let that read come before the late
+            // row does, so the late row is claimed on the signal.
+            await store.WaitForQuietReadsAsync();
+            Assert.InRange(store.Reads, 3, 4);
+            Assert.Equal(store.Reads - 3, store.EmptyReads);
 
             store.Add(1);
             provider.GetRequiredService<IOutboxNotifier>().SignalNewMessages();
@@ -941,6 +947,7 @@ public sealed class OutboxDrainAndMetricsTests
         private int _remaining = initial;
         private int _due;
         private int _reads;
+        private int _emptyReads;
         private int _completed;
         private int _saves;
         public int RetryCount { get; init; }
@@ -948,6 +955,8 @@ public sealed class OutboxDrainAndMetricsTests
         /// <summary>The read that finds this many rows left marks its first row (content byte 1), so it is one known batch.</summary>
         public int MarkFirstRowWhenRemaining { get; init; } = -1;
         public int Reads => Volatile.Read(ref _reads);
+        /// <summary>Reads that found no row.</summary>
+        public int EmptyReads => Volatile.Read(ref _emptyReads);
         public int Remaining => Volatile.Read(ref _remaining);
         /// <summary>Rows only the due lane hands out.</summary>
         public int Due { get => Volatile.Read(ref _due); init => _due = value; }
@@ -974,6 +983,22 @@ public sealed class OutboxDrainAndMetricsTests
             while (Volatile.Read(ref _completed) < count) await Task.Delay(5, patience.Token);
         }
 
+        /// <summary>Waits until no read has started for 100 ms.</summary>
+        public async Task WaitForQuietReadsAsync()
+        {
+            using var patience = new CancellationTokenSource(Patience);
+            var quiet = TimeSpan.FromMilliseconds(100);
+            var reads = Reads;
+            var since = TimeProvider.System.GetTimestamp();
+            while (TimeProvider.System.GetElapsedTime(since) < quiet)
+            {
+                await Task.Delay(5, patience.Token);
+                if (Reads == reads) continue;
+                reads = Reads;
+                since = TimeProvider.System.GetTimestamp();
+            }
+        }
+
         public ValueTask<IOutboxReadBatch> ReadBatchAsync(int batchSize, OutboxReadLane lane = OutboxReadLane.Fresh, CancellationToken ct = default)
         {
             Interlocked.Increment(ref _reads);
@@ -985,6 +1010,7 @@ public sealed class OutboxDrainAndMetricsTests
                 take = Math.Min(remaining, batchSize);
                 if (Interlocked.CompareExchange(ref rowsLeft, remaining - take, remaining) == remaining) break;
             }
+            if (take == 0) Interlocked.Increment(ref _emptyReads);
             var rows = new OutboxStoredMessage[take];
             for (var i = 0; i < take; i++)
             {

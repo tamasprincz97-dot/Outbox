@@ -109,6 +109,8 @@ The publisher lane (`--publishers`) takes `OUTBOX_COMPARISON_PUBLISHERS`, a comm
 - `Dekaf-confirmed-raw-linger5-fsync-batch-p16`: the pair of the Confluent `-fsync` row, with the same linger of 5 ms.
 - `NATS.JetStream-confirmed-raw-p4`, `-p16`, `-batch-p16`, `-p64`: `NatsOutboxPublisher`, a JetStream PubAck per message on one connection.
 
+Each publisher sample in `samples.json` splits its in-window CPU into `UserCpuMicrosecondsPerOperation` and `KernelCpuMicrosecondsPerOperation` (their sum is `CpuMicrosecondsPerOperation`), and carries a `Sample` object read at the sample's edges, outside the allocation windows: wall time, user and kernel CPU, JIT time and methods compiled, collections per generation, GC pause, thread-pool work items, the thread-pool size and lock contentions. A sample with `JitMethods` and `Gen2` both zero is free of tiering and full collections. `OUTBOX_COMPARISON_MIN_WARMUP_SECONDS` (2 to 600) raises the minimum warm-up of every cell; when it is set, a cell's warm-up also waits for a second in which the JIT compiled no method, and its cap becomes the minimum plus 10 s. Unset, the warm-up is unchanged (2 s, then stable throughput, 10 s cap). The publisher lane's `Publish` helper is a pooled state machine in every runtime-async arm (`[RuntimeAsyncMethodGeneration(false)]`), so the arms differ only in the library's lowering inside the measured window; `arm.json` lists the host's builder-attributed methods under `host`, apart from the library's `pooled`.
+
 ### The ProtoPromise pair (decision D4)
 
 `RabbitMQ.Client-confirmed-layers-p16` and `RabbitMQ.Client-confirmed-promise-p16` are the end-to-end run that decision D4 of

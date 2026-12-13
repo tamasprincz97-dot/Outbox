@@ -567,6 +567,7 @@ internal static class StallArm
         }
 
         [System.Runtime.CompilerServices.AsyncMethodBuilder(typeof(System.Runtime.CompilerServices.PoolingAsyncValueTaskMethodBuilder))]
+        [System.Runtime.CompilerServices.RuntimeAsyncMethodGeneration(false)]
         private async ValueTask Suspended(ValueTask wait)
         {
             Volatile.Write(ref _waiting, 1);

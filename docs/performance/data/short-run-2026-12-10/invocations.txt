@@ -1,0 +1,1 @@
+benchmarks/run-quiet-host.sh --out /home/tamas/quiet-host-runs/20261210-2341-short --short
