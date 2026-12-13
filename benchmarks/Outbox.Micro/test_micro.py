@@ -245,6 +245,28 @@ class MicroTests(unittest.TestCase):
         self.assertRegex(text, r"\| P01 \| one case \| SharedPoolGeneric \|.*\| informational: the owner's decision stands \|")
         self.assertRegex(text, r"\| P01 \| one case \| Promise \|.*\| apply \|")
 
+    def test_n29_judges_the_deadline_wait_and_reports_the_direct_floor(self):
+        # B12: DeadlineWait (shipped) against WaitAsync and ContinueWith; Direct is the floor, never recommended.
+        self.assertEqual(micro.ITEMS["N29"][1], "applied")
+        self.assertIn(("N29", "Direct"), micro.INFORMATIONAL_ARMS)
+        benchmarks = [benchmark("N29_DeadlineWait", m, v, r, f"RunContinuationsAsynchronously={flag}", allocated=a)
+                      for r in range(1, 11) for flag in ("False", "True")
+                      for m, v, a in (("Control", 1000, 300), ("ControlAgain", 1001, 300), ("DeadlineWait", 800, 196), ("Direct", 600, 196))]
+        rows, failures = self.rows(benchmarks)
+        self.assertEqual({(row.case, row.arm) for row in rows},
+                         {(f"RunContinuationsAsynchronously={flag}", arm) for flag in ("False", "True") for arm in ("DeadlineWait", "Direct")})
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N29 \| RunContinuationsAsynchronously=False \| DeadlineWait \|.*\| 300 B to 196 B \|.*\| keep \|")
+        self.assertRegex(text, r"\| N29 \| RunContinuationsAsynchronously=False \| Direct \|.*\| informational: the owner's decision stands \|")
+        # run-quiet-host.sh finds the B12 micro by a class named *DeadlineWait*, and filters it with '*DeadlineWait*'.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "DeadlineWaitBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"class [A-Za-z0-9_]*DeadlineWait[A-Za-z0-9_]* : MicroBenchmark")
+
+    def test_n29_does_not_judge_a_wait_without_calibration(self):
+        rows, _ = self.rows([benchmark("N29_DeadlineWait", m, v, r)
+                             for r in range(1, 11) for m, v in (("Control", 1000), ("DeadlineWait", 800))])
+        self.assertEqual(micro.item_state(rows), micro.AA_MISSING)
+
     def test_n25_judges_only_the_cases_the_runner_has_processors_for(self):
         benchmarks = [benchmark("N25_Amqp10SendGate", m, v, r, f"Threads={t}")
                       for r in range(1, 11) for t in (1, 4) for m, v in (("Control", 1000), ("CountThenCheck", 500))]
@@ -364,6 +386,16 @@ class MicroTests(unittest.TestCase):
         self.assertEqual(len(micro.judge(cells, 0.05, calibration=True)), 3)
         text = micro.render(rows, [], failures, "shared")
         self.assertRegex(text, r"\| N27 \| Threads=4 \| Relayed \|.*\| 0 B to 64 B \|.*\| informational: the owner's decision stands \|")
+
+    def test_n28_snapshot_is_a_candidate_the_library_does_not_have(self):
+        # 497df7a shipped GenericStatic and Direct; the snapshot was rejected, so it is judged as a candidate, never kept.
+        self.assertEqual(micro.ITEMS["N28"][1], "applied")
+        self.assertIn(("N28", "Snapshot"), micro.REFINEMENTS)
+        rows, failures = self.rows([benchmark("N28_InboxConsumerIdLookup", m, v, r, "Types=1")
+                                    for r in range(1, 11) for m, v in (("Control", 4.0), ("Snapshot", 1.5), ("GenericStatic", 1.4))])
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| GenericStatic \|.*\| keep \|")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| Snapshot \|.*\| apply \|")
 
     def test_shipped_items_are_applied_and_reverted_or_slower_ones_left_out(self):
         # Release notes of 0.1.0: these shipped; M03 was reverted, M12, M13 and M16 were slower and stay out.

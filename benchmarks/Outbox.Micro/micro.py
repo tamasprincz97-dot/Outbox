@@ -92,6 +92,8 @@ ITEMS = {
     "N23": ("Wolverine: wait for a pending send with Task.WaitAsync or ValueTaskSupplement WhenAny", "applied"),
     "N24": ("Kafka: keep a second payload array for alternating lengths", "applied"),
     "N25": ("AMQP 1.0: count sends with interlocked operations instead of a read lock", "applied"),
+    # B12 compares DeadlineWait with the BCL; Direct, an await with no deadline, is the floor (INFORMATIONAL_ARMS).
+    "N29": ("AMQP 1.0: a pooled deadline wait instead of Task.WaitAsync and ContinueWith", "applied"),
     # Informational: Control is the DotNext lock the channel used before D1. D1 (owner, 2026-12-02) shipped SemaphoreSlim,
     # so these rounds apply neither arm: the owner's run on a quiet Linux host compares Own with Semaphore, the Yield cases
     # for bytes per contended acquire and the Try cases for TrySend's uncontended path.
@@ -99,6 +101,8 @@ ITEMS = {
     # Informational: Control is the notifier before the wake relay, Relayed the shipped relay. Measurement plan B10 decides:
     # Relayed slower by 3% or more at 4 or 16 threads in 9 of 10 rounds, or allocating, moves the relay's re-arm point.
     "N27": ("A producer's signal while a relayed drain reads the notifier, against a notifier left pending", "informational"),
+    # N28 (497df7a) shipped both: GenericStatic in front of the dictionary for the per-delivery lookup, Direct for the first one.
+    "N28": ("Inbox consumer id: a static first-type cache and a string-free first hash", "applied"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -115,9 +119,11 @@ ITEMS = {
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
-               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny")}
-# Diagnostic arms of a "new" item: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
-INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")}
+               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny"), ("N28", "Snapshot")}
+# Diagnostic arms are excluded from recommendations and item verdicts.
+INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric"),
+                      ("N29", "Direct"), ("N30", "DotNext")}
+REQUIRE_CALIBRATION = {("N29", "DeadlineWait"), ("N30", "WakeEvent")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
 # runner's cores minus one (physical cores where recorded) measures the scheduler, not the change, so it is reported and
 # not judged. Such an item is judged by its cases above one thread; its one-thread case shows the uncontended cost only.
@@ -129,6 +135,7 @@ OVERSUBSCRIBED = "oversubscribed: not judged"
 # A case whose A/A arm strays further from Control in some round than the candidate's median does: the host moved more
 # than the change, so the candidate's verdict would be the host's.
 AA_WIDER = "not judged: the A/A arm moves more than the candidate"
+AA_MISSING = "not judged: missing same-case A/A"
 STATES = {gates.MET: FASTER, gates.NOT_SHOWN: LEVEL, gates.UNCLEAR: LEVEL, gates.WORSE: SLOWER, gates.MISSING: MISSING}
 # Launch modes: every process steady (CV below MODE_CV), but the round medians apart by more than MODE_RATIO (max / min).
 MODE_CV, MODE_RATIO = 0.02, 1.15
@@ -304,10 +311,14 @@ def judge(cells, threshold, calibration=False, processors=None):
         reaches = len(gains) > 1 and any(min(gains) < line <= max(gains) for line in (threshold, -threshold))
         modes = tuple(name for name, cell in ((against, control), (arm.method, candidate)) if reaches and launch_modes(cell, threshold))
         state, text = STATES[verdict.state], verdict.text
+        again = cells.get(arm._replace(method=CALIBRATION))
         if oversubscribed(arm, processors):
             state, text, modes = OVERSUBSCRIBED, f"more threads than the runner's {processors or 'unrecorded'} cores minus one; {text}", ()
+        elif ((arm.item, arm.method) in REQUIRE_CALIBRATION and not calibration and state != MISSING
+              and len(shared & (again or {}).get("ns", {}).keys()) < gates.MIN_SAMPLES):
+            state, text, modes = AA_MISSING, "too few rounds measured both arms and the A/A control", ()
         elif (not calibration and against == CONTROL and state in (FASTER, SLOWER)
-              and wider_than(cells.get(arm._replace(method=CALIBRATION)), control, candidate)):
+              and wider_than(again, control, candidate)):
             state, text, modes = AA_WIDER, AA_WIDER, ()
         rows.append(Row(arm.item, arm.case, arm.method, state, text, control["ns"], candidate["ns"], before, after, modes, True, against))
     return rows
@@ -334,8 +345,13 @@ def item_state(rows):
     """An item's arms can differ; this is the best any arm showed, and 'slower' only when every arm lost. Oversubscribed
     cases do not count, unless they are all there is; an arm not measured makes the item not measured. A contended item
     is judged by its cases above one thread only; with none judged (the runner has too few cores) it is oversubscribed."""
-    states = {row.state for row in rows} - {OVERSUBSCRIBED, AA_WIDER}
+    rows = [row for row in rows if (row.item, row.arm) not in INFORMATIONAL_ARMS]
+    if not rows:
+        return MISSING
+    states = {row.state for row in rows} - {OVERSUBSCRIBED, AA_WIDER, AA_MISSING}
     if not states:
+        if any(row.state == AA_MISSING for row in rows):
+            return AA_MISSING
         return AA_WIDER if any(row.state == AA_WIDER for row in rows) else OVERSUBSCRIBED
     if MISSING in states:
         return MISSING
@@ -407,7 +423,8 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
               f"**{OVERSUBSCRIBED}**: a case with more contending threads than the runner's cores minus one (physical cores where "
               "recorded), shown but not judged; an item with contending threads is judged by its cases above one thread. "
               f"**{AA_WIDER}**: the case has a `{CALIBRATION}` arm, and in some round it lies further from `{CONTROL}` than the "
-              "candidate's median does; the arm does not count toward its item.", "",
+              "candidate's median does; the arm does not count toward its item. "
+              f"**{AA_MISSING}**: The deadline wait and wake event require at least {gates.MIN_SAMPLES} rounds with both arms and the same-case A/A.", "",
               f"**{LAUNCH_MODES}**: the arm or its control is steady within each process (CV below {MODE_CV:.0%}), but its round medians lie "
               f"more than {MODE_RATIO - 1:.0%} apart, or a round lies further than the threshold from the arm's median. Its processes landed in "
               "different speed modes, which the pairing by round does not cancel, so no recommendation is made. "
@@ -430,7 +447,7 @@ def render(rows, session, failures, host_class, calibration=(), context=""):
         decision = ("informational" if (row.item, row.arm) in INFORMATIONAL_ARMS else "follow-up" if (row.item, row.arm) in REFINEMENTS
                     else ITEMS.get(row.item, ("", "new"))[1])
         single = row.item in CONTENDED and (threads(row.item, row.case) or 0) <= 1 and row.state != MISSING
-        advice = "not judged" if row.state in (OVERSUBSCRIBED, AA_WIDER) else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
+        advice = "not judged" if row.state in (OVERSUBSCRIBED, AA_WIDER, AA_MISSING) else "uncontended cost only" + ("; no contended case judged" if row.item in uncontended else "") if single else LAUNCH_MODES if row.modes else recommend(decision, row.state, row.bytes_before, row.bytes_after, len(_shared(row))) or "owner decides"
         arm = row.arm if row.against == CONTROL else f"{row.arm} (against {row.against})"
         lines.append(f"| {row.item} | {row.case or 'one case'} | {arm} | {_time(row.control)} | {_time(row.candidate)} | "
                      f"{_bytes(row.bytes_before, row.bytes_after)} | **{row.state}**: {row.text} | {advice} |")
