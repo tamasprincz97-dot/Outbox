@@ -348,6 +348,58 @@ class MicroTests(unittest.TestCase):
         self.assertFalse(micro.is_control("ControlAgain"))
         self.assertTrue(micro.is_control("ControlAlternating"))
 
+    def test_p09_runs_the_thread_counts_of_the_linkedpool_decision_rule(self):
+        # The LinkedPool brief reads 1, 2, 4 and 8 threads; a case above the runner's cores minus one is shown, not judged.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "ProtoPromiseAdoptionBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"\[Params\(1, 2, 4, 8\)\]\s+public int Threads")
+        self.assertEqual(micro.CONTENDED["P09"], "Threads")
+        benchmarks = [benchmark("P09_IntrusivePool", m, v, r, f"Threads={t}")
+                      for r in range(1, 11) for t in (1, 2, 4, 8) for m, v in (("Control", 1000), ("LinkedPool", 500))]
+        with tempfile.TemporaryDirectory() as directory:
+            cells, _ = micro.load(write(directory, benchmarks))
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05, processors=4)},
+                         {"Threads=1": micro.FASTER, "Threads=2": micro.FASTER, "Threads=4": micro.OVERSUBSCRIBED, "Threads=8": micro.OVERSUBSCRIBED})
+        self.assertEqual({row.case: row.state for row in micro.judge(cells, 0.05, processors=9)},
+                         {f"Threads={t}": micro.FASTER for t in (1, 2, 4, 8)})
+
+    def test_n30_judges_the_wake_event_against_the_channel_and_reports_dotnext(self):
+        # The review's three arms: WakeEvent (shipped, P08) against the channel notifier; DotNext is the external control.
+        self.assertEqual(micro.ITEMS["N30"][1], "applied")
+        self.assertIn(("N30", "DotNext"), micro.INFORMATIONAL_ARMS)
+        self.assertNotIn("N30", micro.CONTENDED)
+        cases = [f"Lanes={lanes}&Mode={mode}" for lanes in (1, 4) for mode in ("Pending", "Suspended")]
+        benchmarks = [benchmark("N30_NotifierArms", m, v, r, case, allocated=a)
+                      for r in range(1, 11) for case in cases
+                      for m, v, a in (("Control", 1000, 96), ("ControlAgain", 1002, 96), ("DotNext", 900, 0), ("WakeEvent", 850, 0))]
+        rows, failures = self.rows(benchmarks)
+        self.assertEqual({(row.case, row.arm) for row in rows},
+                         {(case.replace("&", ", "), arm) for case in cases for arm in ("DotNext", "WakeEvent")})
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N30 \| Lanes=4, Mode=Suspended \| WakeEvent \|.*\| 96 B to 0 B \|.*\| keep \|")
+        self.assertRegex(text, r"\| N30 \| Lanes=1, Mode=Pending \| DotNext \|.*\| informational: the owner's decision stands \|")
+        # A faster informational control cannot hide a slower WakeEvent.
+        slower = [benchmark("N30_NotifierArms", m, v, r, "Lanes=1&Mode=Suspended", allocated=96)
+                  for r in range(1, 11)
+                  for m, v in (("Control", 1000), ("ControlAgain", 1002), ("WakeEvent", 1200), ("DotNext", 750))]
+        rows, failures = self.rows(slower)
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N30 \| .* \| applied \| .* \| \*\*slower\*\* \|")
+        self.assertRegex(text, r"\| N30 \| Lanes=1, Mode=Suspended \| WakeEvent \|.*\| revert \|")
+        # run-quiet-host.sh filters it with '*.N30_*'.
+        source = (REPOSITORY / "Princz.Outbox.Benchmark" / "Benchmarks" / "Micro" / "NotifierArmsBenchmarks.cs").read_text(encoding="utf-8-sig")
+        self.assertRegex(source, r"public class N30_NotifierArms : MicroBenchmark")
+        self.assertRegex(source, r"\[Params\(1, 4\)\]\s+public int Lanes")
+
+    def test_n30_withholds_advice_without_a_same_case_calibration(self):
+        samples = [benchmark("N30_NotifierArms", m, v, r, "Lanes=1&Mode=Suspended", allocated=96)
+                   for r in range(1, 11) for m, v in (("Control", 1000), ("WakeEvent", 850))]
+        samples += [benchmark("N30_NotifierArms", "ControlAgain", 1002, r, "Lanes=4&Mode=Suspended", allocated=96)
+                    for r in range(1, 11)]
+        rows, failures = self.rows(samples)
+        text = micro.render(rows, [], failures, "shared")
+        self.assertEqual(rows[0].state, micro.AA_MISSING)
+        self.assertRegex(text, r"\| N30 \| Lanes=1, Mode=Suspended \| WakeEvent \|.*\| not judged \|")
+
     def test_n27_is_contended_and_informational(self):
         # B10: Relayed against a notifier left pending, at 1, 4 and 16 producer threads; ControlAgain is the A/A arm.
         self.assertEqual(micro.CONTENDED["N27"], "Threads")
@@ -364,6 +416,16 @@ class MicroTests(unittest.TestCase):
         self.assertEqual(len(micro.judge(cells, 0.05, calibration=True)), 3)
         text = micro.render(rows, [], failures, "shared")
         self.assertRegex(text, r"\| N27 \| Threads=4 \| Relayed \|.*\| 0 B to 64 B \|.*\| informational: the owner's decision stands \|")
+
+    def test_n28_snapshot_is_a_candidate_the_library_does_not_have(self):
+        # 497df7a shipped GenericStatic and Direct; the snapshot was rejected, so it is judged as a candidate, never kept.
+        self.assertEqual(micro.ITEMS["N28"][1], "applied")
+        self.assertIn(("N28", "Snapshot"), micro.REFINEMENTS)
+        rows, failures = self.rows([benchmark("N28_InboxConsumerIdLookup", m, v, r, "Types=1")
+                                    for r in range(1, 11) for m, v in (("Control", 4.0), ("Snapshot", 1.5), ("GenericStatic", 1.4))])
+        text = micro.render(rows, [], failures, "shared")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| GenericStatic \|.*\| keep \|")
+        self.assertRegex(text, r"\| N28 \| Types=1 \| Snapshot \|.*\| apply \|")
 
     def test_shipped_items_are_applied_and_reverted_or_slower_ones_left_out(self):
         # Release notes of 0.1.0: these shipped; M03 was reverted, M12, M13 and M16 were slower and stay out.
