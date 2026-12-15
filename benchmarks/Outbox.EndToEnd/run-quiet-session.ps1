@@ -90,7 +90,7 @@ param(
     # Under -InMemory, the offered rate in place of 3,000 events/s; Dispatch keeps its 1,500 arm.
     [ValidateRange(1, 1000000)]
     [int] $InMemoryRate = 6000,
-    # One PostgreSQL server per phase, as before 2026-12-09, in place of a recreated one before every run.
+    # Reuse the ordinary PostgreSQL server, or recreate once per in-memory phase.
     [switch] $SharedServer,
     # One paced Dispatch control and one small burst per Kafka client on fresh in-memory servers.
     [switch] $Pilot,
@@ -675,6 +675,8 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
     $since = [DateTimeOffset]::UtcNow
     $call =Merge-Options $control, @{ OutputRoot = (Join-Path $results $phaseName) }, $settings
     if ($null -ne $Seed) { $call.Seed = $Seed }
+    if ($InMemory) { $call.InMemoryDiagnostic = $true }
+    if (-not $PlanOnly) { $call.SnapshotSourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT }
     if (-not $SharedServer) { $call.BeforeEachCase = { New-RunServer } }
     if ($PlanOnly) {
         $call.PlanOnly = $true
@@ -878,6 +880,11 @@ $previousSourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT
 $env:PG_TRACK_WAL_IO_TIMING = 'on'
 try {
     if (-not $PlanOnly) {
+        # Direct arms bypass run-matrix.ps1. Apply its endpoint guard before touching disposable services.
+        foreach ($variable in 'OUTBOX_COMPARISON_CONNECTION', 'OUTBOX_COMPARISON_AMQP', 'OUTBOX_COMPARISON_KAFKA',
+            'OUTBOX_COMPARISON_NATS', 'OUTBOX_COMPARISON_RABBITMQ') {
+            if (Test-Path -LiteralPath "Env:$variable") { throw "Unset $variable to use the disposable benchmark services." }
+        }
         $null = [IO.Directory]::CreateDirectory($stateRoot)
         # The same reservation file the local validation runbook uses.
         try { $lease = [IO.File]::Open((Join-Path $stateRoot 'local-benchmark.lease'), 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -909,6 +916,7 @@ try {
 
     if ('Smoke' -in $Phase) {
         $smoke = @{ Profile = 'Smoke'; NoBuild = $true; BinaryDirectory = $snapshot; OutputRoot = (Join-Path $results 'smoke'); PlanOnly = [bool] $PlanOnly }
+        if (-not $PlanOnly) { $smoke.SnapshotSourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT }
         try { & $matrix @smoke } catch { throw "The functional smoke failed, so no timing was taken. $($_.Exception.Message)" }
     }
 

@@ -65,7 +65,12 @@ param(
     [switch] $PlanOnly,
     [switch] $NoBuild,
     [string] $BinaryDirectory,
+    # Provenance supplied by the session that built the private benchmark snapshot.
+    [ValidatePattern('^[0-9a-f]{40,64}(-dirty)?$')]
+    [string] $SnapshotSourceCommit,
     [string[]] $ResumeFrom,
+    # Labels a diagnostic whose PostgreSQL and RabbitMQ services use tmpfs.
+    [switch] $InMemoryDiagnostic,
     # Runs before every case with the case, never under -PlanOnly. A throw fails that case and the matrix goes on.
     # It runs in this script's scope: $script: there is this script's, and its names shadow the caller's.
     [scriptblock] $BeforeEachCase
@@ -75,7 +80,12 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
+$resumeEligible = -not ($BeforeEachCase -or $InMemoryDiagnostic)
+if ($ResumeFrom -and -not $resumeEligible) {
+    throw '-ResumeFrom requires a matrix with the standard services and no per-case setup.'
+}
 if ($BinaryDirectory -and -not $NoBuild) { throw '-BinaryDirectory requires -NoBuild.' }
+if ($SnapshotSourceCommit -and -not $BinaryDirectory) { throw '-SnapshotSourceCommit requires -BinaryDirectory.' }
 if ($Stage -ne 'All' -and $Profile -ne 'Full') { throw '-Stage requires -Profile Full.' }
 if ($IncludeTuned -and ($Profile -ne 'Full' -or $Stage -notin 'All', 'Brokers')) {
     throw '-IncludeTuned requires the Full broker screen.'
@@ -109,11 +119,12 @@ elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -o
 if ($P99BudgetMs -and -not $OfferedRate -and $Profile -ne 'Smoke') { throw '-P99BudgetMs requires a paced arm.' }
 $isWsl = $IsLinux -and ($env:WSL_DISTRO_NAME -or [Runtime.InteropServices.RuntimeInformation]::OSDescription -match 'WSL')
 $executionEvidence = if ($Profile -eq 'Smoke') { 'functional-smoke' }
+    elseif ($InMemoryDiagnostic) { 'in-memory-diagnostic' }
     elseif ($isWsl) { 'wsl-screen' }
     elseif ($IsLinux) { 'linux-timing-run' }
     elseif ($IsWindows) { 'windows-screen' }
     else { 'host-screen' }
-if (-not $PlanOnly -and $executionEvidence -in 'windows-screen', 'wsl-screen', 'host-screen') {
+if (-not $PlanOnly -and $executionEvidence -in 'windows-screen', 'wsl-screen', 'host-screen', 'in-memory-diagnostic') {
     Write-Warning 'This is a local timing screen. Compare repeated arms with the same host, runtime, and service placement.'
 }
 
@@ -388,6 +399,17 @@ if ($ResumeFrom) {
         if ($prior.version -ne 1 -or $prior.planOnly -or $prior.profile -ne $Profile) {
             throw "Resume source does not contain a compatible $Profile run at $priorDirectory"
         }
+        if ($prior.Contains('resumeEligible') -and -not $prior.resumeEligible) {
+            throw "Resume source used in-memory or custom per-case services at $priorDirectory."
+        }
+        # The older WSL diagnostics had no eligibility flag but RabbitMQ was on tmpfs at series startup.
+        if (-not $prior.Contains('resumeEligible')) {
+            $rabbitInspection = Join-Path $priorDirectory 'docker-rabbit.json'
+            if (Test-Path -LiteralPath $rabbitInspection -PathType Leaf) {
+                $rabbit = Get-Content -LiteralPath $rabbitInspection -Raw | ConvertFrom-Json -AsHashtable
+                if (@($rabbit)[0]['HostConfig']['Tmpfs']) { throw "Resume source used in-memory RabbitMQ at $priorDirectory." }
+            }
+        }
         $priorPasses = @{}
         foreach ($row in Import-Csv -LiteralPath (Join-Path $priorDirectory 'summary.csv')) {
             if ($row.status -eq 'passed') { $priorPasses[$row.raw] = $true }
@@ -427,6 +449,7 @@ $manifest = [ordered] @{
     status = 'planned'; error = $null; startedUtc = [DateTimeOffset]::UtcNow.ToString('o'); completedUtc = $null
     roundsShuffle = 'Seeded System.Random Fisher-Yates within each lane, rate and round'
     noBuild = [bool] $NoBuild; planOnly = [bool] $PlanOnly; includeTuned = [bool] $IncludeTuned
+    resumeEligible = $resumeEligible
     workingDirectory = $root; outputDirectory = $outputDir
     build = @{ command = 'dotnet'; arguments = $buildArgs; log = 'build.log' }
     services = @{ command = 'docker'; arguments = $upArgs; log = 'compose-up.log' }
@@ -784,7 +807,7 @@ try {
         dotnet = 'dotnet-info.txt'; gcAndJitEnvironment = @(Get-ChildItem Env: | Where-Object Name -Match '^(DOTNET_|COMPlus_)(gc|Tiered|TC_|ReadyToRun)' | Sort-Object Name | Select-Object Name, Value)
     }
     if (-not $NoBuild) { $null = Invoke-Checked dotnet $buildArgs 'build.log' }
-    if (-not $NoBuild) { $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = $commit }
+    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if (-not $NoBuild) { $commit } elseif ($SnapshotSourceCommit) { $SnapshotSourceCommit }
     if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Benchmark binary missing at $dll." }
     $manifest.binary = @{
         path = $dll; sha256 = (Get-FileHash -LiteralPath $dll).Hash
@@ -817,6 +840,9 @@ try {
             ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ })
         if ($ids.Count -ne 1) { throw "Expected one running Compose container for $service." }
         $container = Invoke-Checked docker @('inspect', $ids[0]) "docker-$service.json" | ConvertFrom-Json -AsHashtable
+        if (-not $InMemoryDiagnostic -and $container.HostConfig['Tmpfs']) {
+            throw "The benchmark service $service has tmpfs mounts. Restore the ordinary Compose services first."
+        }
         $labels = $container.Config.Labels
         $internal, $external = $ports[$service]
         $bindings = @($container.NetworkSettings.Ports["$internal/tcp"])
