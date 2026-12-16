@@ -43,6 +43,9 @@ param(
     [string[]] $Inbox,
     [ValidateSet(1, 3, 5, 10)]
     [int[]] $ProducerBatch,
+    # Producer workers of every arm; without it 4.
+    [ValidateRange(1, 256)]
+    [int] $Producers,
     [ValidateSet('single', 'split')]
     [string[]] $OutboxLayout,
     [ValidateSet('array', 'batch', 'copy')]
@@ -62,14 +65,27 @@ param(
     [switch] $PlanOnly,
     [switch] $NoBuild,
     [string] $BinaryDirectory,
-    [string[]] $ResumeFrom
+    # Provenance supplied by the session that built the private benchmark snapshot.
+    [ValidatePattern('^[0-9a-f]{40,64}(-dirty)?$')]
+    [string] $SnapshotSourceCommit,
+    [string[]] $ResumeFrom,
+    # Labels a diagnostic whose PostgreSQL and RabbitMQ services use tmpfs.
+    [switch] $InMemoryDiagnostic,
+    # Runs before every case with the case, never under -PlanOnly. A throw fails that case and the matrix goes on.
+    # It runs in this script's scope: $script: there is this script's, and its names shadow the caller's.
+    [scriptblock] $BeforeEachCase
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
+$resumeEligible = -not ($BeforeEachCase -or $InMemoryDiagnostic)
+if ($ResumeFrom -and -not $resumeEligible) {
+    throw '-ResumeFrom requires a matrix with the standard services and no per-case setup.'
+}
 if ($BinaryDirectory -and -not $NoBuild) { throw '-BinaryDirectory requires -NoBuild.' }
+if ($SnapshotSourceCommit -and -not $BinaryDirectory) { throw '-SnapshotSourceCommit requires -BinaryDirectory.' }
 if ($Stage -ne 'All' -and $Profile -ne 'Full') { throw '-Stage requires -Profile Full.' }
 if ($IncludeTuned -and ($Profile -ne 'Full' -or $Stage -notin 'All', 'Brokers')) {
     throw '-IncludeTuned requires the Full broker screen.'
@@ -96,18 +112,19 @@ if ($batching) {
         if ($cohort -gt 1000000) { throw "The $rate/s cohort exceeds the harness limit of 1,000,000 messages." }
     }
 }
-elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -or $Inbox -or $ProducerBatch -or
+elseif ($WindowSeconds -or $InboxCap -or $InboxWorkers -or $DispatcherBatches -or $Inbox -or $ProducerBatch -or $Producers -or
     $OutboxLayout -or $OutboxWriter -or $OutboxCompletion -or $CompareOption -or $PollMs -or $IncludeBurst) {
-    throw 'Window, inbox, dispatcher, producer batch and storage selectors require -Profile RabbitBatching.'
+    throw 'Window, inbox, dispatcher, producer batch and count, and storage selectors require -Profile RabbitBatching.'
 }
 if ($P99BudgetMs -and -not $OfferedRate -and $Profile -ne 'Smoke') { throw '-P99BudgetMs requires a paced arm.' }
 $isWsl = $IsLinux -and ($env:WSL_DISTRO_NAME -or [Runtime.InteropServices.RuntimeInformation]::OSDescription -match 'WSL')
 $executionEvidence = if ($Profile -eq 'Smoke') { 'functional-smoke' }
+    elseif ($InMemoryDiagnostic) { 'in-memory-diagnostic' }
     elseif ($isWsl) { 'wsl-screen' }
     elseif ($IsLinux) { 'linux-timing-run' }
     elseif ($IsWindows) { 'windows-screen' }
     else { 'host-screen' }
-if (-not $PlanOnly -and $executionEvidence -in 'windows-screen', 'wsl-screen', 'host-screen') {
+if (-not $PlanOnly -and $executionEvidence -in 'windows-screen', 'wsl-screen', 'host-screen', 'in-memory-diagnostic') {
     Write-Warning 'This is a local timing screen. Compare repeated arms with the same host, runtime, and service placement.'
 }
 
@@ -210,6 +227,7 @@ $arms = @(
                                     'concurrent-batches' = $batches; 'inbox-batch' = $cap
                                 }
                                 if ($PollMs) { $control['poll-ms'] = $PollMs }
+                                if ($Producers) { $control.producers = $Producers }
                                 foreach ($workers in $workerCounts) {
                                     $armName = "rabbit-$provider-cb$batches-cap$cap-events$eventsPerOperation-$suffix"
                                     if ($workers -ne $rabbitControl.consumers) { $armName += "-workers$workers" }
@@ -381,6 +399,17 @@ if ($ResumeFrom) {
         if ($prior.version -ne 1 -or $prior.planOnly -or $prior.profile -ne $Profile) {
             throw "Resume source does not contain a compatible $Profile run at $priorDirectory"
         }
+        if ($prior.Contains('resumeEligible') -and -not $prior.resumeEligible) {
+            throw "Resume source used in-memory or custom per-case services at $priorDirectory."
+        }
+        # The older WSL diagnostics had no eligibility flag but RabbitMQ was on tmpfs at series startup.
+        if (-not $prior.Contains('resumeEligible')) {
+            $rabbitInspection = Join-Path $priorDirectory 'docker-rabbit.json'
+            if (Test-Path -LiteralPath $rabbitInspection -PathType Leaf) {
+                $rabbit = Get-Content -LiteralPath $rabbitInspection -Raw | ConvertFrom-Json -AsHashtable
+                if (@($rabbit)[0]['HostConfig']['Tmpfs']) { throw "Resume source used in-memory RabbitMQ at $priorDirectory." }
+            }
+        }
         $priorPasses = @{}
         foreach ($row in Import-Csv -LiteralPath (Join-Path $priorDirectory 'summary.csv')) {
             if ($row.status -eq 'passed') { $priorPasses[$row.raw] = $true }
@@ -420,6 +449,7 @@ $manifest = [ordered] @{
     status = 'planned'; error = $null; startedUtc = [DateTimeOffset]::UtcNow.ToString('o'); completedUtc = $null
     roundsShuffle = 'Seeded System.Random Fisher-Yates within each lane, rate and round'
     noBuild = [bool] $NoBuild; planOnly = [bool] $PlanOnly; includeTuned = [bool] $IncludeTuned
+    resumeEligible = $resumeEligible
     workingDirectory = $root; outputDirectory = $outputDir
     build = @{ command = 'dotnet'; arguments = $buildArgs; log = 'build.log' }
     services = @{ command = 'docker'; arguments = $upArgs; log = 'compose-up.log' }
@@ -470,10 +500,33 @@ function Read-HalfP99($Window) {
 function Read-Result($Case) {
     $path = Join-Path $outputDir $Case.raw
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing raw JSON $($Case.raw)." }
-    $raw = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
-    if ($raw -isnot [Collections.IDictionary] -or $raw['report'] -isnot [Collections.IDictionary] -or
-        $raw['results'] -isnot [array]) { throw 'Expected a JSON report object and results array.' }
-    $report = $raw['report']
+    # Keep event rows in the JSON document instead of allocating a PowerShell hashtable for each message.
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $document = [Text.Json.JsonDocument]::Parse($stream)
+        try {
+            $root = $document.RootElement
+            $reportElement = [Text.Json.JsonElement]::new()
+            $resultsElement = [Text.Json.JsonElement]::new()
+            if ($root.ValueKind -ne 'Object' -or -not $root.TryGetProperty('report', [ref] $reportElement) -or
+                $reportElement.ValueKind -ne 'Object' -or -not $root.TryGetProperty('results', [ref] $resultsElement) -or
+                $resultsElement.ValueKind -ne 'Array') {
+                throw 'Expected a JSON report object and results array.'
+            }
+            $report = $reportElement.GetRawText() | ConvertFrom-Json -AsHashtable
+            $resultCount = $resultsElement.GetArrayLength()
+            $resultIds = [Collections.Generic.HashSet[guid]]::new()
+            foreach ($result in $resultsElement.EnumerateArray()) {
+                $idElement = [Text.Json.JsonElement]::new()
+                $id = [guid]::Empty
+                if ($result.ValueKind -ne 'Object' -or -not $result.TryGetProperty('messageId', [ref] $idElement) -or
+                    $idElement.ValueKind -ne 'String' -or -not [guid]::TryParse($idElement.GetString(), [ref] $id) -or
+                    $id -eq [guid]::Empty -or -not $resultIds.Add($id)) {
+                    throw 'The raw result contains a missing, invalid or repeated message ID.'
+                }
+            }
+        } finally { $document.Dispose() }
+    } finally { $stream.Dispose() }
     $reportFields = @{
         broker = 'broker'; inbox = 'inbox'; messages = 'messages'; warmup = 'warmup'
         codec = 'codec'; bytes = 'encodedBodyBytes'; consumers = 'consumers'; prefetch = 'prefetch'
@@ -522,18 +575,10 @@ function Read-Result($Case) {
         throw 'The requested broker redelivery probe did not observe a duplicate.'
     }
     if ($offered -ne $Case.options.messages -or $offered -ne ($admitted + $dropped) -or $admitted -lt 1 -or
-        $admitted -ne $handlers -or $admitted -ne $committed -or $admitted -ne $raw['results'].Length) {
+        $admitted -ne $handlers -or $admitted -ne $committed -or $admitted -ne $resultCount) {
         throw 'Offered, admitted, dropped, handled and committed counts do not reconcile with raw results.'
     }
     if ($Case.offeredRate -eq 0 -and $dropped -ne 0) { throw 'A closed-loop arm dropped work before commit.' }
-    $resultIds = [Collections.Generic.HashSet[guid]]::new()
-    foreach ($result in $raw['results']) {
-        $id = [guid]::Empty
-        if ($result -isnot [Collections.IDictionary] -or -not [guid]::TryParse($result['messageId'], [ref] $id) -or
-            $id -eq [guid]::Empty -or -not $resultIds.Add($id)) {
-            throw 'The raw result contains a missing, invalid or repeated message ID.'
-        }
-    }
     if ($report['producerCommitToFirstHandlerMs'] -isnot [Collections.IDictionary] -or
         $report['insertToBusinessCommitMs'] -isnot [Collections.IDictionary]) {
         throw 'The report is missing latency percentiles.'
@@ -580,11 +625,16 @@ function Read-Result($Case) {
         $groups += $count
         $groupMessages += $size * $count
     }
+    # Reports from an older binary lack these, and an unpaced run reports no offer-to-commit summary: empty cells.
+    $producerTransaction = $report['producerTransactionMs']
+    $batchSizes = $report['dispatchBatchSizes']
+    $offerToCommit = $report['scheduledToProducerCommitMs']
     $result = @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
         inboxBatch = (Read-Metric $report 'inboxBatch'); dispatcherBatches = (Read-Metric $report 'concurrentBatches')
-        producerBatch = (Read-Metric $report 'producerBatch')
+        producers = $report['producers']; producerBatch = (Read-Metric $report 'producerBatch')
+        sourceCommit = $report['sourceCommit']
         producerBusinessMode = $report['producerBusinessMode']
         outboxLayout = $report['outboxLayout']; outboxWriter = $report['outboxWriter']; outboxCompletion = $report['outboxCompletion']
         dispatchDataSource = $report['dispatchDataSource']; dispatchNoReset = $report['dispatchNoReset']
@@ -595,6 +645,10 @@ function Read-Result($Case) {
         producerTransactions = $(if ($report.Contains('producerTransactions')) { Read-Metric $report 'producerTransactions' })
         producerBusinessRows = $(if ($report.Contains('producerBusinessRows')) { Read-Metric $report 'producerBusinessRows' })
         meanInboxGroupSize = $(if ($groups -gt 0) { $groupMessages / $groups })
+        producerTransactionMeanMs = $report['producerTransactionMeanMs']
+        producerTransactionP99Ms = $(if ($producerTransaction -is [Collections.IDictionary]) { Read-Metric $producerTransaction 'p99' })
+        meanDispatchBatchSize = $(if ($batchSizes -is [Collections.IDictionary]) { $batchSizes['meanRows'] })
+        offerToCommitP99Ms = $(if ($offerToCommit -is [Collections.IDictionary]) { Read-Metric $offerToCommit 'p99' })
         offered = $offered; admitted = $admitted; dropped = $dropped; firstHandlerEntries = $handlers
         measurementSeconds = $measurementSeconds; handlerEntriesInWindow = $windowEntries; offersInWindow = $offersInWindow
         producerMessagesCommittedInWindow = $commitsInWindow; firstHalfP99Ms = $firstHalfP99; secondHalfP99Ms = $secondHalfP99
@@ -667,13 +721,16 @@ $rows = @(
             status = 'pending'; executionEvidence = $executionEvidence; lane = $case.lane; round = $case.round; arm = $case.arm
             broker = $case.options.broker; inbox = $null; codec = $null; bytes = $null
             workers = $null; inboxBatch = $null; dispatcherBatches = $null; offeredRate = $case.offeredRate
-            producerBatch = $null; producerBusinessMode = $null; producerTransactions = $null; producerBusinessRows = $null
+            producers = $null; producerBatch = $null; sourceCommit = $null
+            producerBusinessMode = $null; producerTransactions = $null; producerBusinessRows = $null
             outboxLayout = $null; outboxWriter = $null; outboxCompletion = $null
             dispatchDataSource = $null; dispatchNoReset = $null; asyncDispatchCommit = $null
             dispatchSynchronousCommit = $null; commitWithInsert = $null
             claimWithSave = $null; batchPublish = $null; publishParallelism = $null
             wakeMode = $null; pollMs = $null; separateConnection = $null
             meanInboxGroupSize = $null
+            producerTransactionMeanMs = $null; producerTransactionP99Ms = $null; meanDispatchBatchSize = $null
+            offerToCommitP99Ms = $null
             offered = $null; admitted = $null; dropped = $null; firstHandlerEntries = $null
             measurementSeconds = $null; handlerEntriesInWindow = $null; offersInWindow = $null
             producerMessagesCommittedInWindow = $null; firstHalfP99Ms = $null; secondHalfP99Ms = $null
@@ -703,7 +760,7 @@ try {
     }
     if (Get-Process -Name testhost -ErrorAction SilentlyContinue) { throw 'A test host is running.' }
     if (-not $IsWindows) {
-        $processList = Get-Command ps -CommandType Application
+        $processList = Get-Command ps -CommandType Application -TotalCount 1
         if (& $processList -eo args | Where-Object { $_ -match '(^|\s|[/\\])testhost(?:[.]dll)?(\s|$)' }) {
             throw 'A test host is running.'
         }
@@ -750,7 +807,7 @@ try {
         dotnet = 'dotnet-info.txt'; gcAndJitEnvironment = @(Get-ChildItem Env: | Where-Object Name -Match '^(DOTNET_|COMPlus_)(gc|Tiered|TC_|ReadyToRun)' | Sort-Object Name | Select-Object Name, Value)
     }
     if (-not $NoBuild) { $null = Invoke-Checked dotnet $buildArgs 'build.log' }
-    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if (-not $NoBuild) { $commit }
+    $env:OUTBOX_BENCHMARK_SOURCE_COMMIT = if (-not $NoBuild) { $commit } elseif ($SnapshotSourceCommit) { $SnapshotSourceCommit }
     if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw "Benchmark binary missing at $dll." }
     $manifest.binary = @{
         path = $dll; sha256 = (Get-FileHash -LiteralPath $dll).Hash
@@ -783,6 +840,9 @@ try {
             ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ })
         if ($ids.Count -ne 1) { throw "Expected one running Compose container for $service." }
         $container = Invoke-Checked docker @('inspect', $ids[0]) "docker-$service.json" | ConvertFrom-Json -AsHashtable
+        if (-not $InMemoryDiagnostic -and $container.HostConfig['Tmpfs']) {
+            throw "The benchmark service $service has tmpfs mounts. Restore the ordinary Compose services first."
+        }
         $labels = $container.Config.Labels
         $internal, $external = $ports[$service]
         $bindings = @($container.NetworkSettings.Ports["$internal/tcp"])
@@ -806,6 +866,7 @@ try {
         $case.startedUtc = [DateTimeOffset]::UtcNow.ToString('o')
         Write-Host "[$($i + 1)/$($plan.Count)] $($case.lane) round $($case.round) $($case.arm) rate=$($case.offeredRate)"
         try {
+            if ($BeforeEachCase) { $null = & $BeforeEachCase $case }
             $case.exitCode = Write-CommandLog $case.command $case.arguments $case.log
             if ($case.exitCode -ne 0) { throw "Benchmark exited with code $($case.exitCode). See $($case.log)." }
             $metrics = Read-Result $case
