@@ -25,6 +25,47 @@ The [manifest and reports][reports] record a modified checkout and a failed anal
 The raw tarball is referenced by checksum only. The tier-on retry still needs the original archive for verification.
 Keep these results separate from the December 9 replay.
 
+### Correction to the short run's adoption count (2026-12-16)
+
+The short-run report says the shared builder meets the "adopt" rule in 7 of 8 transport-session cells. Do not use that
+count. Its analyzer did not require end-to-end data, and four of the counted cells have none. The archived runs (not in
+the repository, see above) give these verdicts under the later analyzers (`--rule exact --clean s2c`):
+
+| Session | Transport | Allocation saved per message | Analyzer at 6b230c4 | Analyzer at 109610d |
+| --- | --- | ---: | --- | --- |
+| Workstation GC | AMQP 1.0 | 271.4 B | Adopt | Inconclusive: too few nonzero Gen 0 differences |
+| Server GC | AMQP 1.0 | 272.5 B | Adopt | Adopt |
+| Server GC | NATS | 115.4 B | Adopt | Adopt |
+| Server GC | Dekaf | 200.6 B | Do not adopt: Gen 0 count and GC pause | Do not adopt: Gen 0 count and GC pause |
+| Roll-forward | Dekaf, NATS | 192.7 B, 97.0 B | Inconclusive: publisher runs only | Inconclusive: publisher runs only |
+| Tier-on | Dekaf, NATS | 195.6 B, 101.1 B | Inconclusive: publisher runs only | Inconclusive: publisher runs only |
+
+The current result is 2 adopt, 5 inconclusive and 1 do not adopt, at 109610d, the revision this page replays. The
+earlier revision 6b230c4 (before the squash of PR #40) gave 3, 4 and 1, because it let a cell adopt although its Gen 0
+guard was inconclusive. Every cell saves allocation in 7 of 7 pairs at batch size 100.
+
+**AMQP 1.0.** The December 9 screen failures did not repeat. On December 10, at 3,000 messages/s, the shared builder failed
+the end-to-end screen in 0 of 7 rounds in both sessions, as did the BCL builder. The first table still records
+"Do not adopt" for December 9, because screen failures count even in disturbed runs. Neither session recorded the durable
+screen, so a quiet-host rerun with that screen has to settle it. The publisher keeps the shared builder meanwhile.
+
+**Dekaf.** The GC pause check has no minimum effect. It also failed in the null session, which compares identical builds.
+
+## .NET 11 and runtime async
+
+The packages stay on `net10.0`, the three publishers keep the shared builder, and the library is not compiled with
+runtime async. The experiment is not on main: it is on the branch `perf/net11-runtime-async` ([109610d][study]).
+
+| Question | Measured on WSL2 | Consequence |
+| --- | --- | --- |
+| Does runtime async replace the shared builder? | No. With runtime async on the publishers, AMQP 1.0, Dekaf and NATS allocate 535, 517 and 410 B more per message at batch size 100, in 7 of 7 pairs (December 9). | Keep the shared builder. |
+| What does the .NET 11 runtime cost? | Under workstation GC the same .NET 10 build uses 11-17% more publisher CPU per message on NATS. Under server GC the .NET 11 build used about 20% more than the .NET 10 build (6 of 7 pairs). A 10 s warm-up does not remove it (December 10). The cause is not known. | Expect it when an application runs on .NET 11. |
+| Does a `net11.0` target help? | Building for `net11.0` changed nothing measurable beyond the runtime's own effect (December 10). | Do not add the target. |
+
+A later build with `runtime-async=on` must opt out every method that has `[AsyncMethodBuilder]`, with
+`[RuntimeAsyncMethodGeneration(false)]`. Otherwise the compiler ignores the builder and the pools stop working.
+A `net10.0` package keeps its pools on a newer runtime.
+
 ## How to decide on the two runtime changes
 
 | Change | Baseline and measurements | Remaining checks |
