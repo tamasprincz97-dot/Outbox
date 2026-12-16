@@ -101,7 +101,7 @@ These trackers exist only on unmerged branches; copies are in [docs/archive](../
 
 Rulings still open from [2026-11-25-round3-open-items.md](../archive/2026-11-25-round3-open-items.md) (each has a recommendation; the owner decides):
 
-- **R-2:** keep `Enclosed` (a failed retry after an early throw keeps its ambient claims until the next save). Recommended: keep. The code keeps it (`OutboxSaveChangesInterceptor.cs`).
+- **R-2:** keep `EnclosingSaves`, formerly the flag `Enclosed` (a failed retry after an early throw keeps its ambient claims until the next save). Recommended: keep. The code keeps it (`OutboxSaveChangesInterceptor.cs`).
 - **EF-2:** a `SavedChanges` handler that throws gives two terminal callbacks for one save. Recommended: accept, as the comment above `OnSavedChanges` says.
 - **M-3:** `micro.py` reports N25 without a contended case as `oversubscribed: not judged` and exits 0. Recommended: keep, or exit 2 until a larger runner is used. Micro CI is dormant since `8c232e9`.
 

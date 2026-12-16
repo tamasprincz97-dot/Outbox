@@ -737,6 +737,133 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(withAmbient ? new[] { "ambient", "outer" } : new[] { "outer" }, await ReadNamesAsync());
     }
 
+    // Every nested save runs in the SavingChanges of the one around it, and all of them fail inside EF's try. Each failure
+    // must leave the rows tracked while a save around it may still write; two saves in the innermost SavingChanges fail in turn.
+    [Theory]
+    [MemberData(nameof(FailingNestedSaves))]
+    public async Task NestedSavesFailAtEveryLevelAndAreSwallowed_TheOuterSaveStillWritesEachMessageOnce(
+        int depth, int innermostSaves, bool sync, bool withAmbient)
+    {
+        await ResetAsync();
+        using var context = CreateContextWithFailingNestedSaves(depth, innermostSaves, outerFails: false, sync);
+        var expected = AddProductAndMessages(context, withAmbient);
+
+        await SaveAsync(context, sync);
+
+        await AssertWrittenOnceAsync(context, expected, sync);
+    }
+
+    public static TheoryData<int, int, bool, bool> FailingNestedSaves()
+    {
+        var cases = new TheoryData<int, int, bool, bool>();
+        foreach (var (depth, innermostSaves) in new[] { (1, 1), (2, 1), (3, 1), (2, 2) })
+        {
+            foreach (var sync in new[] { false, true })
+            {
+                cases.Add(depth, innermostSaves, sync, false);
+                cases.Add(depth, innermostSaves, sync, true);
+            }
+        }
+        return cases;
+    }
+
+    // The outermost failure ends the attempt: nothing stays tracked, and the retry writes each message once.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedSavesAndTheOuterSaveFail_ThenRetry_WritesEachMessageOnce(bool sync)
+    {
+        await ResetAsync();
+        using var context = CreateContextWithFailingNestedSaves(depth: 2, innermostSaves: 1, outerFails: true, sync);
+        var expected = AddProductAndMessages(context, withAmbient: true);
+
+        await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+        Assert.Empty(context.ChangeTracker.Entries<OutboxMessageEntity>());
+        Assert.Empty(await ReadNamesAsync());
+
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, expected, sync);
+    }
+
+    // Pins a known limit (docs/guide.md). The innermost failure escapes the middle save's SavingChanges, so EF calls nothing
+    // back for the middle save, and the outer failure is taken for it: the attempt keeps its ambient claim, another context
+    // cannot write the message, and the context's own next save writes everything once.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NestedFailureEscapesTheMiddleSave_AndTheOuterSaveFails_OnlyTheSameContextWritesTheMessages(
+        bool anotherContextFirst, bool sync)
+    {
+        await ResetAsync();
+        using var context = CreateContextWithFailingNestedSaves(depth: 2, innermostSaves: 1, outerFails: true, sync, escapeMiddle: true);
+        var expected = AddProductAndMessages(context, withAmbient: true);
+        await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+
+        if (anotherContextFirst)
+        {
+            using var other = CreateContext();
+            await SaveAsync(other, sync);
+            Assert.Empty(await ReadNamesAsync());
+        }
+
+        await SaveAsync(context, sync);
+        await AssertWrittenOnceAsync(context, expected, sync);
+    }
+
+    /// <summary>
+    /// A context whose save starts <paramref name="depth"/> saves, each in the SavingChanges of the one before. Every nested
+    /// save fails on its command, and the save around it swallows that; with <paramref name="escapeMiddle"/> only the
+    /// outermost one does, and the saves between fail in SavingChanges.
+    /// </summary>
+    private FirstMicroserviceDbContext CreateContextWithFailingNestedSaves(
+        int depth, int innermostSaves, bool outerFails, bool sync, bool escapeMiddle = false)
+    {
+        // Each runs its callback once, in the first save that reaches it, so one per level nests them.
+        var levels = Enumerable.Range(0, depth).Select(_ => new SaveInSavingChanges()).ToArray();
+        var failures = (escapeMiddle ? 0 : depth - 1) + innermostSaves + (outerFails ? 1 : 0);
+        var context = CreateContext([.. levels, new FailFirstCommands(failures)]);
+        for (var i = 0; i < depth; i++)
+        {
+            var level = i;
+            levels[level].Run = async _ =>
+            {
+                for (var save = level == depth - 1 ? innermostSaves : 1; save > 0; save--)
+                {
+                    if (escapeMiddle && level > 0) await SaveAsync(context, sync);
+                    else await Assert.ThrowsAsync<DbUpdateException>(() => SaveAsync(context, sync));
+                }
+            };
+        }
+        return context;
+    }
+
+    private static Task<int> SaveAsync(DbContext context, bool sync) =>
+        sync ? Task.FromResult(context.SaveChanges()) : context.SaveChangesAsync();
+
+    // Not async: an async method would restore the flow's ambient messages when it returns.
+    private static string[] AddProductAndMessages(FirstMicroserviceDbContext context, bool withAmbient)
+    {
+        context.Products.Add(new Product { Id = 97, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+        if (!withAmbient) return ["outer"];
+        OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient"));
+        return ["ambient", "outer"];
+    }
+
+    /// <summary>The product and each message are stored, and another save, here and on another context, writes nothing again.</summary>
+    private async Task AssertWrittenOnceAsync(DbContext context, string[] expected, bool sync)
+    {
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.True(await check.Products.AnyAsync(product => product.Id == 97));
+        Assert.Equal(expected, await ReadNamesAsync());
+        await SaveAsync(context, sync);
+        using var other = CreateContext();
+        await SaveAsync(other, sync);
+        Assert.Equal(expected, await ReadNamesAsync());
+    }
+
     // R-4. The nested save's own message fails the id check or the serializer. The nested save must fail before it ends the
     // outer attempt, so the outer save still writes its outbox rows with its business rows. The bad message stays pending
     // for its context and fails the next save there too: today's behaviour for a bound message that fails the check.
@@ -1122,6 +1249,20 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
             }
             return ValueTask.FromResult(result);
         }
+    }
+
+    private sealed class FailFirstCommands(int count) : DbCommandInterceptor
+    {
+        private int _remaining = count;
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result) =>
+            _remaining-- > 0 ? throw new InvalidOperationException("probe") : result;
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(ReaderExecuting(command, eventData, result));
     }
 
     private sealed class CancelFirstCommand(CancellationTokenSource cancellation) : DbCommandInterceptor
