@@ -205,6 +205,43 @@ public sealed class RabbitMqPublisherFastPathTests
     }
 
     /// <summary>
+    /// A send canceled while it waits for the channel's send lock throws for the caller, sends nothing and takes no sequence
+    /// number. The lock is free again once the holder is done, and the next send is confirmed under the number after the held one.
+    /// </summary>
+    [Fact]
+    public async Task CanceledLockWait_SendsNothing_AndTheNextSendIsConfirmedAsItsOwn()
+    {
+        using var connection = new FakeConnection(capacity: 100);
+        await using var publisher = await RabbitMqOutboxPublisher.CreateAsync(connection.Proxy,
+            new RabbitMqOutboxPublisherOptions { RoutingKey = "queue", ChannelCount = 1 });
+        var channel = Assert.Single(connection.Channels);
+        channel.Paused = true;
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        channel.HeldPublish = held;
+        var first = publisher.PublishAsync(Message()).AsTask();
+        channel.HeldPublish = null;
+        Assert.Equal(1, channel.Published);
+
+        using var deadline = new CancellationTokenSource();
+        var canceled = publisher.PublishAsync(Message(1), deadline.Token).AsTask();
+        Assert.False(canceled.IsCompleted);
+        await deadline.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+        Assert.Equal(1, channel.Published);
+
+        // The first send leaves the lock before its confirm completes it.
+        held.SetResult();
+        await channel.AckAsync(1);
+        Assert.Equal(OutboxPublishStatus.Published, (await first.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+
+        var third = publisher.PublishAsync(Message(2)).AsTask();
+        Assert.Equal(2, channel.Published);
+        Assert.False(third.IsCompleted);
+        await channel.AckAsync(2);
+        Assert.Equal(OutboxPublishStatus.Published, (await third.WaitAsync(TimeSpan.FromSeconds(10))).Status);
+    }
+
+    /// <summary>
     /// A channel that shuts down interrupts every send waiting on it, which the dispatcher republishes alone, and the next
     /// send goes out on a replacement.
     /// </summary>
@@ -456,6 +493,9 @@ public sealed class RabbitMqPublisherFastPathTests
         /// <summary>Holds the confirms back while set.</summary>
         internal volatile bool Paused;
 
+        /// <summary>While set, a send is taken and counted, but its publish completes only when this does.</summary>
+        internal volatile TaskCompletionSource? HeldPublish;
+
         internal long Published => Volatile.Read(ref _published);
 
         /// <summary>Confirms <paramref name="tag"/> as the broker would, whatever the confirming thread does.</summary>
@@ -496,7 +536,7 @@ public sealed class RabbitMqPublisherFastPathTests
             if (!_open) throw new AlreadyClosedException(CloseReason!);
             _next++;
             Interlocked.Increment(ref _published);
-            return default;
+            return HeldPublish is { } held ? new ValueTask(held.Task) : default;
         }
 
         // RabbitMQ.Client 7.3: the client reads the caller's memory and releases the owner once the body is written.
