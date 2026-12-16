@@ -2,6 +2,17 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
+  started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
+  swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending
+  for that context's next save and were lost if it was disposed first; ambient ones went to the next save in the flow.
+  One nested level was not affected when the outer save had a message of its own; without one, a swallowed nested failure
+  can still leave an entity without its outbox row (a known limit, not fixed here). `v0.1.0` and `v0.1.1` have the bug.
+  The interceptor now counts the enclosing saves instead of keeping one flag. In exchange, when a save on the context threw
+  in `SavingChanges` (EF calls nothing back for it) and the saves around or after it then fail too, ambient messages can
+  stay claimed until that context's next save; before, another context could write them in some of these cases, for example
+  when a nested failure escapes the middle save and the outer save then fails. See the limits in the
+  [guide](../guide.md). Tests: `OutboxInterceptorLifecycleTests`.
 - Fixed a partition cleanup race when two instances purge at once. If another instance drops the partition first,
   `outbox.partition_guard` now raises `42P01`, which cleanup already handles, instead of failing with SQL syntax
   error `42601`. **Existing partitioned databases need a function refresh.** Execute

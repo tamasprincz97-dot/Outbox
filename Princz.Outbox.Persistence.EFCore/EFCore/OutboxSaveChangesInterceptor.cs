@@ -160,7 +160,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
     // A save ends with one terminal callback: EF's SavedChanges or SaveChangesFailed event, or the interceptor's
     // SaveChangesCanceled. One exception: EF raises SavedChanges inside its try, so a SavedChanges handler that throws gives
     // SavedChanges and then SaveChangesFailed for one save (EF-2 of the 2026-11-23 review); the attempt sees both only when
-    // the first did not end it (a suppressed-save swallow, or the Enclosed keep). The events, not the interceptor's
+    // the first did not end it (a suppressed-save swallow, or the EnclosingSaves keep). The events, not the interceptor's
     // SaveChangesFailed, carry failure: EF raises the event for every failure inside its try (a concurrency exception
     // reaches only the event), and handling both would end one save twice.
     // A throw before that try (a later interceptor's SavingChanges, DetectChanges) reaches nothing and leaves the attempt
@@ -224,14 +224,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         if (unwritten is not null) EnsureWritable(bound!, ambientHead, unwritten);
 
         var healedSaved = 0;
-        var healedUnwritten = false;
+        var enclosingSaves = 0;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
             if (state.Attempt is { } open)
             {
-                healedUnwritten = !IsWritten(state);
-                healedSaved = FinishSave(dbContext, succeeded: !healedUnwritten);
+                var written = IsWritten(state);
+                if (!written) enclosingSaves = open.EnclosingSaves + 1;
+                healedSaved = FinishSave(dbContext, succeeded: written);
             }
         }
         // The outer save's own SavedChanges now finds no attempt, so its signal is sent here.
@@ -260,7 +261,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (attempt.Messages.Count == 0)
                 return;
             state.Attempt = attempt;
-            attempt.Enclosed = healedUnwritten;
+            attempt.EnclosingSaves = enclosingSaves;
             attempt.OnFailed = _onSaveChangesFailed ??= OnSaveChangesFailed;
             dbContext.SaveChangesFailed += attempt.OnFailed;
             attempt.OnSaved = _onSavedChanges ??= OnSavedChanges;
@@ -369,12 +370,13 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             // save; nothing in EF's callbacks tells the two apart.
             written |= saved is { AcceptAllChangesOnSuccess: false } && saved.EntitiesSavedCount >= attempt.AddedMessages.Count;
             // The save that built this attempt took it over from one that may still write (a nested save inside that save's
-            // SavingChanges). Its rows stay tracked for that save.
-            // ponytail: after a throw before EF's try (no enclosing save in fact) a failing retry now keeps its claims until the
-            // context's next save instead of releasing them at once; track save frames if that delay matters.
-            if (!written && attempt.Enclosed)
+            // SavingChanges). Its rows stay tracked for that save; each nested level that fails uses up one.
+            // ponytail: a save that threw before EF's try has no callback and stays counted, so the failure of a later retry, or
+            // of the save around it, keeps the claims until the context's next save instead of releasing them at once. The
+            // callbacks cannot tell that from a nested failure with a save still to write, where releasing loses the messages.
+            if (!written && attempt.EnclosingSaves > 0)
             {
-                attempt.Enclosed = false;
+                attempt.EnclosingSaves--;
                 return 0;
             }
             return FinishSave(dbContext, written);
@@ -476,8 +478,11 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         public List<OutboxMessageEntity> AddedMessages { get; } = new(capacity);
         /// <summary>Saves answered by an earlier interceptor while this attempt is open; each owes one callback to swallow.</summary>
         public int SuppressedSaves { get; set; }
-        /// <summary>Built right after ending a not-written attempt as failed: the save that owned it may still write.</summary>
-        public bool Enclosed { get; set; }
+        /// <summary>
+        /// Saves that may still write this attempt's rows after the current one fails: one more than the not-written attempt it
+        /// replaced had, because the save that owned that one may be running around this one.
+        /// </summary>
+        public int EnclosingSaves { get; set; }
         /// <summary>The DbContext.SavedChanges handler, kept to unsubscribe it.</summary>
         public EventHandler<SavedChangesEventArgs>? OnSaved { get; set; }
         /// <summary>The DbContext.SaveChangesFailed handler, kept to unsubscribe it.</summary>
