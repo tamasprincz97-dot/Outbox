@@ -189,8 +189,10 @@ if [ -x "$HOME/.dotnet/tools/pwsh" ]; then
   now "$("$HOME/.dotnet/tools/pwsh" -NoProfile -Command '$PSVersionTable.PSVersion.ToString()' 2> /dev/null || echo installed)"
 else
   now "not installed"
-  todo "dotnet tool install -g PowerShell"
-  if [ "$apply" = 1 ]; then dotnet tool install -g PowerShell; fi
+  # Pinned to a 7.6 release, which runs on .NET 10; the newest PowerShell may need a newer runtime than the SDK above.
+  # The pin applies to a new install only: an installed PowerShell is reported above and left as it is.
+  todo "dotnet tool install -g PowerShell --version 7.6.10 (PowerShell 7.6 runs on .NET 10)"
+  if [ "$apply" = 1 ]; then dotnet tool install -g PowerShell --version 7.6.10; fi
 fi
 
 item "Timers that can fire during a four-hour session"
