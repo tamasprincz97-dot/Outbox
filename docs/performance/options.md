@@ -50,7 +50,7 @@ A fresh batch with no successful publish and only `Unavailable` failures (publis
 
 This is overlapping batch dispatch, not arbitrary prefetch or an unbounded channel. At most `ConcurrentBatches * BatchSize` locked rows are held by the normal pipeline. Custom stores must support the lifetimes/concurrency selected by their DI registration; the EF-backed scoped store holds one batch per scope.
 
-For a paced 8 KiB workload with inbox groups of up to four, the December 15 WSL diagnostic measured similar median p99 at 1,500 offered events/s across one, two and four dispatcher batches. At 6,000/s one batch saturated, and two held the rate with varying tails across identical controls. The disk-backed default decision is still pending. [WSL dispatch results](wsl-inmemory-results-2026-12-15.md#rabbitmq-dispatch-and-topology).
+For a paced 8 KiB workload with inbox groups of up to four, the December 15 WSL diagnostic measured similar median p99 at 1,500 offered events/s across one, two and four dispatcher batches. At 6,000/s one batch saturated, while two and four held the rate. In the phase that interleaved them, two batches missed the latency screen in 12 of 12 runs and four passed 11 of 12. These runs were in memory and are not production rates. The default stays at 1 until a disk-backed comparison supports another value. [WSL dispatch results](wsl-inmemory-results-2026-12-15.md#rabbitmq-dispatch-and-topology).
 
 ## Dispatch connections
 

@@ -2,8 +2,10 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
-- Documented the [December 15 WSL in-memory comparison](wsl-inmemory-results-2026-12-15.md), including the dispatcher tail
-  repeats, producer admission results, and the Dekaf receipt gap. The disk-backed dispatcher default decision remains pending.
+- Documented the [December 15 WSL in-memory comparison](wsl-inmemory-results-2026-12-15.md), including the gap
+  between two and four dispatcher batches at 6,000 events/s, producer admission results, and the Dekaf receipt gap. The
+  rates are in-memory rates, not production rates. `ConcurrentBatches` stays at 1: the disk-backed gate has not run,
+  because its Readiness check of 2026-12-09 ended NO-GO with 2 of 6 clean pairs.
 - Fixed a partition cleanup race when two instances purge at once. If another instance drops the partition first,
   `outbox.partition_guard` now raises `42P01`, which cleanup already handles, instead of failing with SQL syntax
   error `42601`. **Existing partitioned databases need a function refresh.** Execute
