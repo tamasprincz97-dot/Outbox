@@ -58,9 +58,11 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   batch size 100 (server GC, 7 of 7 pairs, 2026-12-10 short run on WSL2), with no change in publisher CPU. Dekaf's
   closed-loop throughput was 3.6% lower, about the difference two runs of identical code showed (3.9%). At batch size 1 the
   saving is small (measured on .NET 11 only). No setting and no public API changes. `Princz.Outbox` now packs
-  `THIRD-PARTY-NOTICES.md`. Results, with the verdicts per transport: [evidence](pr40-benchmark-evidence.md).
+  `THIRD-PARTY-NOTICES.md`. Verdicts per transport: [evidence](pr40-benchmark-evidence.md). Source of the savings: lines
+  107-108 of the [short-run report](https://github.com/tamasprincz97-dot/Outbox/blob/109610d90095a30a3cac5ebe03eff7ad50d5297d/docs/performance/short-run-results-2026-12-11.md#L107-L108).
 - Docs (.NET 11): the packages keep targeting `net10.0` only and are not compiled with runtime async. An application on
-  the .NET 11 runtime can use them, at 11-17% more publisher CPU per message on NATS in one WSL2 session.
+  the .NET 11 runtime can use them, at 11-17% more publisher CPU per message on NATS under workstation GC, and about 20% under
+  server GC (one WSL2 night).
   See [the decision and its numbers](pr40-benchmark-evidence.md#net-11-and-runtime-async).
 - Changed (EF Core inbox): skip the automatic savepoint around the session's terminal save. A failed save rolls back
   the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.

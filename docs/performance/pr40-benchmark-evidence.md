@@ -40,8 +40,9 @@ the repository, see above) give these verdicts under the later analyzers (`--rul
 | Roll-forward | Dekaf, NATS | 192.7 B, 97.0 B | Inconclusive: publisher runs only | Inconclusive: publisher runs only |
 | Tier-on | Dekaf, NATS | 195.6 B, 101.1 B | Inconclusive: publisher runs only | Inconclusive: publisher runs only |
 
-That is 3 adopt, 4 inconclusive and 1 do not adopt at 6b230c4, and 2, 5 and 1 at 109610d, the revision this page
-replays. Every cell saves allocation in 7 of 7 pairs at batch size 100.
+The current result is 2 adopt, 5 inconclusive and 1 do not adopt, at 109610d, the revision this page replays. The
+earlier revision 6b230c4 (before the squash of PR #40) gave 3, 4 and 1, because it let a cell adopt although its Gen 0
+guard was inconclusive. Every cell saves allocation in 7 of 7 pairs at batch size 100.
 
 **AMQP 1.0.** The December 9 screen failures did not repeat. On December 10, at 3,000 messages/s, the shared builder failed
 the end-to-end screen in 0 of 7 rounds in both sessions, as did the BCL builder. The first table still records
@@ -58,7 +59,7 @@ runtime async. The experiment is not on main: it is on the branch `perf/net11-ru
 | Question | Measured on WSL2 | Consequence |
 | --- | --- | --- |
 | Does runtime async replace the shared builder? | No. With runtime async on the publishers, AMQP 1.0, Dekaf and NATS allocate 535, 517 and 410 B more per message at batch size 100, in 7 of 7 pairs (December 9). | Keep the shared builder. |
-| What does the .NET 11 runtime cost? | The same .NET 10 build uses 11-17% more publisher CPU per message on NATS. A 10 s warm-up does not remove it (December 10). The cause is not known. | Expect it when an application runs on .NET 11. |
+| What does the .NET 11 runtime cost? | Under workstation GC the same .NET 10 build uses 11-17% more publisher CPU per message on NATS. Under server GC the .NET 11 build used about 20% more than the .NET 10 build (6 of 7 pairs). A 10 s warm-up does not remove it (December 10). The cause is not known. | Expect it when an application runs on .NET 11. |
 | Does a `net11.0` target help? | Building for `net11.0` changed nothing measurable beyond the runtime's own effect (December 10). | Do not add the target. |
 
 A later build with `runtime-async=on` must opt out every method that has `[AsyncMethodBuilder]`, with
