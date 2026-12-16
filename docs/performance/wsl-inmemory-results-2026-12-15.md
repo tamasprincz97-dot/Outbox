@@ -1,6 +1,6 @@
 # WSL in-memory end-to-end results, 2026-12-15
 
-All 225 arms executed successfully on `cbd6aef`. The full run completed after earlier memory refusals. **The library default of one dispatcher batch stays; this run does not decide it.** At 6,000 offered events/s in memory, one batch saturated. In the Topology phase, whose arms were interleaved within each round, two batches missed the latency screen in 12 of 12 runs and four batches passed it in 11 of 12. The run says nothing about 3,000 events/s on disk, and that target stays open.
+All 225 arms executed successfully on `cbd6aef`. The full run completed after earlier memory refusals. **The library default of one dispatcher batch stays; this run does not decide it.** At 6,000 offered events/s in memory, one batch saturated. Two batches passed the latency screen in 5 of 5 runs of the Dispatch phase and 0 of 12 in the later Topology phase; four batches passed 5 of 5 and 11 of 12. Both phases interleaved the settings. The run says nothing about 3,000 events/s on disk, and that target stays open.
 
 ## Workload and evidence
 
@@ -63,7 +63,7 @@ The later Topology phase **repeated the exact two- and four-batch control option
 | 16 / 4 | 0/3 · 296.7 ms | 3/3 · 47.9 ms |
 | 16 / 16 | 0/3 · 94.0 ms | 3/3 · 49.3 ms |
 
-Across the four inbox settings, two batches passed 0 of 12 runs and four batches 11 of 12. Session drift does not explain this gap, because the arms were shuffled within each round and the two settings ran interleaved between 11:11 and 11:39 UTC. In every round the lowest two-batch p99 was above the highest four-batch p99: 92.2 against 53.4 ms, 94.0 against 60.5 ms and 456.1 against 90.3 ms. The comparison was chosen after seeing the data. It covers 6,000/s with PostgreSQL and RabbitMQ in memory and says nothing about 3,000/s on disk.
+Across the four inbox settings, two batches passed 0 of 12 runs and four batches 11 of 12. Run order within the phase does not explain this gap: the arms were shuffled within each round and the two settings ran interleaved between 11:11 and 11:39 UTC. The gap did not appear in the earlier Dispatch phase, which was interleaved too and where both settings passed 5 of 5. Why it appears only later is open, and a dependence on the state of the session or host is not ruled out. In every round the lowest two-batch p99 was above the highest four-batch p99: 92.2 against 53.4 ms, 94.0 against 60.5 ms and 456.1 against 90.3 ms. The comparison was chosen after seeing the data. It covers 6,000/s with PostgreSQL and RabbitMQ in memory and says nothing about 3,000/s on disk.
 
 All eight Topology settings delivered 5,997–5,998 entries/s with no drops. With eight workers, cap 16 reduced median WAL syncs/s by about 12% with two batches and 14% with four. Raising worker count to 16 increased WAL syncs/s by 20–31% relative to the matching eight-worker variant. These are useful transaction-shape signals for an on-disk cap comparison. The observations leave the on-disk tail and the best worker count open.
 
@@ -71,7 +71,7 @@ All eight Topology settings delivered 5,997–5,998 entries/s with no drops. Wit
 
 The raw reports hold a commit-to-entry p99 for every second of the window. The two-batch Topology runs had a median second of 38–48 ms, and each had at least one burst of consecutive seconds above 100 ms in the second half of the window. These bursts lasted 2 to 10 seconds and peaked at 0.85–1.60 s. The four-batch runs had a median second of 41–48 ms and a slowest second of 62–137 ms. Outside the bursts the two settings were close. A burst that drains before the window ends leaves the backlog slope near zero, so the slope does not show it.
 
-The `ClaimWithSave` and `BatchPublish` lanes, which ran last in Tuning, show a different pattern. Their seconds above 100 ms all fell in the first 11 seconds of the window, with first-half p99 up to 278 ms, while second-half p99 was 50–53 ms in all 12 runs. The late bursts had stopped by then, so the tail did not simply grow with session time. The cause of either pattern is not known.
+Every Tuning lane ran with four batches. The `ClaimWithSave` and `BatchPublish` lanes, which ran last, show a different pattern. Their seconds above 100 ms all fell in the first 11 seconds of the window, with first-half p99 up to 278 ms, while second-half p99 was 50–53 ms in all 12 runs. No two-batch arm ran after Topology, so the run does not show whether the two-batch bursts would have continued. The cause of either pattern is not known.
 
 ### Where the late tail accumulated
 
