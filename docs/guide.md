@@ -665,7 +665,11 @@ Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-own
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
 result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
 returning the created instance lets the container own its asynchronous disposal;
-dispose the publisher before the connection.
+dispose the publisher before the connection. If the same process also consumes from
+RabbitMQ, consider a connection of its own for the publisher: in one Windows screen the
+burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap and a steady
+3,000 per second showed no gain
+([results](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
@@ -1001,6 +1005,13 @@ lists and command), `Batch` (one INSERT per message in one `NpgsqlBatch`, one SQ
 value a parameter; the batch, its commands and their typed parameters are pooled per provider,
 so a warm commit allocates no parameter object per message) or `Copy` (binary COPY). Select by
 workload measurements.
+
+Each producer transaction pays one durable commit, so at a high event rate the producers can be the limit. If a business
+operation raises several events, save them in its one transaction. In a single-round Windows screen with four producer
+workers at 3,000 offered events per second, transactions of 5 or 10 events kept up, while transactions of 1 or 3 events
+dropped offers ([results](performance/e2e-local-results-and-decisions-2026-12-04.md#first-local-screen-with-1-3-5-and-10-events-per-transaction)).
+In five longer rounds at that rate, 5 events per transaction held only once. Measure your own commit rate before you size
+the producers.
 
 ## Payload formats
 

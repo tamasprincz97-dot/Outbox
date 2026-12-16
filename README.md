@@ -284,7 +284,7 @@ The defaults target messages of about 4-8 KB: a domain event that a MassTransit 
 | [Completion mode](#completion-mode) | `MarkProcessed` | Messages are small (under about 4 KB of JSON) and you need no history: `DeleteMessage` |
 | [Compression](#compression) | none in the app; PostgreSQL's pglz above about 2 KB | Repetitive text bodies over RabbitMQ: MessagePack LZ4. Stable schemas where bytes matter: Zstd with a dictionary |
 | [Waking the dispatcher](#waking-the-dispatcher) | in-process signal, plus a 5 s poll | The dispatcher runs in its own process: `AddOutboxListenNotify`, or the WAL watcher |
-| [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Always worth it: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) |
+| [Dispatch data source](#dispatch-data-source-no-reset-on-close) | the shared data source | Batches are small and the database is close: a separate source with `UseOutboxDispatchSettings` (No Reset On Close, a warm pool) saved 0.04-0.10 ms per one-message read. No end-to-end gain is established |
 | [Async dispatch commits](#async-dispatch-commits) | off | Consumers are idempotent and dispatch commits are the bottleneck |
 | [`CommitWithInsert`](#commitwithinsert) | off | Single-message saves over a network, with idempotent retries |
 | [`ClaimWithSave`](#claimwithsave) | off | A backlog drains against a database 1.5 ms or more away |
