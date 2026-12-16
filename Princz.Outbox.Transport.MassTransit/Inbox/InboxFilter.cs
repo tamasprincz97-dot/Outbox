@@ -43,6 +43,13 @@ namespace Princz.Outbox.Transport.MassTransit;
 /// Prefer MassTransit's <c>UseMessageRetry</c> to <c>EnableRetryOnFailure()</c> with this filter: it holds back the faults
 /// of the attempts it retries and publishes one only when the last attempt fails.
 /// </para>
+/// <para>
+/// Configure <c>UseMessageRetry</c> and <c>UseDelayedRedelivery</c> on the receive endpoint, never on the consumer.
+/// MassTransit puts the consumer's own retry inside this filter, whatever the order of the calls, so all attempts share one
+/// claim, transaction and <c>DbContext</c>: what a failed attempt wrote stays and commits with the attempt that succeeds. A
+/// redelivery configured on the consumer commits the failed attempt with the marker, and the redelivery is skipped as a
+/// duplicate. On the endpoint both are outside the filter, and a failed attempt rolls back before the next one claims.
+/// </para>
 /// </remarks>
 /// <param name="context">The bus registration context; the filter creates or reuses each delivery's consume scope with it.</param>
 /// <param name="consumerId">The consumer half of the dedup key, the same for every delivery to this consumer.</param>

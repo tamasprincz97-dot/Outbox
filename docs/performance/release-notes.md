@@ -12,8 +12,9 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   argument because the message pipe runs before the consumer factory and does not know the consumer type. The filter
   creates or reuses the delivery's consume scope and resolves `IInboxRepository` from it; with `AddInboxServices()` a
   consumer that injects the scoped `OutboxDbContext` writes in the claim's transaction. EF only for business writes;
-  Npgsql users keep `InboxConsumer<T>`. See the [guide](../guide.md#a-masstransit-filter-instead-of-the-base-class).
-  Tests: `InboxFilterTests`.
+  Npgsql users keep `InboxConsumer<T>`. Configure `UseMessageRetry` and `UseDelayedRedelivery` on the receive endpoint:
+  on the consumer they run inside the claim's transaction and commit a failed attempt's writes. See the
+  [guide](../guide.md#a-masstransit-filter-instead-of-the-base-class). Tests: `InboxFilterTests`.
 - Added (health checks): a fifteenth package, `Princz.Outbox.Diagnostics.HealthChecks`.
   `AddHealthChecks().AddOutboxChecks(o => ...)` adds three checks that query neither the database nor the broker:
   `outbox-backlog` (tag `outbox`) is `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge`

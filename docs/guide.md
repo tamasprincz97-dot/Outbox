@@ -356,6 +356,27 @@ as for `InboxConsumer<T>`. Two things differ from `InboxConsumer<T>`:
   MassTransit's `UseMessageRetry` with the filter instead: it holds back the faults of the attempts it retries and
   publishes one only when the last attempt fails.
 
+**Configure retries on the receive endpoint, never on the consumer.** On the endpoint the retry is outside the filter: a
+failed attempt rolls back, and the next one claims the marker again in a new scope and transaction.
+
+```csharp
+x.AddConfigureEndpointsCallback((context, name, endpoint) => endpoint.UseMessageRetry(r => r.Immediate(3)));
+// or endpointConfigurator.UseMessageRetry(...) in the consumer's ConsumerDefinition
+```
+
+MassTransit puts a retry from `c.UseMessageRetry(...)` (`consumerConfigurator` in a definition) inside the filter, whatever
+the order of the calls, so all attempts share one claim, one transaction and one `DbContext`:
+
+- `UseMessageRetry` on the consumer: what a failed attempt saved is not rolled back and commits with the attempt that
+  succeeds, so the business rows are written twice under one marker, without a fault. After an SQL error outside
+  `SaveChanges` the transaction is aborted, so the retries fail too (`25P02`) and the delivery faults with nothing
+  committed.
+- `UseDelayedRedelivery` on the consumer: it handles the exception inside the filter, so the failed attempt's writes
+  commit with the marker, and the redelivery is skipped as a duplicate. The message is never processed completely.
+
+The filter does not detect either placement. `InboxConsumer<T>` claims inside the consumer, so both placements are outside
+its claim.
+
 ### Claiming on your own transaction
 
 `InboxProcessor` opens the transaction and hands the handler a session. A handler that already runs in a unit of work of
