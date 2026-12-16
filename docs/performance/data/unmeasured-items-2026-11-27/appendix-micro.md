@@ -1,4 +1,4 @@
-> Appendix to [unmeasured-items-results-2026-11-27.md](../../unmeasured-items-results-2026-11-27.md): every arm of the micro rounds, the dispatcher session, R5, R6, R7 and R9. Written by an analysis subagent; it labels, it does not decide. "Scratchpad" in the text means the `analysis/` folder beside this file.
+> Appendix to [unmeasured-items-results-2026-11-27.md](../../unmeasured-items-results-2026-11-27.md): every arm of the micro rounds, the dispatcher session, R5, R6, R7 and R9. It labels, it does not decide. "Scratchpad" in the text means the `analysis/` folder beside this file.
 
 # Analysis of R4 (micro, dispatcher session), R5, R6, R7 and R9, runs of 2026-11-27
 

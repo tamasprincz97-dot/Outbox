@@ -1,4 +1,4 @@
-> Appendix to [unmeasured-items-results-2026-11-27.md](../../unmeasured-items-results-2026-11-27.md): every cell of the comparison lanes. Written by an analysis subagent; it labels, it does not decide. "Scratchpad" in the text means the `analysis/` folder beside this file.
+> Appendix to [unmeasured-items-results-2026-11-27.md](../../unmeasured-items-results-2026-11-27.md): every cell of the comparison lanes. It labels, it does not decide. "Scratchpad" in the text means the `analysis/` folder beside this file.
 
 # Comparison lanes, 2026-11-27 workstation runs: R1, R2, R3, R8
 
