@@ -5,6 +5,12 @@ The producer writes a business row and an outbox event in one PostgreSQL transac
 See the [overnight matrix results](../../docs/performance/e2e-matrix-results-2026-12-04.md) and [fixed-rate batching follow-up](../../docs/performance/e2e-paced-batching-follow-up-2026-12-04.md) for the RabbitMQ comparisons and completed Kafka retry.
 The [local validation plan](../../docs/performance/e2e-local-validation-2026-12-04.md) gives Windows commands and separate confirmation criteria for throughput and latency. The [8 KiB results and chart](../../docs/performance/e2e-local-results-and-decisions-2026-12-04.md) compare the available historical runs.
 
+The [runtime study results](../../docs/performance/pr40-benchmark-evidence.md) explain which archived measurements apply to the notifier and AMQP comparisons.
+
+## Check the report format
+
+Build with `dotnet build -c Release benchmarks/Outbox.EndToEnd`. Point `OUTBOX_COMPARISON_CONNECTION` and `OUTBOX_COMPARISON_AMQP` at disposable PostgreSQL and RabbitMQ services with AMQP 1.0 enabled. Run `python3 benchmarks/Outbox.EndToEnd/check-reports.py` from the repository root. The check creates test databases and queues. It exercises a complete run, asynchronous commit, a partial drain and an unreachable broker. The last two intentionally expect the harness to exit with an error and write an incomplete report.
+
 ## Run locally
 
 Use PowerShell 7.2 or newer and disposable benchmark services. The matrix runner starts the required Compose services on the repository's fixed loopback ports, builds once, records the source commit and worktree state, and writes the plan, per-arm raw JSON and logs, and a summary CSV. A failed arm makes the runner exit with a failure status.
@@ -29,7 +35,7 @@ Use the same quiet host for all arms, with at least five interleaved pairs to co
 
 ### Compare inbox batching at fixed load
 
-Each `RabbitBatching` arm offers `rate × window seconds` events. It uses 8 KiB JSON events, four producer workers, and a classic queue. Change the inbox worker count with `-InboxWorkers`, for example `-InboxWorkers 4,8,16`. Each producer transaction writes one business operation and its outbox events atomically. Use `-ProducerBatch 1,3,5,10` to compare event counts per operation. The default is five. The historical `Rabbit` profile keeps its 100-event producer groups and one business row per event. The dispatcher can claim up to 100 outbox rows accumulated across several transactions. Supply `-Inbox` to compare providers with matched settings. Within each rate and round the runner shuffles the selected arms with a recorded seed.
+Each `RabbitBatching` arm offers `rate × window seconds` events. It uses 8 KiB JSON events, four producer workers (`-Producers` changes the count), and a classic queue. Change the inbox worker count with `-InboxWorkers`, for example `-InboxWorkers 4,8,16`. Each producer transaction writes one business operation and its outbox events atomically. Use `-ProducerBatch 1,3,5,10` to compare event counts per operation. The default is five. The historical `Rabbit` profile keeps its 100-event producer groups and one business row per event. The dispatcher can claim up to 100 outbox rows accumulated across several transactions. Supply `-Inbox` to compare providers with matched settings. Within each rate and round the runner shuffles the selected arms with a recorded seed.
 
 ```powershell
 # Inspect the full four-rate screen
@@ -88,7 +94,7 @@ Results land in `~/.local/share/OutboxExperiments/quiet-<UTC time>/`: `session-s
 
 ### PostgreSQL disk counters
 
-Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background writer counters and the run database's `xact_commit` right before its measured window and again after the load has stopped and the connection pools are closed. The full delta goes to a `*.pg-io.csv` file beside the run's JSON, and the report's `postgresDisk` object carries the columns that reach `summary.csv` and `session-arms.csv`:
+Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background writer counters and the run database's `xact_commit` right before its measured window and again after the load has stopped and the connection pools are closed. The full delta goes to a `*.pg-io.csv` file beside the run's JSON, and the report's `postgresDisk` object carries (`postgresDiskScope` says so: these counters span load, drain, verification and host stop, unlike the process figures) the columns that reach `summary.csv` and `session-arms.csv`:
 
 | Column | Meaning |
 | --- | --- |
@@ -96,7 +102,7 @@ Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background wri
 | `walWrites`, `walWriteMs`, `walBytes` | WAL buffer writes, their time, and the WAL volume. |
 | `commits` | Committed transactions of the run's database, read-only ones included. |
 | `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Commits per sync shows how much group commit there is. |
-| `walSyncTimeShare` | Sync time as a share of the loaded wall time. Close to 1 means the WAL flush is busy all the time. |
+| `walSyncTimeRatio` | Cumulative cluster WAL sync time over the same wall time. Concurrent syncs overlap, so this is a ratio, not a share, and can exceed 1. Reports before December 2026 called it `walSyncTimeShare`. |
 | `trackWalIoTiming` | The server's `track_wal_io_timing`. When it is `off`, the time columns are zero. |
 | `checkpointsInWindow`, `otherClients`, `otherDatabaseWrites`, `disturbed`, `disturbedReason` | Whether something else shared the server during the window. |
 
@@ -104,11 +110,124 @@ A run is marked `disturbed` when a checkpoint fell inside its window, when anoth
 
 The session script starts PostgreSQL with `track_wal_io_timing=on` (`PG_TRACK_WAL_IO_TIMING` in `compose.yml`) and recreates a running server that lacks it. `preflight.txt` records the setting and `pg_test_timing`, whose clock cost decides the overhead of the timing.
 
+### A fresh server per run
+
+Before every run outside DiskProof and MemoryLadder the session recreates PostgreSQL: the ordinary server on disk, or the tmpfs server under `-InMemory` with its `PG_*` settings and memory check. After the recreate come the `ANALYZE`, `CHECKPOINT` and 2 s pause described under DiskProof, and `track_wal_io_timing` stays on. Matrix phases pass the recreate to `run-matrix.ps1 -BeforeEachCase`, which runs it before every case and never under `-PlanOnly`; the `Producer` and `Kafka` runs recreate before their own run. A failed recreate fails that run and the phase goes on, as any failed case does. DiskProof and MemoryLadder keep their own recreates, RabbitMQ and Kafka are not recreated per run, and the functional smoke runs without.
+
+Why: without it, runs later in a phase start from a different state (WAL, bloat, autovacuum, cache) than early ones. On 2026-12-07 the first tuning round met the screen in 11 of 16 runs against 3 of 16 in later rounds.
+
+Readiness and DispatchCheck get a fresh server per run as well; their thresholds, arms and seeds are unchanged.
+
+Cost: about 20 s per run, not yet measured. The plan line counts the recreates and adds their time; the default phase list has 250 such runs, about 83 minutes more.
+
+A fresh disk server is not production-like. The recreate keeps the data directory, so the server restarts with an empty cache, and every run creates its own database, which is therefore empty and unbloated; a production database is neither. The tmpfs server starts from a fresh `initdb`.
+
+`-SharedServer` reuses the ordinary PostgreSQL server across ordinary phases and recreates it once per in-memory phase. DiskProof and MemoryLadder keep their own setup. With per-case recreation, the `containers` entry of a matrix `manifest.json` describes the server at series startup. Per-arm reports carry the measured settings.
+
 ### The DiskProof phase
 
 The session's last phase runs the Ladder's arm at 3,000 events/s in four arms per round: `control` on the ordinary server, `async-commit` with `--async-commit 1`, `tmpfs` with the data directory in memory (`benchmarks/compose.tmpfs.yml`) and `big-buffers` with 8 GB `shared_buffers` (`benchmarks/compose.bigbuffers.yml`). Each round recreates PostgreSQL three times and the phase always leaves the ordinary server running. The tmpfs server starts empty and the big-buffers server restarts with an empty buffer cache; the harness creates its own database for every run in any case.
 
 These arms are diagnostics, not results. They show which disk cost limits the rate; none of them is a configuration the library runs in. The session summary lists them in a section of their own, and `session-arms.csv` marks them with `diagnostic = True`. How to read them is in `docs/performance/disk-bottleneck-diagnosis-guide.md`.
+
+After every recreate as tmpfs, the script runs `ANALYZE` in every database that allows connections (`vacuumdb --all --analyze-only`), then a `CHECKPOINT`, which returns before the run starts, and waits 2 s. Without the `ANALYZE`, autovacuum analyzes the fresh server's databases during the first run, and those row writes in other databases mark the run disturbed. The checkpoint writes the pages the `ANALYZE` changed before the measured window instead of inside it.
+
+### The MemoryLadder and DispatchCheck phases
+
+Neither phase is in the default list; name them in `-Phase`, for example `-Phase MemoryLadder` or `-Phase Smoke,DispatchCheck`.
+
+`MemoryLadder` runs the Ladder's control topology with 8 producer workers (the script's other arms use 4) on the tmpfs server at 3,000, 4,000, 5,000, 6,000 and 8,000 events/s, `-Rounds` rounds with the rates shuffled in each round. Its rows are diagnostics like DiskProof's: they show where the application stops keeping up once the disk is out of the way. The phase:
+
+1. Stops Kafka, which no ladder arm uses, so its memory is free for the phase.
+2. Recreates RabbitMQ once with `benchmarks/compose.rabbitmem.yml`: its data directory `/var/lib/rabbitmq` on a 4 GB tmpfs with a 6 GB `mem_limit`. The recreate passes `-V`, so the container gets a fresh anonymous volume instead of the previous one on the same path. RabbitMQ has no health check, so after every recreate the script waits until `rabbitmq-diagnostics -q check_port_connectivity` succeeds in the container, and fails the phase after 60 s. The check runs as the `rabbitmq` user (`docker exec -u rabbitmq`): run as root on a fresh volume, the CLI writes a root-owned `.erlang.cookie` before the broker starts, and the broker then cannot read it.
+3. Before every run, recreates PostgreSQL on tmpfs with `PG_TMPFS_SIZE=12g`, `PG_MEM_LIMIT=14g` and `PG_MAX_WAL_SIZE=16GB`, then runs the same memory check as the in-memory comparison session. With Kafka stopped, the normal budget is 19 GiB before subtracting container use. A memory refusal stops the ladder. A fresh server per run isolates rows and WAL from earlier arms. At 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL.
+4. After every run, reads `df` of the PostgreSQL tmpfs. Above 75 % it ends the phase with a capacity stop: a warning, not a failure and not a disturbance, because a full tmpfs crashes PostgreSQL. The remaining runs are skipped.
+5. At exit, resets the three variables and attempts to restore ordinary PostgreSQL and RabbitMQ and restart Kafka. A restoration failure appears in the session summary.
+
+`compose.tmpfs.yml` reads `PG_TMPFS_SIZE` (default `12g`), `PG_MEM_LIMIT` (default `16g`, for `mem_limit` and `memswap_limit`) and `PG_MAX_WAL_SIZE` (default `4GB`); DiskProof keeps the defaults. A run with a checkpoint inside its window is reported as disturbed, not as a limit. The time estimate counts each ladder arm with its drain timeout from the paced options (`rate × window / 1500` seconds, at least 60) and 30 s for every recreate.
+
+`DispatchCheck` runs the control at 1,500 events/s with 1 and 2 dispatcher batches and inbox caps 1 and 4, `-Rounds` rounds, through `run-matrix.ps1`, which shuffles the arms within each round. `-DispatchCheckCap1Rate` (default 1500) sets the offered rate of the cap-1 arms; when it differs from 1,500 the phase runs two matrix series, in `results/dispatchcheck/cap1` and `results/dispatchcheck/cap4`. `-Seed` passes a shuffle seed to `run-matrix.ps1` for every matrix phase; without it `run-matrix.ps1` uses its own default.
+
+The merge gate for the `ConcurrentBatches` default reads DispatchCheck as follows:
+
+- Pilot, not counted: `-Phase DispatchCheck -Rounds 1 -Seed 20261208`. It runs all four arms; only `cb1-cap1` is read. If it fails the sustainable screen, the counted runs use a lower `-DispatchCheckCap1Rate`.
+- Counted: `-Phase Preflight,DispatchCheck` with the default 5 rounds. Reruns are `-Phase Preflight,DispatchCheck -Rounds 1` with a new run folder, the first with `-Seed 20261209` and the second with `-Seed 20261210`; at most two. `Preflight` adds `preflight.txt`, which a Readiness GO needs (below); it changes no arm.
+- A pair is the `cb1` and `cb2` arm with the same run folder, round and cap. A pair is disturbed, and dropped, when `|a - b| / min(a, b) > 0.15` on `msPerWalSync` from `session-arms.csv`, or when either value is empty (a run without WAL syncs). A run marked disturbed also drops its pair.
+
+After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folder: one line per `cb1` and `cb2` run with the same round and cap in that run folder. The split `cap1` and `cap4` series pair the same way, because arm names carry the cap. The file only reports: the gate is still decided by the rule above, and a failed 2-batch run may be a gate failure, not a reason for a rerun.
+
+| Column | Meaning |
+| --- | --- |
+| `runRoot`, `round`, `cap` | The pair's run folder, round and inbox cap. |
+| `cb1Seq`, `cb2Seq` | The runs' `seq` in `session-arms.csv`. |
+| `cb1MsPerWalSync`, `cb2MsPerWalSync`, `relativeGap` | Milliseconds per WAL sync of both runs and `\|cb2 - cb1\| / min(cb1, cb2)`. |
+| `status`, `detail` | `clean`, or the first that applies of `missing-partner` (detail: the missing side), `failed-run` (the failed side), `disturbed` (side and `disturbedReason`), `null-msPerWalSync` and `gap>15%`. |
+| `signOfcb2Minuscb1MsPerWalSync` | 1 when the 2-batch run's syncs were slower, -1 when faster, 0 when equal; empty without both values. |
+| `cb1FirstHandlerP99Ms`, `cb2FirstHandlerP99Ms` | `firstHandlerP99Ms` of both runs. |
+| `cb1WorstHalfP99Ms`, `cb2WorstHalfP99Ms` | The larger of `firstHalfP99Ms` and `secondHalfP99Ms` of both runs. |
+| `cb1FirstHandlerPerSecond`, `cb2FirstHandlerPerSecond` | `firstHandlerPerSecond` of both runs. |
+| `cb1OfferToCommitP99Ms`, `cb2OfferToCommitP99Ms` | `offerToCommitP99Ms` of both runs. |
+| `cb2Dropped`, `cb2Screen` | Dropped offers and `sustainableScreen` of the 2-batch run. |
+
+The console and `session-summary.txt` add one line per cap, marked as this session only: the number of clean pairs, and in how many of them 2 batches had the lower `firstHandlerP99Ms` (a tie is not a win).
+
+### The Readiness phase
+
+`Readiness` is not in the default list either. It runs the control (4 dispatcher batches, inbox groups of up to 4) at 1,500 events/s once per round, `-Rounds` rounds, through `run-matrix.ps1`. It asks whether the host's run-to-run noise lets DispatchCheck's sync-cost rule find clean pairs at all, before the counted gate runs. Its rows are diagnostics (`diagnostic = True`), not results. Run it as `-Phase Preflight,Readiness -Rounds 12`, about 14 to 18 minutes.
+
+The verdict rule, fixed before any Readiness run: the runs are ordered by `seq` and paired 1-2, 3-4 and so on. A failed or disturbed run keeps its slot; the runs are never paired again around it, and an unpaired last run is ignored. A pair is clean only when both runs passed, neither is disturbed, both have `msPerWalSync` and `|a - b| / min(a, b) <= 0.15`, the gate's rule and denominator. The script prints each pair's gap and status, then `GO` when all of the first 6 pairs are clean and `NO-GO` when any of them is not; with fewer than 6 pairs, all clean, it prints `NO VERDICT (needs -Rounds >= 12)`. The lines are repeated in `session-summary.txt`. `-PlanOnly` evaluates nothing.
+
+When each pair is clean with probability p, independently, GO has probability p^6: about 1.6 % at p = 0.5, 4.7 % at 0.6 and 33 % at 0.83. The phase assumes that the noise of the 4-batch arm stands for the noise of the 1- and 2-batch arms at both caps.
+
+GO means that the noise floor allows clean pairs, not that the gate will get 5 clean pairs. Readiness pairs adjacent runs, which is optimistic against the gate, whose `cb1` and `cb2` runs of a round lie further apart in the shuffled order, and identical arms cannot show a systematic difference between 1 and 2 batches. On 2026-12-07 all five `cb1` and `cb2` pairs of the Dispatch phase at 1,500 events/s differed by more than 15 % (16.5, 32.2, 22.2, 81.4 and 27.4 %), and the sign of (cb2 - cb1) `msPerWalSync` was mixed: lower in rounds 1, 4 and 5, higher in rounds 2 and 3. No arm effect is visible there.
+
+A GO counts only when the gate run's `preflight.txt` shows the same boot id and mount options as the Readiness run's; a different boot id means WSL was restarted in between. The gate run therefore includes the `Preflight` phase too. On Linux `preflight.txt` records `/proc/sys/kernel/random/boot_id`, `findmnt -no SOURCE,OPTIONS /`, `findmnt -no SOURCE,FSTYPE,OPTIONS -T` on Docker's root directory and `lsblk -D`; a missing tool or a failure writes one line and the preflight goes on. On Windows it writes one "not applicable" line.
+
+Optional steps before Readiness, by hand in the distro: `sudo fstrim -v /` trims the free blocks of the root file system, and `sudo mount -o remount,nodiscard /` turns online discard off until `sudo mount -o remount,discard /` or `wsl --shutdown`. The root mount of 2026-12-07 had `discard`. Whether WSL accepts the remount of its root is not yet tested, and discard as the cause of the slow syncs is a hypothesis.
+
+### The in-memory comparison mode
+
+`-InMemory` runs the comparison phases, `Dispatch`, `Producer`, `Topology`, `Tuning` and `Kafka`, with PostgreSQL and RabbitMQ in memory. On disk the sync cost (about 0.75 against 1.0 ms and more per sync) hides small code differences: on 2026-12-07 the `cb1` and `cb2` arms and the 16 topology and tuning arms stayed inside the noise, while the tmpfs server met 3,000 events/s in 5 of 5 runs at a p99 of 8 ms. In-memory runs compare code variants with each other; a winner gets a short confirmation on disk afterwards.
+
+Name the phases in `-Phase`; `-InMemory` with `Ladder`, `DiskProof`, `MemoryLadder`, `DispatchCheck` or `Readiness` stops at the start, because those phases choose their own server or must run on disk. The default phase list contains `Ladder` and `DiskProof`, so `-InMemory` alone stops too.
+
+```powershell
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -Phase Preflight,Dispatch,Producer,Topology,Tuning,Kafka -InMemory -InMemoryRate 6000 -PlanOnly
+```
+
+With a fresh server per run, the PostgreSQL tmpfs and container limit are sized from the phase's largest cohort. They are 10 GiB and 12 GiB through 360,000 events, and 12 GiB and 14 GiB above that. Kafka uses 6 GiB and 8 GiB through 180,000 events. The shared-server option keeps the 12 GiB tmpfs, 14 GiB container limit and 4 GB WAL target for the whole phase. A fresh server uses a 16 GB WAL target. RabbitMQ is recreated once with the in-memory override, and Kafka is stopped unless its phase is selected.
+
+After recreating PostgreSQL and settling it with an ANALYZE, CHECKPOINT and 2 s pause, the runner checks the Docker VM's available memory against the remaining container budgets and 3 GiB for the harness. RabbitMQ normally budgets 2 GiB and keeps its 6 GiB container limit. A missing usage reading or usage at the 2 GiB budget prompts the check to use the full limit. Kafka budgets 1 GiB while running. The check logs available and required memory plus the runner's working set. A fresh-server memory refusal fails the individual arm and the session continues. The shared-server mode checks once per phase and stops if the previous phase left the tmpfs over 75% full. The last phase also gets a capacity check. The session attempts to restore the ordinary services at exit and reports any restoration failure. To recover manually, run `docker compose -f benchmarks/compose.yml up -d --force-recreate --wait pg rabbit kafka` from the repository root. Clear any `OUTBOX_COMPARISON_*` endpoint overrides before a live session so direct and matrix arms use the same local services. In-memory matrix manifests and rows carry `in-memory-diagnostic`. In-memory and per-case setup series are excluded from `-ResumeFrom`.
+
+On Linux with CPU pressure metrics available, the runner checks startup pressure after starting the ordinary services and before switching to in-memory servers. It waits up to 120 seconds for the 10-second CPU pressure average to drop below 1.0%. Each result carries its binary snapshot's source commit and the session CSV records the producer count and batch size.
+
+Use the short pilot to exercise a phase transition before a full run. It runs one 10-second Dispatch arm and one 2,000-message burst each for Confluent and Dekaf through the same memory checks.
+
+~~~powershell
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -InMemory -Pilot -PlanOnly
+pwsh -File benchmarks/Outbox.EndToEnd/run-quiet-session.ps1 -InMemory -Pilot
+~~~
+
+The rate rule: `-InMemoryRate` (default 6000) replaces the 3,000 events/s of `Dispatch`, `Producer`, `Topology` and `Tuning`; `Dispatch` keeps its 1,500 arm, and `Kafka` keeps its own burst and 1,500 events/s shapes. Set it from the ceiling MemoryLadder found. The matrix phases run 8 producer workers, as MemoryLadder does (`run-matrix.ps1 -Producers 8`); the `Producer` phase varies the count itself and keeps its arms, and `Kafka` keeps 4.
+
+Every in-memory row has `pgVariant = tmpfs` and `diagnostic = True`, and `session-summary.txt` opens with a line saying that these runs compare variants and are never production rates.
+
+Known limit: a variant whose gain is fewer commits or fewer WAL syncs, such as claim-with-save or inbox grouping, shows less or nothing in memory; judge those on disk.
+
+Not yet tested, with `-SharedServer`: whether the 12 GB tmpfs holds a whole phase between recreates (`Tuning` runs 48 arms on one server). Each run drops its database, so the guard is the WAL limit: at 6,000 events/s about 60 MB/s of WAL means a checkpoint about every minute, cheap on tmpfs, and WAL of 4 to 5 GB plus one run's rows (about 3 GB) stays under 75 % of 12 GB. The `df` check runs only between phases and stops the next phase; it does not guard against a phase overflowing. Also not yet tested: whether PostgreSQL's 14 GB, RabbitMQ's 6 GB and Kafka fit the 31 GB VM together, which the memory check guards.
+
+### Statements, producer transactions and dispatcher batch sizes
+
+Every run creates `pg_stat_statements` in its own database right after creating it (the library is already in `shared_preload_libraries`), resets that database's entries at the start of the measured window and reads them after the PostgreSQL counters at its end, all through the run's own connections. With `--output`, the result is a `*.statements.csv` file beside the run's JSON: `queryId`, `query`, `calls`, `rows`, `totalExecMs` and `meanExecMs` per statement, quoted as RFC 4180 describes (the query text keeps its commas, quotes and line breaks). The harness's own reconciliation and counter queries after the load are in the file too. After writing the file the run resets its database's entries again, because the view keeps a fixed number of entries across runs; when that reset fails, `statementsNote` says so and the file stays. When the extension cannot be created or reset, for example under a connection string without superuser rights, the run goes on without the file and the report's `statementsNote` says why. The view also keeps the entries of dropped databases across server restarts, because `pg_stat_statements.save` is on by default; `run-quiet-session.ps1` therefore clears the whole view once, right after starting the services.
+
+The report also carries:
+
+| Field | Meaning |
+| --- | --- |
+| `producerTransactionMs`, `producerTransactionMeanMs` | Percentiles and mean of the producer transaction time, from opening the unit of work to its commit, with one sample per transaction. Admitted events are grouped by their insert start and commit time; the last transaction of the measured cohort may be partial. |
+| `dispatchBatchSizes` | Rows per claimed dispatcher batch inside the measured window, which ends once every admitted message settled, before the replay probes: `batches`, `rows`, `meanRows` and a `histogram` of `size` and `count`. It listens to the `outbox.messages_acquired` counter and locks its histogram during each enabled callback. Compare runs with the same instrumentation. That counter skips empty claims, so idle polls do not appear, and it also counts claims of the retry lane. |
+
+`summary.csv` and `session-arms.csv` add `producerTransactionMeanMs`, `producerTransactionP99Ms`, `meanDispatchBatchSize` and `offerToCommitP99Ms` (the p99 of `scheduledToProducerCommitMs`, from the scheduled offer to the producer commit). The cells stay empty when the report lacks the field: on burst arms for `offerToCommitP99Ms`, and for any field missing from an older report. `session-arms.csv` also records `pgVariant`, the server the run used: `ordinary`, `tmpfs` or `bigbuffers`. `seq` orders arms across the session. `startedUtc` is recorded before per-arm setup, so a failed recreate still has a sequence number and a start timestamp. Matrix times come from the `manifest.json` beside each `summary.csv`. Other arms record completion when the harness process returns, so a setup failure can leave `completedUtc` empty. Benchmark window durations come from the per-arm reports.
 
 ## Run a single arm
 
@@ -126,11 +245,12 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--jetstream-replicas N` | Number of file-stream replicas. Use a cluster with enough JetStream servers for values above one. |
 | `--inbox npgsql\|ef\|ef-pooled\|ef-raw` | Direct Npgsql raw SQL, a factory EF scope, a pooled EF scope, or a factory EF scope with the same raw business SQL as direct Npgsql. EF uses a separate scope per delivery group. |
 | `--inbox-lock-timeout-ms N`, `--inbox-batch N`, `--consumers N` | Inbox claim timeout, transaction cap, and worker count. Kafka worker count also bounds poll-group width. |
+| `--inbox-linger-ms N` | RabbitMQ and JetStream: after its first delivery, an inbox worker waits up to N ms for more until it has `--inbox-batch`. The default 0 takes only what is queued at that instant, so group size, and with it commits per message, follows runtime timing. Kafka groups by poll. |
 | `--outbox-layout single\|split`, `--outbox-writer array\|batch\|copy` | Producer and dispatcher PostgreSQL controls. Every writer runs the same business insert in its unit of work. The `RabbitBatching` profile accepts arrays of the same options through `-OutboxLayout` and `-OutboxWriter`. |
 | `--outbox-completion mark-processed\|delete-message\|delete-inline` | Retain processed rows, delete completed rows, or delete rows whose stored payload is at most 2,000 bytes. The `RabbitBatching` profile can cross all three with `-OutboxCompletion`. The report records the selected mode and reconciles the final outbox outcome. |
 | `--codec json\|messagepack`, `--bytes N` | Exact encoded event length with fixed-seed payload text, measured before transport headers. Supported range is 512 B through 16 KiB. |
 | `--payload-file path` | Reuse the same representative text across codec arms. The harness wraps it in its usual event envelope, validates the selected codec's encoded length, and records the actual length and fixture SHA-256. Supply either `--bytes` or `--payload-file`. |
-| `--offered-rate N`, `--producer-queue N`, `--producer-batch N`, `--producers N` | Positive offered rate schedules producer transactions independently of commit completion. The queue is bounded in transactions and drops a complete offered group when full. Rate zero is a closed-loop burst. |
+| `--offered-rate N`, `--producer-queue N`, `--producer-batch N`, `--producers N` | Positive offered rate schedules producer transactions independently of commit completion. The queue is bounded in transactions and drops a complete offered group when full. Rate zero is a closed-loop burst. `--producer-queue-ms N` instead sizes the queue to hold N ms of offered groups (rate × N / 1000 / producer batch), so its stall tolerance does not shrink as the rate rises. |
 | `--producer-business-mode per-message\|per-operation` | `per-message` writes a producer business row per event. `per-operation` writes one business row for the transaction and commits it with all events in that transaction. |
 | `--publish-parallelism N`, `--concurrent-batches N`, `--batch-size N`, `--batch-publish 0\|1`, `--claim-with-save 0\|1` | Dispatcher settings. |
 | `--dispatch-data-source shared\|dedicated`, `--dispatch-no-reset 0\|1`, `--async-dispatch-commit 0\|1` | The default shares the PostgreSQL data source and keeps all commits synchronous. No Reset On Close and asynchronous outcome commits require the dedicated dispatcher pool. The report records its verified `synchronous_commit` value. Producer and inbox commits remain synchronous in every mode except `--async-commit 1`. |
@@ -139,6 +259,8 @@ dotnet run -c Release --project benchmarks/Outbox.EndToEnd -- --broker rabbitmq 
 | `--wake-mode in-process\|poll\|listen-notify\|wal`, `--poll-ms N` | Default `in-process` and 5,000 ms fallback. The LISTEN/NOTIFY producer and dispatcher use separate notifiers. WAL and poll modes leave the writer without a notifier. WAL requires a disposable PostgreSQL instance running with `wal_level=logical`, configured senders and slots, and a role with replication permission. |
 | `--dispatch-trace-every N` | Sample dispatcher wakeups and batch phases using the existing activity source. Zero disables tracing. Positive values capture the first event and every Nth event in each stream, with at most 512 samples per stream. Use a separate diagnostic run. |
 | `--p99-budget-ms N`, `--drain-timeout-seconds N`, `--run-timeout-seconds N` | Optional paced screen budget and bounded run and settlement drain. |
+| `--stall-p99-ms N` | The scheduled-to-producer-commit p99 above which a paced run's `stallFlag` is set. Default 25. |
+| `--durable-p99-budget-ms N` | The scheduled-to-business-commit and scheduled-to-settlement p99 budget of a paced run's `durableScreen`. Default 100. Set 0 to disable the screen. |
 | `--probe-producer-rollback 1`, `--probe-inbox-replay 1`, `--probe-broker-redelivery 1` | Deferred PostgreSQL commit failure rolls back both producer writes. Direct inbox probes cover a committed duplicate and a repeated fresh ID in one batch. The transport probe re-delivers completed work before its first settlement. Use probe runs for correctness. |
 
 The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except for `synchronous_commit` under `--async-commit 1`. A direct single-arm run accepts `OUTBOX_COMPARISON_CONNECTION`, `OUTBOX_COMPARISON_AMQP`, `OUTBOX_COMPARISON_KAFKA`, and `OUTBOX_COMPARISON_NATS` for disposable infrastructure. It creates a unique database and queue, topic, or stream and removes those resources after the run. The matrix instead pins credentials and endpoints to its local Compose services.
@@ -152,8 +274,13 @@ The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except fo
 - `dispatchTrace` records wake times and, for sampled batches, claim start and completion, publish start and completion, and the associated message IDs. Join on those IDs to compare publisher completion with per-message broker receipt. Publish completion is a batch boundary. A chained claim includes the preceding batch's outcome save.
 - A traced run records `dispatchTrace.measurementStartedUtc` and its clock sampling interval. `analyze-pauses.ps1 -ReportPath <raw-json>` lists long gaps between handler entries with overlapping activity. Kafka also writes a `*.kafka-trace.json` sidecar with sampled receipt partitions and offsets and publisher success timing. The sidecar labels batch return separately from single-record confirmation.
 - For paced runs, `firstBusinessHandlerMessagesPerSecond` counts first entries inside the scheduled offer window divided by its duration. Closed-loop runs report the cohort rate from first producer commit to last handler entry. The raw JSON includes scheduled starts, observed commit, broker receive and decode, handler entry, business commit, and settlement per admitted message.
-- `sustainableScreen` is evaluated when a positive paced p99 budget is supplied. It requires no queue drops, at least 98% of scheduled offers and admitted commits inside the offer window, at least 98% as many first entries as commits within that window, backlog growth at most 1% of the offered rate in both halves, and p99 inside budget in both commit cohorts. Backlog counts distinct outstanding committed IDs at each cutoff. The screen verdict appears separately from execution status in the CSV.
-- Failed or timed-out arms retain a nonzero exit status. With `--output`, a separate `.incomplete.json` contains observed entry latency and pending producer, handler, business commit, and settlement counts when the workload had started.
+- `sustainableScreen` is evaluated when a positive paced p99 budget is supplied. It requires no queue drops, at least 98% of scheduled offers and admitted commits inside the offer window, at least 98% as many first entries as commits within that window, backlog growth at most 1% of the offered rate in both halves, and p99 inside budget in both commit cohorts. Backlog counts distinct outstanding committed IDs at each cutoff. The screen verdict appears separately from execution status in the CSV. `sustainableScreenReasons` names each failed clause (empty when it passes).
+- `durableScreen` is the durable capacity gate of a paced run (review finding 2), since `sustainableScreen` ends at handler entry. It requires no queue drops, at least 98% as many business commits (`windowBusinessCommits`) and as many settlements (`windowSettlements`) inside the offer window as producer commits there, and `scheduledToBusinessCommitMs.p99` and `scheduledToSettlementMs.p99` inside `--durable-p99-budget-ms` (`durableScreenBudgetMs`). `durableScreenReasons` names each failed clause. `businessCommitBoundary` and `settlementBoundary` describe the two clocks: the inbox processor's return after its durable commit, and the transport settlement after it.
+- The `--async-commit 1` diagnostic reports transaction-return and settlement timings with `durableScreenStatus` set to `not-applicable-async-commit` and a null `durableScreen`. PostgreSQL can return before flushing the WAL.
+- `measurementScope: "load+drain"` marks reports whose `cpu`, `gc` and `boxPools` figures end when the last admitted measured message settles, before the database check. Reports without the field ended after the database check; `cpuIncludingVerification`, `gcIncludingVerification` and `boxPools.deltaIncludingVerification` keep that window. `processScopes` splits the process counters into `load` (until the producer has offered and committed everything), `drain` (until the last settlement) and `verification` (the database check, which also waits for the dispatcher's outcome saves, and the optional probes).
+- `stall` holds the evidence a run mean dilutes: the longest gap between two producer commits and when it began, the expected gap at the paced rate, the longest schedule lag, and a one-second `timeline` from the start of the measured run to the last handler entry (offered, dropped, committed and entered per second, with the p99 and maximum of scheduled-to-commit for the messages scheduled in that second and of commit-to-entry for those committed in it). `stallFlag` is set when a paced run's `scheduledToProducerCommitMs.p99` is above `--stall-p99-ms`; the .NET 11 review found undisturbed runs at most 10.5 ms and disturbed ones at least 25.1 ms. Every latency summary also has `max`.
+- `commitsPerMessage` is the database's commits in the measured window per admitted message, and `inboxMeanGroup` the mean inbox group of the measured cohort. `cpu` adds user and kernel CPU, JIT time and methods compiled, thread-pool work items and lock contentions over the same window as `cpuMs`; with a short `--warmup`, `jitMs` shows how much of the window's CPU is tiering.
+- Failed or timed-out arms retain a nonzero exit status. With `--output`, a separate `.incomplete.json` contains observed entry latency and pending producer, handler, business commit, and settlement counts when the workload had started. Its `incompleteReason` is `workloadDeadline` when the run deadline (`--run-timeout-seconds`) or the drain deadline (`--drain-timeout-seconds`) expired, and `error` for any other failure, such as a broker or database error. `workloadDeadline` is then `{phase: "run" | "drain", seconds, settled, unfinished}`, counting the measured messages settled and not settled. `errorType` names the exception. The partial report also records the runtime and source commit when supplied.
 - Controlled redelivery exercises broker-specific nack or offset rewind after a durable inbox commit. Restart, coordinator rebalance, and hardware or network failure need tests in the intended deployment topology. Single-node broker confirmations and settlements have different persistence boundaries, so compare recovery before choosing a broker.
 
 The historical fixed-order `sweep.sh` remains available for burst checks and PostgreSQL WAL counters. The matrix is the reproducible runner for paired comparisons.

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -76,6 +77,8 @@ internal static partial class Program
         try
         {
             await using var source = NpgsqlDataSource.Create(target.ConnectionString);
+            // A new database has no pg_stat_statements view. The library is preloaded, so this only adds the view.
+            var statementsNote = await TryStatementsCommandAsync(source, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements", limit.Token);
             var producerCommit = await VerifyPostgresCommitAsync(source, settings.AsyncCommit ? "off" : "on", "producer and inbox", limit.Token);
             await using var dispatchSource = settings.DispatchDataSource == "dedicated" ? CreateDispatchDataSource(target, settings) : null;
             var dispatchCommit = dispatchSource is null ? producerCommit
@@ -107,7 +110,8 @@ internal static partial class Program
             var workerWake = (IOutboxNotifier?)listenWorker ?? walWorker;
             // Let the bus establish its listener or replication slot before starting the dispatcher. It still polls during reconnects.
             if (workerWake is not null) await workerWake.WaitAsync(limit.Token);
-            var database = new BenchmarkDatabase(source, dispatchSource, workerWake, notifyProducer, layout, dispatchCommit);
+            var database = new BenchmarkDatabase(source, dispatchSource, workerWake, notifyProducer, layout, dispatchCommit,
+                statementsNote);
             var workload = new Workload(serializer, text, fixtureSha256, settings);
             try
             {
@@ -120,7 +124,8 @@ internal static partial class Program
             }
             catch (Exception ex) when (settings.Output is not null)
             {
-                await SaveIncompleteReportAsync(workload, settings, databaseName, ex);
+                // The run deadline is this token source; reading it here tells a deadline from a failure that cancelled.
+                await SaveIncompleteReportAsync(workload, settings, databaseName, ex, limit.IsCancellationRequested);
                 throw;
             }
         }
@@ -188,7 +193,7 @@ internal static partial class Program
     }
 
     private sealed record BenchmarkDatabase(NpgsqlDataSource Business, NpgsqlDataSource? Dispatcher, IOutboxNotifier? WorkerWake,
-        IOutboxNotifier? ProducerWake, OutboxStorageLayout Layout, string DispatchSynchronousCommit);
+        IOutboxNotifier? ProducerWake, OutboxStorageLayout Layout, string DispatchSynchronousCommit, string? StatementsNote);
 
     private static async Task MeasureAsync(BenchmarkDatabase database, Workload workload, Settings settings, string resourceName,
         IOutboxPublisher publisher, Func<IServiceProvider, CancellationToken, Task> receive, CancellationToken ct)
@@ -220,13 +225,16 @@ internal static partial class Program
         using var host = builder.Build();
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         using var dispatchTrace = settings.DispatchTraceEvery > 0 ? new DispatchTrace(settings.DispatchTraceEvery) : null;
+        using var batchSizes = new DispatchBatchSizes();
+        var statementsNote = database.StatementsNote;
         await host.StartAsync(stop.Token);
         var receiver = receive(host.Services, stop.Token);
         long startedAt;
         PgCounters countersBefore;
         ProducerRun producerRun;
         RunSnapshot afterWarmup;
-        RunSnapshot afterFinal;
+        ScopeBoundary afterDatabaseCheck;
+        ScopeBoundary verificationEnd;
         try
         {
             // Only the in-process arm shares the worker's notifier. Poll and WAL producers send no notification.
@@ -244,24 +252,35 @@ internal static partial class Program
                 await CheckDatabaseAsync(source, workload.Warmup, settings, stop.Token);
             }
 
+            // Only this database's entries, through the run's own connection: the disturbance check counts other clients.
+            statementsNote ??= await TryStatementsCommandAsync(source,
+                $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", stop.Token);
             countersBefore = await ReadPgCountersAsync(source, stop.Token);
             // Box-pool and GC counters after the warm-up's database check, or before the measured run without a warm-up.
             afterWarmup = RunSnapshot.Take();
             startedAt = Stopwatch.GetTimestamp();
             dispatchTrace?.Start();
+            batchSizes.Start();
             var measured = ProduceMeasuredAsync(producer, workload, settings, startedAt, stop.Token);
             await WaitOrThrowAsync(measured, receiver, stop);
+            // ProduceMeasuredAsync has taken the load and drain boundaries (review finding 4). Everything from here is
+            // verification: the same checks as before, measured as their own scope.
             producerRun = await measured;
+            batchSizes.Stop();
             await CheckDatabaseAsync(source, workload.All.Where(static row => row.ProducerCommitAt != 0).ToArray(),
                 settings, stop.Token);
-            afterFinal = RunSnapshot.Take();
+            // The window's end before the scopes were split, kept for the reports' ...IncludingVerification values.
+            afterDatabaseCheck = ScopeBoundary.Take();
             if (settings.ProbeInboxReplay)
                 await ProbeInboxReplayAsync(source, host.Services, workload, stop.Token);
             if (settings.ProbeBrokerRedelivery)
                 workload.VerifyBrokerReplay();
+            verificationEnd = ScopeBoundary.Take();
         }
         finally
         {
+            // Repeats the stop above for a run that failed before it.
+            batchSizes.Stop();
             await stop.CancelAsync();
             try { await receiver; }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -272,18 +291,80 @@ internal static partial class Program
             }
         }
 
+        // The PostgreSQL window is wider than the process scopes: from before the measured start until after the host stopped
+        // (load, drain, verification, probes and host shutdown), and MeasureDiskAsync reads the counters after closing the
+        // pools and a further pause. Its per-second figures divide by this span. The report says so in postgresDiskScope.
         var loadSeconds = Elapsed(startedAt, Stopwatch.GetTimestamp()) / 1000;
         var disk = await MeasureDiskAsync(database, countersBefore, loadSeconds, settings.Output, ct);
+        if (statementsNote is null && settings.Output is not null)
+        {
+            statementsNote = await SaveStatementsAsync(source, Path.ChangeExtension(settings.Output, ".statements.csv"), ct);
+            // The view keeps a fixed number of entries across runs; clearing this run's entries leaves room for the next.
+            if (statementsNote is null &&
+                await TryStatementsCommandAsync(source, $"SELECT pg_stat_statements_reset(0, {RunDatabaseOid}, 0)", ct) is not null)
+                statementsNote = "The statements file was written, but clearing this run's pg_stat_statements entries after it failed.";
+        }
         await WriteReportAsync(workload, settings, resourceName, startedAt, producerRun, database.DispatchSynchronousCommit,
-            dispatchTrace?.Capture(startedAt), disk, afterWarmup, afterFinal, ct);
+            dispatchTrace?.Capture(startedAt), disk, new ScopeBoundary(startedAt, afterWarmup),
+            afterDatabaseCheck, verificationEnd, batchSizes.Capture(), statementsNote, ct);
+    }
+
+    private const string RunDatabaseOid = "(SELECT oid FROM pg_database WHERE datname = current_database())";
+
+    // Returns null on success, otherwise the note the report carries instead of the statements file. A connection string
+    // without superuser rights can fail to create the extension or to reset it.
+    private static async Task<string?> TryStatementsCommandAsync(NpgsqlDataSource source, string sql, CancellationToken ct)
+    {
+        try
+        {
+            await using var command = source.CreateCommand(sql);
+            await command.ExecuteNonQueryAsync(ct);
+            return null;
+        }
+        catch (PostgresException ex)
+        {
+            return $"pg_stat_statements unavailable ({ex.SqlState}: {ex.MessageText}); no statements file was written.";
+        }
+    }
+
+    // One row per statement of the run's database since the reset at the window start. The file follows RFC 4180: CRLF
+    // line ends, and the query text quoted with its commas, quotes and line breaks kept.
+    private static async Task<string?> SaveStatementsAsync(NpgsqlDataSource source, string path, CancellationToken ct)
+    {
+        var csv = new StringBuilder("queryId,query,calls,rows,totalExecMs,meanExecMs\r\n");
+        try
+        {
+            await using var command = source.CreateCommand($"""
+                SELECT queryid, query, calls, rows, total_exec_time, mean_exec_time FROM pg_stat_statements
+                WHERE dbid = {RunDatabaseOid} AND query NOT LIKE '%pg_stat_statements%'
+                ORDER BY total_exec_time DESC
+                """);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var queryId = reader.IsDBNull(0) ? "" : reader.GetInt64(0).ToString(CultureInfo.InvariantCulture);
+                var query = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                csv.Append(CultureInfo.InvariantCulture,
+                    $"{queryId},\"{query.Replace("\"", "\"\"")}\",{reader.GetInt64(2)},{reader.GetInt64(3)},{reader.GetDouble(4)},{reader.GetDouble(5)}\r\n");
+            }
+        }
+        catch (PostgresException ex)
+        {
+            return $"pg_stat_statements unavailable ({ex.SqlState}: {ex.MessageText}); no statements file was written.";
+        }
+
+        await File.WriteAllTextAsync(path, csv.ToString(), ct);
+        return null;
     }
 
     private sealed record PgCounters(Dictionary<string, double> Io, long Commits, long OtherClients, long OtherDatabaseWrites);
 
-    // Names and units match the session's result columns: times in milliseconds, the share against the loaded wall time.
+    // Names and units match the session's result columns: times in milliseconds, rates and the ratio against the wall time
+    // from the measured start until the host stopped. WalSyncTimeRatio is the cluster's cumulative WAL sync time over that
+    // wall time. Concurrent backends overlap their syncs, so it is a ratio, not a share, and can exceed 1 (review finding 4).
     // The last five say whether something outside the run shared the server during its window.
     private sealed record PostgresDisk(double WalSyncs, double WalSyncMs, double WalWrites, double WalWriteMs, double WalBytes,
-        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeShare,
+        long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeRatio,
         string TrackWalIoTiming, long CheckpointsInWindow, long OtherClients, long OtherDatabaseWrites, bool Disturbed,
         string? DisturbedReason);
 

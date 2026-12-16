@@ -209,20 +209,24 @@ public sealed class OutboxDispatcherWindowTests
         var store = new ReusableStore(100);
         var dispatcher = Dispatcher(store, new ThreadPoolPublisher(), parallelism: 16);
 
-        // Off the test's synchronization context, as a worker runs; every thread is counted.
-        var (perBatch, acknowledged) = await Task.Run(async () =>
+        // Off the test's synchronization context, as a worker runs; every thread is counted. 50 warm-up dispatches take a few
+        // milliseconds, inside tiered compilation's call-counting delay: measured alone, rounds that ran before this path was
+        // promoted reached 632 B (CI saw 553 B and 622 B), and with DOTNET_TieredCompilation=0 no round passed 250 B.
+        const int Limit = 512;
+        var perBatch = await WarmAllocation.MeasureAsync(() => Task.Run(async () =>
         {
             for (var i = 0; i < 50; i++) await dispatcher.DispatchAsync();
             var sum = 0;
             var before = GC.GetTotalAllocatedBytes(precise: true);
             for (var i = 0; i < 200; i++) sum += (await dispatcher.DispatchAsync()).Acknowledged;
-            return ((GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0, sum);
-        });
+            var measured = (GC.GetTotalAllocatedBytes(precise: true) - before) / 200.0;
+            Assert.Equal(200 * 100, sum);
+            return measured;
+        }), Limit);
 
-        Assert.Equal(200 * 100, acknowledged);
         // A pooled state machine per message cost about 14 KB per batch here (measured). What remains is the dispatch's own state
         // machines when they miss the pool's per-thread cache.
-        Assert.True(perBatch < 512, $"A warm window dispatch of 100 messages finishing on the thread pool allocated {perBatch:F1} bytes.");
+        Assert.True(perBatch < Limit, $"A warm window dispatch of 100 messages finishing on the thread pool allocated {perBatch:F1} bytes.");
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

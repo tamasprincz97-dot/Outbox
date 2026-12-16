@@ -130,6 +130,10 @@ The defaults (1 day, 7 ahead, 7 days of processed retention) give about 15 parti
 
 ### SQL functions
 
+When upgrading an existing partitioned database, execute the SQL in `OutboxPartitioning.FunctionsSql` from the updated
+package as the function owner. This refreshes `partition_guard` in place and can be repeated while tables contain data.
+Updating the application binaries alone leaves the installed functions unchanged.
+
 `EnableSql` and `OutboxPartitioning.FunctionsSql` (idempotent `CREATE OR REPLACE`) install, in schema `outbox`: `message_time(id)`, `id_upper_bound(t)` (the lowest uuid whose time is at or after `t`; partition bounds and retention use it), `uuid_constant` (reads a bound from the constraint's stored node text, an internal PostgreSQL format; it raises rather than return NULL when a new major version changes that format), `partition_tables(parent)` (every attached, pending or standalone table of a parent, with its bounds), `create_partitions`, `partition_guard`, `attach_standalone` and `finish_partition`.
 
 ## E12

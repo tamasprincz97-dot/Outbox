@@ -2,6 +2,10 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed a partition cleanup race when two instances purge at once. If another instance drops the partition first,
+  `outbox.partition_guard` now raises `42P01`, which cleanup already handles, instead of failing with SQL syntax
+  error `42601`. **Existing partitioned databases need a function refresh.** Execute
+  [`OutboxPartitioning.FunctionsSql`](../storage-layouts.md#sql-functions) from the updated package once per database.
 - Added (API, MassTransit inbox): `InboxFilter<T>(IRegistrationContext context, int consumerId)`, an
   `IFilter<ConsumeContext<T>>` for one consumer's message pipe that runs `InboxProcessor.ProcessAsync` around the rest of
   the pipe, so a plain `IConsumer<T>` is deduplicated without deriving from `InboxConsumer<T>`. The consumer id is an

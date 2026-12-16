@@ -133,12 +133,22 @@ public sealed record OutboxPartitioning
         -- if E12 shows the cost.
         CREATE OR REPLACE FUNCTION outbox.partition_guard(part regclass, processed_before timestamptz, failed_before timestamptz)
         RETURNS boolean LANGUAGE plpgsql STABLE AS $fn$
-        DECLARE v_live boolean;
+        DECLARE v_live boolean; v_name text;
         BEGIN
+            -- The query is built from the relation's current name, not from part's text: a regclass whose table another
+            -- instance dropped meanwhile prints as its bare OID, which made the query a syntax error (42601). A missing
+            -- table raises 42P01 here, and a drop after this lookup makes EXECUTE raise 42P01 too; the caller reads both
+            -- as "dropped meanwhile".
+            SELECT format('%I.%I', n.nspname, c.relname) INTO v_name
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.oid = part;
+            IF v_name IS NULL THEN
+                RAISE EXCEPTION 'outbox: relation with OID % does not exist', part::oid USING ERRCODE = '42P01';
+            END IF;
             EXECUTE format($q$SELECT EXISTS (SELECT 1 FROM %1$s WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL)
                 OR EXISTS (SELECT 1 FROM %1$s WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NOT NULL)
                 OR EXISTS (SELECT 1 FROM %1$s WHERE processed_on_utc >= $1)
-                OR EXISTS (SELECT 1 FROM %1$s WHERE failed_permanently_on_utc >= $2)$q$, part)
+                OR EXISTS (SELECT 1 FROM %1$s WHERE failed_permanently_on_utc >= $2)$q$, v_name)
             INTO v_live USING processed_before, failed_before;
             RETURN NOT v_live;
         END
