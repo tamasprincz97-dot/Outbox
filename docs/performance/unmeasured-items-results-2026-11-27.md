@@ -827,5 +827,7 @@ Everything is under `docs/performance/data/unmeasured-items-2026-11-27/`.
 | `analysis/` | The scripts that produced the CSV files and the appendices |
 | `charts/` | The charts of this file and the two scripts that draw them (`make_micro_charts.py`, `make_lane_charts.py`; they need matplotlib and pandas) |
 
-The micro rounds' full JSON reports (40 MB) and logs (28 MB) are not in the repository. They are in
-`Outbox-wt/review-round3/results/` on the workstation.
+The micro rounds' full JSON reports (38 MB) are not on `main`: they are under `results/` at the tag
+`record/unmeasured-items-2026-11-27`. The logs (28 MB) are only on the workstation, in
+`Outbox-wt/review-round3/results/`. The scripts in `analysis/` read that folder by its local path, so set the paths before
+running them elsewhere.
