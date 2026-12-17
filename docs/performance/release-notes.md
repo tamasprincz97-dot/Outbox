@@ -17,6 +17,16 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   `outbox.partition_guard` now raises `42P01`, which cleanup already handles, instead of failing with SQL syntax
   error `42601`. **Existing partitioned databases need a function refresh.** Execute
   [`OutboxPartitioning.FunctionsSql`](../storage-layouts.md#sql-functions) from the updated package once per database.
+- Added (API, MassTransit inbox): `InboxFilter<T>(IRegistrationContext context, int consumerId)`, an
+  `IFilter<ConsumeContext<T>>` for one consumer's message pipe that runs `InboxProcessor.ProcessAsync` around the rest of
+  the pipe, so a plain `IConsumer<T>` is deduplicated without deriving from `InboxConsumer<T>`. The consumer id is an
+  argument because the message pipe runs before the consumer factory and does not know the consumer type. The filter
+  creates or reuses the delivery's consume scope and resolves `IInboxRepository` from it; with `AddInboxServices()` a
+  consumer that injects the scoped `OutboxDbContext` writes in the claim's transaction. EF only for business writes;
+  Npgsql users keep `InboxConsumer<T>`. Configure `UseMessageRetry`, `UseDelayedRedelivery` and
+  `UseScheduledRedelivery` on the receive endpoint:
+  on the consumer they run inside the claim's transaction and commit a failed attempt's writes. See the
+  [guide](../guide.md#a-masstransit-filter-instead-of-the-base-class). Tests: `InboxFilterTests`.
 - Added (health checks): a fifteenth package, `Princz.Outbox.Diagnostics.HealthChecks`.
   `AddHealthChecks().AddOutboxChecks(o => ...)` adds three checks that query neither the database nor the broker:
   `outbox-backlog` (tag `outbox`) is `Degraded` when the oldest dispatchable message is older than `DegradedPendingAge`

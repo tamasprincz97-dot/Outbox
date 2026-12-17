@@ -53,6 +53,10 @@
     <PackageVersion Include="MassTransit.Kafka" Version="[$(MassTransitTestVersion),9.0)" />
     <PackageVersion Include="WolverineFx.Kafka" Version="6.59.1" />
     <PackageVersion Include="WolverineFx.Nats" Version="6.59.1" />
+    <!-- Test only: the Wolverine inbox-claim spike (WolverineInboxClaimTests) needs the EF Core transaction middleware and
+         database-backed message persistence, which that middleware requires in its Eager mode. -->
+    <PackageVersion Include="WolverineFx.EntityFrameworkCore" Version="6.59.1" />
+    <PackageVersion Include="WolverineFx.Postgresql" Version="6.59.1" />
     <PackageVersion Include="RabbitMQ.Client" Version="7.3.0-beta.0" />
     <PackageVersion Include="RabbitMQ.AMQP.Client" Version="1.4.1" />
     <PackageVersion Include="Confluent.Kafka" Version="2.16.0" />
