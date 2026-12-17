@@ -51,6 +51,12 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
         self.assertIs(report["durableScreen"], not report["durableScreenReasons"])
+        durable = report["durableCommits"]
+        self.assertEqual(durable["total"], durable["producer"] + durable["inbox"] + durable["dispatcher"])
+        # At 50 messages/s an ordinary gap between commits would look like a freeze.
+        for field in ("freezes", "frozenMs", "stalledSeconds", "scheduledToBusinessCommitInStalledSecondsMs",
+                      "scheduledToBusinessCommitInOtherSecondsMs"):
+            self.assertIsNone(report["stall"][field])
 
     def test_asynchronous_commit(self):
         report = self.run_case(asynchronous=True)

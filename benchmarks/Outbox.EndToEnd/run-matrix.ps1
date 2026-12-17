@@ -629,6 +629,11 @@ function Read-Result($Case) {
     $producerTransaction = $report['producerTransactionMs']
     $batchSizes = $report['dispatchBatchSizes']
     $offerToCommit = $report['scheduledToProducerCommitMs']
+    $durableCommits = $report['durableCommits'] ?? @{}
+    $stall = $report['stall'] ?? @{}
+    $businessCommit = $report['scheduledToBusinessCommitMs'] ?? @{}
+    $stalledBusinessCommit = $stall['scheduledToBusinessCommitInStalledSecondsMs'] ?? @{}
+    $otherBusinessCommit = $stall['scheduledToBusinessCommitInOtherSecondsMs'] ?? @{}
     $result = @{
         broker = $report['broker']; inbox = $report['inbox']; codec = $report['codec']
         bytes = (Read-Metric $report 'encodedBodyBytes'); workers = (Read-Metric $report 'consumers')
@@ -649,6 +654,11 @@ function Read-Result($Case) {
         producerTransactionP99Ms = $(if ($producerTransaction -is [Collections.IDictionary]) { Read-Metric $producerTransaction 'p99' })
         meanDispatchBatchSize = $(if ($batchSizes -is [Collections.IDictionary]) { $batchSizes['meanRows'] })
         offerToCommitP99Ms = $(if ($offerToCommit -is [Collections.IDictionary]) { Read-Metric $offerToCommit 'p99' })
+        durableCommitsPerWalSync = $durableCommits['perWalSync']; durableCommitsPerMessage = $durableCommits['perMessage']
+        stalledSeconds = $stall['stalledSeconds']; stallFrozenMs = $stall['frozenMs']
+        scheduledToBusinessCommitP99Ms = $businessCommit['p99']
+        stalledScheduledToBusinessCommitP99Ms = $stalledBusinessCommit['p99']
+        otherScheduledToBusinessCommitP99Ms = $otherBusinessCommit['p99']
         offered = $offered; admitted = $admitted; dropped = $dropped; firstHandlerEntries = $handlers
         measurementSeconds = $measurementSeconds; handlerEntriesInWindow = $windowEntries; offersInWindow = $offersInWindow
         producerMessagesCommittedInWindow = $commitsInWindow; firstHalfP99Ms = $firstHalfP99; secondHalfP99Ms = $secondHalfP99
@@ -744,6 +754,9 @@ $rows = @(
             walSyncsPerSecond = $null; msPerWalSync = $null; commitsPerWalSync = $null; walSyncTimeRatio = $null
             trackWalIoTiming = $null; checkpointsInWindow = $null; otherClients = $null; otherDatabaseWrites = $null
             disturbed = $null; disturbedReason = $null
+            durableCommitsPerWalSync = $null; durableCommitsPerMessage = $null; stalledSeconds = $null; stallFrozenMs = $null
+            scheduledToBusinessCommitP99Ms = $null; stalledScheduledToBusinessCommitP99Ms = $null
+            otherScheduledToBusinessCommitP99Ms = $null
             duplicates = $null; ackBoundary = $null; runtime = $null; raw = $case.raw; incompleteReport = $null
             log = $case.log; error = $null
         }

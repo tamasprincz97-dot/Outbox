@@ -79,10 +79,11 @@ internal static partial class Program
     }
 
     /// <summary>One second of the measured run, from its start: what was offered, dropped, committed and entered, and the
-    /// two latency legs of the messages scheduled (first leg) or committed (second leg) in it.</summary>
+    /// two latency legs of the messages scheduled (first leg) or committed (second leg) in it. <paramref name="FrozenMs"/> is
+    /// the second's freeze time (CommitFreezes), null after the offer window and when freezes are not measured.</summary>
     private sealed record StallSecond(int Second, int Offered, int Dropped, int ProducerCommitted, int FirstHandlerEntries,
         double? ScheduledToProducerCommitP99Ms, double? ScheduledToProducerCommitMaxMs, double? ProducerCommitToFirstHandlerP99Ms,
-        double? ProducerCommitToFirstHandlerMaxMs);
+        double? ProducerCommitToFirstHandlerMaxMs, double? FrozenMs);
 
     private static async Task WriteReportAsync(Workload workload, Settings settings, string resourceName, long startedAt,
         ProducerRun producerRun, string dispatchSynchronousCommit, DispatchCapture? dispatchTrace, PostgresDisk postgresDisk,
@@ -219,6 +220,11 @@ internal static partial class Program
         var inboxGroups = workload.InboxGroupSizes.Sum();
         var inboxMeanGroup = inboxGroups == 0 ? (double?)null
             : (double)workload.InboxGroupSizes.Select(static (count, size) => (long)count * size).Sum() / inboxGroups;
+        // Transactions that write, counted by the harness and not by PostgreSQL. Every inbox mode, EF included, commits once
+        // per group, and the dispatcher saves the outcomes of each non-empty claim in one transaction. A group of only
+        // duplicates counts although it writes nothing. The WAL syncs are read over a slightly wider window than these counts
+        // (postgresDiskScope).
+        var durableCommits = producerTransactions + inboxGroups + dispatchBatchSizes.Batches;
 
         var report = new
         {
@@ -290,7 +296,17 @@ internal static partial class Program
             // The cluster-wide counters behind postgresDisk span more than the process scopes: they are read before the measured
             // start and again after the host stopped, the pools closed and a 1.5 s pause; rates divide by start to host stop.
             postgresDiskScope = "load+drain+verification+host stop (cluster-wide; read after pool close)",
-            // Database commits in the measured window per admitted message: producer, dispatcher and inbox transactions.
+            durableCommits = new
+            {
+                producer = producerTransactions,
+                inbox = inboxGroups,
+                dispatcher = dispatchBatchSizes.Batches,
+                total = durableCommits,
+                perMessage = (double)durableCommits / admitted.Length,
+                perWalSync = postgresDisk.WalSyncs > 0 ? durableCommits / postgresDisk.WalSyncs : (double?)null
+            },
+            // The raw xact_commit of the run's database per admitted message. It also counts the resets of pooled connections
+            // and read-only commits, which write no WAL; durableCommits leaves them out. Kept to compare with older reports.
             commitsPerMessage = admitted.Length == 0 ? (double?)null : (double)postgresDisk.Commits / admitted.Length,
             statementsNote,
             sourceCommit = Environment.GetEnvironmentVariable("OUTBOX_BENCHMARK_SOURCE_COMMIT"),
@@ -543,6 +559,12 @@ internal static partial class Program
         // A paced producer commits a group about every producerBatch / rate seconds; the gap in those intervals is
         // comparable across rates.
         double? expectedGap = paced ? 1000.0 * settings.ProducerBatch / settings.OfferedRate : null;
+        // At a low rate an ordinary gap between commits would look like a freeze.
+        var freezes = expectedGap <= 4
+            ? CommitFreezes.Measure(admitted.SelectMany(row =>
+                new[] { Elapsed(startedAt, row.ProducerCommitAt), Elapsed(startedAt, row.BusinessCommitAt) }),
+                Elapsed(startedAt, end) / 1000)
+            : ((int Freezes, double FrozenMs, int StalledSeconds, double[] FrozenMsBySecond)?)null;
         var last = Math.Max(end, admitted.Length == 0 ? end : admitted.Max(static row => row.FirstHandlerAt));
         var seconds = Math.Max(1, (int)Math.Ceiling(Elapsed(startedAt, last) / 1000));
         int Second(long timestamp) => timestamp < startedAt ? -1 : (int)(Elapsed(startedAt, timestamp) / 1000);
@@ -572,8 +594,13 @@ internal static partial class Program
         {
             var first = firstLeg[i] is { } a ? Summarize(a) : null;
             var second = secondLeg[i] is { } b ? Summarize(b) : null;
-            return new StallSecond(i, offered[i], dropped[i], committed[i], entered[i], first?.P99, first?.Max, second?.P99, second?.Max);
+            return new StallSecond(i, offered[i], dropped[i], committed[i], entered[i], first?.P99, first?.Max, second?.P99, second?.Max,
+                freezes is { } f && i < f.FrozenMsBySecond.Length ? f.FrozenMsBySecond[i] : null);
         }).ToArray();
+        // By the second the message was scheduled in: a stalled second or any other.
+        Latency? BusinessCommitLatency(bool stalled) => freezes is not { } f ? null : Summarize(admitted
+            .Where(row => f.FrozenMsBySecond[Second(row.ScheduledAt)] > CommitFreezes.StalledAboveMs == stalled)
+            .Select(static row => Elapsed(row.ScheduledAt, row.BusinessCommitAt)));
         return new
         {
             stallP99BudgetMs = settings.StallP99Milliseconds,
@@ -582,6 +609,12 @@ internal static partial class Program
             expectedProducerCommitGapMs = expectedGap,
             maxScheduleLagMs = paced ? measured.Where(static row => row.ScheduledAt != 0 && row.OfferedAt != 0)
                 .Select(static row => Elapsed(row.ScheduledAt, row.OfferedAt)).DefaultIfEmpty().Max() : (double?)null,
+            // CommitFreezes: a covariate that says how much of the offer window was stalled, not a reason to drop a run.
+            freezes = freezes?.Freezes,
+            frozenMs = freezes?.FrozenMs,
+            stalledSeconds = freezes?.StalledSeconds,
+            scheduledToBusinessCommitInStalledSecondsMs = BusinessCommitLatency(stalled: true),
+            scheduledToBusinessCommitInOtherSecondsMs = BusinessCommitLatency(stalled: false),
             timeline
         };
     }

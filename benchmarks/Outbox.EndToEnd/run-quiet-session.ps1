@@ -608,7 +608,9 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         completedUtc = $null; status = 'failed'; screen = $null
         entriesPerSecond = $null; p99Ms = $null; worstHalfP99Ms = $null; dropped = $null; producerPerSecond = $null
         offerToCommitP99Ms = $null; producerTransactionMeanMs = $null; producerTransactionP99Ms = $null
-        meanDispatchBatchSize = $null; pgVariant = $script:pgVariant
+        meanDispatchBatchSize = $null; durableCommitsPerWalSync = $null; durableCommitsPerMessage = $null
+        stalledSeconds = $null; stallFrozenMs = $null; scheduledToBusinessCommitP99Ms = $null
+        stalledScheduledToBusinessCommitP99Ms = $null; otherScheduledToBusinessCommitP99Ms = $null; pgVariant = $script:pgVariant
         producers = $options.producers; producerBatch = $options['producer-batch']; meanInboxGroupSize = $null
         sourceCommit = $env:OUTBOX_BENCHMARK_SOURCE_COMMIT
         # A DiskProof, MemoryLadder or -InMemory arm or a run without synchronous commit shows where time goes or
@@ -639,6 +641,13 @@ function Invoke-Arm([string] $phaseName, [string] $arm, [int] $round, [hashtable
         $row.producerTransactionMeanMs = $report.producerTransactionMeanMs
         $row.producerTransactionP99Ms = if ($report.producerTransactionMs) { $report.producerTransactionMs.p99 }
         $row.meanDispatchBatchSize = if ($report.dispatchBatchSizes) { $report.dispatchBatchSizes.meanRows }
+        $row.durableCommitsPerWalSync = $report.durableCommits.perWalSync
+        $row.durableCommitsPerMessage = $report.durableCommits.perMessage
+        $row.stalledSeconds = $report.stall.stalledSeconds
+        $row.stallFrozenMs = $report.stall.frozenMs
+        $row.scheduledToBusinessCommitP99Ms = $report.scheduledToBusinessCommitMs.p99
+        $row.stalledScheduledToBusinessCommitP99Ms = $report.stall.scheduledToBusinessCommitInStalledSecondsMs.p99
+        $row.otherScheduledToBusinessCommitP99Ms = $report.stall.scheduledToBusinessCommitInOtherSecondsMs.p99
         $groups = ($report.inboxGroupHistogram | ForEach-Object { $_.count } | Measure-Object -Sum).Sum
         if ($groups -gt 0) {
             $messages = ($report.inboxGroupHistogram | ForEach-Object { $_.count * $_.size } | Measure-Object -Sum).Sum
@@ -712,6 +721,12 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
                 producerTransactionMeanMs = & $number $line.producerTransactionMeanMs
                 producerTransactionP99Ms = & $number $line.producerTransactionP99Ms
                 meanDispatchBatchSize = & $number $line.meanDispatchBatchSize; pgVariant = $script:pgVariant
+                durableCommitsPerWalSync = & $number $line.durableCommitsPerWalSync
+                durableCommitsPerMessage = & $number $line.durableCommitsPerMessage
+                stalledSeconds = & $number $line.stalledSeconds; stallFrozenMs = & $number $line.stallFrozenMs
+                scheduledToBusinessCommitP99Ms = & $number $line.scheduledToBusinessCommitP99Ms
+                stalledScheduledToBusinessCommitP99Ms = & $number $line.stalledScheduledToBusinessCommitP99Ms
+                otherScheduledToBusinessCommitP99Ms = & $number $line.otherScheduledToBusinessCommitP99Ms
                 producers = & $number $line.producers; producerBatch = & $number $line.producerBatch
                 meanInboxGroupSize = & $number $line.meanInboxGroupSize; sourceCommit = $line.sourceCommit
                 # Readiness measures run-to-run noise and -InMemory compares variants; neither is a result.
@@ -735,9 +750,19 @@ function Invoke-Matrix([string] $phaseName, [hashtable] $settings) {
 # disturbed is a bool from a report and the text True or False from a summary.csv.
 function Test-Disturbed($row) { "$($row.disturbed)" -eq 'True' }
 
-# The gate's sync-cost rule. A pair is clean only when both runs passed, neither is disturbed, both have msPerWalSync
-# and |a - b| / min(a, b) <= 0.15. Runs without seq never started and are left out. With -ByRoundAndCap the cb1 and cb2
-# run of each (round, cap) form a pair, and a run without its partner gives a missing-partner pair. Without it the runs
+# Why a run drops its pair, or nothing. The pair rules were fixed when a checkpoint still marked a run disturbed, so here it
+# still does. The reason of an older row already names the checkpoints.
+function Get-PairDisturbance($row) {
+    $reasons = @(
+        if ($row.checkpointsInWindow -gt 0 -and $row.disturbedReason -notmatch 'checkpoint') { "$($row.checkpointsInWindow) checkpoint(s)" }
+        if (Test-Disturbed $row) { $row.disturbedReason }
+    )
+    if ($reasons.Count) { $reasons -join '; ' }
+}
+
+# The gate's sync-cost rule. A pair is clean only when both runs passed, neither is disturbed or had a checkpoint in its
+# window, both have msPerWalSync and |a - b| / min(a, b) <= 0.15. Runs without seq never started and are left out.
+# With -ByRoundAndCap the cb1 and cb2 run of each (round, cap) form a pair, and a run without its partner gives a missing-partner pair. Without it the runs
 # pair in seq order, 1-2, 3-4, ...: a failed or disturbed run keeps its slot, and an unpaired last run is left out.
 function Get-RunPairs($runs, [switch] $ByRoundAndCap) {
     $number = { param($text) if ("$text" -ne '') { [double] $text } }
@@ -757,13 +782,14 @@ function Get-RunPairs($runs, [switch] $ByRoundAndCap) {
         $msB = & $number $b.msPerWalSync
         # A value of 0 or less means no WAL sync was timed; 0/0 would pass as clean.
         $gap = if ($null -ne $msA -and $null -ne $msB -and [math]::Min($msA, $msB) -gt 0) { [math]::Abs($msB - $msA) / [math]::Min($msA, $msB) }
+        $whyA = Get-PairDisturbance $a
+        $whyB = Get-PairDisturbance $b
         $status, $detail = if (-not $a -or -not $b) { 'missing-partner', "no $(if ($a) { $second } else { $first }) run" }
             elseif ($a.status -ne 'passed' -or $b.status -ne 'passed') {
                 'failed-run', (@(if ($a.status -ne 'passed') { $first }; if ($b.status -ne 'passed') { $second }) -join ', ')
             }
-            elseif ((Test-Disturbed $a) -or (Test-Disturbed $b)) {
-                'disturbed', (@(if (Test-Disturbed $a) { "${first}: $($a.disturbedReason)" }
-                    if (Test-Disturbed $b) { "${second}: $($b.disturbedReason)" }) -join '; ')
+            elseif ($null -ne $whyA -or $null -ne $whyB) {
+                'disturbed', (@(if ($null -ne $whyA) { "${first}: $whyA" }; if ($null -ne $whyB) { "${second}: $whyB" }) -join '; ')
             }
             elseif ($null -eq $gap) { 'null-msPerWalSync', '' }
             elseif ($gap -gt 0.15) { 'gap>15%', '' }
@@ -791,6 +817,9 @@ function Format-Arms($selected) {
         $worst = @($passed.worstHalfP99Ms | Where-Object { $null -ne $_ })
         $runsWithDrops = @($passed | Where-Object { $_.dropped -gt 0 }).Count
         $p99Suffix = if ($runsWithDrops) { '*' } else { '' }
+        $withCheckpoints = @($passed | Where-Object { $null -ne $_.checkpointsInWindow })
+        # Reports from before these columns have no value: '-', never 0.
+        $median = { param($column, $format) $value = Get-Quantile $passed.$column .5; if ($null -ne $value) { $format -f $value } else { '-' } }
         [pscustomobject] [ordered] @{
             phase = $_.Group[0].phase; arm = $_.Group[0].arm; rate = $_.Group[0].rate; runs = $_.Group.Count
             failed = @($_.Group | Where-Object status -ne 'passed').Count
@@ -804,7 +833,11 @@ function Format-Arms($selected) {
             'runs with drops' = $(if ($passed.Count) { "$runsWithDrops/$($passed.Count)" } else { '-' })
             'syncs/s' = '{0:N0}' -f (Get-Quantile $passed.walSyncsPerSecond .5)
             'ms/sync' = '{0:G3}' -f (Get-Quantile $passed.msPerWalSync .5)
-            'commits/sync' = '{0:N1}' -f (Get-Quantile $passed.commitsPerWalSync .5)
+            'durable commits/sync' = & $median 'durableCommitsPerWalSync' '{0:N1}'
+            'sched-commit p99' = & $median 'scheduledToBusinessCommitP99Ms' '{0:N1}'
+            'stalled s' = & $median 'stalledSeconds' '{0:N0}'
+            'runs with checkpoint' = $(if ($withCheckpoints.Count) {
+                "$(@($withCheckpoints | Where-Object { $_.checkpointsInWindow -gt 0 }).Count)/$($withCheckpoints.Count)" } else { '-' })
         }
     }
 }
@@ -825,16 +858,20 @@ function Write-Summary {
         '* At least one included run dropped offers. Latency only covers admitted messages.'
         'half p99 med/max summarize the worse half-window p99 per run. dropped med is the median number of dropped offers per run.'
         'met screen: runs with no dropped offer, no growing backlog and both half-window p99 values within 100 ms.'
-        'syncs/s, ms/sync and commits/sync are medians of the WAL counters over the loaded part of each run.'
-        'disturbed: runs during which another client, a checkpoint or another database shared the server; the medians leave them out.'
+        'syncs/s and ms/sync are medians of the WAL counters over the loaded part of each run. durable commits/sync counts the'
+        'producer, inbox and dispatcher transactions per WAL sync, without connection resets and read-only commits.'
+        'sched-commit p99 is the median p99 in ms from the scheduled offer to the durable business commit.'
+        'stalled s is the median number of seconds per run with more than 100 ms of commit freezes (gaps above 8 ms); - when not measured.'
+        'runs with checkpoint: runs with a checkpoint in the window. They stay in the medians.'
+        'disturbed: runs during which another client or another database shared the server; the medians leave them out.'
         # Format-Table shows only the first ten columns of an object unless told to show them all.
-        ($table | Format-Table -Property * -AutoSize | Out-String -Width 250)
+        ($table | Format-Table -Property * -AutoSize | Out-String -Width 300)
         if ($diagnostics.Count) {
             'DIAGNOSTICS, NOT RESULTS. These arms turn synchronous commit off or change the database server (data directory'
             'in memory, 8 GB shared_buffers) to show where the time goes, or (Readiness) repeat one arm to measure the'
             'noise between runs. Never read them as rates the library reaches.'
             'See docs/performance/disk-bottleneck-diagnosis-guide.md.'
-            (Format-Arms $diagnostics | Format-Table -Property * -AutoSize | Out-String -Width 250)
+            (Format-Arms $diagnostics | Format-Table -Property * -AutoSize | Out-String -Width 300)
         }
         if ($disturbed.Count) {
             'DISTURBED RUNS, left out of every median above:'
@@ -1116,7 +1153,8 @@ try {
     # itself stops keeping up. Every run gets a fresh tmpfs server, so one run's rows and WAL never add to the next: at
     # 8,000 events/s a 60 s window writes roughly 4 GB of rows and up to about 5 GB of WAL. A tmpfs more than 75 % full
     # after a run ends the phase as a capacity stop, before a fuller one crashes PostgreSQL. Kafka is stopped and RabbitMQ
-    # keeps its data in memory, so the memory limits fit the VM. A run with a checkpoint inside its window is disturbed.
+    # keeps its data in memory, so the memory limits fit the VM. A checkpoint inside a run's
+    # window is recorded and shown per arm; the run stays in the medians.
     if ('MemoryLadder' -in $Phase) {
         try {
             Enter-MemoryServers

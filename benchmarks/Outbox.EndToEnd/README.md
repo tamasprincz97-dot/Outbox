@@ -100,13 +100,37 @@ Every run reads `pg_stat_wal`, `pg_stat_io`, the checkpointer and background wri
 | --- | --- |
 | `walSyncs`, `walSyncMs` | WAL flushes to disk and the time they took. Server-wide, so they include the dispatcher, the inbox and background processes. |
 | `walWrites`, `walWriteMs`, `walBytes` | WAL buffer writes, their time, and the WAL volume. |
-| `commits` | Committed transactions of the run's database, read-only ones included. |
-| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. Commits per sync shows how much group commit there is. |
+| `commits` | The raw `xact_commit` of the run's database. It includes read-only commits and the resets of pooled connections, which write no WAL; about half of it can be resets. |
+| `walSyncsPerSecond`, `msPerWalSync`, `commitsPerWalSync` | Derived over the loaded wall time, from the first snapshot until the host stopped. `commitsPerWalSync` uses the raw `commits`, so it overstates group commit. Use `durableCommitsPerWalSync` for that; the raw value stays to compare with older results. |
 | `walSyncTimeRatio` | Cumulative cluster WAL sync time over the same wall time. Concurrent syncs overlap, so this is a ratio, not a share, and can exceed 1. Reports before December 2026 called it `walSyncTimeShare`. |
 | `trackWalIoTiming` | The server's `track_wal_io_timing`. When it is `off`, the time columns are zero. |
 | `checkpointsInWindow`, `otherClients`, `otherDatabaseWrites`, `disturbed`, `disturbedReason` | Whether something else shared the server during the window. |
 
-A run is marked `disturbed` when a checkpoint fell inside its window, when another client backend was connected at either snapshot, or when rows changed in another database. The run's own `CREATE DATABASE` and `DROP DATABASE` lie outside the window, and its own connections do not count. The session summary leaves disturbed runs out of its medians, counts them per arm and lists each with its reason; a disturbed run does not fail the session. A timed or WAL-triggered checkpoint of the server itself would also mark a run, but with `checkpoint_timeout=30min`, `max_wal_size` of 4 or 8 GB and the forced checkpoint of every run's `DROP DATABASE`, none should fall inside a window.
+A run is marked `disturbed` when another client backend was connected at either snapshot, or when rows changed in another database. The run's own `CREATE DATABASE` and `DROP DATABASE` lie outside the window, and its own connections do not count. The session summary leaves disturbed runs out of its medians, counts them per arm and lists each with its reason; a disturbed run does not fail the session. A checkpoint inside the window is recorded in `checkpointsInWindow` and does not mark the run: at 3,000 events/s a run writes about 30 MB/s of WAL, so a 300 s run always reaches one with `max_wal_size` of 8 GB. The session summary shows `runs with checkpoint` per arm, counted over the runs in its medians. Reports from before this change did mark such a run, with the checkpoints in `disturbedReason`. The pair rules of DispatchCheck and Readiness were fixed earlier and keep their meaning: there a checkpoint in either run still makes the pair `disturbed`.
+
+#### Durable commits and commit freezes
+
+The report's `durableCommits` object counts the transactions that write, from the harness and not from PostgreSQL:
+
+| Field | Meaning |
+| --- | --- |
+| `producer` | `producerTransactions`. |
+| `inbox` | The inbox transactions of the measured cohort, one per group in every inbox mode. A group of only duplicates counts although it writes nothing. |
+| `dispatcher` | `dispatchBatchSizes.batches`: one outcome save per non-empty claim. |
+| `total`, `perMessage`, `perWalSync` | The sum, per admitted message and per WAL sync. The WAL syncs cover a slightly wider window than the counts (`postgresDiskScope`). Commits made asynchronous with `--async-commit` or `--async-dispatch-commit` count too. |
+
+`stall` says how much of a paced run was frozen. A freeze is a gap above 8 ms between two neighbouring commits, producer and business commits taken together. Its time is split over the seconds it overlaps, and a second with more than 100 ms of freezes is stalled. Only the offer window counts, its two edges included.
+
+| Field | Meaning |
+| --- | --- |
+| `freezes`, `frozenMs`, `stalledSeconds` | Number of freezes, their total time and the number of stalled seconds. Each second of `timeline` has its own `frozenMs`. |
+| `scheduledToBusinessCommitInStalledSecondsMs`, `scheduledToBusinessCommitInOtherSecondsMs` | Latency from the scheduled offer to the business commit, split by the second the message was scheduled in. Null when there is no such second. |
+
+All of them are null in a burst run and when `expectedProducerCommitGapMs` is above 4 ms, because an ordinary gap would then look like a freeze. The detector counts commits, so an option that changes the number of commits changes it a little: compare runs by it, do not drop a run for it. It also cannot tell a pause of the harness process from one of the server.
+
+`summary.csv` and `session-arms.csv` carry these as `durableCommitsPerWalSync`, `durableCommitsPerMessage`, `stalledSeconds`, `stallFrozenMs`, `scheduledToBusinessCommitP99Ms`, `stalledScheduledToBusinessCommitP99Ms` and `otherScheduledToBusinessCommitP99Ms`. The session summary shows the medians of three of them as `durable commits/sync`, `sched-commit p99` and `stalled s`. A report without the field leaves the cell empty, or `-` in the summary.
+
+To judge a run on disk, look at the dropped offers and at `scheduledToBusinessCommitP99Ms`. In the runs of December 2026 at 3,000 events/s a stretch of about 27 s with many freezes came back about every 86 s (both medians), so a 60 s window caught anything from no stall to 46 stalled seconds. At 3,000 events/s use `-WindowSeconds 300`, and compare the latency inside and outside stalled seconds instead of sorting whole runs into clean and stalled.
 
 The session script starts PostgreSQL with `track_wal_io_timing=on` (`PG_TRACK_WAL_IO_TIMING` in `compose.yml`) and recreates a running server that lacks it. `preflight.txt` records the setting and `pg_test_timing`, whose clock cost decides the overhead of the timing.
 
@@ -144,7 +168,7 @@ Neither phase is in the default list; name them in `-Phase`, for example `-Phase
 4. After every run, reads `df` of the PostgreSQL tmpfs. Above 75 % it ends the phase with a capacity stop: a warning, not a failure and not a disturbance, because a full tmpfs crashes PostgreSQL. The remaining runs are skipped.
 5. At exit, resets the three variables and attempts to restore ordinary PostgreSQL and RabbitMQ and restart Kafka. A restoration failure appears in the session summary.
 
-`compose.tmpfs.yml` reads `PG_TMPFS_SIZE` (default `12g`), `PG_MEM_LIMIT` (default `16g`, for `mem_limit` and `memswap_limit`) and `PG_MAX_WAL_SIZE` (default `4GB`); DiskProof keeps the defaults. A run with a checkpoint inside its window is reported as disturbed, not as a limit. The time estimate counts each ladder arm with its drain timeout from the paced options (`rate × window / 1500` seconds, at least 60) and 30 s for every recreate.
+`compose.tmpfs.yml` reads `PG_TMPFS_SIZE` (default `12g`), `PG_MEM_LIMIT` (default `16g`, for `mem_limit` and `memswap_limit`) and `PG_MAX_WAL_SIZE` (default `4GB`); DiskProof keeps the defaults. A checkpoint inside a run's window is recorded and counted under `runs with checkpoint`; the run stays in the medians. The time estimate counts each ladder arm with its drain timeout from the paced options (`rate × window / 1500` seconds, at least 60) and 30 s for every recreate.
 
 `DispatchCheck` runs the control at 1,500 events/s with 1 and 2 dispatcher batches and inbox caps 1 and 4, `-Rounds` rounds, through `run-matrix.ps1`, which shuffles the arms within each round. `-DispatchCheckCap1Rate` (default 1500) sets the offered rate of the cap-1 arms; when it differs from 1,500 the phase runs two matrix series, in `results/dispatchcheck/cap1` and `results/dispatchcheck/cap4`. `-Seed` passes a shuffle seed to `run-matrix.ps1` for every matrix phase; without it `run-matrix.ps1` uses its own default.
 
@@ -152,7 +176,7 @@ The merge gate for the `ConcurrentBatches` default reads DispatchCheck as follow
 
 - Pilot, not counted: `-Phase DispatchCheck -Rounds 1 -Seed 20261208`. It runs all four arms; only `cb1-cap1` is read. If it fails the sustainable screen, the counted runs use a lower `-DispatchCheckCap1Rate`.
 - Counted: `-Phase Preflight,DispatchCheck` with the default 5 rounds. Reruns are `-Phase Preflight,DispatchCheck -Rounds 1` with a new run folder, the first with `-Seed 20261209` and the second with `-Seed 20261210`; at most two. `Preflight` adds `preflight.txt`, which a Readiness GO needs (below); it changes no arm.
-- A pair is the `cb1` and `cb2` arm with the same run folder, round and cap. A pair is disturbed, and dropped, when `|a - b| / min(a, b) > 0.15` on `msPerWalSync` from `session-arms.csv`, or when either value is empty (a run without WAL syncs). A run marked disturbed also drops its pair.
+- A pair is the `cb1` and `cb2` arm with the same run folder, round and cap. A pair is disturbed, and dropped, when `|a - b| / min(a, b) > 0.15` on `msPerWalSync` from `session-arms.csv`, or when either value is empty (a run without WAL syncs). A run marked disturbed, or with a checkpoint in its window, also drops its pair.
 
 After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folder: one line per `cb1` and `cb2` run with the same round and cap in that run folder. The split `cap1` and `cap4` series pair the same way, because arm names carry the cap. The file only reports: the gate is still decided by the rule above, and a failed 2-batch run may be a gate failure, not a reason for a rerun.
 
@@ -161,7 +185,7 @@ After DispatchCheck the script writes `dispatchcheck-pairs.csv` in the run folde
 | `runRoot`, `round`, `cap` | The pair's run folder, round and inbox cap. |
 | `cb1Seq`, `cb2Seq` | The runs' `seq` in `session-arms.csv`. |
 | `cb1MsPerWalSync`, `cb2MsPerWalSync`, `relativeGap` | Milliseconds per WAL sync of both runs and `\|cb2 - cb1\| / min(cb1, cb2)`. |
-| `status`, `detail` | `clean`, or the first that applies of `missing-partner` (detail: the missing side), `failed-run` (the failed side), `disturbed` (side and `disturbedReason`), `null-msPerWalSync` and `gap>15%`. |
+| `status`, `detail` | `clean`, or the first that applies of `missing-partner` (detail: the missing side), `failed-run` (the failed side), `disturbed` (side and reason: checkpoints in the window, then `disturbedReason`), `null-msPerWalSync` and `gap>15%`. |
 | `signOfcb2Minuscb1MsPerWalSync` | 1 when the 2-batch run's syncs were slower, -1 when faster, 0 when equal; empty without both values. |
 | `cb1FirstHandlerP99Ms`, `cb2FirstHandlerP99Ms` | `firstHandlerP99Ms` of both runs. |
 | `cb1WorstHalfP99Ms`, `cb2WorstHalfP99Ms` | The larger of `firstHalfP99Ms` and `secondHalfP99Ms` of both runs. |
@@ -175,7 +199,7 @@ The console and `session-summary.txt` add one line per cap, marked as this sessi
 
 `Readiness` is not in the default list either. It runs the control (4 dispatcher batches, inbox groups of up to 4) at 1,500 events/s once per round, `-Rounds` rounds, through `run-matrix.ps1`. It asks whether the host's run-to-run noise lets DispatchCheck's sync-cost rule find clean pairs at all, before the counted gate runs. Its rows are diagnostics (`diagnostic = True`), not results. Run it as `-Phase Preflight,Readiness -Rounds 12`, about 14 to 18 minutes.
 
-The verdict rule, fixed before any Readiness run: the runs are ordered by `seq` and paired 1-2, 3-4 and so on. A failed or disturbed run keeps its slot; the runs are never paired again around it, and an unpaired last run is ignored. A pair is clean only when both runs passed, neither is disturbed, both have `msPerWalSync` and `|a - b| / min(a, b) <= 0.15`, the gate's rule and denominator. The script prints each pair's gap and status, then `GO` when all of the first 6 pairs are clean and `NO-GO` when any of them is not; with fewer than 6 pairs, all clean, it prints `NO VERDICT (needs -Rounds >= 12)`. The lines are repeated in `session-summary.txt`. `-PlanOnly` evaluates nothing.
+The verdict rule, fixed before any Readiness run: the runs are ordered by `seq` and paired 1-2, 3-4 and so on. A failed or disturbed run keeps its slot; the runs are never paired again around it, and an unpaired last run is ignored. A pair is clean only when both runs passed, neither is disturbed or had a checkpoint in its window, both have `msPerWalSync` and `|a - b| / min(a, b) <= 0.15`, the gate's rule and denominator. The script prints each pair's gap and status, then `GO` when all of the first 6 pairs are clean and `NO-GO` when any of them is not; with fewer than 6 pairs, all clean, it prints `NO VERDICT (needs -Rounds >= 12)`. The lines are repeated in `session-summary.txt`. `-PlanOnly` evaluates nothing.
 
 When each pair is clean with probability p, independently, GO has probability p^6: about 1.6 % at p = 0.5, 4.7 % at 0.6 and 33 % at 0.83. The phase assumes that the noise of the 4-batch arm stands for the noise of the 1- and 2-batch arms at both caps.
 
@@ -279,7 +303,7 @@ The runner requires PostgreSQL `fsync=on` and `synchronous_commit=on`, except fo
 - The `--async-commit 1` diagnostic reports transaction-return and settlement timings with `durableScreenStatus` set to `not-applicable-async-commit` and a null `durableScreen`. PostgreSQL can return before flushing the WAL.
 - `measurementScope: "load+drain"` marks reports whose `cpu`, `gc` and `boxPools` figures end when the last admitted measured message settles, before the database check. Reports without the field ended after the database check; `cpuIncludingVerification`, `gcIncludingVerification` and `boxPools.deltaIncludingVerification` keep that window. `processScopes` splits the process counters into `load` (until the producer has offered and committed everything), `drain` (until the last settlement) and `verification` (the database check, which also waits for the dispatcher's outcome saves, and the optional probes).
 - `stall` holds the evidence a run mean dilutes: the longest gap between two producer commits and when it began, the expected gap at the paced rate, the longest schedule lag, and a one-second `timeline` from the start of the measured run to the last handler entry (offered, dropped, committed and entered per second, with the p99 and maximum of scheduled-to-commit for the messages scheduled in that second and of commit-to-entry for those committed in it). `stallFlag` is set when a paced run's `scheduledToProducerCommitMs.p99` is above `--stall-p99-ms`; the .NET 11 review found undisturbed runs at most 10.5 ms and disturbed ones at least 25.1 ms. Every latency summary also has `max`.
-- `commitsPerMessage` is the database's commits in the measured window per admitted message, and `inboxMeanGroup` the mean inbox group of the measured cohort. `cpu` adds user and kernel CPU, JIT time and methods compiled, thread-pool work items and lock contentions over the same window as `cpuMs`; with a short `--warmup`, `jitMs` shows how much of the window's CPU is tiering.
+- `commitsPerMessage` is the raw `xact_commit` of the run's database per admitted message, connection resets and read-only commits included; `durableCommits.perMessage` counts only the run's writing transactions. `inboxMeanGroup` is the mean inbox group of the measured cohort. `cpu` adds user and kernel CPU, JIT time and methods compiled, thread-pool work items and lock contentions over the same window as `cpuMs`; with a short `--warmup`, `jitMs` shows how much of the window's CPU is tiering.
 - Failed or timed-out arms retain a nonzero exit status. With `--output`, a separate `.incomplete.json` contains observed entry latency and pending producer, handler, business commit, and settlement counts when the workload had started. Its `incompleteReason` is `workloadDeadline` when the run deadline (`--run-timeout-seconds`) or the drain deadline (`--drain-timeout-seconds`) expired, and `error` for any other failure, such as a broker or database error. `workloadDeadline` is then `{phase: "run" | "drain", seconds, settled, unfinished}`, counting the measured messages settled and not settled. `errorType` names the exception. The partial report also records the runtime and source commit when supplied.
 - Controlled redelivery exercises broker-specific nack or offset rewind after a durable inbox commit. Restart, coordinator rebalance, and hardware or network failure need tests in the intended deployment topology. Single-node broker confirmations and settlements have different persistence boundaries, so compare recovery before choosing a broker.
 

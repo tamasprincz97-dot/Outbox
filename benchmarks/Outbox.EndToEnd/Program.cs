@@ -362,7 +362,9 @@ internal static partial class Program
     // Names and units match the session's result columns: times in milliseconds, rates and the ratio against the wall time
     // from the measured start until the host stopped. WalSyncTimeRatio is the cluster's cumulative WAL sync time over that
     // wall time. Concurrent backends overlap their syncs, so it is a ratio, not a share, and can exceed 1 (review finding 4).
-    // The last five say whether something outside the run shared the server during its window.
+    // Commits is the raw xact_commit: about half of it can be resets of pooled connections, which write no WAL, so
+    // CommitsPerWalSync overstates group commit; the report's durableCommits counts the run's own writing transactions.
+    // CheckpointsInWindow is recorded only. The last four say whether something outside the run shared the server.
     private sealed record PostgresDisk(double WalSyncs, double WalSyncMs, double WalWrites, double WalWriteMs, double WalBytes,
         long Commits, double WalSyncsPerSecond, double? MsPerWalSync, double? CommitsPerWalSync, double WalSyncTimeRatio,
         string TrackWalIoTiming, long CheckpointsInWindow, long OtherClients, long OtherDatabaseWrites, bool Disturbed,
@@ -408,12 +410,12 @@ internal static partial class Program
         var syncMs = Delta("wal:wal_sync_time");
         var commits = after.Commits - before.Commits;
         // The run's own CREATE DATABASE comes before the first snapshot and its DROP DATABASE after the second, so in a
-        // quiet run no checkpoint, other client or other database's write falls inside the window.
+        // quiet run no other client or other database's write falls inside the window. A checkpoint is the server's own work
+        // and a long run at a high rate always has one, so it is recorded but does not mark the run disturbed.
         var checkpoints = (long)(Delta("checkpointer:num_timed") + Delta("checkpointer:num_requested"));
         var otherClients = Math.Max(before.OtherClients, after.OtherClients);
         var otherWrites = after.OtherDatabaseWrites - before.OtherDatabaseWrites;
         var reasons = new List<string>();
-        if (checkpoints > 0) reasons.Add($"{checkpoints} checkpoint(s)");
         if (otherClients > 0) reasons.Add($"{otherClients} other client(s)");
         if (otherWrites > 0) reasons.Add($"{otherWrites} row writes in other databases");
         return new PostgresDisk(syncs, syncMs, Delta("wal:wal_write"), Delta("wal:wal_write_time"), Delta("wal:wal_bytes"), commits,
