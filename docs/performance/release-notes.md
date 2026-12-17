@@ -2,6 +2,17 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
+  started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
+  swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending
+  for that context's next save and were lost if it was disposed first; ambient ones went to the next save in the flow.
+  One nested level was not affected when the outer save had a message of its own; without one, a swallowed nested failure
+  can still leave an entity without its outbox row (a known limit, not fixed here). `v0.1.0` and `v0.1.1` have the bug.
+  The interceptor now counts the enclosing saves instead of keeping one flag. In exchange, when a save on the context threw
+  in `SavingChanges` (EF calls nothing back for it) and the saves around or after it then fail too, ambient messages can
+  stay claimed until that context's next save; before, another context could write them in some of these cases, for example
+  when a nested failure escapes the middle save and the outer save then fails. See the limits in the
+  [guide](../guide.md). Tests: `OutboxInterceptorLifecycleTests`.
 - Documented the [December 15 WSL in-memory comparison](wsl-inmemory-results-2026-12-15.md), including the gap
   between two and four dispatcher batches at 6,000 events/s, producer admission results, and the Dekaf receipt gap. The
   rates are in-memory rates, not production rates. `ConcurrentBatches` stays at 1: the disk-backed gate has not run,
@@ -47,10 +58,27 @@ Changes after the `v0.1.1` tag (`aadb59a`).
   the deliveries to process. `InboxBatchConsumer<T>` is the MassTransit wrapper (`IConsumer<Batch<T>>`), and
   `NpgsqlInbox.TryClaimManyAsync` claims a group on a transaction the caller owns. The group is atomic: a failing
   handler rolls back every marker of it. Measured end to end on one Windows workstation with local Docker services
-  (2026-12-04, two runs per row, durable commits; a lead): RabbitMQ at 8 KiB went from about 470 msg/s with one serial
-  consumer to about 3,300 with 16 concurrent consumers and to about 5,750 with 8 consumers processing groups of up to
-  16, both with `ConcurrentBatches = 4`; Kafka at 4 KiB went from about 390 to about 5,500. See the
-  [guide](../guide.md#processing-deliveries-in-groups).
+  (2026-12-04, a burst of 8,000 messages of 8 KiB, medians of five rounds, durable commits, `ConcurrentBatches = 4`; a
+  screen): RabbitMQ went from 531 msg/s with one serial consumer to 3,970 with 16 concurrent consumers and to 7,554 with
+  8 consumers processing groups of up to 16; Kafka (Confluent client) went from 413 with one serial consumer to 6,821
+  with 8 consumers and groups. See the [guide](../guide.md#processing-deliveries-in-groups) and the
+  [matrix](e2e-matrix-results-2026-12-04.md#result-4-brokers). (Corrected 2026-12-16: this entry gave earlier figures
+  from two runs per row, about 3,300 and 5,750 for RabbitMQ.)
+- Changed (publishers, allocation): the AMQP 1.0, Dekaf and NATS publishers reuse the object that holds a suspended
+  publish from a pool all threads share (`SharedPoolValueTaskMethodBuilder`, internal, adapted from the .NET runtime's
+  pooling builder; #35). The runtime's builder keeps one per thread and one per core, and a window of publishes that
+  complete on other threads empties those: the [profile before the change](protopromise-step0-results-2026-12-07.md)
+  found about one new object per message, 400 B (AMQP 1.0), 335 B (Dekaf) and 155 B (NATS). The pool keeps at most 256
+  idle objects per publish method. Against the runtime's builder it saved 291, 236 and 127 B per message on .NET 10 at
+  batch size 100 (server GC, 7 of 7 pairs, 2026-12-10 short run on WSL2), with no change in publisher CPU. Dekaf's
+  closed-loop throughput was 3.6% lower, about the difference two runs of identical code showed (3.9%). At batch size 1 the
+  saving is small (measured on .NET 11 only). No setting and no public API changes. `Princz.Outbox` now packs
+  `THIRD-PARTY-NOTICES.md`. Verdicts per transport: [evidence](pr40-benchmark-evidence.md). Source of the savings: lines
+  107-108 of the [short-run report](https://github.com/tamasprincz97-dot/Outbox/blob/109610d90095a30a3cac5ebe03eff7ad50d5297d/docs/performance/short-run-results-2026-12-11.md#L107-L108).
+- Docs (.NET 11): the packages keep targeting `net10.0` only and are not compiled with runtime async. An application on
+  the .NET 11 runtime can use them, at 11-17% more publisher CPU per message on NATS under workstation GC, and about 20% under
+  server GC (one WSL2 night).
+  See [the decision and its numbers](pr40-benchmark-evidence.md#net-11-and-runtime-async).
 - Changed (EF Core inbox): skip the automatic savepoint around the session's terminal save. A failed save rolls back
   the inbox transaction on session disposal. The context's savepoint policy still applies to handler-initiated saves.
 - Added (JSON): applications can supply generated `JsonSerializerContext` instances at startup for their own event
@@ -253,8 +281,9 @@ Changes after the `v0.1.1` tag (`aadb59a`).
 - Samples: `Samples:PooledDbContextFactory` (default false) registers Orders.Api's and Shipping.Consumer's contexts with
   `AddPooledDbContextFactory` instead of `AddDbContextFactory`.
 - Samples: Orders.Worker's completion mode comes from `Worker:Completion`. If the key is absent, empty or `Default`, the
-  worker uses the library default, DeleteMessage. The worker's appsettings.json keeps `MarkProcessed`, which smoke.sh
-  and the sample-apps benchmark's `published` stage need.
+  worker uses the library default. The worker's appsettings.json keeps `MarkProcessed`, which smoke.sh and the
+  sample-apps benchmark's `published` stage need. (Corrected 2026-12-16: this entry named `DeleteMessage`, the default of
+  0.1.0. The default is `MarkProcessed` since 0.1.1, see the first entry of this section.)
 - Samples: `samples/README.md` has a Switches table covering `SAMPLE_FAULT_INJECTION`, `SAMPLE_TELEMETRY_RAW` and the
   keys above.
 

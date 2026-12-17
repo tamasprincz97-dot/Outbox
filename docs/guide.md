@@ -270,8 +270,15 @@ context's next save ends it and retries its messages. The interceptor marks mess
 `SavedChanges` write each message once. Limits:
 - A context discarded after a throw before EF's `try`, without another save, keeps its ambient messages claimed, and no
   other context writes them; context-bound messages end with their context, as on any discard. The same holds after one
-  more save on that context that fails inside EF's `try` (the failed retry keeps its claims for the next save), and after
-  a nested save that an earlier interceptor suppressed while a later one threw in its `SavingChanges`.
+  more save on that context that fails inside EF's `try` (the failed retry keeps its claims for the next save), after
+  a nested save that an earlier interceptor suppressed while a later one threw in its `SavingChanges`, and when a nested
+  save throws in its `SavingChanges`, the save around it swallows that and then fails itself. The last case includes a
+  failure of a save nested one level deeper that the middle save does not swallow. The context's next save ends the
+  attempt and retries the messages; save again on the same context instead of retrying on a new one.
+- If the outer save has no outbox message of its own, and a nested save in its `SavingChanges` adds an entity and a
+  message, fails and is swallowed, the outer save commits that entity without its outbox row. A context-bound message
+  stays pending for that context's next save and is lost if the context is disposed first. Let the nested failure
+  propagate, or save again on the same context.
 - Add ambient messages (`AddPendingMessage(message)`) from application code, not from inside an `async` interceptor or
   event handler: an `async` method restores the caller's `AsyncLocal` value when it returns, so the message is dropped.
   Use the context-bound overload there.
@@ -665,7 +672,11 @@ Create `RabbitMqOutboxPublisher` at asynchronous host startup using a caller-own
 `RabbitMQ.Client.IConnection` and `RabbitMqOutboxPublisherOptions`. Register the
 result as `IOutboxPublisher` before the normal outbox helpers. A singleton DI factory
 returning the created instance lets the container own its asynchronous disposal;
-dispose the publisher before the connection.
+dispose the publisher before the connection. If the same process also consumes from
+RabbitMQ, consider a connection of its own for the publisher: in one Windows screen the
+burst rate rose from 6,458 to 7,757 messages per second, but the ranges overlap and a steady
+3,000 per second showed no gain
+([results](performance/e2e-matrix-results-2026-12-04.md#result-3-the-publishers-connection-and-the-queue-type)).
 
 The adapter shares a fixed set of channels (default four) between concurrent
 publishes, with persistent messages, mandatory routing, and broker confirmation
@@ -1001,6 +1012,13 @@ lists and command), `Batch` (one INSERT per message in one `NpgsqlBatch`, one SQ
 value a parameter; the batch, its commands and their typed parameters are pooled per provider,
 so a warm commit allocates no parameter object per message) or `Copy` (binary COPY). Select by
 workload measurements.
+
+Each producer transaction pays one durable commit, so at a high event rate the producers can be the limit. If a business
+operation raises several events, save them in its one transaction. In a single-round Windows screen with four producer
+workers at 3,000 offered events per second, transactions of 5 or 10 events kept up, while transactions of 1 or 3 events
+dropped offers ([results](performance/e2e-local-results-and-decisions-2026-12-04.md#first-local-screen-with-1-3-5-and-10-events-per-transaction)).
+In five longer rounds at that rate, 5 events per transaction held only once. Measure your own commit rate before you size
+the producers.
 
 ## Payload formats
 
