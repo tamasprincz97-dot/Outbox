@@ -99,6 +99,8 @@ ITEMS = {
     # Informational: Control is the notifier before the wake relay, Relayed the shipped relay. Measurement plan B10 decides:
     # Relayed slower by 3% or more at 4 or 16 threads in 9 of 10 rounds, or allocating, moves the relay's re-arm point.
     "N27": ("A producer's signal while a relayed drain reads the notifier, against a notifier left pending", "informational"),
+    # N28 (497df7a) shipped both: GenericStatic in front of the dictionary for the per-delivery lookup, Direct for the first one.
+    "N28": ("Inbox consumer id: a static first-type cache and a string-free first hash", "applied"),
     "I01": ("Interop: the MassTransit envelope against the stored bytes, per message", "new"),
     "I02": ("Interop: a Wolverine-native AMQP property setup against a plain one", "new"),
     "I03": ("Interop: AMQP 1.0 Wolverine-native message construction against plain JSON", "new"),
@@ -115,7 +117,7 @@ ITEMS = {
 }
 # Arms of an applied item that the library does not have: judged as candidates, not as the applied change.
 REFINEMENTS = {("M02", "DirectRead"), ("M15", "ValueRows"), ("M21", "SpanIndexOf"), ("M21", "Vector128Compare"),
-               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny")}
+               ("M23", "IdPerRow"), ("N01", "MergeWalk"), ("N23", "WhenAny"), ("N28", "Snapshot")}
 # Diagnostic arms of a "new" item: measured for the record, never recommended (docs/performance/protopromise-stage1-plan-2026-12-07.md).
 INFORMATIONAL_ARMS = {("P01", "SharedPoolGeneric"), ("P04", "SharedPoolGeneric")}
 # Items whose cases run contending threads: item -> the parameter that counts them. A case with more threads than the
