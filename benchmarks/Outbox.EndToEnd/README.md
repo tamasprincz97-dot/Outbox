@@ -148,7 +148,7 @@ Neither phase is in the default list; name them in `-Phase`, for example `-Phase
 
 `DispatchCheck` runs the control at 1,500 events/s with 1 and 2 dispatcher batches and inbox caps 1 and 4, `-Rounds` rounds, through `run-matrix.ps1`, which shuffles the arms within each round. `-DispatchCheckCap1Rate` (default 1500) sets the offered rate of the cap-1 arms; when it differs from 1,500 the phase runs two matrix series, in `results/dispatchcheck/cap1` and `results/dispatchcheck/cap4`. `-Seed` passes a shuffle seed to `run-matrix.ps1` for every matrix phase; without it `run-matrix.ps1` uses its own default.
 
-The merge gate for the `ConcurrentBatches` default reads DispatchCheck as follows:
+The merge gate for the `ConcurrentBatches` default reads DispatchCheck as follows. The pass criteria are in item 6 of [Next measurements](../../docs/performance/quiet-session-wsl-2026-12-07.md#12-next-measurements), with the Readiness result of 2026-12-09 (NO-GO).
 
 - Pilot, not counted: `-Phase DispatchCheck -Rounds 1 -Seed 20261208`. It runs all four arms; only `cb1-cap1` is read. If it fails the sustainable screen, the counted runs use a lower `-DispatchCheckCap1Rate`.
 - Counted: `-Phase Preflight,DispatchCheck` with the default 5 rounds. Reruns are `-Phase Preflight,DispatchCheck -Rounds 1` with a new run folder, the first with `-Seed 20261209` and the second with `-Seed 20261210`; at most two. `Preflight` adds `preflight.txt`, which a Readiness GO needs (below); it changes no arm.
