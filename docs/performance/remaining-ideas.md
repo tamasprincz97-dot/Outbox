@@ -126,7 +126,7 @@ Decided and not carried over: K1 (owner decision O5), K2 (keep ULID, decided 202
 | Distributed wakeups over LISTEN/NOTIFY | Shipped as `NpgsqlOutboxNotifier`, with reconnect and backoff | `NpgsqlOutboxNotifier.cs` |
 | A batch's three time-limit token sources | One reused `OutboxPhaseDeadline` (2026-11-12, not measured in the lanes) | [decision-gates-2026-11-12.md](decision-gates-2026-11-12.md) |
 | AMQP type string per publish | Made once per type id | 2026-11-12, same source |
-| Delete on complete | The default completion mode | `8477393` |
+| Delete on complete | Shipped as `DeleteMessage`: the 0.1.0 default, opt-in since 0.1.1 (`MarkProcessed` is the default) | `8477393`, [options.md](options.md) |
 | Fillfactor on the churn table | Opt-in helper only; scoped to rows the save updates | [experiments-2026-11-12-pr10.md](experiments-2026-11-12-pr10.md) |
 | `lz4` column compression, `STORAGE EXTERNAL` | Measured in E14, not adopted | [experiments-2026-11-11-e14.md](experiments-2026-11-11-e14.md) |
 

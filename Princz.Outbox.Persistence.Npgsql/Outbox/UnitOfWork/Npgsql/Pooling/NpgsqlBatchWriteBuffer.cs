@@ -57,7 +57,7 @@ internal sealed class NpgsqlBatchWriteBuffer(OutboxLayoutSql sql) : IPooledReset
     internal int Cached => _inserts.Count;
 
     /// <summary>
-    /// Fills one insert per row (payloads sliced from <paramref name="content"/>), then the NOTIFY and, with
+    /// Fills one insert per row (payloads sliced from <paramref name="content"/>), then, with
     /// <paramref name="end"/>, the COMMIT, and attaches the batch to this unit's connection and transaction.
     /// </summary>
     internal NpgsqlBatch Bind(NpgsqlConnection connection, NpgsqlTransaction transaction, ReadOnlySpan<OutboxContentMetadata> rows,

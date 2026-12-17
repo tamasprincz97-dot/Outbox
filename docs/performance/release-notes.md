@@ -2,6 +2,15 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (guide samples; **check consumers copied from them**). No library code changed.
+  - The group sample ran the business handler twice when one message was in a group twice. It now takes each id out of a
+    copy of `NewMessageIds` as it processes it. `InboxBatchConsumer<T>` always did this.
+  - The RabbitMQ sample requeued a failed message with `basic.nack`. Since RabbitMQ 4.3 a nack does not count toward a
+    quorum queue's delivery limit, so a message that always fails came back forever. It now uses `basic.reject`.
+  - Added [a sample that collects groups with RabbitMQ.Client](../guide.md#collecting-groups-with-rabbitmqclient).
+- Changed (end-to-end benchmark): reports count durable commits by owner, without connection resets, and measure how much
+  of a run was stalled. A checkpoint inside a run no longer removes it from the medians. See the
+  [harness README](../../benchmarks/Outbox.EndToEnd/README.md#durable-commits-and-commit-freezes).
 - Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
   started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
   swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending

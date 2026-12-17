@@ -136,7 +136,8 @@ public static class InboxProcessor
     /// <remarks>
     /// <para>
     /// The handler processes the deliveries whose ids are in <see cref="IInboxBatchProcessingSession.NewMessageIds"/> and
-    /// skips the others, which are duplicates. It does not run when no id is new. A redelivered or repeated id counts in
+    /// skips the others, which are duplicates. An id repeated in the group is in that set once, so the handler must process
+    /// only its first delivery. It does not run when no id is new. A redelivered or repeated id counts in
     /// <see cref="OutboxInstrumentation.InboxDuplicatesDetected"/>; <see cref="OutboxInstrumentation.InboxHandlerDuration"/>
     /// records one value for the group.
     /// </para>

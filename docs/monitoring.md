@@ -167,5 +167,5 @@ Bloat comes back if the cause in section 1 is still there.
 ## 8. Things not to do on the outbox tables
 
 - Do not add triggers, incrementally maintained views (pg_ivm) or other trigger-kept counters to `outbox_messages`. Every insert and update pays for them. With pg_ivm, measured insert throughput fell from 4,158 to 275 per second with 16 writers.
-- Do not follow automatic index advisors (dexter, pg_qualstats) for these tables. They suggest full indexes on `processed_on_utc` or `next_retry_at`, columns that every completion or retry writes. Such indexes stop HOT updates and add write cost, and the advisors cannot see the partial indexes the claims rely on.
+- Do not follow automatic index advisors (dexter, pg_qualstats) for these tables. They suggest full indexes on `processed_on_utc` or `next_retry_at`, columns that every completion or retry writes. Such indexes add write cost to each of those updates, and the advisors cannot see the partial indexes the claims rely on.
 - Do not shard `outbox_messages` with Citus. Keep it local, or co-located with the business tables it is written with. Citus allows `FOR UPDATE` only in single-shard queries.

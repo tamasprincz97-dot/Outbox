@@ -487,6 +487,8 @@ The dispatcher commits one transaction per batch to record its outcomes. With `s
 
 One Windows workstation with Docker, OS and disk not recorded. The gain follows the disk's flush time. Production Linux hardware is not measured, and an earlier run on managed Linux found no consistent benefit.
 
+On a WSL2 disk at a steady 3,000 events/s end to end, three paired rounds showed no change in the result: one of three runs met the latency screen with the setting and one of three without it ([results](docs/performance/quiet-session-wsl-2026-12-07.md)). With PostgreSQL in memory, at 6,000 events/s, p99 stayed flat ([results](docs/performance/wsl-inmemory-results-2026-12-15.md)).
+
 The price: after a PostgreSQL crash, power loss or failover, the outcome commits of the last moments (up to three times `wal_writer_delay`, about 0.6 s by default) are forgotten, and those messages are published again. Delivery is at least once already, so idempotent consumers absorb it, but the number of duplicates after a crash is not measured. With a synchronous standby, the commit stops waiting for the standby too. `ReplayAsync` always commits durably.
 
 It is not the default because the gain is a single-host lead, it adds duplicates after every crash, and turning it on needs a data source of the dispatcher's own, which the library cannot create from yours. Never set it on the producers' data source: a business transaction and its message would be lost together after a crash, after the caller was told they succeeded.
