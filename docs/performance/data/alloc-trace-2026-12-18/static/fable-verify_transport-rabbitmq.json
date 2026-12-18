@@ -1,0 +1,217 @@
+{
+ "verdicts": [
+  {
+   "id": "RQ-01",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:409 `Properties.MessageId = id.ToString(\"D\")` runs in every ConfirmWaiter.Arm and the string is stored on the reused BasicProperties; 36 chars = 96 B, and the fast-path tests bound exactly this (100*96+1024)."
+  },
+  {
+   "id": "RQ-02",
+   "verdict": "confirmed",
+   "reason": "Line 415 `message.CorrelationId?.ToString(\"D\")` allocates a second 96 B string only when the row has a correlation id; the fast-path tests set none."
+  },
+  {
+   "id": "RQ-03",
+   "verdict": "confirmed",
+   "reason": "Options (:66) always enables confirms with tracking off; the 7.3.0-beta.0 assembly metadata has a synchronous MaybeStartPublisherConfirmationTracking and a PublisherConfirmationInfo with _publisherConfirmationTcs and no lease field, which fits 32 B. I checked names only and did not re-read the IL, so the size rests on the tracer's reading."
+  },
+  {
+   "id": "RQ-04",
+   "verdict": "confirmed",
+   "reason": "The handler is subscribed at :52 (`channel.BasicAcksAsync += OnAckAsync`), so the client must build a BasicAckEventArgs per ack frame; CancellationToken + ulong + bool is 40 B, and a multiple=true ack covers several messages (Settle :290)."
+  },
+  {
+   "id": "RQ-05",
+   "verdict": "confirmed",
+   "reason": "ReadFromPipeAsync exists in the 7.3.0-beta.0 assembly and the assembly references no PoolingAsyncValueTaskMethodBuilder, so a suspended read allocates a box; the 200-260 B size and the per-wake rate are estimates that only an allocation trace of a live connection would settle."
+  },
+  {
+   "id": "RQ-06",
+   "verdict": "confirmed",
+   "reason": "Lines 101 and RabbitMqOutboxPublisher.cs:415 call SemaphoreSlim.WaitAsync(ct) with the cancelable phase token, so a contended wait creates a TaskNode, the WaitUntilCountOrTimeoutAsync box and a Task.WaitAsync cancellation promise; the fast path avoids it through `_send.Wait(0, CancellationToken.None)` at :130."
+  },
+  {
+   "id": "RQ-07",
+   "verdict": "corrected",
+   "reason": "The attributes are as cited, but on the batch path SendRunAsync (:408) normally completes synchronously (uncontended lock, synchronous sequence read and publish), so only PublishBatchAsync and SendBatchAsync suspend; the finding also omits the same builder on the publisher's SendAsync (:547), PublishHeldBackAsync (:203), PublishAloneAsync (:476), WaitHeldBackAsync (:532) and ReplaceClosedChannelAsync (:700).",
+   "corrected": {
+    "condition": "Window slow path: the channel SendAsync or FinishSendAsync box plus the EndSendAsync box stay rented for the whole confirm wait (the wait is inside the same state machine at :115 and :192), so with more than one slow send in flight per thread or core a miss is the normal case, not the exception. Batch path: two boxes per batch in the usual case (PublishBatchAsync, SendBatchAsync); SendRunAsync adds a box only when the send lock is contended or the client suspends. The closed-channel and isolation paths (publisher SendAsync :547, PublishHeldBackAsync :203, PublishAloneAsync :476, ReplaceClosedChannelAsync :700) use the same builder.",
+    "frequency": "per-message",
+    "confidence": "medium"
+   }
+  },
+  {
+   "id": "RQ-08",
+   "verdict": "confirmed",
+   "reason": "AwaitAndDisposeOnException, WriteAsyncCore and FlushPipeAsync are in the client assembly with no pooling builder, and TrySend (:148-151) falls to FinishSendAsync when the publish does not complete synchronously; the combined size is an estimate and was not measured."
+  },
+  {
+   "id": "RQ-09",
+   "verdict": "confirmed",
+   "reason": "Line 424 `new byte[traceParent.Length]` is taken whenever the stored length is not TraceParentUtf8.Version00Length (55); the reused buffer at :423 covers only the canonical case."
+  },
+  {
+   "id": "RQ-10",
+   "verdict": "confirmed",
+   "reason": "Line 206 `_free.TryPop(out var reused) ? reused : new ConfirmWaiter(this)` allocates only while the pool is below the peak in-flight count, and the per-waiter BasicProperties (:393), dictionaries (:426, :449) and buffers (:423, :433) are created once and reused."
+  },
+  {
+   "id": "RQ-11",
+   "verdict": "uncertain",
+   "reason": "The client assembly has PublisherHasListeners, but nothing in the repository shows what a publish activity costs; an allocation run with an ActivityListener on the client's publisher source against the same run without one would decide the size."
+  },
+  {
+   "id": "RQ-12",
+   "verdict": "corrected",
+   "reason": "`return new Owner(hold);` is at line 285, but in Princz.Outbox/Outbox/Storage/OutboxMessageBatch.cs, not under the RabbitMq transport; Owner has one reference field, so 24 B, and it is reached only through `_zeroCopy ? message.ContentLease?.Retain()` at RabbitMqConfirmedChannel.cs:86 with strict leases.",
+   "corrected": {
+    "line": 285,
+    "what": "File is Princz.Outbox/Outbox/Storage/OutboxMessageBatch.cs (StrictLease.Retain). One 24 B Owner per publish with ZeroCopyBody on and StrictContentLeases on; never for an envelope send, which returns at :84 before the lease is taken."
+   }
+  },
+  {
+   "id": "RQ-13",
+   "verdict": "confirmed",
+   "reason": "Options (:66) builds a new CreateChannelOptions on each read and :52-55 create four instance-method delegates per channel; this runs in CreateAsync (:154) and ReplaceClosedChannelAsync (:711), so it is per channel creation rather than per connection."
+  },
+  {
+   "id": "RQ-14",
+   "verdict": "confirmed",
+   "reason": "Line 300 allocates a PublishException only on a nack (an ack passes waiter.Returned, which is null), and :205, :313, :343 and :494 allocate one exception per affected waiter on close, return and cancel."
+  },
+  {
+   "id": "RQ-15",
+   "verdict": "confirmed",
+   "reason": "StillMissing (:602-604) builds an interpolated string and is reached from TryWire through IsMarked (:598) for every message of a marked exchange until the mark expires; the other sites (:175, :195, :480, :491, :536) run only on failure, cancellation or isolation."
+  },
+  {
+   "id": "RQ-16",
+   "verdict": "confirmed",
+   "reason": "The body is handed to the client at :88 and the frame buffer is rented on the publishing thread and returned on the write-loop thread, so a miss depends on shared-pool partition state and cannot be read from code; the earlier doc already names the partition-size setting for it."
+  }
+ ],
+ "missed": [
+  {
+   "id": "RQ-R01",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs",
+   "line": 533,
+   "member": "ConfirmWaiter.Execute",
+   "what": "Every failed or canceled waiter that is not classified into a result goes through _core.SetException(error), and ManualResetValueTaskSourceCore captures the exception in a new ExceptionDispatchInfo.",
+   "allocType": "ExceptionDispatchInfo",
+   "bytesEach": "~32-40",
+   "frequency": "error-path",
+   "condition": "Batch-path and slow-path waiters on nack, return, shutdown or cancel; fast-path waiters only when TryClassify returns false (cancellation, unknown exception).",
+   "confidence": "high",
+   "evidence": "else _core.SetException(error);",
+   "fixIdea": "None; it disappears with the outcome-code idea already listed in the 2026-11-14 doc.",
+   "fixEffort": "none",
+   "owner": "runtime",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  },
+  {
+   "id": "RQ-R02",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqWireFormat.cs",
+   "line": 50,
+   "member": "RabbitMqFormatDestinationException..ctor",
+   "what": "The exception's base constructor formats its message with an interpolated string, once per exception.",
+   "allocType": "string",
+   "bytesEach": "~100-200",
+   "frequency": "error-path",
+   "condition": "One per pending waiter when a 404 closes a channel with a format message in flight (RabbitMqConfirmedChannel.cs:343), and one per Arm on that closed channel (:205).",
+   "confidence": "high",
+   "evidence": ": Exception($\"The broker closed the channel: {reason.ReplyCode} {reason.ReplyText}\")",
+   "fixIdea": "Build the text once per shutdown and pass it in, if the 64-per-close case matters.",
+   "fixEffort": "S",
+   "owner": "library-code",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  },
+  {
+   "id": "RQ-R03",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs",
+   "line": 494,
+   "member": "ConfirmWaiter.RegisterCancellation",
+   "what": "UnsafeRegister needs one callback node per waiter registered at the same time on the phase token; the nodes come from the source's free list, so they are allocated again whenever OutboxPhaseDeadline.Stop replaces a source that fired.",
+   "allocType": "CancellationTokenSource callback node (plus the Registrations object once per source)",
+   "bytesEach": "~80 per concurrent waiter (estimate)",
+   "frequency": "error-path",
+   "condition": "First use up to the peak in-flight count, then again after every phase whose deadline or host stop fired (OutboxPhaseDeadline.cs:52-56 creates a new source when TryReset fails).",
+   "confidence": "medium",
+   "evidence": "_cancellation = ct.UnsafeRegister(static (state, token) => ((ConfirmWaiter)state!).TrySet(new OperationCanceledException(token)), this);",
+   "fixIdea": "None; amortized.",
+   "fixEffort": "none",
+   "owner": "runtime",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  },
+  {
+   "id": "RQ-R04",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqConfirmedChannel.cs",
+   "line": 305,
+   "member": "RabbitMQ.Client basic.return and basic.nack handling (OnReturnAsync, OnNackAsync :270)",
+   "what": "For each returned mandatory message the client builds a BasicReturnEventArgs with decoded properties (message id, type, content type and other strings, a headers dictionary when headers were sent) and the body; each nack frame gets a BasicNackEventArgs.",
+   "allocType": "event args, strings, Dictionary, body buffer",
+   "bytesEach": "~0.5-1 KB plus the body per return; ~40 per nack (estimate)",
+   "frequency": "error-path",
+   "condition": "Unroutable mandatory publishes (every message while a binding is missing) and broker nacks; added to the exceptions in RQ-14.",
+   "confidence": "medium",
+   "evidence": "if (!Guid.TryParse(returned.BasicProperties.MessageId, out var id)) return Task.CompletedTask;",
+   "fixIdea": "None in the library.",
+   "fixEffort": "none",
+   "owner": "third-party",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  },
+  {
+   "id": "RQ-R05",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs",
+   "line": 623,
+   "member": "ContentTypeOf -> OutboxWireText.ContentType",
+   "what": "For a custom format (1000 and above) with no fixed ContentType and no wire format, each send calls IOutboxSerializer.GetContentType, which is user code and may build a string per call.",
+   "allocType": "string (depends on the serializer)",
+   "bytesEach": "unknown",
+   "frequency": "per-message",
+   "condition": "Only custom formats; known formats return constants from OutboxContentTypes.ContentType before the serializer is asked (OutboxWireText.cs:50).",
+   "confidence": "low",
+   "evidence": "fixedContentType ?? OutboxContentTypes.ContentType(format) ?? serializer?.GetContentType(format) ?? OutboxContentTypes.OctetStream",
+   "fixIdea": "Cache the content type per format, as RoutingKeyFor caches per type id; only worth it if a serializer is found to allocate.",
+   "fixEffort": "S",
+   "owner": "library-code",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  },
+  {
+   "id": "RQ-R06",
+   "file": "Princz.Outbox.Transport.RabbitMq/Outbox/BackgroundService/RabbitMqOutboxPublisher.cs",
+   "line": 81,
+   "member": "RabbitMQ.Client connection heartbeat timers",
+   "what": "The caller-owned connection sends and checks heartbeats on timers; each heartbeat write goes through the same rent-and-queue path as a publish frame, and timer callbacks may box an async state machine.",
+   "allocType": "timer callback state, pooled frame buffer",
+   "bytesEach": "small, not measured",
+   "frequency": "per-period",
+   "condition": "Every heartbeat interval while the connection is open, independent of publish load.",
+   "confidence": "low",
+   "evidence": "private readonly IConnection _connection;",
+   "fixIdea": "None.",
+   "fixEffort": "none",
+   "owner": "third-party",
+   "knownBefore": "not found in earlier docs",
+   "pinnedBy": "none"
+  }
+ ],
+ "chainGaps": [
+  "RabbitMqOutboxPublisher.PublishAsync slow exits: SendAsync(slot, ...) at :182 for a closed channel (then ReplaceClosedChannelAsync :700), PublishHeldBackAsync at :179, and EndSendAsync(rest, wire) at :198 when TrySend returns null.",
+  "TryWire (:574) internals: OutboxWireCache.TryGet with OutboxWireFormats.RejectReason, then IsMarked (:587) with a ConcurrentDictionary lookup once _marked is set, which leads to StillMissing.",
+  "ContentTypeOf (:622) -> OutboxWireText.ContentType -> IOutboxSerializer.GetContentType for custom formats (user code).",
+  "The read of the result: ConfirmWaiter.GetResult (:547, :553) -> EndWait (:563) -> _cancellation.Dispose and Release -> RabbitMqConfirmedChannel.Recycle (:259). The chain stops at SetResult.",
+  "Found (:607) on every confirmed send, from Execute (:520), EndSendAsync (:228) and SendBatchAsync (:376): a ContainsKey lookup once _marked is set.",
+  "Envelope sends: MassTransitEnvelope.GetLength and Write in Arm (:432-434) and the separate BasicPublishAsync call at :84.",
+  "Zero-copy sends: message.ContentLease?.Retain() at :86 and the BasicPublishAsync overload with an owner at :89, including how the client holds and releases the owner.",
+  "RabbitMqConfirmedChannel.SendAsync (:96) and FinishSendAsync (:171) as a chain step: they appear only inside findings, not in the walked chain.",
+  "Batch path around the sends: TryEnter and WaitHeldBackAsync in PublishBatchAsync (:296-305), ReplaceClosedChannelAsync from SendBatchAsync (:337), result classification at :379-380, and Leave (:307).",
+  "Client inbound path for basic.return and basic.nack (OnReturnAsync :305, OnNackAsync :270), and the inbound frame payload rent in the command assembler.",
+  "Client connection heartbeat timers and channel flow control (channel.flow) handling."
+ ],
+ "notes": "I read the three source files of the RabbitMQ transport in full, plus OutboxPhaseDeadline, OutboxMessageBatch (StrictLease), OutboxWireCache, OutboxWireText, TraceParentUtf8, the dispatcher call site and the fast-path test bounds. Nothing was built, run or edited.\n\nThe third-party findings (RQ-03, 04, 05, 08, 11, 16) could not be checked against client source, because it is not in the repository. I only confirmed that the method and type names the tracer cites exist in the RabbitMQ.Client 7.3.0-beta.0 assembly in the NuGet cache, that PublisherConfirmationInfo has no lease field there, and that the assembly references no pooling async builder. The tracer's IL offsets and byte sizes for those findings were not re-derived.\n\nOne tracer claim I could not settle: the identifier BodyOwner does appear once in the client assembly, so \"the client allocates no BodyOwner\" (RQ-12) rests on the tracer's IL reading alone. A zero-copy allocation run would decide it.\n\nAll \"does not allocate\" claims that concern library code held up on reading: Wait(0, None) at :130, the reused waiter in Arm, the static lambda with state at :494, the waiter as its own thread-pool work item at :504, System.Threading.Lock scopes, and the struct results. The cancellation-node claim holds only while the phase source is reset rather than replaced (see RQ-R03).\n\nNo per-message allocation in library code was missed on the warm window fast path; the missed items are error-path, warm-up, third-party or conditional on custom formats."
+}

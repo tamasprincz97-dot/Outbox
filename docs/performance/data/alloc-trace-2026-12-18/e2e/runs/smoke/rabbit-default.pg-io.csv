@@ -1,0 +1,19 @@
+run,counter,delta
+"rabbit-default","io:autovacuum worker/relation/normal:extends",5
+"rabbit-default","io:autovacuum worker/relation/normal:hits",21480
+"rabbit-default","io:autovacuum worker/relation/normal:reads",107
+"rabbit-default","io:autovacuum worker/relation/vacuum:hits",17211
+"rabbit-default","io:client backend/relation/bulkread:hits",14
+"rabbit-default","io:client backend/relation/bulkread:reads",929
+"rabbit-default","io:client backend/relation/normal:extends",22146
+"rabbit-default","io:client backend/relation/normal:hits",1137691
+"rabbit-default","io:client backend/relation/normal:reads",140
+"rabbit-default","slru:subtransaction:blks_zeroed",10
+"rabbit-default","slru:transaction:blks_hit",66354
+"rabbit-default","wal:wal_bytes",207600553
+"rabbit-default","wal:wal_fpi",937
+"rabbit-default","wal:wal_records",541351
+"rabbit-default","wal:wal_sync",20620
+"rabbit-default","wal:wal_sync_time",14680.696
+"rabbit-default","wal:wal_write",20620
+"rabbit-default","wal:wal_write_time",176.22

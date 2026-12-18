@@ -1,0 +1,33 @@
+run,counter,delta
+"rabbit-copy","bgwriter:buffers_clean",35299
+"rabbit-copy","io:autovacuum worker/relation/normal:evictions",23
+"rabbit-copy","io:autovacuum worker/relation/normal:extends",12
+"rabbit-copy","io:autovacuum worker/relation/normal:hits",149129
+"rabbit-copy","io:autovacuum worker/relation/normal:reads",17
+"rabbit-copy","io:autovacuum worker/relation/vacuum:evictions",256
+"rabbit-copy","io:autovacuum worker/relation/vacuum:hits",154526
+"rabbit-copy","io:autovacuum worker/relation/vacuum:reads",1128
+"rabbit-copy","io:autovacuum worker/relation/vacuum:writes",162
+"rabbit-copy","io:background writer/relation/normal:writes",35299
+"rabbit-copy","io:client backend/relation/bulkread:hits",14
+"rabbit-copy","io:client backend/relation/bulkread:reads",929
+"rabbit-copy","io:client backend/relation/bulkwrite:evictions",210
+"rabbit-copy","io:client backend/relation/bulkwrite:extends",1212
+"rabbit-copy","io:client backend/relation/bulkwrite:hits",2637
+"rabbit-copy","io:client backend/relation/bulkwrite:reads",17
+"rabbit-copy","io:client backend/relation/bulkwrite:writes",127
+"rabbit-copy","io:client backend/relation/normal:evictions",54676
+"rabbit-copy","io:client backend/relation/normal:extends",179825
+"rabbit-copy","io:client backend/relation/normal:hits",9413834
+"rabbit-copy","io:client backend/relation/normal:reads",2222
+"rabbit-copy","io:client backend/relation/normal:writes",23759
+"rabbit-copy","slru:subtransaction:blks_zeroed",81
+"rabbit-copy","slru:transaction:blks_hit",543431
+"rabbit-copy","slru:transaction:blks_zeroed",5
+"rabbit-copy","wal:wal_bytes",1661474700
+"rabbit-copy","wal:wal_fpi",941
+"rabbit-copy","wal:wal_records",4282487
+"rabbit-copy","wal:wal_sync",61800
+"rabbit-copy","wal:wal_sync_time",115106.572
+"rabbit-copy","wal:wal_write",61800
+"rabbit-copy","wal:wal_write_time",1358.458

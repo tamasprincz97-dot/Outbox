@@ -1,0 +1,290 @@
+{
+ "verdicts": [
+  {
+   "id": "TO-01",
+   "verdict": "confirmed",
+   "reason": "NatsOutboxPublisher.cs:235 `message.Id.ToString(\"D\")` makes a 36-char string (96 B) that is stored in the reused NatsHeaders at 239, so it escapes."
+  },
+  {
+   "id": "TO-02",
+   "verdict": "confirmed",
+   "reason": "Line 236 `message.CorrelationId?.ToString(\"D\")` allocates a 96 B string only when the nullable Guid has a value."
+  },
+  {
+   "id": "TO-03",
+   "verdict": "confirmed",
+   "reason": "Line 237 `Encoding.ASCII.GetString(message.TraceParent.Span)` runs for any non-empty traceparent (no validation here) and gives a 55-char, 136 B string."
+  },
+  {
+   "id": "TO-04",
+   "verdict": "confirmed",
+   "reason": "Line 205 creates a NatsHeaders only when `_headers.TryDequeue` fails, and line 223-224 clears and re-enqueues the set, so it is warm-up only; a peak above 32 queued sets also grows the ConcurrentQueue segment once."
+  },
+  {
+   "id": "TO-05",
+   "verdict": "confirmed",
+   "reason": "SharedPoolValueTaskMethodBuilder.cs:131 is `Pool.TryRent() ?? new SharedPoolBox<...>()`, the box constructor makes the Action (SharedPoolBox.cs:66), and BoxPool.Return drops past Capacity 256 (BoxPool.cs:15,73-81); the pool is per state-machine type, so every NatsOutboxPublisher in the process shares it."
+  },
+  {
+   "id": "TO-06",
+   "verdict": "corrected",
+   "reason": "The site is real (attribute at line 130, first suspension at line 165), but the box is returned on the thread that completes the batch and rented on whichever thread starts the next batch after the store awaits, so 'usually a hit' is not supported by the code.",
+   "corrected": {
+    "condition": "only with OutboxOptions.BatchPublish on (OutboxDispatcher.cs:34); on a runtime cache miss, whose rate is unknown because rent and return run on different pool threads; an allocation sample of StateMachineBox<PublishBatchAsync> would decide",
+    "confidence": "low"
+   }
+  },
+  {
+   "id": "TO-07",
+   "verdict": "confirmed",
+   "reason": "Line 169 calls OutboxErrorText.Describe(ex), which is one string.Concat (OutboxErrorText.cs:22), after SendAsync's filter at 216-217 let the OperationCanceledException through to the pooled box's SetException."
+  },
+  {
+   "id": "TO-08",
+   "verdict": "confirmed",
+   "reason": "Lines 288, 290, 293, 299, 301 and 302 each call OutboxErrorText.Describe; the fix idea holds for lines 290 and 301 because the dispatcher's Classify maps Outage to `new PublishResult(PublishState.Outage, null)` and never reads the text (OutboxDispatcher.cs, case OutboxPublishStatus.Outage)."
+  },
+  {
+   "id": "TO-09",
+   "verdict": "corrected",
+   "reason": "Line 268 builds the interpolated text before the switch, so it is also built for the Outage arms at 278-280, whose text the dispatcher drops; 'none: the text is stored' is wrong for the 503 and resource cases the finding itself names as repeating.",
+   "corrected": {
+    "condition": "a refused message; for err_codes 10047, 10028, 10023, 10008, 10076, 10039 and any code 503 the result is an Outage and the text is never stored, so moving the interpolation into the non-Outage arms (or a static text for Outage) removes it there"
+   }
+  },
+  {
+   "id": "TO-10",
+   "verdict": "confirmed",
+   "reason": "NatsPubAckReader.cs:28 falls back to `Full.Deserialize(buffer)` when IsStored returns false, which line 49 does for `ValueIsEscaped` or `HasValueSequence` and line 88 for a non-ASCII byte."
+  },
+  {
+   "id": "TO-11",
+   "verdict": "confirmed",
+   "reason": "The await at line 210 always suspends on the PubAck, and docs/performance/protopromise-step0-results-2026-12-07.md:80 records `NatsConnection.RequestAsync` at about 900 B/message from sampling; the client code itself is not in the repository."
+  },
+  {
+   "id": "TO-12",
+   "verdict": "confirmed",
+   "reason": "The same doc line records `ReplyTask.GetResultAsync` at about 310 B/message, and protopromise-stage1-plan-review-2026-12-07.md describes RequestAsync awaiting ReplyTask in direct mode."
+  },
+  {
+   "id": "TO-13",
+   "verdict": "uncertain",
+   "reason": "The repository only documents that ReplyTask holds a TCS with asynchronous continuations (stage1 plan review, NATS bullet); the reply subject string, the map node and all sizes are not derivable from repository code. An allocation sample grouped by type (ReplyTask`1, TaskCompletionSource, String under CreateReplyTask) on a NATS publisher run would decide."
+  },
+  {
+   "id": "TO-14",
+   "verdict": "confirmed",
+   "reason": "The comment at line 55 states the client's reply timeout uses Task.WaitAsync, `_replyOpts` always carries a finite Timeout (line 103), and Task.WaitAsync on an incomplete task with a finite timeout creates a CancellationPromise and a TimerQueueTimer; the registration node comes from the free list because OutboxPhaseDeadline reuses its source with TryReset (OutboxPhaseDeadline.cs:50)."
+  },
+  {
+   "id": "TO-15",
+   "verdict": "confirmed",
+   "reason": "Given the TCS with RunContinuationsAsynchronously (stage1 plan review) and the WaitAsync promise (line 55), the runtime queues the promise, whose InvokeMayRunArbitraryCode is true, through a 32 B CompletionActionInvoker; it stands or falls with TO-14."
+  },
+  {
+   "id": "TO-16",
+   "verdict": "uncertain",
+   "reason": "Nothing in the repository shows how NATS.Client.Core 3.3.2 parses an inbound MSG subject; method names in assembly metadata do not prove a per-message GetString. An allocation sample showing System.String under NatsReadProtocolProcessor would decide."
+  },
+  {
+   "id": "TO-17",
+   "verdict": "uncertain",
+   "reason": "The contended write path is client-internal and not visible in the repository; a sample of <PublishStateMachineAsync> boxes with ConcurrentBatches above 1 would decide whether it occurs."
+  },
+  {
+   "id": "TO-18",
+   "verdict": "confirmed",
+   "reason": "The class remark at lines 40-41 states the client writes its own send span over the traceparent header when a listener listens to NATS.Net, so Activity objects exist per request in that configuration only; the size is unmeasured."
+  },
+  {
+   "id": "TO-19",
+   "verdict": "confirmed",
+   "reason": "SharedPoolValueTaskMethodBuilder.cs:63 is `(_box ??= new SyncFaultBox<TResult>()).SetException(exception)` and `_box` is null before the first suspension, which line 196 of the publisher can reach on the counted path."
+  },
+  {
+   "id": "TO-20",
+   "verdict": "confirmed",
+   "reason": "MassTransitOutboxPublisher.cs:20 uses PoolingAsyncValueTaskMethodBuilder<> and line 41 always awaits a pending Publish; the window starts up to PublishParallelism publishes on one thread (OutboxDispatcher PublishWindow.Add), which the runtime's one per-thread and one per-core slot cannot cover. Princz.Outbox/Global.cs:7 grants InternalsVisibleTo, so the fix compiles."
+  },
+  {
+   "id": "TO-21",
+   "verdict": "confirmed",
+   "reason": "Line 24 calls `serializer.DeserializeMemory`, whose default (IOutboxSerializer.cs:45) reaches `JsonSerializer.Deserialize(data, type, _options)` and returns a new object graph for every message."
+  },
+  {
+   "id": "TO-22",
+   "verdict": "confirmed",
+   "reason": "Line 41 `new MessageIdPipe(message.Id, message.CorrelationId, traceParent)` is passed into MassTransit; a Guid, a Guid? and a reference plus the header come to 64 B."
+  },
+  {
+   "id": "TO-23",
+   "verdict": "confirmed",
+   "reason": "Line 34 `Encoding.ASCII.GetString(message.TraceParent.Span)` runs only inside the `TraceParentUtf8.TryParse` success branch."
+  },
+  {
+   "id": "TO-24",
+   "verdict": "confirmed",
+   "reason": "TraceParentUtf8.cs:35 calls ActivityTraceId.CreateFromUtf8String and ActivitySpanId.CreateFromUtf8String, and both runtime structs hold their id as a hex string (88 B and 56 B); the type's own summary ('never makes a string') is therefore wrong."
+  },
+  {
+   "id": "TO-25",
+   "verdict": "confirmed",
+   "reason": "Line 37 `new Activity(\"outbox.publish\").SetParentId(...).Start()` allocates the Activity, and Start generates the span id as a 16-char string; SetParentId reuses the strings TO-24 made."
+  },
+  {
+   "id": "TO-26",
+   "verdict": "corrected",
+   "reason": "Activity.Current is a plain AsyncLocal<Activity?>; the CurrentChanged event is raised by hand in SetCurrent and is not an AsyncLocal change handler, so no IAsyncLocal[] is copied. Start allocates one ExecutionContext and one value map; Stop allocates the same only when the context does not become empty again.",
+   "corrected": {
+    "what": "Activity.Start sets Activity.Current and Dispose sets it back; each set that leaves a non-empty context allocates one ExecutionContext and one AsyncLocalValueMap. No notification array is involved.",
+    "bytesEach": "about 72 B for Start (40 B context + 32 B one-element map, larger maps when other AsyncLocals flow) and 0 to about 72 B for Stop (estimate)",
+    "confidence": "medium"
+   }
+  },
+  {
+   "id": "TO-27",
+   "verdict": "uncertain",
+   "reason": "Line 41 hands the object to MassTransit, which certainly allocates, but the list of types and 'several KB' cannot be checked from the repository. A publisher-only allocation benchmark (MemoryDiagnoser around endpoint.Publish with a loopback or in-memory transport) would decide."
+  },
+  {
+   "id": "TO-28",
+   "verdict": "confirmed",
+   "reason": "There is no catch around line 41, so the exception leaves through the pooled box, and line 25 interpolates its text only when the payload is null; the dispatcher then adds its own Describe string and a log call in Threw (OutboxDispatcher.cs, Threw), which the finding does not count."
+  },
+  {
+   "id": "TO-29",
+   "verdict": "confirmed",
+   "reason": "WolverineOutboxPublisher.cs:22 uses PoolingAsyncValueTaskMethodBuilder<> and lines 41-46 suspend on any send that is not already complete; Global.cs:8 grants InternalsVisibleTo."
+  },
+  {
+   "id": "TO-30",
+   "verdict": "confirmed",
+   "reason": "Line 74 `message.Content.ToArray()` copies the payload into a new byte[] on every send."
+  },
+  {
+   "id": "TO-31",
+   "verdict": "confirmed",
+   "reason": "The lambda at line 74 captures `id` and `correlationId`, so a display class (40 B) and an Action<Envelope> (64 B) are created per call; the display class is created at method entry (line 66), not at line 74."
+  },
+  {
+   "id": "TO-32",
+   "verdict": "confirmed",
+   "reason": "Line 67 `message.CorrelationId?.ToString(\"D\")` allocates a 96 B string when the row has a correlation id."
+  },
+  {
+   "id": "TO-33",
+   "verdict": "confirmed",
+   "reason": "Line 71 `Encoding.ASCII.GetString(message.TraceParent.Span)` runs for any non-empty traceparent and stores the string in the thread-static tuple."
+  },
+  {
+   "id": "TO-34",
+   "verdict": "confirmed",
+   "reason": "Line 46 `await pending.WaitAsync(ct)` on an incomplete task with a cancelable token creates a CancellationPromise (104 B, no timer because there is no timeout); line 39 skips it for a completed send or an uncancelable token."
+  },
+  {
+   "id": "TO-35",
+   "verdict": "confirmed",
+   "reason": "Line 53 `pending?.ContinueWith(static task => ...)` uses a cached static lambda but still creates the continuation task and its continuation object, and line 55 rethrows."
+  },
+  {
+   "id": "TO-36",
+   "verdict": "confirmed",
+   "reason": "WolverineOutboxGuard.cs:96 passes a lambda capturing `uri` to FirstOrDefault (closure plus delegate), reached from the catch at WolverineOutboxPublisher.cs:57-60 after `OutboxErrorText.Describe(ex)`."
+  },
+  {
+   "id": "TO-37",
+   "verdict": "confirmed",
+   "reason": "Line 31 builds an interpolated string for a row that is not plain JSON; the int and the two enums are formatted without boxing, so it is one string."
+  },
+  {
+   "id": "TO-38",
+   "verdict": "uncertain",
+   "reason": "Line 74 hands the send to Wolverine, whose envelope and RabbitMQ sender allocations are not visible in the repository, and no lane measures this publisher. A publisher-only allocation benchmark around SendRaw would decide."
+  },
+  {
+   "id": "TO-39",
+   "verdict": "confirmed",
+   "reason": "WolverineOutboxGuard.cs:40-88 runs once in StartedAsync (ToArray, Dictionary, capturing lambdas, Route, ToFrozenDictionary at line 80, Routes) and line 102 adds one rule in StartingAsync."
+  }
+ ],
+ "missed": [
+  {
+   "id": "TO-R01",
+   "file": "Princz.Outbox/Interop/OutboxWireFormats.cs",
+   "line": 104,
+   "member": "OutboxWireFormats.RejectReason (via OutboxWireCache.TryGet, OutboxWireCache.cs:68-69, from NatsOutboxPublisher.cs:204)",
+   "what": "With WireFormats configured, a row of a wire-format type that is not plain JSON is rejected with a long interpolated text before any send.",
+   "allocType": "string",
+   "bytesEach": "about 0.7-0.9 KB (roughly 350-420 characters)",
+   "frequency": "error-path",
+   "condition": "NATS publisher with options.WireFormats set; once per such row (it is rejected)",
+   "confidence": "high",
+   "owner": "library-code",
+   "pinnedBy": "not checked",
+   "knownBefore": "not checked",
+   "fixIdea": "none (once per rejected row)",
+   "fixEffort": "none",
+   "evidence": "return $\"Type id {message.TypeId} has a wire format, which needs rows stored as Json with no encoding, but this row is {message.Format} with encoding {message.Encoding}. ...\""
+  },
+  {
+   "id": "TO-R02",
+   "file": "Princz.Outbox/Interop/OutboxWireCache.cs",
+   "line": 57,
+   "member": "OutboxWireCache.TryGet miss, NatsOutboxPublisher.SubjectFor miss, OutboxWireText.TypeName miss",
+   "what": "The first message of each type id creates a NatsWireFormat and a dictionary node in the wire cache, a subject entry in _subjects (when SubjectForType is set) and the type-name string with its node.",
+   "allocType": "NatsWireFormat + ConcurrentDictionary nodes + string",
+   "bytesEach": "about 150-250 B per type id (estimate)",
+   "frequency": "startup",
+   "condition": "once per type id per publisher (type name: once per process); an unregistered type id is never cached and resolves again on every message, without allocating",
+   "confidence": "high",
+   "owner": "library-code",
+   "fixIdea": "none (warm-up only)",
+   "fixEffort": "none",
+   "evidence": "(var resolution, entry) = _resolve(message.TypeId); ... entry = _byTypeId.GetOrAdd(message.TypeId, entry);"
+  },
+  {
+   "id": "TO-R03",
+   "file": "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs",
+   "line": 703,
+   "member": "OutboxDispatcher.Threw and Classify (results of the MassTransit and Wolverine publishers)",
+   "what": "Every exception a publisher throws (the deadline OperationCanceledException of MassTransit and Wolverine, any other MassTransit failure) is formatted again by the dispatcher with OutboxErrorText.Describe, and a non-cancellation failure is logged with the exception; Rejected and Failed results are logged too.",
+   "allocType": "string (+ logging state when the level is enabled)",
+   "bytesEach": "about 120-300 B text per thrown publish (estimate)",
+   "frequency": "error-path",
+   "condition": "up to PublishParallelism per batch at the deadline while a broker is down; one per failed publish otherwise",
+   "confidence": "high",
+   "owner": "library-code",
+   "fixIdea": "none needed; the Unavailable text is stored",
+   "fixEffort": "none",
+   "evidence": "if (publishToken.IsCancellationRequested) return new PublishResult(PublishState.Unavailable, OutboxErrorText.Describe(ex)); ... OutboxLogger.LogPublishFailed(logger, ex, id); return new PublishResult(PublishState.Failed, OutboxErrorText.Describe(ex));"
+  },
+  {
+   "id": "TO-R04",
+   "file": "Princz.Outbox.Transport.Nats/Outbox/BackgroundService/NatsPubAckReader.cs",
+   "line": 76,
+   "member": "NatsPubAckReader.IsStored",
+   "what": "A reply that is not valid JSON makes Utf8JsonReader throw a JsonException, which is caught here, and the client's serializer then reads the same bytes and throws again.",
+   "allocType": "JsonException (x2) with stack traces",
+   "bytesEach": "about 0.5-1.5 KB (estimate)",
+   "frequency": "error-path",
+   "condition": "only an unreadable reply (a responder that is not JetStream)",
+   "confidence": "medium",
+   "owner": "library-code",
+   "fixIdea": "none (rare)",
+   "fixEffort": "none",
+   "evidence": "catch (JsonException) { return false; }"
+  }
+ ],
+ "chainGaps": [
+  "OutboxDispatcher.Threw, Classify and ErrorOf (OutboxDispatcher.cs, after PublishAtAsync): every publisher result and every thrown exception passes through them; they decide which error texts are stored or dropped (Outage text is dropped) and add a Describe string and a log call per thrown publish.",
+  "PublishWindow.Observe, Reap and WaitAsync, and the callback registration `publish.GetAwaiter().UnsafeOnCompleted(entry.Finished)` in PublishWindow.Add: this is where the publishers' ValueTasks are consumed and their pooled boxes returned, which sets the hit rate of the runtime pooling builder for MassTransit and Wolverine (TO-20, TO-29).",
+  "IOutboxPublisher.PublishAloneAsync default implementation, called from OutboxDispatcher.PublishAtAsync when `alone` is true; the chain lists only PublishAsync.",
+  "OutboxPhaseDeadline.Start and Stop (Princz.Outbox/Outbox/BackgroundService/OutboxPhaseDeadline.cs:35,46): the source of the publish token that the NATS client's and Wolverine's WaitAsync register on; the no-allocation claim for registration nodes rests on its TryReset.",
+  "The `_resolve` lambda of OutboxWireCache (OutboxWireCache.cs:40-44) and the NatsWireFormat constructor it calls on the first message of a type id.",
+  "Runtime calls made by MassTransitOutboxPublisher.PublishAsync that the chain does not name: Activity constructor, SetParentId, Start, Stop and SetCurrent, ActivitySpanId.CreateRandom, and AsyncMethodBuilderCore.Start, which restores the caller's ExecutionContext after the first suspension.",
+  "OutboxSerializers.DeserializeMemory fallback loop over `_readers` after an InvalidDataException (OutboxSerializers.cs, error path only).",
+  "NatsHeaders indexer set and Clear, and ConcurrentQueue<NatsHeaders>.TryDequeue and Enqueue (covered in the tracer's no-allocation list but not in the chain)."
+ ],
+ "notes": "Read-only review; nothing was built or run. Line numbers for all 39 findings match the files at the cited paths. Third-party internals (NATS.Client.Core 3.3.2, MassTransit 8.x, WolverineFx 6.59.1) were judged only from what the repository documents: TO-11 and TO-12 are backed by the sampled figures in docs/performance/protopromise-step0-results-2026-12-07.md:80, TO-14 and TO-15 by the comment at NatsOutboxPublisher.cs:55 plus the reply-TCS description in protopromise-stage1-plan-review-2026-12-07.md; TO-13, TO-16, TO-17, TO-27 and TO-38 are marked uncertain because nothing in the repository supports their type lists or sizes. I did not check the pinnedBy and knownBefore references, except the three doc lines quoted above. The tracer's no-allocation list holds for the code I read (static lambdas with state at NatsOutboxPublisher.cs:99 and 310, OutboxWireText.cs:16, cached MoveNext action in SharedPoolBox.cs:66, struct results, Task-backed awaits without a wrapper). Two fix ideas gain support from the dispatcher: Outage texts are never stored, so the Describe calls at NatsOutboxPublisher.cs:290 and 301 and the interpolation at 268 for the Outage arms are pure waste on a repeating error path."
+}

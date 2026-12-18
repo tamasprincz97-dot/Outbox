@@ -1,0 +1,225 @@
+{
+ "verdicts": [
+  {
+   "id": "PE-01",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:207 discards a non-pooled `async Task` (NpgsqlOutboxReadBatch.cs:263) whose `await EndAsync` suspends on the rollback round trip, so one AsyncStateMachineBox is allocated per empty pooled read; ~144 B is a sound estimate. The same box is also paid on every empty Fresh read (the 5 s poll wake at OutboxBackgroundService.cs:160), not only on the retry tick."
+  },
+  {
+   "id": "PE-02",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:41 calls _dataSource.OpenConnectionAsync per batch and NpgsqlPooledOutboxStore.cs:38 disposes it, so one NpgsqlConnection object per tick is real; sizes are driver internals and stay unmeasured. The prepared-statement remark is imprecise: EnsurePreparedAsync (NpgsqlPreparation.cs:20) only calls PrepareAsync when IsPrepared is false, which depends on the physical connector, not on the new connection object."
+  },
+  {
+   "id": "PE-03",
+   "verdict": "uncertain",
+   "reason": "The pooled builders are there (OutboxDispatcher.cs:71, NpgsqlOutboxStore.cs:19/162, NpgsqlPooledOutboxStore.cs:29, NpgsqlOutboxReadBatch.cs:242) but a miss depends on which pool thread and core rents after the continuation thread returned the box; code cannot decide it. A GC AllocationTick trace (or dotnet-counters alloc rate) on an idle worker against a real PostgreSQL, filtered for StateMachineBox types, would decide."
+  },
+  {
+   "id": "PE-04",
+   "verdict": "confirmed",
+   "reason": "OutboxHealthChecks.cs:13/24/28/39/44 all return Task.FromResult of a non-default HealthCheckResult struct, which is never cached, so 96 B per check per probe."
+  },
+  {
+   "id": "PE-05",
+   "verdict": "confirmed",
+   "reason": "OutboxHealthChecksBuilderExtensions.cs:31/34/37 register `static sp => new Outbox...HealthCheck(...)`; the delegate is cached but it constructs a new check object each time the health service invokes the factory (40/40/48 B)."
+  },
+  {
+   "id": "PE-06",
+   "verdict": "confirmed",
+   "reason": "OutboxHealthChecks.cs:14/15/27/45/46 are interpolated strings with TimeSpan `:c` holes; TimeSpan is ISpanFormattable so only the final string is allocated, and the stated lengths match the literals."
+  },
+  {
+   "id": "PE-07",
+   "verdict": "confirmed",
+   "reason": "Host-side cost of Microsoft.Extensions.Diagnostics.HealthChecks, not in the repository; the listed objects match its public behaviour but the 2-4 KB figure cannot be checked from this code and needs a measurement."
+  },
+  {
+   "id": "PE-08",
+   "verdict": "confirmed",
+   "reason": "OutboxBackgroundService.cs:181-182 creates a linked CTS and arms CancelAfter on every refresh that passes the 5 s gate. With PollInterval also 5 s (OutboxOptions.cs:12) timer jitter can make the gate at :174-175 skip a tick, so the real rate is between once per 5 s and once per 10 s. See PE-R02 for the extra registration objects on this fresh source."
+  },
+  {
+   "id": "PE-09",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:303-307 opens a connection object, calls connection.CreateCommand() and ExecuteReaderAsync per refresh; none of it is pooled or prepared. Sizes are driver internals."
+  },
+  {
+   "id": "PE-10",
+   "verdict": "confirmed",
+   "reason": "OutboxInstrumentation.cs:116 does `new OldestPending(time, clock)` (sealed record class, 32 B) whenever a pending message exists."
+  },
+  {
+   "id": "PE-11",
+   "verdict": "confirmed",
+   "reason": "OutboxInstrumentation.cs:67 and :100 return a one-element collection expression typed IEnumerable<Measurement<T>>, which the compiler lowers to a synthesized single-element list class, enumerated through the interface by the listener; the `[]` branch and the static lambdas at :76/:94 allocate nothing."
+  },
+  {
+   "id": "PE-12",
+   "verdict": "confirmed",
+   "reason": "OutboxInstrumentation.cs:134-139 uses the Func<double> overload; the Measurement<double>[1] and its enumerator are allocated inside System.Diagnostics.Metrics per observation, only with a listener attached."
+  },
+  {
+   "id": "PE-13",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:445-457 builds a new NpgsqlCommand with 2 or 4 new typed parameters per call and :331-333 calls it three times per run; `bound` is AllOnes on plain tables (:323) so both outbox purges take 4 parameters. Passing Guid as Guid? does not box."
+  },
+  {
+   "id": "PE-14",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:462-487 re-executes the prepared DELETE per 1,000-row batch (ExecuteNonQueryAsync at :466, ExecuteReaderAsync plus ReadAsync at :472-474); library code in the loop allocates nothing, the per-execution cost is driver internals and unmeasured."
+  },
+  {
+   "id": "PE-15",
+   "verdict": "confirmed",
+   "reason": "OutboxCleanupService.cs:39-40 and NpgsqlOutboxStore.cs:313/:441 use pooling builders and :320 opens one connection per run. OpenAsync (:19) is a sixth pooled box, not counted in the stated five; whether they miss after 5 idle minutes needs the same measurement as PE-03."
+  },
+  {
+   "id": "PE-16",
+   "verdict": "confirmed",
+   "reason": "OutboxLogger.cs:46-47 is a source-generated Information message with 5 int parameters called at OutboxCleanupService.cs:52; the library side passes a struct state, and the array, boxes and string arise only in providers that format it."
+  },
+  {
+   "id": "PE-17",
+   "verdict": "confirmed",
+   "reason": "OutboxPartitioning.cs:359-365 allocates a display class, a Func and a non-pooled async-lambda box, :361 a SortedDictionary, :367 boxes the ValueCollection enumerator through Enumerable.Count, :376 and :444 each build a tree enumerator stack, and ListAsync (:474-485) allocates a command, a parameter, a concatenated name, one string and (first table only) one Pair per partition row."
+  },
+  {
+   "id": "PE-18",
+   "verdict": "corrected",
+   "reason": "OutboxPartitioning.cs:631 formats a const long hole at run time and :640-641 runs Select, string.Join and an interpolation per step, plus 3-4 commands; but the Select delegate is a static lambda and is cached, so only the iterator is allocated, not a delegate.",
+   "corrected": {
+    "what": "Per maintenance step: lock SQL string, LOCK TABLE string with its Select iterator, per-table concatenations and Join result, 3-4 NpgsqlCommands and a boxed Boolean. The Select delegate is cached (static lambda). The ensure step runs every cleanup run; finalize, detach and finish steps only for candidate partitions."
+   }
+  },
+  {
+   "id": "PE-19",
+   "verdict": "confirmed",
+   "reason": "OutboxPartitioning.cs:497-514 captures `created`, sql, p, now and ct in a display class, creates a Func and an async Task box, and per table (:499-512) a command with 4 parameters, a concatenated name and a boxed Int32 from ExecuteScalarAsync."
+  },
+  {
+   "id": "PE-20",
+   "verdict": "confirmed",
+   "reason": "OutboxPartitioning.cs:407 builds `$\"{guard}_p{suffix}\"` and calls GuardAsync (:545-557: command, 3 parameters, concatenated name, boxed Boolean) only for attached partitions whose upper bound is expired, every run while they stay attached."
+  },
+  {
+   "id": "PE-21",
+   "verdict": "confirmed",
+   "reason": "OutboxPartitioning.cs:520 allocates a closure and Func per call (it captures connection, sql, ct) and :524-530 a command, parameter, concatenated name and a boxed Guid; called once per run from :355 and once at startup from NpgsqlOutboxStore.cs:406."
+  },
+  {
+   "id": "PE-22",
+   "verdict": "confirmed",
+   "reason": "OutboxPartitioning.cs:576 interpolates the DETACH DDL, :598-613 allocates a closure, Func, async box and a command with 5 parameters, and :613 (like :387/:397) builds the target name eagerly although it is used only by a Debug log. DBNull.Value at :606 is a singleton and is not boxed; only the concatenated string is new."
+  },
+  {
+   "id": "PE-23",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxStore.cs:203 allocates one NpgsqlOutboxReadBatch per non-empty read; its primary constructor captures six references and a lane, plus state fields, about 80 B."
+  },
+  {
+   "id": "PE-24",
+   "verdict": "confirmed",
+   "reason": "OutboxRetryService.cs:36-39 logs through TrackOutage (OutboxBackgroundService.cs:130) and awaits Task.Delay with a token only while the publisher is unavailable."
+  },
+  {
+   "id": "PE-25",
+   "verdict": "confirmed",
+   "reason": "OutboxRetryService.cs:47-48 logs the exception at Error and awaits Task.Delay only in the catch branch; OutboxDispatcher.cs:98 builds the timeout message on that same path."
+  },
+  {
+   "id": "PE-26",
+   "verdict": "confirmed",
+   "reason": "OutboxPhaseDeadline.cs:50-53 replaces the source only when TryReset fails, that is after the deadline or host stop fired."
+  },
+  {
+   "id": "PE-27",
+   "verdict": "corrected",
+   "reason": "The behaviour is as described but line 1 is the namespace line; the allocations are at OutboxErrorText.cs:67 (`error[..MaxLength]`), :62 (Repair) and :22/:24 (Describe).",
+   "corrected": {
+    "line": 67
+   }
+  },
+  {
+   "id": "PE-28",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxNotifier.cs:122 awaits connection.WaitAsync per notification or per 30 s and reuses the ping command from :117 and the delegate from :59; all cost is inside Npgsql. Under load the loop turns once per received NOTIFY, so this is traffic-driven rather than periodic."
+  },
+  {
+   "id": "PE-29",
+   "verdict": "confirmed",
+   "reason": "NpgsqlOutboxNotifier.cs:109-117 opens a connection, interpolates the LISTEN text and creates two commands per (re)connect, and :128-132 logs and delays on failure. If the pool has no idle connector the driver also opens a physical connection with its read and write buffers, which is far more than 1-2 KB."
+  },
+  {
+   "id": "PE-30",
+   "verdict": "corrected",
+   "reason": "The listed objects are right (NpgsqlWalOutboxNotifier.cs:107-125, :161, :171-181), but :62 sets Pooling=false for the setup connection and :108 creates a new LogicalReplicationConnection, so every reconnect opens two new physical connections, each with its own connector and 8 KB read and write buffers; 2-4 KB understates it.",
+   "corrected": {
+    "bytesEach": "tens of KB per reconnect (two physical connections, each with about 16 KB of buffers plus connector state), plus the ~2-4 KB of library-side objects; unmeasured",
+    "confidence": "low"
+   }
+  },
+  {
+   "id": "PE-31",
+   "verdict": "confirmed",
+   "reason": "OutboxSchemaCheck is an IHostedService whose StartAsync (line 16; line 14 is the class declaration) runs CheckSchemaAsync once; nothing repeats it."
+  },
+  {
+   "id": "PE-32",
+   "verdict": "confirmed",
+   "reason": "OutboxRetryService.cs:24 and OutboxCleanupService.cs:28 each create one PeriodicTimer and one long-lived ExecuteAsync box; the cleanup loop at :31 runs once before the first tick."
+  }
+ ],
+ "missed": [
+  {
+   "id": "PE-R01",
+   "file": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/OutboxPartitioning.cs",
+   "line": 351,
+   "member": "OutboxPartitioning.MaintainAsync / EnsureAsync / InPrologueAsync / ReportHeadroomAsync / CatalogAsync / ReadNewestBoundAsync / ListAsync / GuardAsync / DetachAsync / FinishAsync",
+   "what": "Every partition-maintenance method is a plain `async ValueTask` with no pooling builder, and each one suspends on a database round trip, so each call allocates its own AsyncStateMachineBox. The tracer counted only the async-lambda boxes. Per run: MaintainAsync, EnsureAsync, InPrologueAsync (ensure), ReportHeadroomAsync, CatalogAsync<DateTime?>, ReadNewestBoundAsync, CatalogAsync<SortedDictionary>, ListAsync once or twice; plus GuardAsync, InPrologueAsync, DetachAsync and FinishAsync per candidate partition.",
+   "allocType": "AsyncStateMachineBox<TStateMachine> (non-pooled ValueTask state machines)",
+   "bytesEach": "~120-300 B each estimated, 8-9 boxes per run, about 1.2-2.5 KB per run; MaintainAsync is the largest (many hoisted locals and two enumerators)",
+   "condition": "partitioned mode, every cleanup run; more per candidate partition",
+   "frequency": "per-period",
+   "confidence": "high",
+   "pinnedBy": "none",
+   "knownBefore": "not checked",
+   "fixIdea": "Keep at a 5 minute period; a pooling builder would not help when the boxes sit unused for 5 minutes.",
+   "fixEffort": "none",
+   "evidence": "OutboxPartitioning.cs:351 `internal static async ValueTask<Maintained> MaintainAsync`, :457 CatalogAsync, :471 ListAsync, :493 EnsureAsync, :522 ReadNewestBoundAsync, :533 ReportHeadroomAsync, :542 GuardAsync, :573 DetachAsync, :593 FinishAsync, :623 InPrologueAsync: none carries [AsyncMethodBuilder], unlike NpgsqlOutboxStore.cs:313/:441.",
+   "owner": "library-code"
+  },
+  {
+   "id": "PE-R02",
+   "file": "Princz.Outbox/Outbox/BackgroundService/OutboxBackgroundService.cs",
+   "line": 185,
+   "member": "OutboxBackgroundService.RefreshOldestPendingAgeAsync -> NpgsqlOutboxStore.GetBacklogAsync",
+   "what": "The token handed to GetBacklogAsync belongs to a CancellationTokenSource created for this one call. When the driver registers a cancellation callback on it during the command, the source has no registration list and no free callback node yet, so both are allocated and then discarded with the source. A reused source (OutboxPhaseDeadline) keeps its node list across calls.",
+   "allocType": "CancellationTokenSource.Registrations + CallbackNode",
+   "bytesEach": "~130-180 B estimated",
+   "condition": "each oldest-pending refresh, if the driver registers on the token (Npgsql does for a cancellable command; not verifiable in this repository)",
+   "frequency": "per-period",
+   "confidence": "low",
+   "pinnedBy": "none",
+   "knownBefore": "no",
+   "fixIdea": "Covered by the PE-08 fix: a reused deadline source keeps its registration nodes.",
+   "fixEffort": "S",
+   "evidence": "OutboxBackgroundService.cs:181 `using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);`, :185 `store.GetBacklogAsync(limit.Token)`; NpgsqlOutboxStore.cs:303 OpenAsync(ct), :307 ExecuteReaderAsync(ct), :308 ReadAsync(ct).",
+   "owner": "runtime"
+  }
+ ],
+ "chainGaps": [
+  "OutboxBackgroundService.PollAsync -> notifier.Wake() (OutboxBackgroundService.cs:160): every 5 s the wake starts a Fresh-lane drain through OutboxPipeline.DrainAsync and the Drain class (OutboxPipeline.cs:120, :160), which on an idle pooled store pays PE-01 and PE-02 again; the chain lists PollAsync but not the drain it triggers.",
+  "OutboxBackgroundService.ExecuteAsync loop, Record and TrackStateOutage (OutboxBackgroundService.cs:27-70, :103) and OutboxWakeRelay.RunAsync/WaitAsync (OutboxBackgroundService.cs:38-51): run on every wake, not walked.",
+  "NpgsqlOutboxNotifier.SendAsync (NpgsqlOutboxNotifier.cs:138-169) and SignalNewMessages (:68-74): the NOTIFY sender loop executes a data-source command per round; not in the chain.",
+  "The local waiter behind the notifiers (_local.WaitAsync / SignalNewMessages, NpgsqlOutboxNotifier.cs:77-83, NpgsqlWalOutboxNotifier.cs:82-88): not walked.",
+  "NpgsqlWalOutboxNotifier.EnsurePublicationAsync (NpgsqlWalOutboxNotifier.cs:169-186) and the `await foreach` over StartReplication (:124-136): named in PE-30 but not in the chain; the per-replication-message path was not examined.",
+  "OutboxPartitioning.DetectAsync (called from NpgsqlOutboxStore.ModeAsync :356 on the first purge and from CheckSchemaAsync :390) and NpgsqlOutboxStore.CheckSplitSchemaAsync (:418): startup or first-run only, not walked.",
+  "EmptyOutboxReadBatch.DisposeAsync and OutboxReadDuration.Record on the empty-read path (OutboxDispatcher.cs:103-111): on every idle tick, not listed in the chain or in the no-allocation list.",
+  "NpgsqlOutboxReadBatch.SaveAsync / DisposeAsync and NpgsqlOutboxSaveCommand for a Due-lane batch that finds rows: left to the dispatcher tracer, so the non-idle retry tick is not covered here.",
+  "OutboxDispatchState.OldestPendingObserved and RecordDeadLetterCount (OutboxBackgroundService.cs:187-188): I checked them, they only write a long with Volatile and allocate nothing.",
+  "DefaultHealthCheckService.CheckHealthAsync / RunCheckAsync and the ASP.NET Core health endpoint: third-party, not in the repository, so PE-07 rests on public behaviour only."
+ ],
+ "notes": "Nothing was built or run; every verdict comes from reading the code at commit 22891ae in C:/Users/tamas/source/repos/Outbox-wt/alloc-trace. Npgsql and Microsoft.Extensions sources are not in the repository, so all third-party sizes remain estimates.\n\nResult: 29 confirmed, 3 corrected (PE-18 cached delegate, PE-27 line, PE-30 size), 1 uncertain (PE-03), none refuted. Two missed items, both small.\n\nThe tracer's no-allocation list holds for the entries I checked: ModeAsync after the first call (NpgsqlOutboxStore.cs:354-355 returns synchronously), the empty read (EmptyOutboxReadBatch.Instance, `[]` messages), OutboxPhaseDeadline when not fired, the lane store's idle tick (bounded channel TryRead/TryWrite, ValueTask.CompletedTask), OutboxDispatchState reads and writes, the purge row loop, and the gauge `[]` branches.\n\nOn an idle pooled store the only library-owned allocation per retry tick is the PE-01 box; the rest of that tick is driver work (PE-02) or possible pool misses (PE-03). PE-01 also occurs on the Fresh lane at each 5 s poll wake, so the idle total is about 1.2 boxes per second, not 1."
+}

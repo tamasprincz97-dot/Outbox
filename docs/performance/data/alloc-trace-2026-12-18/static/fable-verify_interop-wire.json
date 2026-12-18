@@ -1,0 +1,285 @@
+{
+ "verdicts": [
+  {
+   "id": "IW-01",
+   "verdict": "confirmed",
+   "reason": "TraceParentUtf8.cs:35 builds ActivityTraceId/ActivitySpanId from UTF-8, and both keep a new hex string (88 + 56 B); OutboxDispatcher.cs:123 gates call site 1 on HasListeners, MassTransitOutboxPublisher.cs:31 has no gate."
+  },
+  {
+   "id": "IW-02",
+   "verdict": "corrected",
+   "reason": "OutboxDispatcher.cs:356 passes the reused list as links, and the runtime copies it into DiagNodes only when it actually creates the Activity, so a listener that samples the span out pays nothing.",
+   "corrected": {
+    "condition": "A listener samples the batch span (result other than None) and at least one row has a valid traceparent. HasListeners alone is not enough: with every listener returning None no Activity, enumerator box or node is made.",
+    "confidence": "medium"
+   }
+  },
+  {
+   "id": "IW-03",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:92 and :106 each do new ApplicationProperties per message; the size is an estimate of AMQPNetLite internals that the repository cannot verify."
+  },
+  {
+   "id": "IW-04",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:91 calls Encoding.ASCII.GetString on the 55-byte traceparent, one 136 B string reused by the wire headers at line 102."
+  },
+  {
+   "id": "IW-05",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:69-78: the else branch runs for any wire format or IdFormat Text and formats the id (and correlation id) with ToString(\"D\"); the Uuid branch boxes the Guid in SetMessageId instead."
+  },
+  {
+   "id": "IW-06",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:59 does new Properties per message; the allocation is certain, the 100-140 B size and the possible DateTime box depend on AMQPNetLite and stay unverified."
+  },
+  {
+   "id": "IW-07",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:79 new Message, :139 new Data with new ByteBuffer, :109 new AmqpMessage, all per message; sizes are estimates."
+  },
+  {
+   "id": "IW-08",
+   "verdict": "uncertain",
+   "reason": "The four-entry case exists only for a merged format (MassTransit RawJson amqp headers MT-MessageType + MT-Activity-Id, Wolverine parent-id, plus traceparent; OutboxWireFormatBuilders.cs:70 and :163), but whether the section's map resizes from 3 to 7 depends on AMQPNetLite's Map being a default-capacity Dictionary, which is not in the repository. Amqp10MessageBenchmark.Build with a merged format on a traced row against a three-property row would decide it."
+  },
+  {
+   "id": "IW-09",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:85-87: a non-null deliverAtUnixMilliseconds takes new MessageAnnotations { [BasicType] = typeName, [DeliveryTime] = at } instead of the s_annotations entry, and the long is boxed into the map."
+  },
+  {
+   "id": "IW-10",
+   "verdict": "confirmed",
+   "reason": "Amqp10Messages.cs:141 calls content.ToArray() only when MemoryMarshal.TryGetArray fails; the envelope path passes a pooled array slice, so it never takes this branch."
+  },
+  {
+   "id": "IW-11",
+   "verdict": "confirmed",
+   "reason": "NatsOutboxPublisher.cs:235 message.Id.ToString(\"D\") runs for every message and the wire RowId header reuses the same string at line 252."
+  },
+  {
+   "id": "IW-12",
+   "verdict": "confirmed",
+   "reason": "NatsOutboxPublisher.cs:236 message.CorrelationId?.ToString(\"D\") allocates only when the row has a correlation id."
+  },
+  {
+   "id": "IW-13",
+   "verdict": "confirmed",
+   "reason": "NatsOutboxPublisher.cs:237 Encoding.ASCII.GetString on the traceparent, reused by the TraceParent wire header."
+  },
+  {
+   "id": "IW-14",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:409 Properties.MessageId = id.ToString(\"D\") on every Arm; the RowId wire header at line 446 takes the same reference."
+  },
+  {
+   "id": "IW-15",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:415 message.CorrelationId?.ToString(\"D\") per correlated message."
+  },
+  {
+   "id": "IW-16",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:422-424: only Length == Version00Length reuses _traceParent, any other length does new byte[traceParent.Length] per message."
+  },
+  {
+   "id": "IW-17",
+   "verdict": "confirmed",
+   "reason": "MassTransitOutboxPublisher.cs:34 Encoding.ASCII.GetString inside the TryParse success branch, with no listener check."
+  },
+  {
+   "id": "IW-18",
+   "verdict": "confirmed",
+   "reason": "MassTransitOutboxPublisher.cs:37 new Activity(...).SetParentId(...).Start() runs for every valid traceparent and line 40 disposes it; the Activity, its new span id string and the two Activity.Current changes are runtime costs whose sizes are estimates (the restore may cost nothing when no other AsyncLocal is set)."
+  },
+  {
+   "id": "IW-19",
+   "verdict": "confirmed",
+   "reason": "MassTransitOutboxPublisher.cs:41 new MessageIdPipe(...) per publish, a sealed class with Guid, Guid? and string fields (about 64 B) handed to endpoint.Publish."
+  },
+  {
+   "id": "IW-20",
+   "verdict": "confirmed",
+   "reason": "WolverineOutboxPublisher.cs:67 CorrelationId?.ToString(\"D\") and :71 Encoding.ASCII.GetString(TraceParent) per message under the stated conditions."
+  },
+  {
+   "id": "IW-21",
+   "verdict": "confirmed",
+   "reason": "WolverineOutboxPublisher.cs:74: the lambda captures the locals id and correlationId, so a display class and an Action<Envelope> are allocated per send. The same line also copies the payload, which the tracer missed (IW-R01)."
+  },
+  {
+   "id": "IW-22",
+   "verdict": "uncertain",
+   "reason": "KafkaOutboxPublisher.cs:396 calls Confluent's Produce with the scratch Headers, and what the client allocates per header key is not in the repository. If it does encode each key, the cost applies to the 3 to 6 base headers of every message as well, not only to wire headers. A Produce-level allocation run with 3, 6 and 9 headers would decide it."
+  },
+  {
+   "id": "IW-23",
+   "verdict": "corrected",
+   "reason": "KafkaDekafDelivery.cs:23 fixes capacity 6, but a wire row never carries content-encoding (OutboxWireFormats.cs:104 rejects any encoding), so one format reaches 8 headers, not 9, and a merged format reaches 11; whether Dekaf's Headers grows to 12 and keeps it after Clear is third-party behaviour.",
+   "corrected": {
+    "what": "Headers is created with capacity 6. A single wire format on a row with correlation id and traceparent adds 8 headers (id, type, content-type, correlation-id, traceparent plus 3 wire headers); a merged MassTransit and Wolverine format adds 11. The backing array grows once per waiter (and again after every header renewal).",
+    "condition": "Wire format with 3 headers on a row with both correlation id and traceparent (8 > 6), or a merged format. Once per waiter or pooled header set, assuming Clear keeps capacity. Capacity 8 covers single formats, 11 covers merged ones.",
+    "confidence": "medium"
+   }
+  },
+  {
+   "id": "IW-24",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:426 creates the dictionary with capacity 1 (3 buckets) for any traced row before the wire loop at :449, so only a four-entry merged format on a traced row resizes it, once per waiter; a traced merged row resizes in the same Arm, not only after an earlier plain message."
+  },
+  {
+   "id": "IW-25",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:433 allocates new byte[RoundUpToPowerOf2(Max(length, 256))] only when the waiter's buffer is missing or too short, and an envelope over 65,536 B gives a 131,072 B array above the LOH threshold."
+  },
+  {
+   "id": "IW-26",
+   "verdict": "confirmed",
+   "reason": "KafkaDelivery.cs:181 compares with != and replaces _traceParent.Value with a new array on every length change on that thread."
+  },
+  {
+   "id": "IW-27",
+   "verdict": "confirmed",
+   "reason": "RabbitMqOutboxPublisher.cs:602-604 builds one interpolated string (TimeSpan with 'g') on each IsMarked hit at :598, which TryWire reaches for every message of the marked exchange until the mark expires."
+  },
+  {
+   "id": "IW-28",
+   "verdict": "confirmed",
+   "reason": "RabbitMqOutboxPublisher.cs TryClassify: the format 404 case calls MarkMissing and Describe($\"The exchange '{exchange}' does not exist. \", ex), and the PublishReturnException case with a format calls Describe(prefix, ex) per returned message; the mark adds a dictionary node only for a new exchange key, a repeat overwrites the long in place."
+  },
+  {
+   "id": "IW-29",
+   "verdict": "confirmed",
+   "reason": "OutboxWireFormats.cs:105-107 and :109 return interpolated strings only for a row that fails the format or JSON-object check; valid rows return null."
+  },
+  {
+   "id": "IW-30",
+   "verdict": "corrected",
+   "reason": "KafkaDekafDelivery.cs:129 new KafkaDekafRecordHeaders() also resets _traceParent to [] (line 26), so the next traced record allocates a new trace array at line 52 as well.",
+   "corrected": {
+    "what": "After a failed delivery the waiter renews its header struct: new Headers(6), two byte[36], and on the next traced record a new byte[55] at line 52; with a wire format of 8 or more headers the Headers array grows again (IW-23).",
+    "bytesEach": "about 380, plus 80 for the trace array, plus the growth of IW-23 when it applies"
+   }
+  },
+  {
+   "id": "IW-31",
+   "verdict": "confirmed",
+   "reason": "OutboxWireCache.cs:55-64: only a TryGetValue miss calls _resolve (which runs create(format)) and GetOrAdd; UnknownType returns before the add and allocates nothing."
+  },
+  {
+   "id": "IW-32",
+   "verdict": "confirmed",
+   "reason": "KafkaDelivery.cs:190-192: the ConditionalWeakTable, the Headers?[8] (static lambda) and HeaderSet run only on the first use per thread, wire format and set index; HeaderSet at :213-243 allocates Headers, Header and AliasedHeader objects."
+  },
+  {
+   "id": "IW-33",
+   "verdict": "confirmed",
+   "reason": "OutboxWireFormat.cs:88 builds _middle in the constructor, the builders' Set(() => ...) closures run at registration, and OutboxWireText.cs:16 and :35 fill their caches with static lambdas once per type id."
+  }
+ ],
+ "missed": [
+  {
+   "id": "IW-R01",
+   "file": "Princz.Outbox.Transport.Wolverine/Outbox/BackgroundService/WolverineOutboxPublisher.cs",
+   "line": 74,
+   "member": "WolverineOutboxPublisher.SendRaw",
+   "what": "message.Content.ToArray() copies the whole stored payload into a new array for every send, because Wolverine keeps the body after the batch slab is reused.",
+   "allocType": "byte[] (payload)",
+   "bytesEach": "24 + payload length; LOH from 85,000 B",
+   "condition": "Every message sent through the Wolverine publisher.",
+   "pinnedBy": "none",
+   "knownBefore": "The code comment at lines 72-73 says Wolverine owns the payload; no size is recorded in what was read.",
+   "fixIdea": "None while SendRawMessageAsync takes a byte[] it may keep past the await. It is the largest per-message allocation on this path and belongs in the list.",
+   "fixEffort": "none",
+   "evidence": "WolverineOutboxPublisher.cs:74: route.Endpoint.SendRawMessageAsync(message.Content.ToArray(), type, envelope => ...)",
+   "frequency": "per-message",
+   "confidence": "high",
+   "owner": "library-code"
+  },
+  {
+   "id": "IW-R02",
+   "file": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs",
+   "line": 24,
+   "member": "MassTransitOutboxPublisher.PublishAsync",
+   "what": "Every message is deserialized back into its CLR object before MassTransit serializes it again, so the whole object graph (object, strings, collections) is allocated per message.",
+   "allocType": "deserialized message object graph",
+   "bytesEach": "depends on the message type, typically 1 to 3 times the payload size for JSON",
+   "condition": "Every message sent through the MassTransit publisher.",
+   "pinnedBy": "none",
+   "knownBefore": "By design (the class summary says it keeps MassTransit's own serialization); no cost is recorded in what was read.",
+   "fixIdea": "None on this publisher. The RabbitMQ publisher with the MassTransit wire format is the path that avoids it.",
+   "fixEffort": "none",
+   "evidence": "MassTransitOutboxPublisher.cs:24: var payload = serializer.DeserializeMemory(message.Content, type, message.Format, message.Encoding)",
+   "frequency": "per-message",
+   "confidence": "high",
+   "owner": "library-code"
+  },
+  {
+   "id": "IW-R03",
+   "file": "Princz.Outbox.Transport.Wolverine/Outbox/BackgroundService/WolverineOutboxPublisher.cs",
+   "line": 46,
+   "member": "WolverineOutboxPublisher.PublishAsync",
+   "what": "When the token can be canceled and the send has not completed, pending.WaitAsync(ct) allocates one cancellation promise per message.",
+   "allocType": "Task WaitAsync promise",
+   "bytesEach": "104 (the code comment's N23 figure)",
+   "condition": "ct.CanBeCanceled and the send is still pending, which is the normal dispatcher case.",
+   "pinnedBy": "none found",
+   "knownBefore": "Yes, the code comment at lines 37-38 cites N23: 104 B.",
+   "fixIdea": "None needed; already the cheaper of the two measured options.",
+   "fixEffort": "none",
+   "evidence": "WolverineOutboxPublisher.cs:45-46: pending = send.AsTask(); await pending.WaitAsync(ct);",
+   "frequency": "per-message",
+   "confidence": "medium",
+   "owner": "library-code"
+  },
+  {
+   "id": "IW-R04",
+   "file": "Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs",
+   "line": 356,
+   "member": "OutboxDispatcher.StartBatchActivity",
+   "what": "The batch Activity itself, with its new trace id and span id hex strings, is allocated once per dispatched batch when a listener samples it. The tracer folded it into IW-02's arithmetic without listing it.",
+   "allocType": "Activity + 2 id strings (plus tags and events when IsAllDataRequested)",
+   "bytesEach": "about 400-500",
+   "condition": "Outbox ActivitySource has a listener that samples the batch span.",
+   "pinnedBy": "OutboxDispatcherAllocationTests.WarmTracedDispatch_ReusesTheListOfLinks (inside its upper bound, per the tracer)",
+   "knownBefore": "Inside the measured total only.",
+   "fixIdea": "None; this is the span.",
+   "fixEffort": "none",
+   "evidence": "OutboxDispatcher.cs:356-357: OutboxInstrumentation.ActivitySource.StartActivity(BatchSpanName, ActivityKind.Producer, parentContext: default, tags: null, links: ...)",
+   "frequency": "per-batch",
+   "confidence": "medium",
+   "owner": "runtime"
+  },
+  {
+   "id": "IW-R05",
+   "file": "Princz.Outbox.Transport.Nats/Outbox/BackgroundService/NatsOutboxPublisher.cs",
+   "line": 205,
+   "member": "NatsOutboxPublisher.SendAsync",
+   "what": "A new NatsHeaders is created whenever the reuse queue is empty, so the pool grows to the highest number of concurrent sends; each instance then grows its dictionary on first fill (6 base entries, up to 9 with a wire format).",
+   "allocType": "NatsHeaders + dictionary buckets and entries",
+   "bytesEach": "about 300-600 per instance",
+   "condition": "Once per concurrent-send high-water mark; not per message when warm.",
+   "pinnedBy": "I06 measures a warm instance only (per the tracer).",
+   "knownBefore": "Not stated in what was read.",
+   "fixIdea": "None needed.",
+   "fixEffort": "none",
+   "evidence": "NatsOutboxPublisher.cs:205: var headers = _headers.TryDequeue(out var reused) ? reused : new NatsHeaders();",
+   "frequency": "per-connection",
+   "confidence": "medium",
+   "owner": "library-code"
+  }
+ ],
+ "chainGaps": [
+  "MassTransitOutboxPublisher.PublishAsync line 24: serializer.DeserializeMemory, and line 41: endpoint.Publish (MassTransit's send pipeline, re-serialization and returned Task) are not in the chain.",
+  "WolverineOutboxPublisher.PublishAsync lines 36-46 (AsTask and WaitAsync) and route.Endpoint.SendRawMessageAsync itself, plus WolverineOutboxGuard.RestoreStoredParent.ApplyCorrelation, which reads the thread-static parent set at SendRaw line 71.",
+  "RabbitMqConfirmedChannel.TrySend and the client's BasicPublishAsync between RabbitMqOutboxPublisher.PublishAsync and ConfirmWaiter.Arm: the client encodes the header dictionary and strings there; also waiter.WaitAsync.",
+  "RabbitMqAmqp10OutboxPublisher.Send lines 570 and 576: the _send delegate (AmqpPublisher.PublishAsync, Task<PublishResult>, and the client's encode, which release-notes.md puts at the payload plus about 1.4 KB) follows Amqp10Messages.Create and is not walked.",
+  "Confluent Producer.Produce internals after KafkaMessageScratch.Fill (header marshalling, delivery handler wrapper, delivery report objects), and the Dekaf producer call after KafkaDekafRecordHeaders.Fill.",
+  "NatsOutboxPublisher.SendAsync line 209: _connection.RequestAsync (reply message, PubAck deserialization) and Classify(reply), whose refusal text at line 268 is an interpolated string per refused message.",
+  "OutboxWireText.ContentType with a custom format calls the host's serializer.GetContentType(format) per message (OutboxWireText.cs:50, reached from RabbitMqOutboxPublisher.ContentTypeOf and Amqp10Messages.ContentType); a host implementation that builds a string there allocates per message.",
+  "OutboxDispatcher.StopBatchActivity and the tag and event writes after StartBatchActivity line 365 (IsAllDataRequested branch) are not walked."
+ ],
+ "notes": "Read-only review against the source at the given worktree; nothing was built or run. All cited lines were opened and match, except IW-28's lines 654 and 675, which I matched by content only. Third-party internals (AMQPNetLite, Confluent.Kafka, Dekaf, RabbitMQ.Client, MassTransit, Wolverine) are not in the repository, so IW-08 and IW-22 stay uncertain and the sizes in IW-03, IW-06, IW-07, IW-09, IW-18 and IW-23 are estimates. Header counts per format, read from OutboxWireFormatBuilders.cs: MassTransit AMQP is MT-Activity-Id, plus MT-MessageType with RawJson; MassTransit Kafka is MessageId, CorrelationId, MT-Activity-Id; Wolverine native AMQP is parent-id only; Wolverine native Kafka and NATS are message-type, id, parent-id. I did not check whether Merge accepts the MassTransit RawJson plus Wolverine native pair that IW-08 and IW-24 rely on. The tracer's non-allocating list holds for what I read: static lambdas on every GetOrAdd, struct headers and results, and reference-only header value switches in ConfirmWaiter.Arm. Two small once-per-waiter arrays are unlisted and not worth findings: RabbitMqConfirmedChannel.cs:423 (byte[55] per waiter) and KafkaDekafDelivery.cs:52 (byte[55] per header set)."
+}

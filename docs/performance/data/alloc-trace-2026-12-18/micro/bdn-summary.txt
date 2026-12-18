@@ -1,0 +1,485 @@
+// Benchmark: I01_MassTransitEnvelopeWrite.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Bytes=256, Round=1]
+// Benchmark: I01_MassTransitEnvelopeWrite.Envelope: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Bytes=256, Round=1]
+// Benchmark: I01_MassTransitEnvelopeWrite.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Bytes=4096, Round=1]
+// Benchmark: I01_MassTransitEnvelopeWrite.Envelope: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Bytes=4096, Round=1]
+// * Summary *
+| Method   | Bytes | Round | Mean      | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|--------- |------ |------ |----------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control  | 256   | 1     |  9.600 us |  5.477 us | 0.3002 us |  1.00 |    0.04 |         - |          NA |
+| Envelope | 256   | 1     | 28.136 us |  3.406 us | 0.1867 us |  2.93 |    0.08 |         - |          NA |
+|          |       |       |           |           |           |       |         |           |             |
+| Control  | 4096  | 1     | 31.639 us | 13.463 us | 0.7380 us |  1.00 |    0.03 |         - |          NA |
+| Envelope | 4096  | 1     | 57.182 us |  4.335 us | 0.2376 us |  1.81 |    0.04 |         - |          NA |
+Run time: 00:00:28 (28.8 sec), executed benchmarks: 4
+// Benchmark: I02_FormattedPublishSetup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: I02_FormattedPublishSetup.WolverineNative: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method          | Round | Mean     | Error     | StdDev   | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|---------------- |------ |---------:|----------:|---------:|------:|--------:|-------:|----------:|------------:|
+| Control         | 1     | 28.69 us | 17.558 us | 0.962 us |  1.00 |    0.04 | 5.8594 |     96 KB |        1.00 |
+| WolverineNative | 1     | 31.88 us |  3.016 us | 0.165 us |  1.11 |    0.03 | 5.8594 |     96 KB |        1.00 |
+Run time: 00:00:14 (14.3 sec), executed benchmarks: 2
+// Benchmark: I03_Amqp10WireFormat.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: I03_Amqp10WireFormat.WolverineNative: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method          | Round | Mean     | Error     | StdDev   | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|---------------- |------ |---------:|----------:|---------:|------:|--------:|-------:|----------:|------------:|
+| Control         | 1     | 109.0 ns | 184.60 ns | 10.12 ns |  1.01 |    0.11 | 0.0550 |     920 B |        1.00 |
+| WolverineNative | 1     | 121.5 ns |  32.57 ns |  1.79 ns |  1.12 |    0.09 | 0.0548 |     920 B |        1.00 |
+Run time: 00:00:14 (14.41 sec), executed benchmarks: 2
+// Benchmark: I04_ConfluentWireFormat.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: I04_ConfluentWireFormat.MassTransit: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method      | Round | Mean     | Error    | StdDev   | Ratio | RatioSD | Allocated | Alloc Ratio |
+|------------ |------ |---------:|---------:|---------:|------:|--------:|----------:|------------:|
+| Control     | 1     | 14.68 ns | 10.23 ns | 0.561 ns |  1.00 |    0.05 |         - |          NA |
+| MassTransit | 1     | 21.32 ns | 10.48 ns | 0.574 ns |  1.45 |    0.06 |         - |          NA |
+Run time: 00:00:15 (15.82 sec), executed benchmarks: 2
+// Benchmark: I05_DekafWireFormat.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: I05_DekafWireFormat.MassTransit: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method      | Round | Mean     | Error    | StdDev   | Ratio | RatioSD | Allocated | Alloc Ratio |
+|------------ |------ |---------:|---------:|---------:|------:|--------:|----------:|------------:|
+| Control     | 1     | 33.03 ns | 5.440 ns | 0.298 ns |  1.00 |    0.01 |         - |          NA |
+| MassTransit | 1     | 41.03 ns | 8.444 ns | 0.463 ns |  1.24 |    0.02 |         - |          NA |
+Run time: 00:00:14 (14.63 sec), executed benchmarks: 2
+// Benchmark: I06_NatsWireFormat.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: I06_NatsWireFormat.WolverineNative: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method          | Round | Mean     | Error     | StdDev   | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|---------------- |------ |---------:|----------:|---------:|------:|--------:|-------:|----------:|------------:|
+| Control         | 1     | 73.92 ns | 137.11 ns | 7.515 ns |  1.01 |    0.12 | 0.0196 |     328 B |        1.00 |
+| WolverineNative | 1     | 95.47 ns |  21.23 ns | 1.164 ns |  1.30 |    0.11 | 0.0196 |     328 B |        1.00 |
+Run time: 00:00:15 (15.08 sec), executed benchmarks: 2
+// Benchmark: M01_BatchIdRead.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M01_BatchIdRead.GetId: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method  | Round | Mean     | Error    | StdDev   | Ratio | RatioSD | Allocated | Alloc Ratio |
+|-------- |------ |---------:|---------:|---------:|------:|--------:|----------:|------------:|
+| Control | 1     | 911.6 ns | 251.3 ns | 13.77 ns |  1.00 |    0.02 |         - |          NA |
+| GetId   | 1     | 705.7 ns | 186.8 ns | 10.24 ns |  0.77 |    0.01 |         - |          NA |
+Run time: 00:00:16 (16.25 sec), executed benchmarks: 2
+// Benchmark: M02_UuidTimestamp.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M02_UuidTimestamp.InlineArray: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M02_UuidTimestamp.DirectRead: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method      | Round | Mean       | Error     | StdDev   | Ratio | Allocated | Alloc Ratio |
+|------------ |------ |-----------:|----------:|---------:|------:|----------:|------------:|
+| Control     | 1     | 4,116.0 ns | 793.16 ns | 43.48 ns |  1.00 |         - |          NA |
+| InlineArray | 1     |   422.7 ns | 100.58 ns |  5.51 ns |  0.10 |         - |          NA |
+| DirectRead  | 1     |   331.7 ns |  52.92 ns |  2.90 ns |  0.08 |         - |          NA |
+Run time: 00:00:20 (20.43 sec), executed benchmarks: 3
+// Benchmark: M03_WaiterArrayWindow.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M03_WaiterArrayWindow.WindowSized: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M03_WaiterArrayWindow.WindowMasked: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M03_WaiterArrayWindow.ClearLiveOnly: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method        | Round | Mean     | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|-------------- |------ |---------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control       | 1     | 1.988 us | 0.3338 us | 0.0183 us |  1.00 |    0.01 |         - |          NA |
+| WindowSized   | 1     | 1.902 us | 0.7371 us | 0.0404 us |  0.96 |    0.02 |         - |          NA |
+| WindowMasked  | 1     | 2.706 us | 7.2497 us | 0.3974 us |  1.36 |    0.17 |         - |          NA |
+| ClearLiveOnly | 1     | 1.995 us | 2.0855 us | 0.1143 us |  1.00 |    0.05 |         - |          NA |
+Run time: 00:00:30 (30.49 sec), executed benchmarks: 4
+// Benchmark: M04_PackedPublishResult.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M04_PackedPublishResult.Packed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method  | Round | Mean     | Error     | StdDev    | Ratio | Allocated | Alloc Ratio |
+|-------- |------ |---------:|----------:|----------:|------:|----------:|------------:|
+| Control | 1     | 1.266 us | 0.1720 us | 0.0094 us |  1.00 |         - |          NA |
+| Packed  | 1     | 1.170 us | 0.0871 us | 0.0048 us |  0.92 |         - |          NA |
+Run time: 00:00:12 (12.37 sec), executed benchmarks: 2
+// Benchmark: M05_InsertHolders.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M05_InsertHolders.InlineHolders: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method        | Round | Mean     | Error    | StdDev  | Ratio | Allocated | Alloc Ratio |
+|-------------- |------ |---------:|---------:|--------:|------:|----------:|------------:|
+| Control       | 1     | 708.9 ns | 85.02 ns | 4.66 ns |  1.00 |         - |          NA |
+| InlineHolders | 1     | 583.3 ns | 52.59 ns | 2.88 ns |  0.82 |         - |          NA |
+Run time: 00:00:13 (13.1 sec), executed benchmarks: 2
+// Benchmark: M06_RefReadonlyEnumeration.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M06_RefReadonlyEnumeration.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M06_RefReadonlyEnumeration.RefReadonly: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method       | Round | Mean     | Error     | StdDev   | Ratio | RatioSD | Allocated | Alloc Ratio |
+|------------- |------ |---------:|----------:|---------:|------:|--------:|----------:|------------:|
+| Control      | 1     | 463.1 ns |   5.88 ns |  0.32 ns |  1.00 |    0.00 |         - |          NA |
+| ControlAgain | 1     | 488.5 ns | 117.91 ns |  6.46 ns |  1.05 |    0.01 |         - |          NA |
+| RefReadonly  | 1     | 483.2 ns | 542.46 ns | 29.73 ns |  1.04 |    0.06 |         - |          NA |
+Run time: 00:00:19 (19.35 sec), executed benchmarks: 3
+// Benchmark: M07_DescriptorLayout.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M07_DescriptorLayout.Sequential: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method     | Round | Mean     | Error     | StdDev    | Ratio | Allocated | Alloc Ratio |
+|----------- |------ |---------:|----------:|----------:|------:|----------:|------------:|
+| Control    | 1     | 5.057 us | 0.9140 us | 0.0501 us |  1.00 |         - |          NA |
+| Sequential | 1     | 4.614 us | 0.5820 us | 0.0319 us |  0.91 |         - |          NA |
+Run time: 00:00:11 (11.77 sec), executed benchmarks: 2
+// Benchmark: M08_PurgeUuidOrder.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M08_PurgeUuidOrder.CompareTo: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method    | Round | Mean       | Error    | StdDev   | Ratio | Allocated | Alloc Ratio |
+|---------- |------ |-----------:|---------:|---------:|------:|----------:|------------:|
+| Control   | 1     | 7,303.2 ns | 680.0 ns | 37.27 ns |  1.00 |         - |          NA |
+| CompareTo | 1     |   765.4 ns | 105.9 ns |  5.80 ns |  0.10 |         - |          NA |
+Run time: 00:00:16 (16.45 sec), executed benchmarks: 2
+// Benchmark: M10_FailedRowFetch.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M10_FailedRowFetch.FetchOnce: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method    | Round | Mean      | Error    | StdDev    | Ratio | Allocated | Alloc Ratio |
+|---------- |------ |----------:|---------:|----------:|------:|----------:|------------:|
+| Control   | 1     | 11.812 us | 1.202 us | 0.0659 us |  1.00 |         - |          NA |
+| FetchOnce | 1     |  9.645 us | 2.507 us | 0.1374 us |  0.82 |         - |          NA |
+Run time: 00:00:13 (13.15 sec), executed benchmarks: 2
+// Benchmark: M11_HeaderStateEmbedding.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M11_HeaderStateEmbedding.Embedded: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method   | Round | Mean     | Error     | StdDev   | Ratio | RatioSD | Gen0   | Gen1   | Allocated | Alloc Ratio |
+|--------- |------ |---------:|----------:|---------:|------:|--------:|-------:|-------:|----------:|------------:|
+| Control  | 1     | 442.2 ns |  49.34 ns |  2.70 ns |  1.00 |    0.01 | 0.2446 | 0.0038 |      4 KB |        1.00 |
+| Embedded | 1     | 277.4 ns | 272.40 ns | 14.93 ns |  0.63 |    0.03 | 0.1526 | 0.0014 |    2.5 KB |        0.62 |
+Run time: 00:00:14 (14.44 sec), executed benchmarks: 2
+// Benchmark: M12_IdleCapBookkeeping.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M12_IdleCapBookkeeping.CappedAndTracked: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method           | Round | Mean     | Error    | StdDev   | Ratio | Allocated | Alloc Ratio |
+|----------------- |------ |---------:|---------:|---------:|------:|----------:|------------:|
+| Control          | 1     | 20.69 us | 2.543 us | 0.139 us |  1.00 |         - |          NA |
+| CappedAndTracked | 1     | 25.68 us | 4.376 us | 0.240 us |  1.24 |         - |          NA |
+Run time: 00:00:14 (14.13 sec), executed benchmarks: 2
+// Benchmark: M13_ChannelSlots.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M13_ChannelSlots.ValueSlots: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method     | Round | Mean     | Error    | StdDev  | Ratio | Allocated | Alloc Ratio |
+|----------- |------ |---------:|---------:|--------:|------:|----------:|------------:|
+| Control    | 1     | 743.5 ns | 47.88 ns | 2.62 ns |  1.00 |         - |          NA |
+| ValueSlots | 1     | 744.8 ns | 17.85 ns | 0.98 ns |  1.00 |         - |          NA |
+Run time: 00:00:14 (14.7 sec), executed benchmarks: 2
+// Benchmark: M14_PendingEventEntries.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M14_PendingEventEntries.ValueEntries: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method       | Round | Mean      | Error      | StdDev   | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|------------- |------ |----------:|-----------:|---------:|------:|--------:|-------:|----------:|------------:|
+| Control      | 1     | 108.73 ns | 110.904 ns | 6.079 ns |  1.00 |    0.07 | 0.0535 |     896 B |        1.00 |
+| ValueEntries | 1     |  45.82 ns |   8.582 ns | 0.470 ns |  0.42 |    0.02 |      - |         - |        0.00 |
+Run time: 00:00:15 (15.02 sec), executed benchmarks: 2
+// Benchmark: M15_DeadLetterRows.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M15_DeadLetterRows.ValueRows: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M15_DeadLetterRows.Presized: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method    | Round | Mean      | Error    | StdDev    | Ratio | RatioSD | Gen0   | Gen1   | Allocated | Alloc Ratio |
+|---------- |------ |----------:|---------:|----------:|------:|--------:|-------:|-------:|----------:|------------:|
+| Control   | 1     | 12.934 us | 4.224 us | 0.2315 us |  1.00 |    0.02 | 7.8430 | 2.6093 | 128.21 KB |        1.00 |
+| ValueRows | 1     |  9.823 us | 7.681 us | 0.4210 us |  0.76 |    0.03 | 8.3313 | 2.0752 | 136.09 KB |        1.06 |
+| Presized  | 1     |  9.306 us | 1.077 us | 0.0590 us |  0.72 |    0.01 | 7.7057 | 2.5482 |  126.1 KB |        0.98 |
+Run time: 00:00:19 (19.89 sec), executed benchmarks: 3
+// Benchmark: M16_PartitionPairs.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M16_PartitionPairs.ValuesWithWriteBack: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method              | Round | Mean     | Error    | StdDev  | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|-------------------- |------ |---------:|---------:|--------:|------:|--------:|-------:|----------:|------------:|
+| Control             | 1     | 222.0 ns | 99.07 ns | 5.43 ns |  1.00 |    0.03 | 0.0486 |     816 B |        1.00 |
+| ValuesWithWriteBack | 1     | 366.1 ns | 82.50 ns | 4.52 ns |  1.65 |    0.04 | 0.0482 |     808 B |        0.99 |
+Run time: 00:00:16 (16.29 sec), executed benchmarks: 2
+// Benchmark: M18_SkipInit.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M18_SkipInit.SkipInit: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method   | Round | Mean     | Error    | StdDev  | Ratio | Allocated | Alloc Ratio |
+|--------- |------ |---------:|---------:|--------:|------:|----------:|------------:|
+| Control  | 1     | 424.0 ns | 65.47 ns | 3.59 ns |  1.00 |         - |          NA |
+| SkipInit | 1     | 420.0 ns | 63.39 ns | 3.47 ns |  0.99 |         - |          NA |
+Run time: 00:00:16 (16.87 sec), executed benchmarks: 2
+// Benchmark: M19_ForcedInlining.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M19_ForcedInlining.Forced: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M19_ForcedInlining.Blocked: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method  | Round | Mean       | Error      | StdDev   | Ratio | RatioSD | Allocated | Alloc Ratio |
+|-------- |------ |-----------:|-----------:|---------:|------:|--------:|----------:|------------:|
+| Control | 1     |   421.7 ns |   239.9 ns | 13.15 ns |  1.00 |    0.04 |         - |          NA |
+| Forced  | 1     |   408.9 ns |   163.4 ns |  8.96 ns |  0.97 |    0.03 |         - |          NA |
+| Blocked | 1     | 5,442.5 ns | 1,405.5 ns | 77.04 ns | 12.92 |    0.38 |         - |          NA |
+Run time: 00:00:23 (23.17 sec), executed benchmarks: 3
+// Benchmark: M20_NullableDurationRetry.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M20_NullableDurationRetry.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M20_NullableDurationRetry.Packed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method       | Round | Mean     | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|------------- |------ |---------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control      | 1     | 1.791 us | 0.0378 us | 0.0021 us |  1.00 |    0.00 |         - |          NA |
+| ControlAgain | 1     | 1.843 us | 0.2862 us | 0.0157 us |  1.03 |    0.01 |         - |          NA |
+| Packed       | 1     | 1.764 us | 1.5191 us | 0.0833 us |  0.99 |    0.04 |         - |          NA |
+Run time: 00:00:26 (26.64 sec), executed benchmarks: 3
+// Benchmark: M21_IdSearch.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M21_IdSearch.SpanIndexOf: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M21_IdSearch.CopyThenIndexOf: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M21_IdSearch.Vector128Compare: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method           | Round | Mean     | Error    | StdDev  | Ratio | Allocated | Alloc Ratio |
+|----------------- |------ |---------:|---------:|--------:|------:|----------:|------------:|
+| Control          | 1     | 389.0 ns | 23.01 ns | 1.26 ns |  1.00 |         - |          NA |
+| SpanIndexOf      | 1     | 319.6 ns | 33.31 ns | 1.83 ns |  0.82 |         - |          NA |
+| CopyThenIndexOf  | 1     | 347.3 ns | 39.42 ns | 2.16 ns |  0.89 |         - |          NA |
+| Vector128Compare | 1     | 352.8 ns | 76.50 ns | 4.19 ns |  0.91 |         - |          NA |
+Run time: 00:00:30 (30.48 sec), executed benchmarks: 4
+// Benchmark: M22_UlidGeneration.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M22_UlidGeneration.MonotonicIncrement: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M22_UlidGeneration.MonotonicRandom: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method             | Round | Mean     | Error    | StdDev   | Ratio | Allocated | Alloc Ratio |
+|------------------- |------ |---------:|---------:|---------:|------:|----------:|------------:|
+| Control            | 1     | 25.36 us | 1.384 us | 0.076 us |  1.00 |         - |          NA |
+| MonotonicIncrement | 1     | 24.97 us | 0.519 us | 0.028 us |  0.98 |         - |          NA |
+| MonotonicRandom    | 1     | 31.43 us | 5.471 us | 0.300 us |  1.24 |         - |          NA |
+Run time: 00:00:24 (24.68 sec), executed benchmarks: 3
+// Benchmark: M23_DispatcherIdRead.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M23_DispatcherIdRead.IdPerRow: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M23_DispatcherIdRead.BulkIds: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method   | Round | Mean       | Error      | StdDev   | Ratio | Allocated | Alloc Ratio |
+|--------- |------ |-----------:|-----------:|---------:|------:|----------:|------------:|
+| Control  | 1     | 7,323.1 ns | 1,287.6 ns | 70.58 ns |  1.00 |         - |          NA |
+| IdPerRow | 1     |   943.6 ns |   405.6 ns | 22.23 ns |  0.13 |         - |          NA |
+| BulkIds  | 1     |   991.4 ns |   709.4 ns | 38.88 ns |  0.14 |         - |          NA |
+Run time: 00:00:19 (19.07 sec), executed benchmarks: 3
+// Benchmark: M24_SplitAppendResult.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: M24_SplitAppendResult.OutValues: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method    | Round | Mean     | Error     | StdDev    | Ratio | Allocated | Alloc Ratio |
+|---------- |------ |---------:|----------:|----------:|------:|----------:|------------:|
+| Control   | 1     | 1.461 us | 0.1510 us | 0.0083 us |  1.00 |         - |          NA |
+| OutValues | 1     | 1.460 us | 0.3847 us | 0.0211 us |  1.00 |         - |          NA |
+Run time: 00:00:14 (14.53 sec), executed benchmarks: 2
+// Benchmark: N02_BulkIdCopy.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: N02_BulkIdCopy.BulkCopy: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method   | Round | Mean     | Error    | StdDev   | Ratio | Allocated | Alloc Ratio |
+|--------- |------ |---------:|---------:|---------:|------:|----------:|------------:|
+| Control  | 1     | 48.64 ns | 9.110 ns | 0.499 ns |  1.00 |         - |          NA |
+| BulkCopy | 1     | 20.29 ns | 4.539 ns | 0.249 ns |  0.42 |         - |          NA |
+Run time: 00:00:13 (13.97 sec), executed benchmarks: 2
+// Benchmark: N03_ClearUsedOutcomes.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1, Round=1]
+// Benchmark: N03_ClearUsedOutcomes.ClearUsed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=1, Round=1]
+// Benchmark: N03_ClearUsedOutcomes.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=100, Round=1]
+// Benchmark: N03_ClearUsedOutcomes.ClearUsed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Count=100, Round=1]
+// * Summary *
+| Method    | Count | Round | Mean      | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|---------- |------ |------ |----------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control   | 1     | 1     |  8.407 ns |  1.386 ns | 0.0760 ns |  1.00 |    0.01 |         - |          NA |
+| ClearUsed | 1     | 1     |  4.887 ns |  2.598 ns | 0.1424 ns |  0.58 |    0.02 |         - |          NA |
+|           |       |       |           |           |           |       |         |           |             |
+| Control   | 100   | 1     | 75.669 ns | 12.802 ns | 0.7017 ns |  1.00 |    0.01 |         - |          NA |
+| ClearUsed | 100   | 1     | 68.480 ns | 10.328 ns | 0.5661 ns |  0.91 |    0.01 |         - |          NA |
+Run time: 00:00:23 (23.13 sec), executed benchmarks: 4
+// Benchmark: N22_PerTypeSerializerWrite.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: N22_PerTypeSerializerWrite.Selector: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method   | Round | Mean     | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|--------- |------ |---------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control  | 1     | 7.608 us | 9.3948 us | 0.5150 us |  1.00 |    0.08 |         - |          NA |
+| Selector | 1     | 7.565 us | 0.6814 us | 0.0374 us |  1.00 |    0.06 |         - |          NA |
+Run time: 00:00:15 (15.56 sec), executed benchmarks: 2
+// Benchmark: N23_WolverineSendWait.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: N23_WolverineSendWait.WhenAny: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// Benchmark: N23_WolverineSendWait.NoToken: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Round=1]
+// * Summary *
+| Method  | Round | Mean      | Error     | StdDev   | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|-------- |------ |----------:|----------:|---------:|------:|--------:|-------:|----------:|------------:|
+| Control | 1     |  42.36 ns | 19.735 ns | 1.082 ns |  1.00 |    0.03 | 0.0114 |     192 B |        1.00 |
+| WhenAny | 1     | 181.88 ns | 28.170 ns | 1.544 ns |  4.30 |    0.10 | 0.0238 |     400 B |        2.08 |
+| NoToken | 1     |  11.49 ns |  2.407 ns | 0.132 ns |  0.27 |    0.01 | 0.0053 |      88 B |        0.46 |
+Run time: 00:00:20 (20.98 sec), executed benchmarks: 3
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Alternating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Alternating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Alternating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Burst, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Burst, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Burst, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Fixed, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Fixed, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Fixed, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Jitter, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Jitter, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Jitter, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=LargeBetween, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=LargeBetween, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=LargeBetween, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Rotating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Rotating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Rotating, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Skewed, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.Alternate: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Skewed, Round=1]
+// Benchmark: N24_KafkaPayloadReuse.AlternateOff: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Stream=Skewed, Round=1]
+// * Summary *
+| Method       | Stream       | Round | Mean      | Error      | StdDev    | Ratio | RatioSD | Gen0     | Gen1    | Allocated | Alloc Ratio |
+|------------- |------------- |------ |----------:|-----------:|----------:|------:|--------:|---------:|--------:|----------:|------------:|
+| Control      | Alternating  | 1     |  47.57 us |   7.726 us |  0.423 us |  1.00 |    0.01 |  79.7729 |  0.6104 | 1335296 B |        1.00 |
+| Alternate    | Alternating  | 1     |  12.80 us |   7.602 us |  0.417 us |  0.27 |    0.01 |        - |       - |         - |        0.00 |
+| AlternateOff | Alternating  | 1     |  48.31 us |  28.311 us |  1.552 us |  1.02 |    0.03 |  79.7729 |  0.6104 | 1335296 B |        1.00 |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | Burst        | 1     |  18.75 us |   1.133 us |  0.062 us |  1.00 |    0.00 |  10.0098 |  0.0305 |  167936 B |        1.00 |
+| Alternate    | Burst        | 1     |  21.02 us |  57.448 us |  3.149 us |  1.12 |    0.15 |   6.5613 |  0.0610 |  110048 B |        0.66 |
+| AlternateOff | Burst        | 1     |  24.79 us |   1.799 us |  0.099 us |  1.32 |    0.01 |  10.0098 |  0.0305 |  167936 B |        1.00 |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | Fixed        | 1     |  14.11 us |   1.747 us |  0.096 us |  1.00 |    0.01 |        - |       - |         - |          NA |
+| Alternate    | Fixed        | 1     |  12.95 us |  11.982 us |  0.657 us |  0.92 |    0.04 |        - |       - |         - |          NA |
+| AlternateOff | Fixed        | 1     |  14.48 us |   5.823 us |  0.319 us |  1.03 |    0.02 |        - |       - |         - |          NA |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | Jitter       | 1     |  51.76 us |  56.345 us |  3.088 us |  1.00 |    0.07 |  62.7441 |  0.1831 | 1050016 B |        1.00 |
+| Alternate    | Jitter       | 1     |  53.19 us |  17.906 us |  0.981 us |  1.03 |    0.06 |  62.4390 |  0.4272 | 1044888 B |        1.00 |
+| AlternateOff | Jitter       | 1     |  58.87 us |  95.600 us |  5.240 us |  1.14 |    0.11 |  62.7441 |  0.1831 | 1050016 B |        1.00 |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | LargeBetween | 1     | 220.99 us | 208.541 us | 11.431 us |  1.00 |    0.06 | 525.6348 | 65.6738 | 8800256 B |        1.00 |
+| Alternate    | LargeBetween | 1     | 221.50 us | 225.755 us | 12.374 us |  1.00 |    0.07 | 512.9395 | 63.9648 | 8597504 B |        0.98 |
+| AlternateOff | LargeBetween | 1     | 220.94 us | 166.335 us |  9.117 us |  1.00 |    0.06 | 525.6348 | 65.6738 | 8800256 B |        1.00 |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | Rotating     | 1     |  51.78 us |  25.885 us |  1.419 us |  1.00 |    0.03 |  74.4629 |  0.4272 | 1246696 B |        1.00 |
+| Alternate    | Rotating     | 1     |  53.64 us |  41.162 us |  2.256 us |  1.04 |    0.05 |  74.4629 |  0.6104 | 1246696 B |        1.00 |
+| AlternateOff | Rotating     | 1     |  51.49 us |  10.530 us |  0.577 us |  0.99 |    0.03 |  74.4629 |  0.4272 | 1246696 B |        1.00 |
+|              |              |       |           |            |           |       |         |          |         |           |             |
+| Control      | Skewed       | 1     |  23.89 us |   2.256 us |  0.124 us |  1.00 |    0.01 |  15.1062 |  0.0610 |  253096 B |        1.00 |
+| Alternate    | Skewed       | 1     |  21.71 us |  24.757 us |  1.357 us |  0.91 |    0.05 |  11.6272 |  0.0610 |  194480 B |        0.77 |
+| AlternateOff | Skewed       | 1     |  20.96 us |   7.738 us |  0.424 us |  0.88 |    0.02 |  15.1062 |  0.0610 |  253096 B |        1.00 |
+Run time: 00:02:42 (162.63 sec), executed benchmarks: 21
+// Benchmark: N27_SignalDuringRelayedDrain.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=1, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.Relayed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=1, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=1, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=4, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.Relayed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=4, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=4, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=16, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.Relayed: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=16, Round=1]
+// Benchmark: N27_SignalDuringRelayedDrain.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Threads=16, Round=1]
+// * Summary *
+| Method       | Threads | Round | Mean           | Error         | StdDev       | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|------------- |-------- |------ |---------------:|--------------:|-------------:|------:|--------:|-------:|----------:|------------:|
+| Control      | 1       | 1     |       202.9 ns |      61.35 ns |      3.36 ns |  1.00 |    0.02 |      - |         - |          NA |
+| Relayed      | 1       | 1     |     1,168.0 ns |     666.53 ns |     36.53 ns |  5.76 |    0.18 | 0.0038 |      93 B |          NA |
+| ControlAgain | 1       | 1     |       203.0 ns |      59.96 ns |      3.29 ns |  1.00 |    0.02 |      - |         - |          NA |
+|              |         |       |                |               |              |       |         |        |           |             |
+| Control      | 4       | 1     |    19,964.6 ns |  26,592.67 ns |  1,457.63 ns |  1.00 |    0.09 |      - |         - |          NA |
+| Relayed      | 4       | 1     |    76,242.5 ns | 482,971.52 ns | 26,473.30 ns |  3.83 |    1.18 |      - |     108 B |          NA |
+| ControlAgain | 4       | 1     |    83,544.1 ns | 284,782.72 ns | 15,609.90 ns |  4.20 |    0.73 |      - |         - |          NA |
+|              |         |       |                |               |              |       |         |        |           |             |
+| Control      | 16      | 1     | 1,217,028.3 ns |  46,203.89 ns |  2,532.59 ns |  1.00 |    0.00 |      - |         - |          NA |
+| Relayed      | 16      | 1     | 1,231,791.8 ns | 151,895.56 ns |  8,325.91 ns |  1.01 |    0.01 |      - |    1456 B |          NA |
+| ControlAgain | 16      | 1     | 1,223,451.2 ns |  74,517.26 ns |  4,084.54 ns |  1.01 |    0.00 |      - |         - |          NA |
+Run time: 00:01:06 (66.47 sec), executed benchmarks: 9
+// Benchmark: N28_InboxConsumerIdFirstLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=0, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=0, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.Direct: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=0, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=1, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=1, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.Direct: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=1, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=2, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=2, Round=1]
+// Benchmark: N28_InboxConsumerIdFirstLookup.Direct: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Case=2, Round=1]
+// * Summary *
+| Method       | Case | Round | Mean      | Error      | StdDev    | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|------------- |----- |------ |----------:|-----------:|----------:|------:|--------:|-------:|----------:|------------:|
+| Control      | 0    | 1     |  13.70 ns |   1.806 ns |  0.099 ns |  1.00 |    0.01 |      - |         - |          NA |
+| ControlAgain | 0    | 1     |  13.78 ns |   2.589 ns |  0.142 ns |  1.01 |    0.01 |      - |         - |          NA |
+| Direct       | 0    | 1     |  13.89 ns |   8.410 ns |  0.461 ns |  1.01 |    0.03 |      - |         - |          NA |
+|              |      |       |           |            |           |       |         |        |           |             |
+| Control      | 1    | 1     | 146.59 ns |  16.290 ns |  0.893 ns |  1.00 |    0.01 | 0.0119 |     200 B |        1.00 |
+| ControlAgain | 1    | 1     | 145.49 ns |  19.352 ns |  1.061 ns |  0.99 |    0.01 | 0.0119 |     200 B |        1.00 |
+| Direct       | 1    | 1     | 105.40 ns |   5.615 ns |  0.308 ns |  0.72 |    0.00 | 0.0019 |      32 B |        0.16 |
+|              |      |       |           |            |           |       |         |        |           |             |
+| Control      | 2    | 1     | 626.89 ns |  56.088 ns |  3.074 ns |  1.00 |    0.01 | 0.0830 |    1392 B |        1.00 |
+| ControlAgain | 2    | 1     | 619.87 ns | 194.616 ns | 10.668 ns |  0.99 |    0.02 | 0.0830 |    1392 B |        1.00 |
+| Direct       | 2    | 1     | 395.85 ns | 156.529 ns |  8.580 ns |  0.63 |    0.01 | 0.0067 |     112 B |        0.08 |
+Run time: 00:01:13 (73.74 sec), executed benchmarks: 9
+// Benchmark: N28_InboxConsumerIdLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=1, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=1, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Snapshot: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=1, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.GenericStatic: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=1, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=4, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=4, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Snapshot: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=4, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.GenericStatic: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=4, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=8, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=8, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Snapshot: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=8, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.GenericStatic: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=8, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Control: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=16, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.ControlAgain: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=16, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.Snapshot: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=16, Round=1]
+// Benchmark: N28_InboxConsumerIdLookup.GenericStatic: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [Types=16, Round=1]
+// * Summary *
+| Method        | Types | Round | Mean     | Error     | StdDev    | Ratio | RatioSD | Allocated | Alloc Ratio |
+|-------------- |------ |------ |---------:|----------:|----------:|------:|--------:|----------:|------------:|
+| Control       | 1     | 1     | 3.451 ns | 0.7696 ns | 0.0422 ns |  1.00 |    0.01 |         - |          NA |
+| ControlAgain  | 1     | 1     | 3.348 ns | 1.5753 ns | 0.0863 ns |  0.97 |    0.02 |         - |          NA |
+| Snapshot      | 1     | 1     | 1.411 ns | 1.3156 ns | 0.0721 ns |  0.41 |    0.02 |         - |          NA |
+| GenericStatic | 1     | 1     | 1.205 ns | 0.5908 ns | 0.0324 ns |  0.35 |    0.01 |         - |          NA |
+|               |       |       |          |           |           |       |         |           |             |
+| Control       | 4     | 1     | 3.125 ns | 0.6761 ns | 0.0371 ns |  1.00 |    0.01 |         - |          NA |
+| ControlAgain  | 4     | 1     | 3.153 ns | 2.2079 ns | 0.1210 ns |  1.01 |    0.04 |         - |          NA |
+| Snapshot      | 4     | 1     | 1.683 ns | 0.9243 ns | 0.0507 ns |  0.54 |    0.02 |         - |          NA |
+| GenericStatic | 4     | 1     | 1.133 ns | 0.1251 ns | 0.0069 ns |  0.36 |    0.00 |         - |          NA |
+|               |       |       |          |           |           |       |         |           |             |
+| Control       | 8     | 1     | 2.993 ns | 0.6541 ns | 0.0359 ns |  1.00 |    0.01 |         - |          NA |
+| ControlAgain  | 8     | 1     | 2.951 ns | 0.2513 ns | 0.0138 ns |  0.99 |    0.01 |         - |          NA |
+| Snapshot      | 8     | 1     | 2.181 ns | 0.2065 ns | 0.0113 ns |  0.73 |    0.01 |         - |          NA |
+| GenericStatic | 8     | 1     | 1.114 ns | 0.2385 ns | 0.0131 ns |  0.37 |    0.01 |         - |          NA |
+|               |       |       |          |           |           |       |         |           |             |
+| Control       | 16    | 1     | 3.038 ns | 0.2358 ns | 0.0129 ns |  1.00 |    0.01 |         - |          NA |
+| ControlAgain  | 16    | 1     | 3.029 ns | 0.8970 ns | 0.0492 ns |  1.00 |    0.01 |         - |          NA |
+| Snapshot      | 16    | 1     | 3.798 ns | 1.0844 ns | 0.0594 ns |  1.25 |    0.02 |         - |          NA |
+| GenericStatic | 16    | 1     | 1.103 ns | 0.3615 ns | 0.0198 ns |  0.36 |    0.01 |         - |          NA |
+Run time: 00:01:56 (116.88 sec), executed benchmarks: 16
+// Benchmark: Amqp10MessageBenchmark.Build: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, IdFormat=Text]
+// Benchmark: Amqp10MessageBenchmark.BuildAndEncode: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, IdFormat=Text]
+// Benchmark: Amqp10MessageBenchmark.Build: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, IdFormat=Uuid]
+// Benchmark: Amqp10MessageBenchmark.BuildAndEncode: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, IdFormat=Uuid]
+// Benchmark: Amqp10MessageBenchmark.Build: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, IdFormat=Text]
+// Benchmark: Amqp10MessageBenchmark.BuildAndEncode: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, IdFormat=Text]
+// Benchmark: Amqp10MessageBenchmark.Build: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, IdFormat=Uuid]
+// Benchmark: Amqp10MessageBenchmark.BuildAndEncode: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, IdFormat=Uuid]
+// * Summary *
+| Method         | PayloadBytes | IdFormat | Mean        | Error        | StdDev    | Ratio | RatioSD | Gen0   | Gen1   | Allocated | Alloc Ratio |
+|--------------- |------------- |--------- |------------:|-------------:|----------:|------:|--------:|-------:|-------:|----------:|------------:|
+| Build          | 512          | Text     |    77.81 ns |     3.914 ns |  0.215 ns |  1.00 |    0.00 | 0.0550 |      - |     920 B |        1.00 |
+| BuildAndEncode | 512          | Text     |   413.13 ns | 1,026.582 ns | 56.270 ns |  5.31 |    0.63 | 0.1369 | 0.0005 |    2296 B |        2.50 |
+|                |              |          |             |              |           |       |         |        |        |           |             |
+| Build          | 512          | Uuid     |    93.42 ns |    19.225 ns |  1.054 ns |  1.00 |    0.01 | 0.0473 |      - |     792 B |        1.00 |
+| BuildAndEncode | 512          | Uuid     |   435.89 ns |   105.409 ns |  5.778 ns |  4.67 |    0.07 | 0.1340 |      - |    2248 B |        2.84 |
+|                |              |          |             |              |           |       |         |        |        |           |             |
+| Build          | 65536        | Text     |    93.49 ns |    33.056 ns |  1.812 ns |  1.00 |    0.02 | 0.0550 |      - |     920 B |        1.00 |
+| BuildAndEncode | 65536        | Text     | 1,926.69 ns | 1,245.260 ns | 68.257 ns | 20.61 |    0.72 | 4.0150 |      - |   67320 B |       73.17 |
+|                |              |          |             |              |           |       |         |        |        |           |             |
+| Build          | 65536        | Uuid     |    87.96 ns |    59.280 ns |  3.249 ns |  1.00 |    0.05 | 0.0473 |      - |     792 B |        1.00 |
+| BuildAndEncode | 65536        | Uuid     | 1,842.47 ns |   436.875 ns | 23.947 ns | 20.97 |    0.71 | 4.0150 |      - |   67272 B |       84.94 |
+Run time: 00:01:05 (65.3 sec), executed benchmarks: 8
+// Benchmark: AmqpTypeNameBenchmark.StringPerMessage: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [TypeId=1]
+// Benchmark: AmqpTypeNameBenchmark.CachedPerTypeId: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [TypeId=1]
+// Benchmark: AmqpTypeNameBenchmark.StringPerMessage: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [TypeId=9102]
+// Benchmark: AmqpTypeNameBenchmark.CachedPerTypeId: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [TypeId=9102]
+// * Summary *
+| Method           | TypeId | Mean      | Error     | StdDev    | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|----------------- |------- |----------:|----------:|----------:|------:|--------:|-------:|----------:|------------:|
+| StringPerMessage | 1      | 0.4403 ns | 1.4168 ns | 0.0777 ns |  1.02 |    0.24 |      - |         - |          NA |
+| CachedPerTypeId  | 1      | 1.1662 ns | 0.1757 ns | 0.0096 ns |  2.71 |    0.46 |      - |         - |          NA |
+|                  |        |           |           |           |       |         |        |           |             |
+| StringPerMessage | 9102   | 3.9559 ns | 6.8402 ns | 0.3749 ns |  1.01 |    0.12 | 0.0019 |      32 B |        1.00 |
+| CachedPerTypeId  | 9102   | 1.1590 ns | 0.1667 ns | 0.0091 ns |  0.29 |    0.02 |      - |         - |        0.00 |
+Run time: 00:01:05 (65.65 sec), executed benchmarks: 4
+// Benchmark: BatchTimeLimitBenchmark.FreshSources: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+// Benchmark: BatchTimeLimitBenchmark.ReusedLimit: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3)
+// * Summary *
+| Method       | Mean     | Error    | StdDev  | Ratio | RatioSD | Gen0   | Allocated | Alloc Ratio |
+|------------- |---------:|---------:|--------:|------:|--------:|-------:|----------:|------------:|
+| FreshSources | 156.1 ns | 40.81 ns | 2.24 ns |  1.00 |    0.02 | 0.0277 |     464 B |        1.00 |
+| ReusedLimit  | 153.8 ns | 75.87 ns | 4.16 ns |  0.99 |    0.03 |      - |         - |        0.00 |
+Run time: 00:00:11 (11.89 sec), executed benchmarks: 2
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, Traced=True]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=512, Traced=True]
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=8192, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=8192, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=8192, Traced=True]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=8192, Traced=True]
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, Traced=False]
+// Benchmark: KafkaClientMessageBenchmark.ConfluentFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, Traced=True]
+// Benchmark: KafkaClientMessageBenchmark.DekafFill: ShortRun(IterationCount=3, LaunchCount=1, WarmupCount=3) [PayloadBytes=65536, Traced=True]
