@@ -1,0 +1,37 @@
+runtime 10.0.15, server GC False, warm >= 30 s
+item|ops per round|bytes per op (last round)|min of last 5|max of last 5|rounds|note
+dispatcher batch of 100, PublishParallelism 1|200|0.0|0.0|0.0|151|per batch (sink 3020000)
+dispatcher batch of 100, PublishParallelism 16 (window)|200|0.0|0.0|0.0|151|per batch (sink 3020000)
+dispatcher batch of 100, PublishParallelism 16, host token|200|0.0|0.0|0.0|151|per batch (sink 3020000)
+dispatcher empty batch|200|0.0|0.0|0.0|151|per batch (sink 0)
+dispatcher traced batch of 100 (listener on)|200|21688.0|21688.0|21688.0|150|per batch (sink 3000000)
+dispatcher untraced batch of 100 (listener on)|200|856.0|856.0|856.0|151|per batch (sink 3020000)
+OutboxMessageBatch.CopyFrom 10 rows of 512 B + Dispose|200|72.0|72.0|72.0|151|per copy (sink 154624000)
+OutboxMessageBatch.CopyFrom 100 rows of 512 B + Dispose|200|72.0|72.0|72.0|151|per copy (sink 1546240000)
+serializer Json FlatEvent Serialize<T> (array)|1000|456.0|456.0|456.0|151|row 425 B (sink 64175000)
+serializer Json FlatEvent Serialize(object, Type) (array)|1000|456.0|456.0|456.0|151|row 425 B (sink 64175000)
+serializer Json FlatEvent Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 425 B (sink 64175000)
+serializer Json FormatOrderPlaced Serialize<T> (array)|1000|1136.0|1136.0|1136.0|151|row 794 B (sink 119894000)
+serializer Json FormatOrderPlaced Serialize(object, Type) (array)|1000|1136.0|1136.0|1136.0|151|row 794 B (sink 119894000)
+serializer Json FormatOrderPlaced Serialize<T> (IBufferWriter, reused)|1000|312.0|312.0|312.0|151|row 794 B (sink 119894000)
+serializer MemoryPack Serialize<T> (array)|1000|512.0|512.0|512.0|151|row 488 B (sink 73688000)
+serializer MemoryPack Serialize(object, Type) (array)|1000|512.0|512.0|512.0|151|row 488 B (sink 73688000)
+serializer MemoryPack Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 488 B (sink 73688000)
+serializer MessagePack Serialize<T> (array)|1000|424.0|424.0|424.0|151|row 395 B (sink 59645000)
+serializer MessagePack Serialize(object, Type) (array)|1000|424.0|424.0|424.0|151|row 395 B (sink 59645000)
+serializer MessagePack Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 395 B (sink 59645000)
+serializer MessagePackNative Serialize<T> (array)|1000|400.0|400.0|400.0|151|row 376 B (sink 56776000)
+serializer MessagePackNative Serialize(object, Type) (array)|1000|400.0|400.0|400.0|151|row 376 B (sink 56776000)
+serializer MessagePackNative Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 376 B (sink 56776000)
+Unhandled exception. System.IO.FileNotFoundException: Could not load file or assembly 'ZstdSharp, Version=0.8.8.0, Culture=neutral, PublicKeyToken=8d151af33a4ad5cf'. The system cannot find the file specified.
+
+File name: 'ZstdSharp, Version=0.8.8.0, Culture=neutral, PublicKeyToken=8d151af33a4ad5cf'
+   at Princz.Outbox.Compression.Zstd.ZstdOutboxDictionaries.Train(IEnumerable`1 samples, Int32 maxBytes) in /home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Compression.Zstd/ZstdDictionaryOutboxSerializer.cs:line 235
+   at Princz.Outbox.Compression.Zstd.ZstdOutboxDictionaries.Train[T](IOutboxSerializer serializer, IEnumerable`1 samples, Int32 maxBytes) in /home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Compression.Zstd/ZstdDictionaryOutboxSerializer.cs:line 241
+   at Princz.Outbox.Test.TestCases.PayloadFormats.Train(IOutboxSerializer serializer, Int32 offset) in /home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Test/TestCases/PayloadFormatTests.cs:line 115
+   at Princz.Outbox.Test.TestCases.PayloadFormats.<>c.<.cctor>b__4_0() in /home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Test/TestCases/PayloadFormatTests.cs:line 109
+   at System.Lazy`1.ViaFactory(LazyThreadSafetyMode mode)
+   at System.Lazy`1.ExecutionAndPublication(LazyHelper executionAndPublication, Boolean useDefaultConstructor)
+   at System.Lazy`1.CreateValue()
+   at Princz.Outbox.Test.TestCases.PayloadFormats.Create(String name) in /home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Test/TestCases/PayloadFormatTests.cs:line 123
+   at Program.<Main>$(String[] args) in /mnt/c/Users/tamas/AppData/Local/Temp/claude/s/626583497902/scratchpad/alloc-trace/micro/probe/Program.cs:line 114

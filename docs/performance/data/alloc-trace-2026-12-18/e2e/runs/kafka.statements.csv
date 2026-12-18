@@ -1,0 +1,79 @@
+queryId,query,calls,rows,totalExecMs,meanExecMs
+1499293091660712930,"INSERT INTO outbox.inbox_messages (message_id, consumer_id)
+VALUES ($1, $2)
+ON CONFLICT (message_id, consumer_id) DO NOTHING",200000,200000,14686.701564000205,0.07343350781999801
+-8857246202880921298,"INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
+    $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)",2000,200000,10306.552435999985,5.153276218000007
+8767280794176471098,"SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content)
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED",3771,200000,6573.455401999981,1.743159745955981
+-1201713305092056681,"INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)",200000,200000,3091.73159100073,0.015458657954999934
+-4025210615691245906,"WITH updated AS (
+    UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
+    WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
+    RETURNING id
+)
+SELECT $2 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN $3 ELSE $4 END FROM updated",2000,2000,1163.1180630000001,0.5815590315
+-7062207012089578521,"SET SESSION AUTHORIZATION DEFAULT",205978,0,797.8147550001448,0.00387330081367915
+5958158685947152187,"INSERT INTO bench_producer (message_id, payload_length)
+SELECT message_id, payload_length
+FROM unnest($1::uuid[], $2::integer[]) AS business(message_id, payload_length)",2000,200000,749.4054640000015,0.37470273200000026
+2347090133130278272,"SELECT pg_advisory_unlock_all()",205978,205978,663.1957200000729,0.0032197405548165586
+-2969766663128965394,"BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",205955,0,525.6830939999837,0.00255241724648588
+-5069931300268432079,"RESET ALL",205978,0,407.49426500004563,0.001978338778898675
+7398571223720752903,"SELECT (SELECT count(*) FROM bench_producer),
+       (SELECT count(*) FROM bench_business),
+       (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
+       (SELECT count(*) FROM bench_business b
+        JOIN (SELECT message_id, payload_length FROM bench_producer) p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
+        JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
+        WHERE b.message_id = ANY($1) AND (EXISTS (SELECT $3 FROM outbox.outbox_messages o WHERE o.id = b.message_id AND o.processed_on_utc IS NOT NULL)))",1,1,238.323992,238.323992
+8520052442078024668,"CLOSE ALL",205978,0,85.15966500002605,0.0004134405858878104
+-2835399305386018931,"COMMIT",202006,0,83.83305199995415,0.00041500278209558343
+-8906724570891696522,"DISCARD SEQUENCES",205978,0,72.6371390000163,0.0003526451320043876
+7914103145885268740,"select (select count(*) from bench_producer)||$1||(select count(*) from outbox.outbox_messages)||$2||(select count(*) from outbox.outbox_messages where processed_on_utc is not null)||$3||(select count(*) from outbox.inbox_messages)||$4||(select count(*) from bench_business)",2,2,63.55437500000001,31.777187500000004
+-504089842603577173,"UNLISTEN *",205978,0,46.44190599999519,0.0002254702249754872
+8357039887050985719,"DISCARD TEMP",205978,0,25.549305999980547,0.00012403900416549558
+3296249699619105945,"SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, $2), correlation_id, pg_column_size(content)
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+  AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+ORDER BY next_retry_at, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED",184,0,3.832126000000001,0.02082677173913044
+-2646723144215712964,"ROLLBACK",1955,0,1.2669139999999959,0.0006480378516624035
+8945452976403600939,"SELECT LEAST(
+    (SELECT to_timestamp(($1 || left(encode(uuid_send(id), $2), $3))::bit(48)::bigint / $4) FROM outbox.outbox_messages
+     WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+     ORDER BY id LIMIT $5),
+    (SELECT to_timestamp(($6 || left(encode(uuid_send(id), $7), $8))::bit(48)::bigint / $9) FROM outbox.outbox_messages
+     WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+       AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+     ORDER BY next_retry_at, id LIMIT $10)),
+    (SELECT count(*) FROM (SELECT $11 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT $12) d)",23,23,1.2500429999999998,0.05434969565217391
+-7546519510911614875,"SELECT (SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()),
+       (SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = $1 AND pid <> pg_backend_pid()
+          AND datname IS DISTINCT FROM current_database() AND application_name IS DISTINCT FROM current_database()),
+       (SELECT coalesce(sum(tup_inserted + tup_updated + tup_deleted), $2)::bigint FROM pg_stat_database
+        WHERE datname <> current_database())",2,2,0.374913,0.1874565
+-7902257471625304212,"SELECT $1 || backend_type || $2 || object || $3 || context, v.k, v.v::float8
+FROM pg_stat_io, LATERAL (VALUES ($4, reads), ($5, writes), ($6, extends), ($7, hits),
+                                 ($8, evictions), ($9, fsyncs)) v(k, v)
+WHERE v.v IS NOT NULL AND v.v <> $10
+UNION ALL
+SELECT $11 || name, v.k, v.v::float8 FROM pg_stat_slru,
+    LATERAL (VALUES ($12, blks_zeroed), ($13, blks_hit), ($14, blks_read), ($15, blks_written)) v(k, v)
+UNION ALL
+SELECT $16, v.k, v.v FROM pg_stat_wal,
+    LATERAL (VALUES ($17, wal_records::float8), ($18, wal_fpi::float8), ($19, wal_bytes::float8),
+                    ($20, wal_buffers_full::float8), ($21, wal_write::float8),
+                    ($22, wal_write_time), ($23, wal_sync::float8), ($24, wal_sync_time)) v(k, v)
+UNION ALL
+SELECT $25, v.k, v.v::float8 FROM pg_stat_checkpointer,
+    LATERAL (VALUES ($26, num_timed), ($27, num_requested), ($28, buffers_written)) v(k, v)
+UNION ALL
+SELECT $29, $30, buffers_clean::float8 FROM pg_stat_bgwriter",2,154,0.259951,0.1299755
+-2073166519428774482,"DISCARD ALL",3,0,0.018430000000000002,0.006143333333333333
+8112644876804209457,"SHOW track_wal_io_timing",1,0,0.00323,0.00323

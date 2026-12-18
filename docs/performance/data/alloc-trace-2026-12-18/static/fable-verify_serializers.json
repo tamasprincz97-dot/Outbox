@@ -1,0 +1,215 @@
+{
+ "verdicts": [
+  {
+   "id": "SE-01",
+   "verdict": "confirmed",
+   "reason": "SystemTextJsonOutboxSerializer.cs:103/122 (and :95/:114) call JsonSerializer with _options; outside the source-gen fast path WriteStack allocates its WriteStackFrame[4] on the second Push, and the repo's own SerializerAllocationTests comment records 312 B. CreateSourceGenerated (:27-38) adds an unmodified DefaultJsonTypeInfoResolver, which does not disable the fast path."
+  },
+  {
+   "id": "SE-02",
+   "verdict": "confirmed",
+   "reason": "Lines 95 and 114 return JsonSerializer.SerializeToUtf8Bytes(...), whose result array is the row stored by EFCoreOutboxUnitOfWork.cs:44 and OutboxSaveChangesInterceptor.cs:280."
+  },
+  {
+   "id": "SE-03",
+   "verdict": "confirmed",
+   "reason": "MemoryPackOutboxSerializer.cs:26 and :39 return MemoryPackSerializer.Serialize(...) as a new byte[]; only the EF writers call the array overloads."
+  },
+  {
+   "id": "SE-04",
+   "verdict": "confirmed",
+   "reason": "MessagePackOutboxSerializer.cs:98 and :129 do output.WrittenSpan.ToArray() on the per-thread t_output buffer."
+  },
+  {
+   "id": "SE-05",
+   "verdict": "confirmed",
+   "reason": "ZstdDictionaryOutboxSerializer.cs:188 does buffer.AsSpan(0, Compress(source, buffer)).ToArray(); the bound buffer is rented at :187 and returned at :189."
+  },
+  {
+   "id": "SE-06",
+   "verdict": "confirmed",
+   "reason": "Rent (:134) returns new Utf8JsonWriter when t_writer is null or t_owner is not this instance's _slotKey, and Return (:151-152) overwrites the single per-thread slot, so two instances alternating on one thread allocate a writer per call."
+  },
+  {
+   "id": "SE-07",
+   "verdict": "confirmed",
+   "reason": "MassTransitOutboxPublisher.cs:24 calls serializer.DeserializeMemory for every message and returns object, so the graph (and a box for a struct type) is allocated per publish; the grep shows no other Deserialize caller in a publisher. The quoted sizes are not checkable from code."
+  },
+  {
+   "id": "SE-08",
+   "verdict": "uncertain",
+   "reason": "Line 90 calls JsonSerializer.Deserialize(data, type, _options), and the frame array for nested types and the constructor argument state for parameterized constructors exist in the runtime, but the runtime is not in the repo and the sizes and exact conditions (BitArray, boxing above 4 parameters) cannot be decided from this code. A GC.GetAllocatedBytesForCurrentThread test of Deserialize on a flat class, a nested class and a positional record, minus the graph size, would decide it. The MessagePack legacy path (MessagePackOutboxSerializer.cs:212) also reaches this method, not only JSON-serializer hosts."
+  },
+  {
+   "id": "SE-09",
+   "verdict": "confirmed",
+   "reason": "Line 41 passes the deserialized object to endpoint.Publish(payload, type, pipe, ct), so MassTransit must serialize it again; the sizes are third-party and unknown. The same line also allocates a MessageIdPipe in library code, which the finding leaves out (see SE-R02)."
+  },
+  {
+   "id": "SE-10",
+   "verdict": "corrected",
+   "reason": "Rent (:159) and Return (:167) behave as described, but the cited line 116 is only the LZ4 scratch write; the drop happens at :167 and the rebuild at :159, and the threshold is Capacity > 1,048,576, so a buffer of exactly 1 MiB capacity is kept. The array overloads with LZ4 on rebuild both t_output and t_scratch.",
+   "corrected": {
+    "line": 167,
+    "condition": "A call whose ArrayBufferWriter capacity ends above 1,048,576 B (written bytes plus the writer's size hint pass 1 MiB, so the capacity doubles to 2 MiB or more): t_output on the array overloads (:94, :125), t_scratch with LZ4 on (:113, :142), and both on the array overloads with LZ4 on. The plain buffer overloads are not affected.",
+    "what": "Return drops a per-thread ArrayBufferWriter whose capacity is above 1 MiB, so the next call starts again at 4,096 B and regrows by doubling (Array.Resize) on every such payload."
+   }
+  },
+  {
+   "id": "SE-11",
+   "verdict": "confirmed",
+   "reason": "RentScratch (:204) creates a 4,096 B ArrayBufferWriter and ReturnScratch (:212) drops it when Capacity > 1 MiB, and all four Serialize overloads (:85, :97, :110, :122) write the plain content into it; line 100 is one of the four fill sites."
+  },
+  {
+   "id": "SE-12",
+   "verdict": "confirmed",
+   "reason": "Line 198 is DeserializeMemory(data.ToArray(), ...); MassTransitOutboxPublisher.cs:24 and ZstdDictionaryOutboxSerializer.cs:136/:165 call DeserializeMemory, so only span callers (OutboxSerializers.Deserialize, Zstd.Deserialize :141) reach the copy."
+  },
+  {
+   "id": "SE-13",
+   "verdict": "confirmed",
+   "reason": "IOutboxSerializer.cs:35-36 serializes to an array and then bufferWriter.Write(content); all four built-in serializers override the overload, so only a custom serializer reaches it."
+  },
+  {
+   "id": "SE-14",
+   "verdict": "confirmed",
+   "reason": "OutboxSerializers.cs:97-98 (and :81-82) call the type's own reader first and catch InvalidDataException before trying the other readers of that format; the throw sites at MessagePack :206, MemoryPack :19, Zstd :147 and JSON :89 each build an interpolated message. The size estimate is a guess; a thrown exception with its stack trace usually costs more than 1 KB."
+  },
+  {
+   "id": "SE-15",
+   "verdict": "confirmed",
+   "reason": "OutboxSaveChangesInterceptor.cs:324 discards the result of Serialize(message, messageType), and it is reached only from :224 when an open attempt is unwritten; the normal build serializes again at :280. The same branch also copies the pending list at :221 (see SE-R03)."
+  },
+  {
+   "id": "SE-16",
+   "verdict": "confirmed",
+   "reason": "NatsPubAckReader.cs:28 returns the shared Stored instance when IsStored is true and otherwise calls Full.Deserialize(buffer), the NATS client's serializer."
+  },
+  {
+   "id": "SE-17",
+   "verdict": "confirmed",
+   "reason": "RabbitMqConfirmedChannel.cs:433 allocates _envelope only when it is null or shorter than the envelope length; the buffer stays with the waiter, so it is once per pooled waiter plus growth rather than strictly once per connection."
+  },
+  {
+   "id": "SE-18",
+   "verdict": "confirmed",
+   "reason": "The policy lambda at :49-54 creates a Compressor and loads the dictionary, and it runs only when _compressors.Get() at :179 finds the pool empty."
+  },
+  {
+   "id": "SE-19",
+   "verdict": "confirmed",
+   "reason": "The policy lambda at :62-67 creates a Decompressor per dictionary pool, and it runs only when pool.Get() at :158 finds that pool empty."
+  },
+  {
+   "id": "SE-20",
+   "verdict": "confirmed",
+   "reason": "Line 159 is slot ?? new ArrayBufferWriter<byte>(4096), reached once per thread per slot and again after Return dropped the buffer at :167."
+  },
+  {
+   "id": "SE-21",
+   "verdict": "confirmed",
+   "reason": "Line 204 is t_scratch ?? new ArrayBufferWriter<byte>(4096), reached once per thread and again after ReturnScratch dropped the buffer at :212."
+  }
+ ],
+ "missed": [
+  {
+   "id": "SE-R01",
+   "file": "Princz.Outbox/Serialization/SystemTextJsonOutboxSerializer.cs",
+   "line": 103,
+   "member": "SystemTextJsonOutboxSerializer.Serialize (all four overloads)",
+   "what": "System.Text.Json calls GetEnumerator through the interface for a message member declared as IEnumerable<T>, ICollection<T>, IList<T>, IReadOnlyList<T> or IDictionary<,>, which allocates an enumerator object per member per call. Members declared as List<T>, T[] or Dictionary<,> use index loops or struct enumerators and do not.",
+   "allocType": "boxed List<T>.Enumerator, array enumerator or Dictionary enumerator",
+   "bytesEach": "about 32-56 B per interface-typed collection member (not measured)",
+   "frequency": "per-message",
+   "condition": "JSON codec, a message type with a collection member declared by interface, on the reflection path and for IEnumerable<T> members also on the source-generated fast path (it emits foreach over the interface). It comes on top of SE-01.",
+   "confidence": "medium",
+   "owner": "runtime",
+   "pinnedBy": "none (SerializerAllocationTests uses a flat type)",
+   "knownBefore": "no",
+   "fixIdea": "Document that message contracts should declare collections as List<T>, arrays or Dictionary<,>. Nothing to change in the library.",
+   "fixEffort": "S",
+   "evidence": "JsonSerializer.Serialize(jsonWriter, outboxMessagePayload, _options) (:103); the runtime's IEnumerableOfTConverter and IEnumerableDefaultConverter call value.GetEnumerator() on the interface. Runtime source is not in the repository, so this needs one allocation test with an IReadOnlyList<T> member."
+  },
+  {
+   "id": "SE-R02",
+   "file": "Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs",
+   "line": 41,
+   "member": "MassTransitOutboxPublisher.PublishAsync",
+   "what": "Every publish allocates a new MessageIdPipe. A row with a valid traceparent also allocates the traceparent string (:34) and an Activity (:37).",
+   "allocType": "MessageIdPipe; string; Activity",
+   "bytesEach": "about 64 B for the pipe; about 136 B for a 55-character traceparent string; the Activity size is unknown (several hundred bytes)",
+   "frequency": "per-message",
+   "condition": "MassTransit publisher only. The pipe is allocated for every message; the string and the Activity only when the row stores a parsable traceparent. This file belongs to the MassTransit transport tracer, but this chain cited lines 24 and 41 and reported only the third-party part.",
+   "confidence": "high",
+   "owner": "library-code",
+   "pinnedBy": "none",
+   "knownBefore": "ponytail comment at MassTransitOutboxPublisher.cs:35-36 covers the Activity only",
+   "fixIdea": "None worth doing: the deserialize and MassTransit's own publish (SE-07, SE-09) cost far more on this path.",
+   "fixEffort": "none",
+   "evidence": "await endpoint.Publish(payload, type, new MessageIdPipe(message.Id, message.CorrelationId, traceParent), ct); traceParent = Encoding.ASCII.GetString(message.TraceParent.Span); parent = new Activity(\"outbox.publish\")..."
+  },
+  {
+   "id": "SE-R03",
+   "file": "Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs",
+   "line": 221,
+   "member": "OutboxSaveChangesInterceptor (save path before EnsureWritable)",
+   "what": "The branch that leads to SE-15 first copies the pending entries into a new list.",
+   "allocType": "List<PendingEntry> + its array",
+   "bytesEach": "32 B + array of the pending count",
+   "frequency": "error-path",
+   "condition": "Same condition as SE-15: a save finds an open attempt that EF did not write.",
+   "confidence": "high",
+   "owner": "library-code",
+   "pinnedBy": "none",
+   "knownBefore": "no",
+   "fixIdea": "None (error path).",
+   "fixEffort": "none",
+   "evidence": "if (unwritten is not null) bound = [.. state.Pending];"
+  },
+  {
+   "id": "SE-R04",
+   "file": "Princz.Outbox.Serialization.MemoryPack/MemoryPackOutboxSerializer.cs",
+   "line": 26,
+   "member": "MemoryPackOutboxSerializer.Serialize<T>(T) and Serialize(object, Type)",
+   "what": "MemoryPack's array-returning Serialize keeps a per-thread linked buffer writer whose first buffer is a large array, created on the thread's first call.",
+   "allocType": "ReusableLinkedArrayBufferWriter + byte[262144] (large or pinned object heap), plus per-thread writer state",
+   "bytesEach": "about 256 KiB per thread, once (from memory of the MemoryPack source; not verified)",
+   "frequency": "startup",
+   "condition": "EF writers with the MemoryPack codec, once per thread that serializes. The buffer overloads write into the caller's buffer and only create the small per-thread state.",
+   "confidence": "low",
+   "owner": "third-party",
+   "pinnedBy": "none (the warm-up in SerializerAllocationTests excludes it)",
+   "knownBefore": "no",
+   "fixIdea": "None in the library. If it matters with many threads, have the array overloads call the buffer overload over a small per-thread buffer, as the MessagePack serializer does at :94-98.",
+   "fixEffort": "S",
+   "evidence": "return new(MemoryPackSerializer.Serialize(outboxMessagePayload), OutboxContentEncoding.None); the package is not in the repository, so the buffer size must be checked against the referenced MemoryPack version or measured on a fresh thread."
+  },
+  {
+   "id": "SE-R05",
+   "file": "Princz.Outbox/Serialization/SystemTextJsonOutboxSerializer.cs",
+   "line": 103,
+   "member": "first Serialize or Deserialize of each message type, every codec",
+   "what": "The first call for a message type builds and caches that type's metadata: JsonTypeInfo and converters in System.Text.Json, a generated formatter in MessagePack, a registered formatter in MemoryPack, and the generic virtual method lookup for IOutboxSerializer.Serialize<T>.",
+   "allocType": "type metadata, converters, delegates and generated code",
+   "bytesEach": "unknown, kilobytes per type",
+   "frequency": "startup",
+   "condition": "Once per message type per serializer options instance; never again in steady state.",
+   "confidence": "medium",
+   "owner": "runtime",
+   "pinnedBy": "none (warm-up in the allocation tests excludes it)",
+   "knownBefore": "no",
+   "fixIdea": "None needed.",
+   "fixEffort": "none",
+   "evidence": "JsonSerializer.Serialize(jsonWriter, outboxMessagePayload, _options) (:103); MessagePackSerializer.Serialize(writer, payload, _plain) (MessagePackOutboxSerializer.cs:109)"
+  }
+ ],
+ "chainGaps": [
+  "MassTransitOutboxPublisher.cs:23 MessageTypeHelper.TryGetTypeFromId, called before the deserialize; it is a dictionary TryGetValue and allocates nothing, but the chain did not list it.",
+  "MassTransitOutboxPublisher.cs:31-41: TraceParentUtf8.TryParse, Encoding.ASCII.GetString, new Activity(...).Start() and new MessageIdPipe(...) sit between the two cited lines (24 and 41) and were not walked (SE-R02).",
+  "MessagePackOutboxSerializer.DeserializeMemory :212 -> _legacy.DeserializeMemory: a MessagePack host reading rows of another format goes through the legacy serializer (by default System.Text.Json from CreateRabbitMqDefault :76), a second route into SE-08 that the chain did not list.",
+  "OutboxSaveChangesInterceptor.cs:215-224: the caller of EnsureWritable, including the list copy at :221, was not walked (SE-R03).",
+  "Third-party internals were named but not walked: MemoryPackSerializer.Serialize (per-thread linked buffer, SE-R04), MessagePack's LZ4 block-array path behind WriteBody :176 (the body is copied from scratch into a pooled Sequence before compression), and ZstdSharp Compressor.Wrap / Decompressor.Unwrap.",
+  "The write-path neighbours of the Serialize call (MessageTypeHelper.EnsureExactType and GetIdFromType, OutboxEventId.ForEnqueue, CurrentTraceParent and CorrelationOf at NpgsqlOutboxUnitOfWork.cs:51-69, NpgsqlArrayOutboxUnitOfWork.cs:53-59, EFCoreOutboxUnitOfWork.cs:41-53) are outside this area and were not walked here; the writer tracers should own them."
+ ],
+ "notes": "Read-only review; nothing was built or run. All 21 findings were checked against the cited lines: 19 confirmed, 1 corrected (SE-10: line and exact threshold), 1 uncertain (SE-08: runtime internals, sizes need a measurement). None refuted. The tracer's \"does not allocate\" list holds against the code I read: OutboxSerializers.For/Reader/Writer/Plain (strings only on the throw), the warm Rent/Return paths, WriteBody and RawBody (structs, struct enumerators), Zstd Deserialize (loop, pooled buffer and decompressor), OutboxWireText and Amqp10Messages.ContentType (static arrays or cached lookups with static lambdas), MassTransitEnvelope.GetLength/Write, OutboxWireFormats.RejectReason (string only on rejection), the AMQP 1.0 envelope rental and NatsPubAckReader.IsStored. Claims about third-party packages (MemoryPack, MessagePack, ZstdSharp, MassTransit, NATS) and the runtime rest on memory of their source, since they are not in the repository; SE-R01 and SE-R04 in particular need one allocation test each before anyone acts on them. Main files: C:/Users/tamas/source/repos/Outbox-wt/alloc-trace/Princz.Outbox/Serialization/SystemTextJsonOutboxSerializer.cs, .../Princz.Outbox/Serialization/OutboxSerializers.cs, .../Princz.Outbox.Serialization.MessagePack/MessagePackOutboxSerializer.cs, .../Princz.Outbox.Serialization.MemoryPack/MemoryPackOutboxSerializer.cs, .../Princz.Outbox.Compression.Zstd/ZstdDictionaryOutboxSerializer.cs, .../Princz.Outbox.Transport.MassTransit/Outbox/BackgroundService/MassTransitOutboxPublisher.cs, .../Princz.Outbox.Persistence.EFCore/EFCore/OutboxSaveChangesInterceptor.cs."
+}

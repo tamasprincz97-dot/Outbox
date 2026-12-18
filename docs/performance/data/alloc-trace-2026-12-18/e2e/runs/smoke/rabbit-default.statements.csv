@@ -1,0 +1,78 @@
+queryId,query,calls,rows,totalExecMs,meanExecMs
+8051575560919220834,"INSERT INTO outbox.outbox_messages (id, type_id, content_format, content_encoding, correlation_id, traceparent, content)
+SELECT u.id, u.type_id, $4::smallint, u.encoding, u.correlation_id, u.traceparent, u.content
+FROM unnest($1::uuid[], $2::integer[], $3::smallint[], $5::text[], $6::uuid[],
+    $7::bytea[]) AS u(id, type_id, encoding, traceparent, correlation_id, content)",200,20000,2635.92344,13.1796172
+5182919322695001930,"INSERT INTO outbox.inbox_messages (message_id, consumer_id)
+VALUES ($1, $2)
+ON CONFLICT (message_id, consumer_id) DO NOTHING",20000,20000,1015.7435790000075,0.05078717894999982
+-5188703966578836096,"SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, 'UTF8'), correlation_id, pg_column_size(content)
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+ORDER BY id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED",404,20000,666.9800500000001,1.6509407178217814
+7287961967441907590,"INSERT INTO bench_business (message_id, payload_length) VALUES ($1, $2)",20000,20000,234.14701799999892,0.011707350899999991
+-5828346725454310941,"WITH updated AS (
+    UPDATE outbox.outbox_messages SET processed_on_utc = clock_timestamp()
+    WHERE id = ANY($1::uuid[]) AND processed_on_utc IS NULL
+    RETURNING id
+)
+SELECT 1 / CASE WHEN count(*) = cardinality($1::uuid[]) THEN 1 ELSE 0 END FROM updated",200,200,80.351693,0.4017584650000002
+2347090133130278272,"SELECT pg_advisory_unlock_all()",20649,20649,59.20067800000138,0.002866999757857528
+-7062207012089578521,"SET SESSION AUTHORIZATION DEFAULT",20649,0,56.99892299999951,0.0027603720761295737
+-7722829555903690423,"INSERT INTO bench_producer (message_id, payload_length)
+SELECT message_id, payload_length
+FROM unnest($1::uuid[], $2::integer[]) AS business(message_id, payload_length)",200,20000,49.56835700000003,0.24784178499999995
+-2969766663128965394,"BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED",20640,0,44.84697800000003,0.0021728187015503863
+6238229011156298330,"SELECT (SELECT count(*) FROM bench_producer),
+       (SELECT count(*) FROM bench_business),
+       (SELECT count(*) FROM outbox.inbox_messages WHERE consumer_id = $2),
+       (SELECT count(*) FROM bench_business b
+        JOIN (SELECT message_id, payload_length FROM bench_producer) p ON p.message_id = b.message_id AND p.payload_length = b.payload_length
+        JOIN outbox.inbox_messages i ON i.message_id = b.message_id AND i.consumer_id = $2
+        WHERE b.message_id = ANY($1) AND (EXISTS (SELECT $3 FROM outbox.outbox_messages o WHERE o.id = b.message_id AND o.processed_on_utc IS NOT NULL)))",1,1,38.764914,38.764914
+-5069931300268432079,"RESET ALL",20649,0,18.934581999999427,0.0009169733158990732
+-2835399305386018931,"COMMIT",20200,0,7.2461869999992725,0.0003587221287128713
+8520052442078024668,"CLOSE ALL",20649,0,6.5983820000015285,0.0003195497118504514
+-8906724570891696522,"DISCARD SEQUENCES",20649,0,5.979803999999259,0.0002895929100682847
+-504089842603577173,"UNLISTEN *",20649,0,4.017617999998414,0.00019456719453726597
+8357039887050985719,"DISCARD TEMP",20649,0,2.2745279999999686,0.00011015196861833483
+-2955921477133788899,"SELECT LEAST(
+    (SELECT to_timestamp(($1 || left(encode(uuid_send(id), $2), $3))::bit(48)::bigint / $4) FROM outbox.outbox_messages
+     WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL AND next_retry_at IS NULL
+     ORDER BY id LIMIT $5),
+    (SELECT to_timestamp(($6 || left(encode(uuid_send(id), $7), $8))::bit(48)::bigint / $9) FROM outbox.outbox_messages
+     WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+       AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+     ORDER BY next_retry_at, id LIMIT $10)),
+    (SELECT count(*) FROM (SELECT $11 FROM outbox.outbox_messages WHERE failed_permanently_on_utc IS NOT NULL LIMIT $12) d)",6,6,0.730991,0.12183183333333333
+5493454851263832569,"SELECT id, type_id, retry_count, octet_length(content), content, content_format, content_encoding, convert_to(traceparent, $2), correlation_id, pg_column_size(content)
+FROM outbox.outbox_messages
+WHERE processed_on_utc IS NULL AND failed_permanently_on_utc IS NULL
+  AND next_retry_at IS NOT NULL AND next_retry_at <= statement_timestamp()
+ORDER BY next_retry_at, id LIMIT $1 FOR NO KEY UPDATE SKIP LOCKED",36,0,0.700752,0.019465333333333334
+-7902257471625304212,"SELECT $1 || backend_type || $2 || object || $3 || context, v.k, v.v::float8
+FROM pg_stat_io, LATERAL (VALUES ($4, reads), ($5, writes), ($6, extends), ($7, hits),
+                                 ($8, evictions), ($9, fsyncs)) v(k, v)
+WHERE v.v IS NOT NULL AND v.v <> $10
+UNION ALL
+SELECT $11 || name, v.k, v.v::float8 FROM pg_stat_slru,
+    LATERAL (VALUES ($12, blks_zeroed), ($13, blks_hit), ($14, blks_read), ($15, blks_written)) v(k, v)
+UNION ALL
+SELECT $16, v.k, v.v FROM pg_stat_wal,
+    LATERAL (VALUES ($17, wal_records::float8), ($18, wal_fpi::float8), ($19, wal_bytes::float8),
+                    ($20, wal_buffers_full::float8), ($21, wal_write::float8),
+                    ($22, wal_write_time), ($23, wal_sync::float8), ($24, wal_sync_time)) v(k, v)
+UNION ALL
+SELECT $25, v.k, v.v::float8 FROM pg_stat_checkpointer,
+    LATERAL (VALUES ($26, num_timed), ($27, num_requested), ($28, buffers_written)) v(k, v)
+UNION ALL
+SELECT $29, $30, buffers_clean::float8 FROM pg_stat_bgwriter",2,132,0.55503,0.277515
+-7546519510911614875,"SELECT (SELECT xact_commit FROM pg_stat_database WHERE datname = current_database()),
+       (SELECT count(*) FROM pg_stat_activity
+        WHERE backend_type = $1 AND pid <> pg_backend_pid()
+          AND datname IS DISTINCT FROM current_database() AND application_name IS DISTINCT FROM current_database()),
+       (SELECT coalesce(sum(tup_inserted + tup_updated + tup_deleted), $2)::bigint FROM pg_stat_database
+        WHERE datname <> current_database())",2,2,0.44930099999999995,0.22465049999999998
+-2646723144215712964,"ROLLBACK",240,0,0.13621,0.0005675416666666665
+-2073166519428774482,"DISCARD ALL",3,0,0.03576,0.01192
+8112644876804209457,"SHOW track_wal_io_timing",1,0,0.00271,0.00271

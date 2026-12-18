@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The test project brings the library projects and the public PayloadFormats helper (FormatOrderPlaced, Zstd dictionaries). -->
+    <ProjectReference Include="/home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Test/Princz.Outbox.Test.csproj" />
+  </ItemGroup>
+</Project>

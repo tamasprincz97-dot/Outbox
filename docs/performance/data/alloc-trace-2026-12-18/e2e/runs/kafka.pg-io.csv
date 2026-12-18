@@ -1,0 +1,28 @@
+run,counter,delta
+"kafka","bgwriter:buffers_clean",46899
+"kafka","io:autovacuum worker/relation/normal:evictions",43
+"kafka","io:autovacuum worker/relation/normal:extends",11
+"kafka","io:autovacuum worker/relation/normal:hits",149257
+"kafka","io:autovacuum worker/relation/normal:reads",41
+"kafka","io:autovacuum worker/relation/vacuum:evictions",256
+"kafka","io:autovacuum worker/relation/vacuum:hits",146398
+"kafka","io:autovacuum worker/relation/vacuum:reads",16875
+"kafka","io:autovacuum worker/relation/vacuum:writes",16608
+"kafka","io:background writer/relation/normal:writes",46899
+"kafka","io:client backend/relation/bulkread:hits",48
+"kafka","io:client backend/relation/bulkread:reads",895
+"kafka","io:client backend/relation/normal:evictions",20883
+"kafka","io:client backend/relation/normal:extends",147362
+"kafka","io:client backend/relation/normal:hits",10127477
+"kafka","io:client backend/relation/normal:reads",1154
+"kafka","io:client backend/relation/normal:writes",8178
+"kafka","slru:subtransaction:blks_zeroed",100
+"kafka","slru:transaction:blks_hit",644708
+"kafka","slru:transaction:blks_zeroed",7
+"kafka","wal:wal_bytes",1164772937
+"kafka","wal:wal_fpi",941
+"kafka","wal:wal_records",4575287
+"kafka","wal:wal_sync",52739
+"kafka","wal:wal_sync_time",124023.1
+"kafka","wal:wal_write",52739
+"kafka","wal:wal_write_time",1346.305
