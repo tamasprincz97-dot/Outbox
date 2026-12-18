@@ -1,5 +1,15 @@
 # Allocation trace of the hot paths, 2026-12-18: status and handover
 
+**The trace is finished.** The report is `docs/performance/allocation-trace-2026-12-18.md`. All sixteen areas were traced
+and reviewed, the missing end-to-end arms (rabbit-ef, rabbit-copy, rabbit-msgpack, rabbit-b512 and an AMQP 1.0 rerun) ran,
+the JetStream and Dekaf traces were analysed, the exit code 134 was explained, the static inventory was reconciled with the
+measurements (`data/alloc-trace-2026-12-18/inventory.json` and `reconcile.md`), and both measurement reports were reviewed
+and corrected in the report. Several figures below were corrected there: the EF inbox commit is about 10.2 KB per consumed
+message (not 7,248 B on the write path), the RabbitMQ library figure is a 1.0 to 1.5 KB range with a timing-dependent part,
+the JetStream client cost is about 1.7 to 2.4 KB per publish, the AMQP 1.0 client cost is mostly a payload-sized buffer, and
+the traced dispatcher costs 856 B per batch plus about 208 B per traced row. What remains open is listed in section 7 of the
+report. The new files are not committed yet. The rest of this document is kept as the history of the work.
+
 This document records everything the allocation trace of 2026-12-18 produced, what is missing, and how to finish it. It is
 written so that a reviewer or a later session can continue without the conversation that produced it.
 

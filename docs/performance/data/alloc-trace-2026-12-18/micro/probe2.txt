@@ -1,0 +1,16 @@
+runtime 10.0.15, server GC False, warm >= 30 s
+item|ops per round|bytes per op (last round)|min of last 5|max of last 5|rounds|note
+OutboxMessageBatch.CopyFrom 10 rows of 512 B + Dispose|200|72.0|72.0|72.0|151|per copy (sink 154624000)
+OutboxMessageBatch.CopyFrom 100 rows of 512 B + Dispose|200|72.0|72.0|72.0|151|per copy (sink 1546240000)
+serializer MemoryPack+Zstd Serialize<T> (array)|1000|160.0|160.0|160.0|150|row 134 B (sink 20100000)
+serializer MemoryPack+Zstd Serialize(object, Type) (array)|1000|160.0|160.0|160.0|151|row 134 B (sink 20234000)
+serializer MemoryPack+Zstd Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 134 B (sink 20234000)
+serializer MessagePack+Zstd Serialize<T> (array)|1000|168.0|168.0|168.0|150|row 140 B (sink 21000000)
+serializer MessagePack+Zstd Serialize(object, Type) (array)|1000|168.0|168.0|168.0|150|row 140 B (sink 21000000)
+serializer MessagePack+Zstd Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|150|row 140 B (sink 21000000)
+serializer MessagePackNative+Zstd Serialize<T> (array)|1000|152.0|152.0|152.0|150|row 128 B (sink 19200000)
+serializer MessagePackNative+Zstd Serialize(object, Type) (array)|1000|152.0|152.0|152.0|150|row 128 B (sink 19200000)
+serializer MessagePackNative+Zstd Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|150|row 128 B (sink 19200000)
+serializer MessagePack+Lz4 (threshold 0) Serialize<T> (array)|1000|400.0|400.0|400.0|151|row 371 B (sink 56021000)
+serializer MessagePack+Lz4 (threshold 0) Serialize(object, Type) (array)|1000|400.0|400.0|400.0|150|row 371 B (sink 55650000)
+serializer MessagePack+Lz4 (threshold 0) Serialize<T> (IBufferWriter, reused)|1000|0.0|0.0|0.0|151|row 371 B (sink 56021000)

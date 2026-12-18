@@ -9,5 +9,7 @@
   <ItemGroup>
     <!-- The test project brings the library projects and the public PayloadFormats helper (FormatOrderPlaced, Zstd dictionaries). -->
     <ProjectReference Include="/home/tamas/wt/alloc-trace-micro-22891ae/Princz.Outbox.Test/Princz.Outbox.Test.csproj" />
+    <!-- The test project does not flow ZstdSharp.Port to the probe's output; same version as Directory.Packages.props. -->
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.8" />
   </ItemGroup>
 </Project>

@@ -1,0 +1,28 @@
+run,counter,delta
+"rabbit-msgpack","bgwriter:buffers_clean",46400
+"rabbit-msgpack","io:autovacuum worker/relation/normal:evictions",32
+"rabbit-msgpack","io:autovacuum worker/relation/normal:extends",13
+"rabbit-msgpack","io:autovacuum worker/relation/normal:hits",177136
+"rabbit-msgpack","io:autovacuum worker/relation/normal:reads",24
+"rabbit-msgpack","io:autovacuum worker/relation/vacuum:evictions",256
+"rabbit-msgpack","io:autovacuum worker/relation/vacuum:hits",182184
+"rabbit-msgpack","io:autovacuum worker/relation/vacuum:reads",5189
+"rabbit-msgpack","io:autovacuum worker/relation/vacuum:writes",3981
+"rabbit-msgpack","io:background writer/relation/normal:writes",46400
+"rabbit-msgpack","io:client backend/relation/bulkread:hits",14
+"rabbit-msgpack","io:client backend/relation/bulkread:reads",929
+"rabbit-msgpack","io:client backend/relation/normal:evictions",71591
+"rabbit-msgpack","io:client backend/relation/normal:extends",196388
+"rabbit-msgpack","io:client backend/relation/normal:hits",10448969
+"rabbit-msgpack","io:client backend/relation/normal:reads",3256
+"rabbit-msgpack","io:client backend/relation/normal:writes",28455
+"rabbit-msgpack","slru:subtransaction:blks_zeroed",88
+"rabbit-msgpack","slru:transaction:blks_hit",588655
+"rabbit-msgpack","slru:transaction:blks_zeroed",5
+"rabbit-msgpack","wal:wal_bytes",1810853796
+"rabbit-msgpack","wal:wal_fpi",942
+"rabbit-msgpack","wal:wal_records",4822632
+"rabbit-msgpack","wal:wal_sync",67536
+"rabbit-msgpack","wal:wal_sync_time",132922.474
+"rabbit-msgpack","wal:wal_write",67536
+"rabbit-msgpack","wal:wal_write_time",2109.177
