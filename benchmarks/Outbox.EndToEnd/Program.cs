@@ -520,6 +520,13 @@ internal static partial class Program
         }
     }
 
+    /// <summary>The harness's own payload check of the measured deliveries: its calls, decoded body bytes, calls for a message
+    /// already validated, and the bytes it allocated on the threads that ran it.</summary>
+    private sealed record PayloadValidation(long Calls, long DecodedBodyBytes, long Repeats, long AllocatedBytes)
+    {
+        public double? AllocatedBytesPerCall => Calls == 0 ? null : (double)AllocatedBytes / Calls;
+    }
+
     private sealed class Workload
     {
         private readonly Dictionary<Guid, Observation> _expected;
@@ -528,6 +535,8 @@ internal static partial class Program
         private int _warmupAcks;
         private int _measuredAcks;
         private int _measuredDeliveries;
+        private long _repeatValidations;
+        private long _validationAllocatedBytes;
         private int _expectedMeasuredAcks = -1;
         private Observation? _brokerReplayRow;
         private int _brokerReplayHandlerAttempts;
@@ -543,6 +552,7 @@ internal static partial class Program
         public TaskCompletionSource WarmupDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource MeasuredDone { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int DuplicateDeliveriesObservedThroughLastAck { get; private set; }
+        public PayloadValidation? ValidationThroughLastAck { get; private set; }
 
         public Workload(IOutboxSerializer serializer, string messageText, string? fixtureSha256, Settings settings)
         {
@@ -560,6 +570,8 @@ internal static partial class Program
         public Observation Validate(Guid transportId, string? contentType, ReadOnlyMemory<byte> body)
         {
             var received = Stopwatch.GetTimestamp();
+            // Validation never awaits, so this thread's counter covers it exactly and nothing else.
+            var allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
             if (!_expected.TryGetValue(transportId, out var row) || contentType != ContentType || body.Length != Bytes)
                 throw new InvalidDataException($"Unexpected broker delivery {transportId} ({contentType}, {body.Length} bytes).");
             if (Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None)
@@ -569,8 +581,16 @@ internal static partial class Program
                 Interlocked.Increment(ref _measuredDeliveries);
             if (Interlocked.CompareExchange(ref row.BrokerReceivedAt, received, 0) == 0)
                 row.DecodeFinishedAt = Stopwatch.GetTimestamp();
-            else if (ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
-                Interlocked.Increment(ref _brokerReplayObserved);
+            else
+            {
+                if (row.Measured)
+                    Interlocked.Increment(ref _repeatValidations);
+                if (ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
+                    Interlocked.Increment(ref _brokerReplayObserved);
+            }
+
+            if (row.Measured)
+                Interlocked.Add(ref _validationAllocatedBytes, GC.GetAllocatedBytesForCurrentThread() - allocatedBefore);
             return row;
         }
 
@@ -691,7 +711,11 @@ internal static partial class Program
         {
             if (_measuredAcks != _expectedMeasuredAcks)
                 return;
-            DuplicateDeliveriesObservedThroughLastAck = Volatile.Read(ref _measuredDeliveries) - _measuredAcks;
+            var validations = Volatile.Read(ref _measuredDeliveries);
+            DuplicateDeliveriesObservedThroughLastAck = validations - _measuredAcks;
+            // Validate rejects any other body length, so the decoded bytes follow from the calls.
+            ValidationThroughLastAck = new PayloadValidation(validations, (long)validations * Bytes,
+                Volatile.Read(ref _repeatValidations), Volatile.Read(ref _validationAllocatedBytes));
             MeasuredDone.TrySetResult();
         }
     }

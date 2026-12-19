@@ -47,6 +47,12 @@ class ReportTests(unittest.TestCase):
         self.assertIn("verification", scopes)
         self.assertEqual(report["cpu"]["allocatedBytes"],
                          scopes["load"]["allocatedBytes"] + scopes["drain"]["allocatedBytes"])
+        validation = report["payloadValidation"]
+        self.assertEqual(validation["calls"], 16 + validation["repeats"])
+        self.assertEqual(validation["decodedBodyBytes"], validation["calls"] * report["encodedBodyBytes"])
+        # Decoding allocates at least the message text, and the process total contains it.
+        self.assertGreater(validation["allocatedBytes"], validation["decodedBodyBytes"])
+        self.assertLess(validation["allocatedBytes"], report["cpu"]["allocatedBytes"])
         self.assertTrue(report["scheduledToBusinessCommitMs"])
         self.assertTrue(report["scheduledToSettlementMs"])
         self.assertEqual(report["durableScreenStatus"], "evaluated")
