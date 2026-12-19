@@ -28,6 +28,13 @@ public static class EFCoreInboxServiceCollectionExtensions
     /// <summary>
     /// Registers durable inbox processing through a dedicated factory-created context.
     /// </summary>
+    /// <remarks>
+    /// Each scope takes one context from the registered <see cref="IDbContextFactory{TContext}"/> and disposes it with the scope.
+    /// <c>AddDbContextFactory</c> builds a new context every time. <c>AddPooledDbContextFactory</c> is an opt-in that reuses
+    /// instances and allocates less; <c>AddDbContextPool</c> alone does not register the factory. EF Core resets its own state
+    /// between leases, but not fields of the context (such as a tenant), interceptor state or a connection the handler opened and
+    /// did not close, so set or release those in every delivery. See "Pooled EF inbox context" in docs/performance/options.md.
+    /// </remarks>
     public static IServiceCollection AddInboxServices<TDbContext>(this IServiceCollection services)
         where TDbContext : DbContext, IOutboxDbContext =>
         AddInboxServices<TDbContext>(services, null);

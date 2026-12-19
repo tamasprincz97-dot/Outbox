@@ -313,7 +313,9 @@ commits the marker and enlisted business writes together. Handlers must not comm
 dispose that transaction/context themselves. Unrelated connections and external effects
 require their own idempotency. `AddInboxServices()` (no type argument) shares the scope's
 `OutboxDbContext` with the handler, and a failed attempt clears its change tracker; use
-`AddInboxServices<TContext>()` for a dedicated context.
+`AddInboxServices<TContext>()` for a dedicated context. That context comes from `IDbContextFactory<TContext>`;
+registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that allocates less per delivery but reuses context
+instances, see [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context).
 
 The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
 32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so

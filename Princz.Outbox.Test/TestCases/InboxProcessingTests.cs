@@ -343,6 +343,86 @@ public class InboxProcessingTests(TestDbInDockerFixture fixture, ITestOutputHelp
         Assert.Equal(1, calls);
     }
 
+    // A pool of one hands the failed attempt's context to the next delivery.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PooledContextFactory_AfterAFailedOrCanceledAttempt_TheNextLeaseSavesOnlyItsOwnRow(bool canceled)
+    {
+        var services = new ServiceCollection();
+        services.AddPooledDbContextFactory<FirstMicroserviceDbContext>(o => o.UseNpgsql(TestDbContextFactory.ConnectionString), poolSize: 1);
+        services.AddInboxServices<FirstMicroserviceDbContext>();
+        await using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var id = OutboxMessageIds.New();
+        var abandonedName = $"pooled-abandoned-{id}";
+        var ownName = $"pooled-own-{id}";
+        using var cancellation = new CancellationTokenSource();
+
+        FirstMicroserviceDbContext? firstLease = null;
+        var attempt = DeliverAsync(id, async (context, ct) =>
+        {
+            firstLease = context;
+            Assert.True(context.Database.AutoSavepointsEnabled);
+            context.Products.Add(new Product { Name = abandonedName });
+            if (!canceled)
+                throw new InvalidOperationException("handler failed");
+            await cancellation.CancelAsync();
+            await Task.Delay(Timeout.Infinite, ct);
+        }, cancellation.Token);
+        if (canceled)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attempt);
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(() => attempt);
+
+        await DeliverAsync(id, (context, _) =>
+        {
+            AssertCleanLease(context);
+            context.Products.Add(new Product { Name = ownName });
+            return Task.CompletedTask;
+        });
+        // The commit turns automatic savepoints off for its own save: the lease after a commit has them on again.
+        await DeliverAsync(OutboxMessageIds.New(), (context, _) =>
+        {
+            AssertCleanLease(context);
+            return Task.CompletedTask;
+        });
+
+        await using var observer = TestDbContextFactory.CreateDbContext();
+        Assert.False(await observer.Products.AnyAsync(x => x.Name == abandonedName));
+        Assert.Equal(1, await observer.Products.CountAsync(x => x.Name == ownName));
+        Assert.Equal(1, await observer.InboxMessages.CountAsync(x => x.MessageId == id));
+
+        void AssertCleanLease(FirstMicroserviceDbContext context)
+        {
+            Assert.Same(firstLease, context);
+            Assert.Empty(context.ChangeTracker.Entries());
+            Assert.True(context.Database.AutoSavepointsEnabled);
+        }
+
+        async Task DeliverAsync(Guid messageId, Func<FirstMicroserviceDbContext, CancellationToken, Task> handler, CancellationToken ct = default)
+        {
+            await using var scope = provider.CreateAsyncScope();
+            await InboxProcessor.ProcessAsync(scope.ServiceProvider.GetRequiredService<IInboxRepository>(), messageId, 28,
+                static (run, session, token) => new ValueTask(run(Assert.IsType<FirstMicroserviceDbContext>(session.DbContext), token)),
+                handler, NullLogger.Instance, ct);
+        }
+    }
+
+    // AddDbContextPool pools the scoped context only; the dedicated inbox context needs AddPooledDbContextFactory.
+    [Fact]
+    public async Task AddDbContextPool_DoesNotRegisterTheFactoryTheInboxNeeds()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContextPool<FirstMicroserviceDbContext>(o => o.UseNpgsql(TestDbContextFactory.ConnectionString));
+        services.AddInboxServices<FirstMicroserviceDbContext>();
+        await using var provider = services.BuildServiceProvider();
+        await using var scope = provider.CreateAsyncScope();
+
+        var error = Assert.Throws<InvalidOperationException>(() => scope.ServiceProvider.GetRequiredService<IInboxRepository>());
+
+        Assert.Contains("IDbContextFactory", error.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ExplicitNpgsqlRegistration_UsesItsPassedDatasource_WhenAnotherIsAlreadyRegistered()
     {
