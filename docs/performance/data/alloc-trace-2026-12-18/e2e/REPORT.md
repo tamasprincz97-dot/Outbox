@@ -1,5 +1,7 @@
 # End-to-end allocation measurement on Linux, 2026-12-18: report
 
+> **Superseded in part on 2026-12-19.** This is the original measurement report, kept as evidence. Its per-site and per-stage bytes are sampled estimates, not exact costs. In particular, the JetStream per-stage figures and the AMQP 1.0 symbol cost are withdrawn, the EF inbox commit belongs to the inbox and not to the write path, and the writer growth also occurs with JSON. Use the corrected report, `docs/performance/allocation-trace-2026-12-18.md`, and the review, `docs/performance/allocation-trace-2026-12-18-review.md`.
+
 This report covers every end-to-end arm. Old arms: rabbit, rabbit-pilot, amqp10, kafka, dekaf and jetstream. New arms: amqp10-rerun, rabbit-ef, rabbit-copy, rabbit-msgpack and rabbit-b512. Only allocated bytes count as results. Other work used the machine, so timing numbers are not speed results.
 
 ## 1. Setup

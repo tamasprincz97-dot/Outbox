@@ -1,5 +1,9 @@
 # Allocation trace of the hot paths, 2026-12-18: status and handover
 
+> **Superseded in part on 2026-12-19.** A review corrected several figures below, among them the JetStream client cost (withdrawn)
+> and the AMQP 1.0 symbol cost (80 B). Use `allocation-trace-2026-12-18.md` for current figures and
+> `allocation-trace-2026-12-18-review.md` for the reasons.
+
 **The trace is finished.** The report is `docs/performance/allocation-trace-2026-12-18.md`. All sixteen areas were traced
 and reviewed, the missing end-to-end arms (rabbit-ef, rabbit-copy, rabbit-msgpack, rabbit-b512 and an AMQP 1.0 rerun) ran,
 the JetStream and Dekaf traces were analysed, the exit code 134 was explained, the static inventory was reconciled with the

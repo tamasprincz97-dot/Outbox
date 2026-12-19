@@ -1,11 +1,15 @@
-"""Step 2-3: map every sampled e2e allocation stack to inventory ids, per arm and path.
+"""Steps 2-3: map every sampled e2e allocation stack to an inventory id, per arm and stage, then normalize once.
 
 usage: python match.py <data dir>   reads sites.json (from sites.py), writes match.json
-Each rule: (inventory id or NEW:<key>, path, Princz frame regex, type regex, first non-BCL site regex). First match wins.
-Rows owned by the harness or by BCL-only stacks are skipped; '3rd-party (no caller)' rows are matched too (transport and
-Npgsql I/O loops that the library's sends cause) but kept in a separate bucket.
+Each rule: (inventory id, stage, Princz frame regex, type regex, first non-BCL site regex). First match wins.
+Rules match on the raw rows, so a row keeps its tick weight and tick count whatever happens to it. Every row lands in one bucket:
+  matched      caused by the library, or a transport/Npgsql loop without a managed caller, and mapped to an inventory id
+  unmatched    the same, without a rule
+  not-library  owned by the harness, or BCL-only stacks
+The weights of the three buckets add up to the window's total weight, which is asserted per arm. `linked` is False for a
+stack without a managed caller. per_message is the only place where a weight becomes bytes per message.
 """
-import collections, json, re, sys
+import json, re
 
 R = [
     # store read path (dispatch)
@@ -21,14 +25,13 @@ R = [
     ('ST-04', 'dispatch', r'ReadBatchAsync', r'ExecuteReader', ''),
     ('ST-05', 'dispatch', r'ReadBatchAsync', r'NextResult|ReadMessageLong', ''),
     ('ST-07', 'dispatch', r'', r'NpgsqlOutboxReadBatch$', ''),
-    ('NEW:store-open-box', 'dispatch', r'OpenAsync|ReadBatchAsync', r'ManualResetValueTaskSource|OpenConnectionAsync|<Open>|PoolingAsyncValueTaskMethodBuilder.*NpgsqlConnection', ''),
     # dispatcher and worker
     ('DB-01', 'dispatch', r'', r'StateMachineBox.*<DispatchAsync>', ''),
     ('DB-02', 'dispatch', r'', r'StateMachineBox.*<PublishInWindowAsync>', ''),
     ('DB-03', 'dispatch', r'', r'StateMachineBox.*<PublishAtAsync>', ''),
     ('DB-04', 'dispatch', r'', r'StateMachineBox.*<PublishBatchAsync>', ''),
-    ('NEW:pipeline-box', 'dispatch', r'', r'StateMachineBox.*(Drain|RunLaneAsync|RunWaveAsync|<RunAsync>|OutboxPipeline)', ''),
-    ('DL-05', 'dispatch', r'', r'StateMachineBox.*OutboxBackgroundService', ''),
+    ('DL-03', 'dispatch', r'', r'StateMachineBox.*Drain\+<RunLaneAsync>', ''),
+    ('DL-05', 'dispatch', r'', r'StateMachineBox.*(Drain\+<(RunAsync|RunWaveAsync|RunRelayedAsync)>|OutboxBackgroundService)', ''),
     ('DL-01', 'dispatch', r'OutboxNotifier.WaitAsync', r'AsyncOperation|BlockedRead', ''),
     ('DL-18', 'dispatch', r'', r'QueueUserWorkItemCallbackDefaultContext', r'Amqp|Nats|Dekaf|SharedPool'),
     ('DB-05', 'dispatch', r'', r'QueueUserWorkItemCallbackDefaultContext', ''),
@@ -64,11 +67,12 @@ R = [
     ('AM-21', 'dispatch', r'', r'System.UInt16$|System.Int32$', r'Session.WriteDelivery|SendCommand'),
     ('AM-23', 'dispatch', r'', r'', r'IAsyncTransport.SendAsync|TransportWriter'),
     ('AM-15', 'dispatch', r'', r'OutcomeCallback', ''),
-    ('AM-22', 'dispatch', r'', r'Byte\[\]', r'WriteSymbol'),
+    # The content-type symbol is sampled under Properties.WriteField, where WriteSymbol is inlined; all these arrays are 40 B.
+    ('AM-22', 'dispatch', r'', r'Byte\[\]', r'WriteSymbol|Properties.WriteField'),
     ('AM-21', 'dispatch', r'', r'System.UInt16$|System.Int32$', r'Amqp.Connection.SendCommand'),
     ('AM-20', 'dispatch', r'', r'Amqp.Framing.Transfer|WrappedByteBuffer', ''),
     ('AM-19', 'dispatch', r'', r'Amqp.Delivery$', ''),
-    ('AM-18', 'dispatch', r'', r'Byte\[\]|Amqp.ByteBuffer', r'Amqp\.Message\.Encode|AmqpBitConverter|Amqp.ByteBuffer|Amqp.Types.Encoder|Amqp.Framing|Properties.WriteField|Amqp\.Message|SenderLink|AmqpPublisher'),
+    ('AM-18', 'dispatch', r'', r'Byte\[\]|Amqp.ByteBuffer', r'Amqp\.Message\.Encode|AmqpBitConverter|Amqp.ByteBuffer|Amqp.Types.Encoder|Amqp.Framing|Amqp\.Message|SenderLink|AmqpPublisher'),
     ('AM-24', 'dispatch', r'', r'', r'Amqp.AsyncPump|Amqp.Session.OnDispose|Amqp.Framing.Disposition|Amqp.Link'),
     ('AM-23', 'dispatch', r'', r'', r'TransportWriter'),
     # NATS JetStream
@@ -82,70 +86,75 @@ R = [
     ('TO-14', 'dispatch', r'', r'CancellationPromise|TimerQueueTimer', r'Nats|ReplyTask|WaitAsync'),
     ('TO-10', 'dispatch', r'NatsPubAckReader', r'', ''),
     ('TO-16', 'dispatch', r'', r'^System.String$', r'ParseMessage|NatsReadProtocol'),
-    ('NEW:nats-exceptions', '', r'', r'Exception|StackFrameIterator|StackTrace', r'NATS|Nats'),
-    ('NEW:nats-headers', 'dispatch', r'Nats', r'NatsHeaders|Dictionary|Entry\[\]|StringValues|String\[\]', ''),
+    ('M-03', '', r'', r'Exception|StackFrameIterator|StackTrace', r'NATS|Nats'),
     # write path
     ('WN-07', 'write', r'', r'WriteState', ''),
     ('WN-04', 'write', r'', r'^Npgsql.NpgsqlConnection$', ''),
     ('WN-01', 'write', r'NpgsqlArrayOutboxUnitOfWork|NpgsqlOutboxUnitOfWork|CreateUnitOfWork', r'Npgsql|DisplayClass167', ''),
     ('WN-R01', 'write', r'', r'StateMachineBox.*(CommitAsync|CreateUnitOfWork)', ''),
-    ('NEW:dotnext-resize', 'write', r'Serializ', r'Byte\[\]', r'PoolingArrayBufferWriter'),
-    ('NEW:serializer-write', 'write', r'Serializ', r'', ''),
+    ('WN-16', 'write', r'', r'Byte\[\]', r'PoolingArrayBufferWriter'),
     # inbox
-    ('IN-33', 'inbox', r'EFCoreInbox.*ProcessingSession.CommitAsync|ProcessingSession.CommitAsync\[System.__Canon\]', r'', r'EntityFrameworkCore|SqlQueryParser|Npgsql|dynamicClass'),
+    # The EF Core inbox first: its frames would also satisfy the Npgsql inbox rules below. IN-33 is the whole commit group.
+    ('IN-33', 'inbox', r'EFCoreInbox.*ProcessingSession.CommitAsync', r'', ''),
+    ('IN-16', 'inbox', r'EFCoreInbox', r'^ProcessingSession', ''),
+    ('IN-37', 'inbox', r'EFCoreInbox', r'^Princz.*EFCoreInboxRepository`1', ''),
+    ('IN-29', 'inbox', r'EFCoreInbox', r'ExecutionStrategy$', ''),
+    ('IN-32', 'inbox', r'EFCoreInbox', r'DatabaseFacade$', ''),
+    ('IN-32', 'inbox', r'EFCoreInbox.*BeginProcessingAsync', r'', r'EntityFrameworkCore|Npgsql:'),
+    ('IN-18', 'inbox', r'EFCoreInbox', r'StateMachineBox.*Princz', ''),
+    ('IN-38', 'inbox', r'EFCoreInbox', r'', ''),
     ('IN-20', 'inbox', r'TryInsertAsync', r'ExecuteReader|NextResult|ReadMessageLong|EnsureLong|ReadAsyncLong|ReadWithTimeout|ExecuteNonQuery', ''),
     ('IN-19', 'inbox', r'BeginProcessingAsync', r'^Npgsql.NpgsqlConnection$', ''),
-    ('NEW:inbox-begintx-closure', 'inbox', r'BeginProcessingAsync', r'DisplayClass167', ''),
+    ('M-01', 'inbox', r'BeginProcessingAsync', r'DisplayClass167', ''),
     ('IN-45', 'inbox', r'BeginProcessingAsync', r'ManualResetValueTaskSource|AsyncOperation|<Open|OpenAsync|PoolingAsyncValueTaskMethodBuilder.*NpgsqlConnection', ''),
     ('IN-21', 'inbox', r'CommitAsync', r'Commit|ExecuteInternalCommand|ReadMessageLong', ''),
     ('IN-22', 'inbox', r'EndDuplicate|Rollback', r'Rollback|ExecuteInternalCommand', ''),
     ('IN-17', 'inbox', r'', r'EndDuplicateAsync', ''),
     ('IN-15', 'inbox', r'', r'NpgsqlInboxRepository\+ProcessingSession$|^ProcessingSession$', ''),
     ('IN-18', 'inbox', r'', r'StateMachineBox.*(AttemptAsync|BeginProcessingAsync|TryInsertAsync|ProcessAsync|ExecuteProcessingAsync|<CommitAsync>|<DisposeAsync>)', r'Princz'),
+    ('M-02', 'inbox', r'TryInsertAsync', r'^System.String$', r'RowDescription'),
     ('IN-25', 'inbox', r'TryInsertAsync', r'CallbackNode|Registrations', ''),
     ('IN-R02', 'inbox', r'', r'Enumerator', r'NpgsqlPreparation'),
-    ('IN-R01', 'inbox', r'EFCore|Ef', r'', ''),
-    ('IN-34', 'inbox', r'EFCoreInbox.*Commit', r'', ''),
 ]
 CR = [(i, p, re.compile(l), re.compile(t), re.compile(s)) for i, p, l, t, s in R]
+LINKED = ('library', '3rd-party<-library')
+NO_CALLER = '3rd-party (no caller)'
 
-D = sys.argv[1]
-sites = json.load(open('sites.json'))
-res = {}
-for arm, rows in sites.items():
-    acc = collections.defaultdict(lambda: collections.Counter())
-    unmatched = collections.Counter()
-    for pth, own, site, lib, typ, bpm in rows:
-        if own not in ('library', '3rd-party<-library', '3rd-party (no caller)'):
-            continue
-        if re.search(r'EFCoreInbox|ProcessingSession.CommitAsync\[System.__Canon\]', lib):
-            pth = 'inbox'  # the EF inbox commit runs SaveChanges, which the path regex reads as the write path
-        bucket = 'lib' if own != '3rd-party (no caller)' else 'nocaller'
-        hit = None
-        for i, p, l, t, s in CR:
-            if p and p != pth:
-                continue
-            if l.pattern and not l.search(lib):
-                continue
-            if t.pattern and not t.search(typ):
-                continue
-            if s.pattern and not s.search(site):
-                continue
-            hit = i
-            break
-        if hit is None:
-            if bucket == 'lib':
-                unmatched[(pth, site, lib, typ)] += bpm
-            else:
-                acc[(pth, 'nocaller')]['UNMATCHED'] += bpm
-            continue
-        acc[(pth, bucket)][hit] += bpm
-    res[arm] = {'matched': {f'{k[0]}|{k[1]}': dict(v) for k, v in acc.items()},
-                'unmatched_lib': [[*k, round(v, 1)] for k, v in unmatched.most_common()]}
-json.dump(res, open('match.json', 'w'), indent=1)
-for arm, r in res.items():
-    tot = {k: round(sum(v.values())) for k, v in r['matched'].items()}
-    um = collections.Counter()
-    for x in r['unmatched_lib']:
-        um[x[0]] += x[-1]
-    print(arm, 'matched', tot, 'unmatched lib', {k: round(v) for k, v in um.items()})
+
+def match(row):
+    """The inventory id of one row from sites.json, or None."""
+    for i, stage, library, typ, site in CR:
+        if (not stage or stage == row['stage']) and library.search(row['library']) and typ.search(row['type']) and site.search(row['site']):
+            return i
+    return None
+
+
+def per_message(window, stage, weight):
+    """Counter-scaled bytes per message of the stage. None for an invalid window and for a stage without a message count."""
+    count = window['counts'].get(stage)
+    if window['status'] == 'invalid' or not count:
+        return None
+    return window['counter'] * weight / window['weight'] / count
+
+
+def ledger(window, rows):
+    out = []
+    for row in rows:
+        linked = row['owner'] in LINKED
+        i = match(row) if linked or row['owner'] == NO_CALLER else None
+        bucket = 'matched' if i else 'unmatched' if linked or row['owner'] == NO_CALLER else 'not-library'
+        out.append(dict(row, bucket=bucket, id=i, linked=linked, bytesPerMessage=per_message(window, row['stage'], row['weight'])))
+    buckets = {b: sum(r['weight'] for r in out if r['bucket'] == b) for b in ('matched', 'unmatched', 'not-library')}
+    if sum(buckets.values()) != window['weight']:
+        raise ValueError(f"{buckets} does not add up to the window's weight {window['weight']}")
+    return dict(window=window, buckets=buckets, rows=out)
+
+
+if __name__ == '__main__':
+    res = {arm: ledger(a['window'], a['rows']) for arm, a in json.load(open('sites.json')).items()}
+    json.dump(res, open('match.json', 'w'), indent=0)
+    for arm, r in res.items():
+        print(f"{arm} ({r['window']['status']}) weight {r['window']['weight']:,} =", ' + '.join(f'{v:,} {b}' for b, v in r['buckets'].items()))
+        for x in r['rows']:
+            if x['bucket'] == 'unmatched' and x['linked']:
+                print('   unmatched', x['stage'], x['ticks'], x['site'], '|', x['type'])

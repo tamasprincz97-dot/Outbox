@@ -583,10 +583,10 @@
   "owner": "third-party",
   "pinnedBy": "none",
   "knownBefore": "docs/performance/data/alloc-trace-2026-12-18/static/INDEX.md PE-18",
-  "fixIdea": "one NpgsqlBatch for SET LOCAL + try-lock + LOCK would cut round trips more than bytes; not needed",
+  "fixIdea": "none. The try-lock result must gate LOCK TABLE: an unconditional batch of SET LOCAL, try-lock and LOCK TABLE could lock the tables while another instance owns the maintenance",
   "fixEffort": "M",
   "evidence": "new NpgsqlCommand(\"SET LOCAL lock_timeout = '2s'\", connection, transaction) ... (bool)(await tryLock.ExecuteScalarAsync(ct))!",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "Lines 629, 631 and 640 each new an NpgsqlCommand (649 a fourth when statement is not null) and 634 unboxes a Boolean from ExecuteScalarAsync; whether Npgsql creates a parameter collection for a command without parameters cannot be decided from this repository, so the listed NpgsqlParameterCollection may be absent.",
   "areas": [
    "gap-2"
@@ -597,7 +597,15 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 666,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "The proposed single batch is withdrawn; keep the failed advisory-lock branch (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "fixIdea": "one NpgsqlBatch for SET LOCAL + try-lock + LOCK would cut round trips more than bytes; not needed",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G2-21",
@@ -937,7 +945,7 @@
   "what": "Each DELETE batch of up to 1,000 rows re-executes the prepared command; ExecuteReaderAsync (outbox purges) or ExecuteNonQueryAsync (inbox) allocate Npgsql's internal async boxes, and ReadAsync allocates only when it must refill the read buffer (a few times per 1,000 uuid rows); GetGuid per row does not allocate.",
   "allocType": "Npgsql internal AsyncStateMachineBox / Task<bool>",
   "bytesEach": "~0.3-1 KB per DELETE batch",
-  "condition": "per 1,000-row DELETE batch until a short batch; on plain tables this is the whole retention volume (e.g. 3,000 msg/s x 300 s = ~900 batches per run), on partitioned tables only stragglers",
+  "condition": "per 1,000-row DELETE batch, until a short or empty batch ends the loop. Plain tables: the whole retention volume (3,000 msg/s x 300 s is about 900 batches per run). Partitioned tables: the two outbox purges pass an upper id bound and see only stragglers, but the inbox purge always passes a null bound (NpgsqlOutboxStore.cs:333) and walks all eligible rows",
   "frequency": "per-batch",
   "confidence": "medium",
   "owner": "third-party",
@@ -946,7 +954,7 @@
   "fixIdea": "none; amortised below 1 B per purged row",
   "fixEffort": "none",
   "evidence": "await using (var reader = await command.ExecuteReaderAsync(ct)) { while (await reader.ReadAsync(ct)) ... }",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "The do-while at 462-487 re-executes the command once per batch and at least once per call (so at least three executions per run); the private PurgeAsync has a pooling builder (441), so the per-batch bytes are Npgsql's own.",
   "areas": [
    "gap-2"
@@ -957,7 +965,15 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 666,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "The \"only stragglers\" qualification applies to the bounded outbox purges, not to the inbox purge (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "condition": "per 1,000-row DELETE batch until a short batch; on plain tables this is the whole retention volume (e.g. 3,000 msg/s x 300 s = ~900 batches per run), on partitioned tables only stragglers",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G2-33",
@@ -1056,7 +1072,7 @@
   "member": "OutboxInstrumentation.ReadDeadLetters",
   "what": "When the dead-letter count is known, the callback returns a single-element collection expression typed as IEnumerable<Measurement<long>>. Roslyn compiles this to a synthesized read-only single-element list, not to an array as the scope note assumed.",
   "allocType": "<>z__ReadOnlySingleElementList<Measurement<long>>",
-  "bytesEach": "32 B (16 B header plus a 16 B Measurement<long>, which is a tags-array reference and the value)",
+  "bytesEach": "32 B by layout. Direct probe (review/calibration.txt): 32 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "Always while a listener has enabled the meter and the worker has recorded a dead-letter count (s_deadLetters != -1). The empty branch `[]` targeted at IEnumerable<T> compiles to Array.Empty<T>() and allocates nothing.",
   "frequency": "per-period",
   "confidence": "high",
@@ -1066,7 +1082,7 @@
   "fixIdea": "Return a cached per-thread object that implements both IEnumerable<Measurement<long>> and IEnumerator<Measurement<long>>, resetting it in GetEnumerator. This removes G3-01 and G3-02 together. A cached Measurement<long>[1] removes only this 32 B and adds G3-02's array-enumerator equivalent. Not worth doing at one call per 10 to 60 s.",
   "fixEffort": "S",
   "evidence": "return count == UnknownDeadLetterCount ? [] : [new Measurement<long>(count)];",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "OutboxInstrumentation.cs:67 `count == UnknownDeadLetterCount ? [] : [new Measurement<long>(count)]` is target-typed to IEnumerable<Measurement<long>>, so Roslyn emits a new <>z__ReadOnlySingleElementList<Measurement<long>> (16 B header + 16 B struct = 32 B) on each call with a known count; the `[]` branch is Array.Empty. It is paid once per attached listener per collection, not once per process.",
   "areas": [
    "gap-3"
@@ -1077,7 +1093,21 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 32,
-  "measured": null
+  "measured": [
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "outbox.dead_letters pull, count known",
+    "bytes": "32 B per pull, together with G3-02"
+   }
+  ],
+  "correction": {
+   "reason": "Measured for the whole callback: 32 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "32 B (16 B header plus a 16 B Measurement<long>, which is a tags-array reference and the value)",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-02",
@@ -1086,7 +1116,7 @@
   "member": "ObservableInstrument<long>.Observe (runtime) enumerating the ReadDeadLetters result",
   "what": "The runtime enumerates the returned collection through IEnumerable<Measurement<long>>. The synthesized single-element list then allocates its synthesized class enumerator.",
   "allocType": "<>z__ReadOnlySingleElementList<Measurement<long>>.Enumerator",
-  "bytesEach": "about 40 B (16 B header, 16 B item, 1 B moved-flag, padded)",
+  "bytesEach": "about 40 B if it escapes. Direct probe (review/calibration.txt): 32 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "Same as G3-01. .NET 10 conditional escape analysis could stack-allocate it only if the interface call devirtualizes through guarded devirtualization (GDV) and inlines. The foreach site in the runtime is shared by every gauge, so it is megamorphic, and the enumerator very likely stays on the heap.",
   "frequency": "per-period",
   "confidence": "medium",
@@ -1096,7 +1126,7 @@
   "fixIdea": "Same as G3-01, using a combined IEnumerable and IEnumerator object kept per thread.",
   "fixEffort": "S",
   "evidence": "runtime ObservableInstrument<T>.Observe: foreach (Measurement<T> m in measurements) listener.NotifyMeasurement(...)",
-  "verdict": "confirmed",
+  "verdict": "uncertain",
   "verdictReason": "The runtime's ObservableInstrument<T>.Observe(MeterListener) does an interface foreach over the result of line 67, and the synthesized single-element list's IEnumerable<T>.GetEnumerator returns a new class Enumerator (header 16 + item 16 + bool, 40 B); stack allocation would need GDV plus inlining of a callback result that is returned from a non-inlined delegate call, so it stays on the heap. Not verifiable from the repository (runtime and compiler-synthesized code), so medium confidence is right.",
   "areas": [
    "gap-3"
@@ -1107,7 +1137,15 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 40,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "Measured for the whole callback: 32 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "about 40 B (16 B header, 16 B item, 1 B moved-flag, padded)",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-03",
@@ -1116,7 +1154,7 @@
   "member": "OutboxInstrumentation.ReadPartitionHeadroom",
   "what": "When headroom is known, the callback returns a single-element collection expression typed as IEnumerable<Measurement<double>>. This compiles to a synthesized read-only single-element list, not a one-element array.",
   "allocType": "<>z__ReadOnlySingleElementList<Measurement<double>>",
-  "bytesEach": "32 B",
+  "bytesEach": "32 B by layout. Direct probe (review/calibration.txt): 72 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "Only in processes that have run partition maintenance (the partitioned layout), so PartitionHeadroomSeconds is not NaN, and only while a listener is attached. Otherwise `[]` returns Array.Empty and allocates nothing.",
   "frequency": "per-period",
   "confidence": "high",
@@ -1126,7 +1164,7 @@
   "fixIdea": "Same pattern as G3-01. Not worth doing.",
   "fixEffort": "S",
   "evidence": "return double.IsNaN(seconds) ? [] : [new Measurement<double>(seconds)];",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "OutboxInstrumentation.cs:100 `double.IsNaN(seconds) ? [] : [new Measurement<double>(seconds)]` has the same IEnumerable target and allocates the 32 B synthesized single-element list only when PartitionHeadroomSeconds (line 84) is not NaN.",
   "areas": [
    "gap-3"
@@ -1137,7 +1175,21 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 32,
-  "measured": null
+  "measured": [
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "outbox.partition.headroom pull, headroom known",
+    "bytes": "72 B per pull, together with G3-04"
+   }
+  ],
+  "correction": {
+   "reason": "Measured for the whole callback: 72 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "32 B",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-04",
@@ -1146,7 +1198,7 @@
   "member": "ObservableInstrument<double>.Observe (runtime) enumerating the ReadPartitionHeadroom result",
   "what": "The runtime's interface foreach over the returned single-element list allocates the synthesized enumerator.",
   "allocType": "<>z__ReadOnlySingleElementList<Measurement<double>>.Enumerator",
-  "bytesEach": "about 40 B",
+  "bytesEach": "about 40 B if it escapes. Direct probe (review/calibration.txt): 72 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "Same as G3-03. It might be stack-allocated only if GDV and inlining succeed at a megamorphic site, which is unlikely.",
   "frequency": "per-period",
   "confidence": "medium",
@@ -1156,7 +1208,7 @@
   "fixIdea": "Same as G3-01.",
   "fixEffort": "S",
   "evidence": "foreach over IEnumerable<Measurement<double>> in the runtime's ObservableInstrument<T>.Observe",
-  "verdict": "confirmed",
+  "verdict": "uncertain",
   "verdictReason": "Same runtime foreach as G3-02 over the line-100 result; the synthesized list's Enumerator class is allocated (about 40 B) under the same condition as G3-03.",
   "areas": [
    "gap-3"
@@ -1167,7 +1219,15 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 40,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "Measured for the whole callback: 72 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "about 40 B",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-05",
@@ -1176,7 +1236,7 @@
   "member": "ObservableGauge<double>.Observe (runtime) for the Func<double> callback of outbox.oldest_pending_age",
   "what": "For a value-only Func<T> gauge, System.Diagnostics.Metrics wraps each observed value in a new one-element Measurement<T> array before it enumerates.",
   "allocType": "Measurement<double>[]",
-  "bytesEach": "40 B (24 B array header and length plus one 16 B element)",
+  "bytesEach": "40 B by layout. Direct probe (review/calibration.txt): 72 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "On every collection while a listener is attached. Unlike the other two gauges, this one always reports a value (0 when nothing is pending).",
   "frequency": "per-period",
   "confidence": "medium",
@@ -1186,7 +1246,7 @@
   "fixIdea": "none from the library side. Switching to the IEnumerable overload would only move the cost into the G3-01 shape unless a reusable enumerable is used.",
   "fixEffort": "none",
   "evidence": "Meter.CreateObservableGauge(\"outbox.oldest_pending_age\", static () => OldestPendingAgeSeconds, ...); runtime: new Measurement<T>[1] { new Measurement<T>(valueOnlyFunc()) }",
-  "verdict": "confirmed",
+  "verdict": "uncertain",
   "verdictReason": "Line 137 passes `static () => OldestPendingAgeSeconds`, a Func<double>, and the runtime's ObservableInstrument<T>.Observe(object callback) helper returns `new Measurement<T>[1] { new Measurement<T>(valueOnlyFunc()) }` for that shape: 24 B array overhead + 16 B element = 40 B on every collection, since the getter at 119-126 always returns a value. Runtime code is not in the repository, so medium confidence stands.",
   "areas": [
    "gap-3"
@@ -1197,7 +1257,21 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 40,
-  "measured": null
+  "measured": [
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "outbox.oldest_pending_age pull",
+    "bytes": "72 B per pull, together with G3-06"
+   }
+  ],
+  "correction": {
+   "reason": "Measured for the whole callback: 72 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "40 B (24 B array header and length plus one 16 B element)",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-06",
@@ -1206,7 +1280,7 @@
   "member": "ObservableInstrument<double>.Observe (runtime) enumerating the Measurement<double>[1]",
   "what": "The interface foreach over a non-empty array allocates an array enumerator.",
   "allocType": "SZGenericArrayEnumerator<Measurement<double>>",
-  "bytesEach": "about 32 B",
+  "bytesEach": "about 32 B if it escapes. Direct probe (review/calibration.txt): 72 B per pull for the whole callback, which cannot tell which object escaped.",
   "condition": "Same as G3-05. .NET 10 conditional escape analysis can remove array-backed IEnumerable enumerators on the GDV fast path, but that needs a monomorphic profile and the inlined array creation. This site is shared by all gauges, so the enumerator probably stays on the heap.",
   "frequency": "per-period",
   "confidence": "low",
@@ -1216,7 +1290,7 @@
   "fixIdea": "none",
   "fixEffort": "none",
   "evidence": "foreach (Measurement<T> m in (IEnumerable<Measurement<T>>)new Measurement<T>[1]{...})",
-  "verdict": "confirmed",
+  "verdict": "uncertain",
   "verdictReason": "The Measurement<double>[1] from G3-05 is enumerated through IEnumerable<Measurement<double>> in the runtime's Observe(MeterListener), and a non-empty array returns a new SZGenericArrayEnumerator<T> (16 B header + array reference + two ints = 32 B); the array comes from a virtual Observe() call, so .NET 10 escape analysis cannot prove it local. Only an allocation measurement (GC.GetAllocatedBytesForCurrentThread around MeterListener.RecordObservableInstruments after tier-1) would settle it, so low confidence is appropriate.",
   "areas": [
    "gap-3"
@@ -1227,7 +1301,15 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 32,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "Measured for the whole callback: 72 B per pull; which enumerator escaped is unresolved (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "about 32 B",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "G3-R01",
@@ -1268,13 +1350,13 @@
   "allocType": "AsyncStateMachineBox<int, NpgsqlReadBuffer.ColumnStream.<ReadAsync>g__ReadLong>, AsyncStateMachineBox<int, NpgsqlReadBuffer.<ReadAsync>g__ReadAsyncLong>, AsyncStateMachineBox<int, NpgsqlReadBuffer.ReadWithTimeoutAsync>, sometimes AsyncStateMachineBox<bool, NpgsqlDataReader.Read> and AsyncStateMachineBox<IBackendMessage, NpgsqlDataReader.ReadMessageSequential>",
   "bytesEach": "about 120-200 B per box, about 3 boxes per buffer refill; measured about 85-100 B per message in the e2e runs",
   "frequency": "per-row",
-  "condition": "only refills that suspend; scales with bytes read, read buffer size 8,192 B not set by UseOutboxDispatchSettings (NpgsqlOutboxDataSourceExtensions.cs:28-45 sets no ReadBufferSize)",
+  "condition": "only refills that suspend. The estimate of 85-100 B per message holds only for full batches of 100; empty polls, partial batches, retries and chained saves were not measured separately",
   "confidence": "high",
   "evidence": "await stream.ReadExactlyAsync(batch.ReservePayload(...)[..size], ct) (line 235) and reader.ReadAsync (line 225); e2e rabbit: ColumnStream ReadLong 57 + ReadWithTimeoutAsync 37 + ReadAsyncLong 31 samples of 100 KB under ReadMessagesAsync for about 117,600 messages in 60 s",
   "owner": "third-party",
   "pinnedBy": "none (OutboxDatabase benchmarks with MemoryDiagnoser measure ReadMessagesAsync but assert nothing)",
   "knownBefore": "docs/performance/data/alloc-trace-2026-12-18/e2e/rabbit.analysis.md:24,95 and kafka.analysis.md:101 (as top Npgsql types, not as a store finding)",
-  "fixIdea": "Set ReadBufferSize (for example 64 KB) in UseOutboxDispatchSettings, so a refill happens about 8 times less often per byte; it costs that buffer per pooled dispatch connection",
+  "fixIdea": "Not established. A 64 KiB read buffer could hold 100 rows of 512 B but not 100 rows of 8,192 B, and a sequential read can bypass the internal buffer (NpgsqlReadBuffer.ReadAsync). Measure retained memory per connector and the actual waits before changing ReadBufferSize.",
   "fixEffort": "S",
   "verdict": "corrected",
   "verdictReason": "The boxes are real (kafka stacks: ReadLong 33, ReadAsyncLong 36, ReadWithTimeoutAsync 31 samples under ReadMessagesAsync, about 90 B per message), but the site is stream.ReadExactlyAsync at NpgsqlOutboxStore.cs:235 in ReadMessagesAsync, not line 180, and they are allocated only when a refill has to wait for the socket, not on every refill.",
@@ -1291,79 +1373,128 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 109.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 129,
+    "weight": 13718640,
+    "bytesPerMessage": 109.85
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 73.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 47,
+    "weight": 4983064,
+    "bytesPerMessage": 73.22
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 90.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 75,
+    "weight": 7965240,
+    "bytesPerMessage": 90.07
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 73.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 54,
+    "weight": 5746632,
+    "bytesPerMessage": 73.48
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 79.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 77,
+    "weight": 8185672,
+    "bytesPerMessage": 79.53
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 97.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 119,
+    "weight": 12671672,
+    "bytesPerMessage": 97.14
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 89.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 100,
+    "weight": 10663072,
+    "bytesPerMessage": 89.49
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 103.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 117,
+    "weight": 12472536,
+    "bytesPerMessage": 103.15
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 87.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 60,
+    "weight": 6373072,
+    "bytesPerMessage": null
    }
   ],
+  "correction": {
+   "reason": "The claimed saving from a larger read buffer does not follow from the code (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "condition": "only refills that suspend; scales with bytes read, read buffer size 8,192 B not set by UseOutboxDispatchSettings (NpgsqlOutboxDataSourceExtensions.cs:28-45 sets no ReadBufferSize)",
+    "fixIdea": "Set ReadBufferSize (for example 64 KB) in UseOutboxDispatchSettings, so a refill happens about 8 times less often per byte; it costs that buffer per pooled dispatch connection",
+    "verdict": "corrected"
+   }
+  },
   "contradiction": {
    "claim": "Store totals text (merged store-npgsql): \"roughly 3 boxes x 150 B per 8 KB of rows read, so about 55 B per KB of payload\" (440 B per message at 8 KB).",
-   "measured": "e2e: 73-110 B per message at 8 KB JSON, 89-103 B at 4 KB MessagePack (kafka, dekaf, rabbit-msgpack), about 1 B at 512 B (rabbit-b512).",
+   "measured": "e2e tick-weight estimates: 73-110 B per message at 8 KB bodies, 89-103 B at 4 KB, about 1 B at 512 B.",
    "rightSide": "measurement (and the corrected per-message figure of 85-100 B)",
-   "why": "Only refills that wait for the socket allocate, and the rate of waiting refills does not scale with payload size between 4 and 8 KB; the per-KB rate in the totals text contradicts the same area's corrected per-message figure, which the stacks support."
+   "why": "Only refills that wait for the socket allocate, and the estimate does not grow with the body between 4 and 8 KB. It holds for full batches of 100 only."
   }
  },
  {
@@ -1398,65 +1529,101 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 3.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 425376,
+    "bytesPerMessage": 3.41
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 1.56
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 8,
+    "weight": 852800,
+    "bytesPerMessage": 6.96
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 427528,
+    "bytesPerMessage": 5.47
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 1.04
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212176,
+    "bytesPerMessage": 1.63
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 6.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 746592,
+    "bytesPerMessage": 6.27
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 6.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 746200,
+    "bytesPerMessage": 6.17
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106248,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -1492,37 +1659,57 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212048,
     "bytesPerMessage": 1.7
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106000,
     "bytesPerMessage": 1.2
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.89
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.88
    }
   ]
  },
@@ -1558,72 +1745,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318648,
+    "bytesPerMessage": 2.55
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 105960,
+    "bytesPerMessage": 1.56
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212120,
     "bytesPerMessage": 2.4
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9,
+    "weight": 959400,
+    "bytesPerMessage": 7.83
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 425888,
+    "bytesPerMessage": 5.45
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318648,
     "bytesPerMessage": 3.1
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 105960,
+    "bytesPerMessage": 0.81
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 533000,
+    "bytesPerMessage": 4.47
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9,
+    "weight": 959400,
+    "bytesPerMessage": 7.93
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 104608,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -1632,19 +1859,19 @@
   "file": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxStore.cs",
   "line": 180,
   "member": "NpgsqlOutboxStore.ReadBatchAsync",
-  "what": "Disposing the reader consumes CommandComplete and ReadyForQuery; when they are not yet buffered, Npgsql's NextResult and ReadMessageLong suspend and allocate boxes.",
+  "what": "The initial ExecuteReaderAsync waits for the first result. When the server's messages are not yet buffered, Npgsql's NextResult and ReadMessageLong suspend inside ExecuteReader and allocate boxes.",
   "allocType": "AsyncStateMachineBox<bool, NpgsqlDataReader.<NextResult>d__52>, StateMachineBox<IBackendMessage, NpgsqlConnector.<ReadMessageLong>d__234>",
   "bytesEach": "about 150 B each",
   "frequency": "per-poll",
-  "condition": "when the tail messages arrive after the last row was consumed (often with SequentialAccess)",
+  "condition": "when the first messages of the claim result have not arrived yet; disposing the reader may cost the same boxes, but no sample shows it",
   "confidence": "medium",
-  "evidence": "await using var reader (reader DisposeAsync); e2e: NextResult d__52 (kafka 10 samples) and ReadMessageLong boxes under ReadBatchAsync",
+  "evidence": "e2e, ten counted windows: all 42 NextResult and 25 ReadMessageLong samples with ReadBatchAsync as the nearest library frame have NpgsqlCommand.ExecuteReader on the stack",
   "owner": "third-party",
   "pinnedBy": "none",
   "knownBefore": "no",
   "fixIdea": "none",
   "fixEffort": "none",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "The await using reader at line 180 is the only NextResult caller on the read path, and NextResult d__52 boxes are sampled under ReadBatchAsync without a SaveAsync frame (kafka 16, rabbit 9, dekaf 20 samples).",
   "areas": [
    "store-npgsql"
@@ -1659,74 +1886,124 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 637552,
+    "bytesPerMessage": 5.11
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 3.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212048,
+    "bytesPerMessage": 3.12
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 424360,
     "bytesPerMessage": 4.8
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 6.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 746200,
+    "bytesPerMessage": 6.09
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 10.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 8,
+    "weight": 852032,
+    "bytesPerMessage": 10.89
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 424736,
+    "bytesPerMessage": 4.13
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 742104,
+    "bytesPerMessage": 5.69
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 12.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 14,
+    "weight": 1492400,
+    "bytesPerMessage": 12.52
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 8.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 10,
+    "weight": 1066000,
+    "bytesPerMessage": 8.82
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 531304,
+    "bytesPerMessage": null
    }
-  ]
+  ],
+  "correction": {
+   "reason": "The samples come from the initial ExecuteReader, not from disposing the reader (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "what": "Disposing the reader consumes CommandComplete and ReadyForQuery; when they are not yet buffered, Npgsql's NextResult and ReadMessageLong suspend and allocate boxes.",
+    "condition": "when the tail messages arrive after the last row was consumed (often with SequentialAccess)",
+    "evidence": "await using var reader (reader DisposeAsync); e2e: NextResult d__52 (kafka 10 samples) and ReadMessageLong boxes under ReadBatchAsync",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "ST-06",
@@ -1760,9 +2037,13 @@
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.89
    }
   ]
  },
@@ -1798,44 +2079,68 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 319800,
+    "bytesPerMessage": 2.56
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 3.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212048,
+    "bytesPerMessage": 3.12
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.74
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 105960,
+    "bytesPerMessage": 1.03
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.79
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.88
    }
   ]
  },
@@ -1871,72 +2176,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318392,
+    "bytesPerMessage": 2.55
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 105960,
+    "bytesPerMessage": 1.56
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106120,
     "bytesPerMessage": 1.2
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 3.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 426400,
+    "bytesPerMessage": 3.48
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 319416,
+    "bytesPerMessage": 4.08
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 423032,
+    "bytesPerMessage": 4.11
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 742232,
+    "bytesPerMessage": 5.69
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 635520,
+    "bytesPerMessage": 5.33
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 6.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 746200,
+    "bytesPerMessage": 6.17
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106232,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -1972,51 +2317,79 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 0.85
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212000,
     "bytesPerMessage": 2.4
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318264,
+    "bytesPerMessage": 2.44
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.79
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.76
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -2052,72 +2425,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 530056,
+    "bytesPerMessage": 4.24
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 530056,
+    "bytesPerMessage": 7.79
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318480,
     "bytesPerMessage": 3.6
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 9.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1172600,
+    "bytesPerMessage": 9.57
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 1.36
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 109160,
+    "bytesPerMessage": 1.06
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 320312,
+    "bytesPerMessage": 2.46
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 9.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 10,
+    "weight": 1066000,
+    "bytesPerMessage": 8.95
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1172600,
     "bytesPerMessage": 9.7
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 425472,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -2126,11 +2539,11 @@
   "file": "Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxReadBatch.cs",
   "line": 74,
   "member": "NpgsqlOutboxReadBatch.SaveAsync",
-  "what": "Npgsql's array converter allocates a WriteState while sizing an array parameter (List<Guid> ids; List<string> errors and List<TimeSpan?> delays on retries) at each execution.",
+  "what": "Npgsql's array converter allocates a WriteState while sizing each nonempty array parameter of an execution. A save can bind a completion array, a mark array and four retry arrays (ids, counts, errors, delays).",
   "allocType": "Npgsql.Internal.Converters.PgArrayConverter+WriteState",
   "bytesEach": "about 40-56 B (plus a pooled ArrayPool rent of per-element sizes)",
   "frequency": "per-batch",
-  "condition": "every save with outcomes; sample rate is consistent with about one per save, so uuid arrays probably allocate it too; the text and nullable interval arrays of a retry save certainly do (also SaveAndReadNextAsync, line 112-114)",
+  "condition": "per nonempty array parameter of a save; an all-success batch exercises only a subset, and ArrayConverter.GetSize returns before the allocation for an empty array",
   "confidence": "medium",
   "evidence": "WriteState <- PgArrayConverter.GetSize <- NpgsqlParameter`1.BindCore <- ProcessParameters <- ExecuteReader <- ExecuteNonQuery <- SaveAsync (e2e amqp10 1, kafka 1 sample)",
   "owner": "third-party",
@@ -2138,7 +2551,7 @@
   "knownBefore": "no",
   "fixIdea": "none in the library (an Npgsql converter detail); a single bytea-packed id parameter would avoid the array converter but changes SQL and plans",
   "fixEffort": "L",
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "The save binds List<Guid>/List<string>/List<TimeSpan?> array parameters (NpgsqlOutboxCommands.cs:134-137, 158), and PgArrayConverter.GetSize allocating WriteState is sampled under SaveAsync (kafka 1, amqp10 1, amqp10-rerun 1), about one per save.",
   "areas": [
    "store-npgsql"
@@ -2153,32 +2566,57 @@
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 108264,
+    "bytesPerMessage": 1.05
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 0.81
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.89
    }
-  ]
+  ],
+  "correction": {
+   "reason": "The allocation is per nonempty array parameter, not per save (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "what": "Npgsql's array converter allocates a WriteState while sizing an array parameter (List<Guid> ids; List<string> errors and List<TimeSpan?> delays on retries) at each execution.",
+    "condition": "every save with outcomes; sample rate is consistent with about one per save, so uuid arrays probably allocate it too; the text and nullable interval arrays of a retry save certainly do (also SaveAndReadNextAsync, line 112-114)",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "ST-12",
@@ -2217,9 +2655,9 @@
   "member": "NpgsqlOutboxStore.ReadBatchAsync",
   "what": "The store's PoolingAsyncValueTaskMethodBuilder methods (ReadBatchAsync, ReadMessagesAsync, OpenAsync, AcquireAsync, SaveAsync, SaveAndReadNextAsync, DisposeAsync, EndAsync) and Stream.ReadAtLeastAsyncCore allocate a new box when they suspend and the per-thread and per-core box caches are empty.",
   "allocType": "StateMachineBox<IOutboxReadBatch, <ReadBatchAsync>d__48>, StateMachineBox<VoidTaskResult, <ReadMessagesAsync>d__49>, StateMachineBox<OutboxSavedOutcomes, <SaveAsync>d__29>, StateMachineBox<int, Stream.<ReadAtLeastAsyncCore>d__49>",
-  "bytesEach": "about 150-300 B each, roughly 100-300 B per batch in total by the kafka and dekaf samples",
+  "bytesEach": "about 150-300 B per box; the number of misses per batch was not measured",
   "frequency": "per-batch",
-  "condition": "a miss whenever the box is rented on a thread or core whose one-slot cache is empty, which is common because the save and read complete on other threads than they start on; a multi-threaded micro benchmark counting boxes per batch would give the real rate",
+  "condition": "a miss whenever the box is rented on a thread or core whose one-slot cache is empty. The sampled figures hold only for full batches of 100; empty polls, partial batches, retries and chained saves were not measured separately",
   "confidence": "medium",
   "evidence": "[AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]; e2e: 1-3 samples each of these StateMachineBox types across runs",
   "owner": "runtime",
@@ -2242,53 +2680,90 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 532104,
+    "bytesPerMessage": 4.26
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 530240,
     "bytesPerMessage": 6.0
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 533000,
+    "bytesPerMessage": 4.35
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 532744,
+    "bytesPerMessage": 5.18
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 4.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 533128,
+    "bytesPerMessage": 4.09
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 8,
+    "weight": 852800,
+    "bytesPerMessage": 7.16
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 639600,
+    "bytesPerMessage": 5.29
    }
-  ]
+  ],
+  "correction": {
+   "reason": "Tick weights cannot give a miss rate, and the sampled windows cover full batches only (sections 5 and 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "bytesEach": "about 150-300 B each, roughly 100-300 B per batch in total by the kafka and dekaf samples",
+    "condition": "a miss whenever the box is rented on a thread or core whose one-slot cache is empty, which is common because the save and read complete on other threads than they start on; a multi-threaded micro benchmark counting boxes per batch would give the real rate",
+    "verdict": "corrected"
+   }
+  }
  },
  {
   "id": "ST-14",
@@ -2712,23 +3187,35 @@
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.63
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 210320,
+    "bytesPerMessage": 1.77
    },
    {
     "report": "micro/probe.txt",
@@ -2876,7 +3363,7 @@
   "confidence": "high",
   "pinnedBy": "OutboxDispatcherAllocationTests.WarmTracedDispatch_ReusesTheListOfLinks (bound 23,500 B per batch of 100, measured 21,512 B); TraceParentUtf8Tests.TryParse_ValidVersion00_AllocatesLessThanTheStringPath.",
   "knownBefore": "Yes, the test comments.",
-  "fixIdea": "(1) Remember the last parsed traceparent bytes and its ActivityContext, so rows from one request reuse the strings. (2) Start the activity without links and add them with Activity.AddLink only when it is recorded, so sampled-out batches pay nothing; parent-based and ratio samplers do not read links.",
+  "fixIdea": "Remember the last parsed traceparent bytes and its ActivityContext, so rows of one request reuse the strings. Do not defer the links until after sampling.",
   "fixEffort": "M",
   "evidence": "links.Add(new ActivityLink(context)) at OutboxDispatcher.cs:353 runs before StartActivity at :356.",
   "owner": "library-code",
@@ -2886,7 +3373,7 @@
   "ids": [
    "DB-06"
   ],
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "TraceParentUtf8.cs:35 calls ActivityTraceId.CreateFromUtf8String and ActivitySpanId.CreateFromUtf8String, which each keep a hex string (88 B + 56 B), and OutboxDispatcher.cs:350-353 runs this for every row before StartActivity at :356, so it is paid whenever HasListeners is true.",
   "source": "static",
   "payloadSized": false,
@@ -2897,7 +3384,15 @@
     "benchmark": "dispatcher traced batch of 100 (listener on)",
     "bytes": "about 208 B per traced row (144 B ids + 64 B link node)"
    }
-  ]
+  ],
+  "correction": {
+   "reason": "The dispatcher supplies the links at creation so that samplers can inspect them; adding them later would change the sampling input (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "fixIdea": "(1) Remember the last parsed traceparent bytes and its ActivityContext, so rows from one request reuse the strings. (2) Start the activity without links and add them with Activity.AddLink only when it is recorded, so sampled-out batches pay nothing; parent-based and ratio samplers do not read links.",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "DB-07",
@@ -2912,7 +3407,7 @@
   "confidence": "medium",
   "pinnedBy": "WarmTracedDispatch_ReusesTheListOfLinks (100 links: 21,512 B = 100 x 208 B + about 712 B fixed).",
   "knownBefore": "Yes, the test comment.",
-  "fixIdea": "None in library code. Capping links, or linking only distinct trace ids, would reduce it.",
+  "fixIdea": "None in library code. The links must be present at creation, where samplers can inspect them. Capping links, or linking only distinct trace ids, would reduce the cost but changes the same sampling input.",
   "fixEffort": "M",
   "evidence": "StartActivity(BatchSpanName, ActivityKind.Producer, parentContext: default, tags: null, links: links) at OutboxDispatcher.cs:356-357.",
   "owner": "runtime",
@@ -2933,7 +3428,15 @@
     "benchmark": "dispatcher traced batch of 100 (listener on)",
     "bytes": "included in the 208 B per traced row"
    }
-  ]
+  ],
+  "correction": {
+   "reason": "The links are supplied at creation so that samplers can see them (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "fixIdea": "None in library code. Capping links, or linking only distinct trace ids, would reduce it.",
+    "verdict": "corrected"
+   }
+  }
  },
  {
   "id": "DB-08",
@@ -2967,7 +3470,7 @@
    {
     "report": "micro/probe.txt",
     "benchmark": "dispatcher untraced batch of 100 (listener on) / traced batch of 100",
-    "bytes": "856 B per batch untraced; 21,688 B per traced batch = about 888 B fixed + 208 B per row"
+    "bytes": "856 B per batch without stored parents; 21,688 B for 100 linked rows, so 208.32 B more per linked row at that batch size"
    }
   ]
  },
@@ -3699,44 +4202,68 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 0.85
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106472,
+    "bytesPerMessage": 1.36
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 2.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212048,
+    "bytesPerMessage": 2.06
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 6.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 746200,
+    "bytesPerMessage": 6.26
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.88
    }
   ]
  },
@@ -3804,7 +4331,30 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 176,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
+    "arm": "rabbit",
+    "windowStatus": "diagnostic",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 0.85
+   },
+   {
+    "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
+    "arm": "kafka",
+    "windowStatus": "usable",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.89
+   }
+  ]
  },
  {
   "id": "DL-04",
@@ -3864,7 +4414,52 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 264,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
+    "arm": "rabbit",
+    "windowStatus": "diagnostic",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.85
+   },
+   {
+    "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
+    "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106000,
+    "bytesPerMessage": 1.2
+   },
+   {
+    "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
+    "arm": "rabbit-b512",
+    "windowStatus": "usable",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.87
+   },
+   {
+    "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
+    "arm": "amqp10-rerun",
+    "windowStatus": "usable",
+    "path": "dispatch",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.82
+   }
+  ]
  },
  {
   "id": "DL-06",
@@ -4278,8 +4873,12 @@
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 37,
+    "weight": 3942120,
     "bytesPerMessage": 32.6
    }
   ]
@@ -5486,65 +6085,101 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 27.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 26,
+    "weight": 2761616,
+    "bytesPerMessage": 27.13
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 22.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 10,
+    "weight": 1060240,
+    "bytesPerMessage": 22.44
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 38.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 25,
+    "weight": 2654704,
+    "bytesPerMessage": 38.69
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 42.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 49,
+    "weight": 5223400,
+    "bytesPerMessage": 42.66
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 23,
+    "weight": 2459656,
     "bytesPerMessage": 32.3
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 38.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 42,
+    "weight": 4478608,
+    "bytesPerMessage": 38.67
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 57.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 49,
+    "weight": 5226728,
+    "bytesPerMessage": 57.11
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 53.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 55,
+    "weight": 5862664,
+    "bytesPerMessage": 53.58
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 26.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1167408,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -5576,7 +6211,19 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 48,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 47,
+    "weight": 5004216,
+    "bytesPerMessage": 88.97
+   }
+  ]
  },
  {
   "id": "IN-17",
@@ -5640,79 +6287,119 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 112.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 108,
+    "weight": 11465632,
+    "bytesPerMessage": 112.65
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 71.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 32,
+    "weight": 3395216,
+    "bytesPerMessage": 71.86
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 119.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 77,
+    "weight": 8180048,
+    "bytesPerMessage": 119.23
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 139.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 160,
+    "weight": 17058496,
+    "bytesPerMessage": 139.33
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 17,
+    "weight": 1811048,
     "bytesPerMessage": 32.2
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 122.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 87,
+    "weight": 9296792,
+    "bytesPerMessage": 122.08
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 130.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 142,
+    "weight": 15143328,
+    "bytesPerMessage": 130.75
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 737.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 633,
+    "weight": 67478096,
+    "bytesPerMessage": 737.33
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 752.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 772,
+    "weight": 82290768,
+    "bytesPerMessage": 752.06
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 199.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 82,
+    "weight": 8725528,
+    "bytesPerMessage": null
    }
   ],
   "contradiction": {
    "claim": "Pooled box misses measured as 12.7 B per message (RabbitMQ) and 19.2 B (JetStream).",
-   "measured": "e2e: 72-200 B per consumed message on RabbitMQ, AMQP 1.0 and JetStream arms; 737-752 B on Kafka and Dekaf.",
-   "rightSide": "measurement",
-   "why": "The e2e harness runs 8 consumers and, on the Kafka arms, a Task.WhenAll over deliveries, so continuations hop threads and the one-slot caches miss; the inventory figure came from a lower-concurrency run. The box types (AttemptAsync, BeginProcessingAsync, TryInsertAsync) are sampled directly under those frames."
+   "measured": "e2e tick-weight estimates: 72-139 B per consumed message on the RabbitMQ and AMQP 1.0 arms with the Npgsql inbox, 737-752 B on Kafka and Dekaf. The sampled boxes are 232 B (AttemptAsync), 256 B (BeginProcessingAsync) and 192 B (TryInsertAsync).",
+   "rightSide": "neither as a miss rate",
+   "why": "One new box of each type costs 680 B for a single attempt, so the Kafka and Dekaf estimates exceed what one attempt would allocate. Tick weights locate the methods but cannot give a miss rate or the saving of another builder. The Kafka consumer starts the inbox chunks of a poll together through Task.WhenAll, so simultaneous suspensions can outpace the per-thread and per-core caches. Count new boxes directly before changing the builder."
   }
  },
  {
@@ -5747,72 +6434,101 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 127.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 122,
+    "weight": 12968144,
+    "bytesPerMessage": 127.42
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 85.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 38,
+    "weight": 4029040,
+    "bytesPerMessage": 85.27
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 96.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 62,
+    "weight": 6584360,
+    "bytesPerMessage": 95.97
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 177.6
-   },
-   {
-    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
-    "arm": "rabbit-ef",
-    "path": "inbox",
-    "caller": "library",
-    "bytesPerMessage": 39.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 204,
+    "weight": 21746400,
+    "bytesPerMessage": 177.62
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 133.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 95,
+    "weight": 10135064,
+    "bytesPerMessage": 133.09
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 128.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 140,
+    "weight": 14928072,
+    "bytesPerMessage": 128.89
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 85.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 73,
+    "weight": 7781800,
+    "bytesPerMessage": 85.03
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 75.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 77,
+    "weight": 8205048,
+    "bytesPerMessage": 74.99
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 129.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 53,
+    "weight": 5637048,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -5848,72 +6564,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 445.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 427,
+    "weight": 45362584,
+    "bytesPerMessage": 445.7
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 381.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 170,
+    "weight": 18024304,
+    "bytesPerMessage": 381.47
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 368.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 238,
+    "weight": 25248944,
+    "bytesPerMessage": 368.02
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 626.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 720,
+    "weight": 76752136,
+    "bytesPerMessage": 626.91
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 204.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 108,
+    "weight": 11504488,
+    "bytesPerMessage": 204.53
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 437.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 312,
+    "weight": 33317856,
+    "bytesPerMessage": 437.51
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 465.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 506,
+    "weight": 53930112,
+    "bytesPerMessage": 465.63
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 559.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 480,
+    "weight": 51165736,
+    "bytesPerMessage": 559.09
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 580.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 596,
+    "weight": 63511520,
+    "bytesPerMessage": 580.43
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 560.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 230,
+    "weight": 24464792,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -5949,72 +6705,101 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 209.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 201,
+    "weight": 21352184,
+    "bytesPerMessage": 209.79
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 202.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 90,
+    "weight": 9557128,
+    "bytesPerMessage": 202.27
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 164.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 106,
+    "weight": 11246632,
+    "bytesPerMessage": 163.93
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 288,
+    "weight": 30692576,
     "bytesPerMessage": 250.7
-   },
-   {
-    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
-    "arm": "rabbit-ef",
-    "path": "inbox",
-    "caller": "library",
-    "bytesPerMessage": 30.3
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 214.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 153,
+    "weight": 16298152,
+    "bytesPerMessage": 214.02
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 227.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 247,
+    "weight": 26311960,
+    "bytesPerMessage": 227.18
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 225,
+    "weight": 23986792,
     "bytesPerMessage": 262.1
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 270.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 278,
+    "weight": 29635824,
+    "bytesPerMessage": 270.84
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 212.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 87,
+    "weight": 9252480,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -6256,7 +7041,19 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 24,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 16,
+    "weight": 1704120,
+    "bytesPerMessage": 30.3
+   }
+  ]
  },
  {
   "id": "IN-30",
@@ -6346,7 +7143,19 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": null,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 65,
+    "weight": 6925960,
+    "bytesPerMessage": 123.13
+   }
+  ]
  },
  {
   "id": "IN-33",
@@ -6380,16 +7189,20 @@
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 7551.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5562,
+    "weight": 591973672,
+    "bytesPerMessage": 10524.42
    }
   ],
   "contradiction": {
    "claim": "EF SaveChanges internals per commit: \"small with nothing tracked; tens of KB with tracked entities\".",
-   "measured": "e2e rabbit-ef: about 7.5 KB per consumed message (10.2 KB per commit) under ProcessingSession.CommitAsync, which the path classifier reported as \"write\".",
-   "rightSide": "both",
-   "why": "The range holds, but the e2e report labelled these 7,248 B as write-path bytes; they belong to the inbox commit (the stack runs through EFCoreInboxRepository ProcessingSession.CommitAsync)."
+   "measured": "e2e rabbit-ef tick-weight estimate: 10,524.42 B per consumed message for the whole commit group under ProcessingSession.CommitAsync, with the harness's tracked business row.",
+   "rightSide": "measurement (about 10.5 KB with one tracked row)",
+   "why": "The path rule read SaveChanges first and called 5,373 of the 5,562 samples write work. The earlier 7,551 B divided those by produced messages and the rest by consumed messages. The group includes the transaction commit (IN-34) and the business row; an empty handler was not measured."
   }
  },
  {
@@ -6510,7 +7323,19 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 40,
-  "measured": null
+  "measured": [
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 15,
+    "weight": 1597936,
+    "bytesPerMessage": 28.41
+   }
+  ]
  },
  {
   "id": "IN-38",
@@ -6540,12 +7365,24 @@
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": null,
-  "measured": null,
+  "measured": [
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 21707,
+    "weight": 2311620648,
+    "bytesPerMessage": 41097.19
+   }
+  ],
   "contradiction": {
    "claim": "TDbContext and its EF internals per delivery: \"KBs without a pooled factory\".",
-   "measured": "Same samples as IN-R01: about 41 KB per consumed message.",
+   "measured": "e2e rabbit-ef tick-weight estimate: 41,097 B per consumed message under the generic registration and the repository's first use of the context. Paired process totals: 74,907 B per admitted message with AddDbContextFactory, 31,146 B with AddPooledDbContextFactory.",
    "rightSide": "measurement",
-   "why": "Same as IN-R01."
+   "why": "The cause is right and the size was understated. The group is inclusive EF work: creating the context, resolving its services and building its model access. The host-level evidence is the paired difference of 43,762 B per admitted message, with one run per setting."
   }
  },
  {
@@ -6936,20 +7773,12 @@
   "source": "added-by-reviewer",
   "payloadSized": false,
   "bytesEstimate": null,
-  "measured": [
-   {
-    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
-    "arm": "rabbit-ef",
-    "path": "inbox",
-    "caller": "library",
-    "bytesPerMessage": 41316.3
-   }
-  ],
+  "measured": null,
   "contradiction": {
-   "claim": "Per-delivery OutboxDbContext from a non-pooled factory costs \"KBs\".",
-   "measured": "e2e rabbit-ef: about 41,300 B per consumed message under the EF inbox begin path (ResolveService 24 KB, ShouldUseSameServiceProvider 2.9 KB, WithExplicit 2.4 KB, NpgsqlMethodCallTranslatorProvider 1.3 KB).",
-   "rightSide": "measurement",
-   "why": "The finding has the right cause but understates the size by an order of magnitude; the harness registers AddDbContextFactory (non-pooled), so every delivery builds a context and its internal service scope."
+   "claim": "Per-delivery OutboxDbContext from the shared registration costs \"KBs\".",
+   "measured": "Not exercised. The earlier ledger attached about 41 KB per consumed message here.",
+   "rightSide": "no measurement",
+   "why": "The harness calls AddInboxServices<BenchmarkInboxDbContext>, the generic registration at line 44, so the samples belong to IN-38. The non-generic registration at line 25 ran in no arm."
   }
  },
  {
@@ -9519,9 +10348,9 @@
   "measured": null,
   "contradiction": {
    "claim": "PoolingArrayBufferWriter/ArrayBufferWriter growth is once per thread below 1 MiB.",
-   "measured": "e2e rabbit-msgpack 57 B, kafka 22 B, dekaf 9 B per message of new byte[] from DotNext PoolingArrayBufferWriter.Resize under MessagePackOutboxSerializer.Serialize(T, IBufferWriter) <- NpgsqlArrayOutboxUnitOfWork.AddOutboxMessage.",
-   "rightSide": "measurement (attributed to WN-16, not SE-10)",
-   "why": "The resizing writer is NpgsqlArrayWriteBuffer.Payload, whose growth past the shared pool's buckets (a 100-message group of 4 KB rows is about 400 KB) allocates a new array; WN-16 predicts exactly this. SE-10's \"once per thread\" applies to the serializer's own t_output, not to the unit of work's payload writer."
+   "measured": "No sample belongs to SE-10. The sampled growth is in the payload writer of the unit of work, WN-16, and occurs with both codecs.",
+   "rightSide": "inventory (the samples belong to WN-16)",
+   "why": "SE-10 describes the serializer's own per-thread buffers. The growing writer is NpgsqlArrayWriteBuffer.Payload."
   }
  },
  {
@@ -10006,16 +10835,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 41.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 39,
+    "weight": 4235608,
+    "bytesPerMessage": 41.15
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 24.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 29,
+    "weight": 3146312,
+    "bytesPerMessage": 24.12
    }
   ]
  },
@@ -10081,21 +10918,34 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 47.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 45,
+    "weight": 4880968,
+    "bytesPerMessage": 47.42
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 54.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 66,
+    "weight": 7146960,
+    "bytesPerMessage": 54.79
    },
    {
     "report": "micro/bdn/...Amqp10MessageBenchmark",
     "benchmark": "Build, 512 B payload, IdFormat Text / Uuid",
-    "bytes": "920 / 792 B per message for the whole Amqp10Messages.Create set"
+    "bytes": "920 / 792 B per message for the whole Amqp10Messages.Create set, with a traceparent and a correlation id"
+   },
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "Amqp10Messages.Create, text id, no correlation id, no traceparent",
+    "bytes": "432 B for the whole message = AM-03 136 + AM-04 96 + AM-07 88 + AM-09 88 + AM-14 24"
    }
   ]
  },
@@ -10131,16 +10981,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 25.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 24,
+    "weight": 2596800,
+    "bytesPerMessage": 25.23
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 15.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 19,
+    "weight": 2050744,
+    "bytesPerMessage": 15.72
    }
   ]
  },
@@ -10236,16 +11094,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 30.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 29,
+    "weight": 3138232,
+    "bytesPerMessage": 30.49
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 21.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 26,
+    "weight": 2812112,
+    "bytesPerMessage": 21.56
    }
   ]
  },
@@ -10311,16 +11177,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 25.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 24,
+    "weight": 2595064,
+    "bytesPerMessage": 25.21
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 33.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 40,
+    "weight": 4326208,
+    "bytesPerMessage": 33.16
    }
   ]
  },
@@ -10446,16 +11320,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 11.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1194616,
+    "bytesPerMessage": 11.61
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 5.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 647792,
+    "bytesPerMessage": 4.97
    }
   ]
  },
@@ -10491,16 +11373,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 43.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 41,
+    "weight": 4450344,
+    "bytesPerMessage": 43.24
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 36.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 44,
+    "weight": 4763232,
+    "bytesPerMessage": 36.52
    }
   ]
  },
@@ -10536,16 +11426,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 30.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 29,
+    "weight": 3137816,
+    "bytesPerMessage": 30.49
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 25.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 31,
+    "weight": 3353752,
+    "bytesPerMessage": 25.71
    }
   ]
  },
@@ -10611,21 +11509,34 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7994.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7223,
+    "weight": 782244504,
+    "bytesPerMessage": 7600.31
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 7962.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9066,
+    "weight": 979757880,
+    "bytesPerMessage": 7510.87
    },
    {
     "report": "micro/bdn/...Amqp10MessageBenchmark",
     "benchmark": "BuildAndEncode minus Build, 512 B / 64 KB payload",
-    "bytes": "1,376 B at 512 B (Text), 1,456 B (Uuid); 66,400 B at 64 KB"
+    "bytes": "1,376 B at 512 B (Text), 1,456 B (Uuid); 66,400 B at 64 KB. The public Encode() starts with a growable buffer, so it overstates the send path"
+   },
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "Message.Encode(null, 40), the overload the sender uses, 8,192 B / 512 B body",
+    "bytes": "8,584 / 904 B including the two symbols of AM-22; array object 8,456 / 776 B"
    }
   ]
  },
@@ -10661,16 +11572,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 268.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 253,
+    "weight": 27607752,
+    "bytesPerMessage": 268.24
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 215.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 257,
+    "weight": 28040200,
+    "bytesPerMessage": 214.96
    }
   ]
  },
@@ -10706,16 +11625,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 86.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 82,
+    "weight": 8910000,
+    "bytesPerMessage": 86.57
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 58.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 70,
+    "weight": 7595760,
+    "bytesPerMessage": 58.23
    }
   ]
  },
@@ -10751,16 +11678,24 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 17.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 17,
+    "weight": 1846712,
+    "bytesPerMessage": 17.94
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 11.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 14,
+    "weight": 1518144,
+    "bytesPerMessage": 11.64
    }
   ]
  },
@@ -10796,23 +11731,36 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1143.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1471,
+    "weight": 158261848,
+    "bytesPerMessage": 1537.68
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 1304.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2133,
+    "weight": 229078664,
+    "bytesPerMessage": 1756.13
+   },
+   {
+    "report": "review/calibration.txt",
+    "benchmark": "encode x-basic-type and application/json into a preallocated buffer",
+    "bytes": "80 B for both symbols"
    }
   ],
   "contradiction": {
-   "claim": "byte[] per symbol encode, about 80 B, two symbols at minimum (about 160 B per message).",
-   "measured": "e2e amqp10: 1,143 B and 1,304 B per message under Amqp.Types.Encoder.WriteSymbol.",
-   "rightSide": "measurement",
-   "why": "The stacks attribute these arrays directly to WriteSymbol under PublishCoreAsync; the static count of symbols per message (or the size per symbol) is too low by a factor of about 7. Which symbols are written (content-type, message-annotation keys, AMQPNetLite descriptors) was not traced."
+   "claim": "byte[] per symbol encode, 80 B for the two default symbols.",
+   "measured": "Direct probe: 80 B for both symbols. The earlier 1,143-1,304 B per message came from tick weights under Encoder.WriteSymbol.",
+   "rightSide": "inventory",
+   "why": "The 1,143-1,304 B estimate is withdrawn. Every sampled object under WriteSymbol and Properties.WriteField is a 40 B array. A tick also carries the bytes allocated since the previous tick, so most of that weight belongs to other allocations, such as the 8,456 B encode array."
   }
  },
  {
@@ -10847,15 +11795,23 @@
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 85.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 81,
+    "weight": 8804072,
+    "bytesPerMessage": 85.54
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 61,
+    "weight": 6613960,
     "bytesPerMessage": 50.7
    }
   ]
@@ -11138,7 +12094,7 @@
   "what": "The SharedPoolBox<OutboxPublishResult, stateMachine> for each suspended publish is rented from BoxPool (Lock + array of 256). It is allocated only when outstanding publishes exceed the retained count, and returned on a valid GetResult.",
   "allocType": "SharedPoolBox<TResult,TStateMachine> (only on a pool miss)",
   "bytesEach": "0 B steady state; one box (a few hundred B) per miss",
-  "condition": "Misses only above about 256 outstanding publishes per process. Measured peak outstanding 64, dropped 0.",
+  "condition": "Misses whenever the pool is empty, including a cold start. The pool keeps up to 256 idle boxes per box type; that is a cap on what it retains, not a number of publishes below which it never misses. In amqp10-rerun the publisher missed 16 times during warm-up and not once in the 199,996 rents after it.",
   "confidence": "high",
   "frequency": "per-message",
   "owner": "library-code",
@@ -11153,12 +12109,20 @@
   "ids": [
    "AM-33"
   ],
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "GetBox (builder line 131) is `Pool.TryRent() ?? new SharedPoolBox<...>()`, MoveNextAction returns the cached `_moveNext`, and SharedPoolBox line 86 returns the box in GetResult; BoxPool capacity is 256.",
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 0,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "The 256 limits the idle boxes retained; it does not protect smaller loads from misses (section 7).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "condition": "Misses only above about 256 outstanding publishes per process. Measured peak outstanding 64, dropped 0.",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "AM-R01",
@@ -11288,9 +12252,13 @@
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 271.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 303,
+    "weight": 32302016,
+    "bytesPerMessage": 271.08
    }
   ]
  },
@@ -11326,9 +12294,13 @@
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 129.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 145,
+    "weight": 15457000,
+    "bytesPerMessage": 129.72
    }
   ]
  },
@@ -11364,9 +12336,13 @@
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 61.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 69,
+    "weight": 7355960,
+    "bytesPerMessage": 61.73
    }
   ]
  },
@@ -11402,9 +12378,13 @@
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 86.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 97,
+    "weight": 10336856,
+    "bytesPerMessage": 86.75
    }
   ]
  },
@@ -11950,9 +12930,13 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 84.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 58,
+    "weight": 6169664,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -12258,16 +13242,20 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 546.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 375,
+    "weight": 39875832,
+    "bytesPerMessage": null
    }
   ],
   "contradiction": {
    "claim": "NatsConnection.RequestAsync box about 900 B per message (sampled in the ProtoPromise step-0 run).",
-   "measured": "e2e jetstream: 546 B per message under RequestAsync.",
-   "rightSide": "measurement",
-   "why": "The 2026-12-18 run samples the RequestAsync box directly under NatsOutboxPublisher.SendAsync; the older figure probably included the reply-task objects now counted under TO-12 and TO-13 (115 + 73 and 319 B here)."
+   "measured": "e2e jetstream: 375 samples of the publisher's RequestAsync box, each object 576 B. The window is invalid, so there is no figure per message.",
+   "rightSide": "measurement for the object size only",
+   "why": "The earlier 546 B per message is withdrawn, because the counts and the allocation counter cover different time spans. The older 900 B was itself a sampled estimate."
   }
  },
  {
@@ -12302,16 +13290,24 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 115.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 79,
+    "weight": 8399472,
+    "bytesPerMessage": null
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 72.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 50,
+    "weight": 5324400,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -12347,9 +13343,13 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 318.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 219,
+    "weight": 23284904,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -12385,16 +13385,24 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 187.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 129,
+    "weight": 13716728,
+    "bytesPerMessage": null
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 75.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 52,
+    "weight": 5530688,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -12490,9 +13498,13 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 90.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 62,
+    "weight": 6589280,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -13308,37 +14320,57 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 59.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 70,
+    "weight": 7425200,
+    "bytesPerMessage": 59.46
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 65.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 42,
+    "weight": 4453264,
+    "bytesPerMessage": 65.43
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 45,
+    "weight": 4774960,
     "bytesPerMessage": 54.0
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 113,
+    "weight": 12054440,
     "bytesPerMessage": 98.4
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 84.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 62,
+    "weight": 6592264,
+    "bytesPerMessage": 84.29
    },
    {
     "report": "micro (RabbitMQ publish setup)",
@@ -13348,9 +14380,9 @@
   ],
   "contradiction": {
    "claim": "One 36-char message id string per message, 96 B.",
-   "measured": "e2e: 54-98 B per dispatched message (rabbit 60, rabbit-copy 65, rabbit-msgpack 54, rabbit-ef 84, rabbit-b512 98).",
+   "measured": "e2e tick-weight estimates: 54-98 B per dispatched message; every sampled string is 96 B.",
    "rightSide": "inventory",
-   "why": "The code allocates one string per message unconditionally (ConfirmWaiter.Arm); 60-70 samples per arm give about 12% noise, so the low arms are below expectation by more than noise, but nothing in the code skips the string. Treat the measured spread as sampling and window-count error (dispatched counts come from database counters at the window edges)."
+   "why": "ConfirmWaiter.Arm allocates the string for every message unconditionally, so 96 B is exact. The spread shows how far a tick-weight estimate can be from a known cost."
   }
  },
  {
@@ -13415,37 +14447,57 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 19.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 23,
+    "weight": 2438360,
+    "bytesPerMessage": 19.53
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 17.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1166200,
+    "bytesPerMessage": 17.14
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 16,
+    "weight": 1697440,
     "bytesPerMessage": 19.2
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 37.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 43,
+    "weight": 4584304,
+    "bytesPerMessage": 37.42
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "library",
-    "bytesPerMessage": 16.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 12,
+    "weight": 1278720,
+    "bytesPerMessage": 16.35
    }
   ]
  },
@@ -13481,37 +14533,57 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 23.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 28,
+    "weight": 2967392,
+    "bytesPerMessage": 23.76
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 23.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 15,
+    "weight": 1590936,
+    "bytesPerMessage": 23.38
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 30.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 25,
+    "weight": 2650368,
+    "bytesPerMessage": 29.97
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 25.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 29,
+    "weight": 3091400,
+    "bytesPerMessage": 25.24
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "dispatch",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 29.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 22,
+    "weight": 2335752,
+    "bytesPerMessage": 29.87
    }
   ]
  },
@@ -14094,7 +15166,7 @@
   "allocType": "DbContext subclass + EF internal IServiceScope and scoped services + Task<TContext>",
   "bytesEach": "Task<TContext> 72 B; the context itself unknown (several KB, unmeasured)",
   "frequency": "per-save",
-  "condition": "full cost with AddDbContextFactory (non-pooled); with AddPooledDbContextFactory the context is rented and only the Task<TContext> remains",
+  "condition": "full cost with AddDbContextFactory (non-pooled); with AddPooledDbContextFactory only the Task<TContext> remains on a warm pool hit. Cold leases, an exhausted pool and the reset of a used context are not measured",
   "owner": "third-party",
   "confidence": "medium",
   "evidence": "var context = await _dbFactory.CreateDbContextAsync(ct);  ... finally { await _context.DisposeAsync(); } (EFCoreOutboxUnitOfWork.cs:81)",
@@ -14108,12 +15180,20 @@
   "ids": [
    "WE-03"
   ],
-  "verdict": "confirmed",
+  "verdict": "corrected",
   "verdictReason": "EFCoreOutboxUnitOfWorkProvider.cs:25 awaits IDbContextFactory.CreateDbContextAsync, which returns a new Task<TContext> on both the default (Task.FromResult) and the pooled (async method completing synchronously) factory, and EFCoreOutboxUnitOfWork.cs:81 disposes the context per unit.",
   "source": "static",
   "payloadSized": false,
   "bytesEstimate": 72,
-  "measured": null
+  "measured": null,
+  "correction": {
+   "reason": "Only a warm pool hit avoids the context construction (section 3).",
+   "source": "docs/performance/allocation-trace-2026-12-18-review.md",
+   "previous": {
+    "condition": "full cost with AddDbContextFactory (non-pooled); with AddPooledDbContextFactory the context is rented and only the Task<TContext> remains",
+    "verdict": "confirmed"
+   }
+  }
  },
  {
   "id": "WE-04",
@@ -14997,72 +16077,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 11.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 13,
+    "weight": 1383752,
+    "bytesPerMessage": 11.07
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 17.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 12,
+    "weight": 1272288,
+    "bytesPerMessage": 17.56
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 6.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 531080,
+    "bytesPerMessage": 5.94
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 4.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 534696,
+    "bytesPerMessage": 4.36
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 12.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9,
+    "weight": 957056,
+    "bytesPerMessage": 12.09
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 11.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 11,
+    "weight": 1171960,
+    "bytesPerMessage": 11.37
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 10.6
+    "basis": "sampled tick-weight estimate",
+    "ticks": 13,
+    "weight": 1386056,
+    "bytesPerMessage": 10.62
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 15.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 17,
+    "weight": 1808120,
+    "bytesPerMessage": 15.17
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 8.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9,
+    "weight": 959400,
+    "bytesPerMessage": 7.93
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 3.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212704,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -15158,72 +16278,112 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 105960,
+    "bytesPerMessage": 0.85
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 1.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106088,
+    "bytesPerMessage": 1.46
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 4.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 425440,
+    "bytesPerMessage": 4.76
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 3.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 426400,
+    "bytesPerMessage": 3.48
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 4.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 323376,
+    "bytesPerMessage": 4.09
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 2.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 212560,
+    "bytesPerMessage": 2.06
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 0.8
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.82
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 2.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 319800,
+    "bytesPerMessage": 2.68
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 0.9
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106600,
+    "bytesPerMessage": 0.88
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 4.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318712,
+    "bytesPerMessage": null
    }
   ]
  },
@@ -15319,58 +16479,90 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 6.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 7,
+    "weight": 745432,
+    "bytesPerMessage": 5.96
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 6.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 530360,
+    "bytesPerMessage": 5.93
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 1.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 213200,
+    "bytesPerMessage": 1.74
    },
    {
     "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
     "arm": "rabbit-ef",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 8.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 638192,
+    "bytesPerMessage": 8.06
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 3.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 318648,
+    "bytesPerMessage": 3.09
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 3.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 427168,
+    "bytesPerMessage": 3.27
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 5.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 640840,
+    "bytesPerMessage": 5.38
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 5.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 640016,
+    "bytesPerMessage": 5.29
    }
   ]
  },
@@ -15644,27 +16836,122 @@
   "bytesEstimate": 131072,
   "measured": [
    {
-    "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
-    "arm": "rabbit-msgpack",
+    "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
+    "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 57.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 6,
+    "weight": 3252480,
+    "bytesPerMessage": 26.02
+   },
+   {
+    "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
+    "arm": "rabbit-copy",
+    "windowStatus": "usable",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 8,
+    "weight": 2082400,
+    "bytesPerMessage": 28.74
+   },
+   {
+    "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
+    "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 19,
+    "weight": 5115408,
+    "bytesPerMessage": 57.22
+   },
+   {
+    "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
+    "arm": "rabbit-b512",
+    "windowStatus": "usable",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 247272,
+    "bytesPerMessage": 2.02
+   },
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 16,
+    "weight": 5107120,
+    "bytesPerMessage": 64.52
+   },
+   {
+    "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
+    "arm": "amqp10",
+    "windowStatus": "diagnostic",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 2224832,
+    "bytesPerMessage": 21.59
+   },
+   {
+    "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
+    "arm": "amqp10-rerun",
+    "windowStatus": "usable",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 13,
+    "weight": 5087672,
+    "bytesPerMessage": 38.97
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 22.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 9,
+    "weight": 2630024,
+    "bytesPerMessage": 22.07
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "write",
     "caller": "library",
-    "bytesPerMessage": 8.7
+    "basis": "sampled tick-weight estimate",
+    "ticks": 4,
+    "weight": 1049192,
+    "bytesPerMessage": 8.67
+   },
+   {
+    "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
+    "arm": "jetstream",
+    "windowStatus": "invalid",
+    "path": "write",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 5,
+    "weight": 3014776,
+    "bytesPerMessage": null
    }
-  ]
+  ],
+  "contradiction": {
+   "claim": "A payload above about 85 KB allocates a new large array when the shared pool misses.",
+   "measured": "e2e tick-weight estimates of payload writer growth: 2-65 B per produced message with JSON, 9-57 B with MessagePack. The sampled arrays are 32,792 to 1,048,608 B.",
+   "rightSide": "measurement (growth occurs); the cause is not established",
+   "why": "Growth is not specific to MessagePack. With JSON the generated BenchmarkEventSerializeHandler is the nearer caller, so the old rules filed the same growth under the harness. The stacks show that the pool returned a new array but not why. Record requested and returned capacities, concurrent leases and pool misses before choosing a change."
+  }
  },
  {
   "id": "WN-17",
@@ -16063,14 +17350,14 @@
   "member": "NpgsqlInboxRepository.BeginProcessingAsync",
   "what": "connection.BeginTransactionAsync allocates Npgsql's BeginTransaction closure on every delivery, although it completes synchronously; the store-side twin is ST-03, the inbox side was not in the inventory. Line 57 (group path) does the same.",
   "allocType": "Npgsql.NpgsqlConnection+<>c__DisplayClass167_0",
-  "bytesEach": "about 24-40 B; measured 13-55 B per consumed message",
+  "bytesEach": "about 24-40 B; tick-weight estimate 20-55 B per consumed message",
   "frequency": "per-message",
   "condition": "Npgsql inbox repository, every first delivery and every duplicate",
   "confidence": "high",
   "owner": "third-party",
   "fixIdea": "none in the library short of sending BEGIN as SQL with the insert",
   "fixEffort": "M",
-  "evidence": "e2e stacks: <>c__DisplayClass167_0 <- NpgsqlConnection.<BeginTransaction>d__86 <- NpgsqlInboxRepository.BeginProcessingAsync in all ten arms",
+  "evidence": "e2e stacks: <>c__DisplayClass167_0 <- NpgsqlConnection.<BeginTransaction>d__86 <- NpgsqlInboxRepository.BeginProcessingAsync in the nine arms with the Npgsql inbox; rabbit-ef reaches it through EF (IN-32)",
   "ids": [
    "M-01"
   ],
@@ -16084,72 +17371,101 @@
    {
     "report": "e2e/rabbit.analysis.md (stacks/rabbit.stacks.tsv)",
     "arm": "rabbit",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 33.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 32,
+    "weight": 3396344,
+    "bytesPerMessage": 33.37
    },
    {
     "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
     "arm": "rabbit-copy",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 40.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 18,
+    "weight": 1908048,
+    "bytesPerMessage": 40.38
    },
    {
     "report": "e2e/rabbit-msgpack.analysis.md (stacks/rabbit-msgpack.stacks.tsv)",
     "arm": "rabbit-msgpack",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 20.1
+    "basis": "sampled tick-weight estimate",
+    "ticks": 13,
+    "weight": 1379560,
+    "bytesPerMessage": 20.11
    },
    {
     "report": "e2e/rabbit-b512.analysis.md (stacks/rabbit-b512.stacks.tsv)",
     "arm": "rabbit-b512",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 54.9
-   },
-   {
-    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
-    "arm": "rabbit-ef",
-    "path": "inbox",
-    "caller": "library",
-    "bytesPerMessage": 13.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 63,
+    "weight": 6716432,
+    "bytesPerMessage": 54.86
    },
    {
     "report": "e2e/amqp10.analysis.md (stacks/amqp10.stacks.tsv)",
     "arm": "amqp10",
+    "windowStatus": "diagnostic",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 35.0
+    "basis": "sampled tick-weight estimate",
+    "ticks": 25,
+    "weight": 2668072,
+    "bytesPerMessage": 35.04
    },
    {
     "report": "e2e/amqp10-rerun.analysis.md (stacks/amqp10-rerun.stacks.tsv)",
     "arm": "amqp10-rerun",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 41.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 45,
+    "weight": 4786840,
+    "bytesPerMessage": 41.33
    },
    {
     "report": "e2e/kafka.analysis.md (stacks/kafka.stacks.tsv)",
     "arm": "kafka",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 31.5
+    "basis": "sampled tick-weight estimate",
+    "ticks": 27,
+    "weight": 2878200,
+    "bytesPerMessage": 31.45
    },
    {
     "report": "e2e/dekaf.analysis.md (stacks/dekaf.stacks.tsv)",
     "arm": "dekaf",
+    "windowStatus": "usable",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 24.4
+    "basis": "sampled tick-weight estimate",
+    "ticks": 25,
+    "weight": 2664888,
+    "bytesPerMessage": 24.35
    },
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "inbox",
     "caller": "library",
-    "bytesPerMessage": 34.2
+    "basis": "sampled tick-weight estimate",
+    "ticks": 14,
+    "weight": 1491416,
+    "bytesPerMessage": null
    }
   ],
   "bytesEstimate": null,
@@ -16162,7 +17478,7 @@
   "member": "NpgsqlInboxInsert.TryInsertAsync",
   "what": "Npgsql parses a RowDescription and allocates its column-name strings for some inbox inserts, which a prepared statement on a connector that already holds it does not do; the rows are the executions on connectors that have not prepared the statement yet (IN-46) or lost it.",
   "allocType": "System.String (RowDescriptionMessage.Load)",
-  "bytesEach": "measured 2-6 B per consumed message",
+  "bytesEach": "tick-weight estimate 5-6 B per consumed message",
   "frequency": "per-message",
   "condition": "first insert per physical connection, or after the prepared statement was dropped",
   "confidence": "medium",
@@ -16179,7 +17495,41 @@
   "verdict": "measured",
   "verdictReason": null,
   "source": "measured",
-  "measured": null,
+  "measured": [
+   {
+    "report": "e2e/rabbit-copy.analysis.md (stacks/rabbit-copy.stacks.tsv)",
+    "arm": "rabbit-copy",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 2,
+    "weight": 215472,
+    "bytesPerMessage": 4.56
+   },
+   {
+    "report": "e2e/rabbit-ef.analysis.md (stacks/rabbit-ef.stacks.tsv)",
+    "arm": "rabbit-ef",
+    "windowStatus": "usable",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 3,
+    "weight": 325008,
+    "bytesPerMessage": 5.78
+   },
+   {
+    "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
+    "arm": "jetstream",
+    "windowStatus": "invalid",
+    "path": "inbox",
+    "caller": "library",
+    "basis": "sampled tick-weight estimate",
+    "ticks": 1,
+    "weight": 106392,
+    "bytesPerMessage": null
+   }
+  ],
   "bytesEstimate": null,
   "payloadSized": false
  },
@@ -16187,17 +17537,17 @@
   "id": "M-03",
   "file": "(third-party) NATS.Client.Core ReplyTask<T>.SetResult -> NatsMsg<T>.BuildInternal",
   "line": null,
-  "member": "NATS reply deserialization (no Princz or harness frame on the stack)",
-  "what": "For some replies NATS builds the message through NatsRawSerializer -> NatsUtf8PrimitivesSerializer, which throws and catches NatsException / NatsDeserializeException (plus FirstChanceExceptionEventArgs) per reply. Not the library publisher: NatsOutboxPublisher.cs:211 passes NatsPubAckReader.Default as the reply deserializer, which never reaches NatsUtf8PrimitivesSerializer; the harness consumer's ack round trips are the likely source.",
+  "member": "NATS reply deserialization of a double acknowledgement (consumer side)",
+  "what": "DoubleAck requests a reply with NatsRawSerializer<object?>. It falls through to NatsUtf8PrimitivesSerializer, which throws for System.Object; NatsMsg catches the exception and records a NatsDeserializeException on the reply headers. In the harness the consumer asks for it (Broker.JetStream.cs:88). The library publisher does not: NatsOutboxPublisher.cs:211 passes NatsPubAckReader.Default.",
   "allocType": "NATS.Client.Core.NatsDeserializeException + NatsException + FirstChanceExceptionEventArgs + stack trace",
-  "bytesEach": "measured about 130 B per produced message",
+  "bytesEach": "not measured per acknowledgement; the sampled exception objects are 128 B and 120 B, without stack trace data",
   "frequency": "per-message",
-  "condition": "JetStream arm; source request not identified (no managed caller frame)",
-  "confidence": "medium",
+  "condition": "JetStream consumer that confirms with DoubleAck: one caught exception per double acknowledgement",
+  "confidence": "high",
   "owner": "third-party",
-  "fixIdea": "find the request that uses the default reply serializer (likely harness ack) before attributing it to the library",
+  "fixIdea": "Keep the confirmed settlement. Test an upstream client fix for empty acknowledgement replies that preserves timeouts, protocol errors and cancellation.",
   "fixEffort": "S",
-  "evidence": "e2e jetstream stacks: NatsDeserializeException 47 samples, NatsException 36, FirstChanceExceptionEventArgs 8, all under NatsReadProtocolProcessor.ReadLoopAsync -> ReplyTask.SetResult",
+  "evidence": "Reproduced by review/nats: four groups of 32 deliveries with DoubleAck off, on, on, off gave 0, 32, 32, 0 exceptions on receive and acknowledgement, and none on publish. e2e jetstream stacks: NatsDeserializeException 47 samples, NatsException 36, FirstChanceExceptionEventArgs 8, all without the initiating caller, so the exact fraction of those events is unresolved.",
   "ids": [
    "M-03"
   ],
@@ -16211,12 +17561,22 @@
    {
     "report": "e2e/jetstream.analysis.md (stacks/jetstream.stacks.tsv)",
     "arm": "jetstream",
+    "windowStatus": "invalid",
     "path": "unattributed",
     "caller": "no managed caller (I/O loop)",
-    "bytesPerMessage": 132.3
+    "basis": "sampled tick-weight estimate",
+    "ticks": 91,
+    "weight": 9680864,
+    "bytesPerMessage": null
    }
   ],
   "bytesEstimate": null,
-  "payloadSized": false
+  "payloadSized": false,
+  "contradiction": {
+   "claim": "NATS reply exceptions of about 130 B per produced message, source request unknown (the first version of this entry).",
+   "measured": "Broker probe: 0, 32, 32 and 0 caught exceptions for four groups of 32 deliveries with DoubleAck off, on, on, off.",
+   "rightSide": "probe",
+   "why": "The source is the consumer's double acknowledgement, one caught exception each. The per-produced figure is dropped: it used an invalid window and the wrong message count. No allocation per acknowledgement was measured."
+  }
  }
 ]
