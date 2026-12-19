@@ -31,7 +31,7 @@ required = [
     for path in (
         data / f"e2e/stacks/{name}.stacks.tsv",
         data / f"e2e/runs/{name}.cmd",
-        data / f"e2e/runs/{name}.log",
+        ev / f"{name}.log.gz",
         ev / f"{name}.tsv.gz",
     )
 ]
@@ -50,11 +50,10 @@ def inputs(name):
     cmd = ev / (name+".cmd.txt")
     if cmd.exists():
         text = cmd.read_text(encoding="utf-8-sig")
-        log = gzip.decompress((ev / (name+".log.gz")).read_bytes())
     else:
         folder = data / "e2e/runs"
         text = (folder/(name+".cmd")).read_text(encoding="utf-8-sig")
-        log = (folder/(name+".log")).read_bytes()
+    log = gzip.decompress((ev / (name+".log.gz")).read_bytes())
     exit_status = re.search(r"^exit (\d+)[ \t]*$", text, re.M)
     if exit_status is None:
         raise ValueError(f"{name}: missing harness exit status")

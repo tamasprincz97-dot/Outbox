@@ -46,7 +46,17 @@ for cmd in sorted(runs.glob("*.cmd")):
     if int(exit_status[1]) == 0:
         assert json.loads(data[data.index(b"{"):])["measurementScope"] == "load+drain"
     commands.append((cmd, data))
+# *.log is ignored in the original worktree. Preserve the inputs for a clean checkout.
+# A replay from a clean archive can reuse the compressed copies already shipped with it.
+original_logs = [cmd.with_suffix(".log") for cmd in sorted((archived / "runs").glob("*.cmd"))]
+original_logs += [archived / "runs/rabbit-pilot.trace.log", here.parent / "micro/tests.log"]
 dest.mkdir(exist_ok=True)
+for path in original_logs:
+    target = dest / (path.name + ".gz")
+    if path.is_file():
+        save(target, path.read_bytes())
+    elif not target.is_file():
+        raise SystemExit(f"Missing original log and archive for {path.name}")
 for name, path in stacks:
     save(dest / (name + ".tsv.gz"), path.read_bytes())
 for cmd, data in commands:
