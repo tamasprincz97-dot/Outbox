@@ -1,0 +1,5 @@
+DoubleAck=False deliveries=32 publish exceptions=0 receive/ack exceptions=0
+DoubleAck=True deliveries=32 publish exceptions=0 receive/ack exceptions=32
+DoubleAck=True deliveries=32 publish exceptions=0 receive/ack exceptions=32
+DoubleAck=False deliveries=32 publish exceptions=0 receive/ack exceptions=0
+   at NATS.Client.Core.NatsUtf8PrimitivesSerializer`1.Deserialize(ReadOnlySequence`1& buffer, NatsMsgContext& context)

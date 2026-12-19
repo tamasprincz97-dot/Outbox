@@ -1,0 +1,6 @@
+2026-12-18T19:23:00Z arm rabbit-control (notrace): dotnet benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll --offered-rate 2000 --messages 140000 --warmup 2000 --consumers 8 --run-timeout-seconds 400 --drain-timeout-seconds 120 --broker rabbitmq --codec messagepack --bytes 4096 --output /home/tamas/wt/alloc-trace-followup-22891ae/rabbit-control.json
+counts-before 2026-12-18T19:23:35.182Z 69000 69000 69000 69000 69000
+2026-12-18T19:23:35Z window start pid 918916
+counts-at-30s 2026-12-18T19:24:05.345Z 129400 129400 129300 128528 128528
+exit 0
+2026-12-18T19:24:16Z harness end

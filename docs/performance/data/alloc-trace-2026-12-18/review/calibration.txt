@@ -1,0 +1,20 @@
+AMQP body 512 buffer length 752 content type application/json
+AMQP body 8192 buffer length 8432 content type application/json
+runtime 10.0.15, server GC False
+rounds 148, ops per round 500, sink 1331334000
+case | final 5 rounds B/op
+Validate json 512 | 1040, 1040, 1040, 1040, 1040
+Validate json 8192 | 16400, 16400, 16400, 16400, 16400
+Validate messagepack 4096 | 8128, 8128, 8128, 8128, 8128
+Validate messagepack 8192 | 16320, 16320, 16320, 16320, 16320
+AMQP build 512 | 432, 432, 432, 432, 432
+AMQP encode 512 | 904, 904, 904, 904, 904
+AMQP build+encode 512 | 1336, 1336, 1336, 1336, 1336
+AMQP build 8192 | 432, 432, 432, 432, 432
+AMQP encode 8192 | 8584, 8584, 8584, 8584, 8584
+AMQP build+encode 8192 | 9016, 9016, 9016, 9016, 9016
+Two AMQP symbols | 80, 80, 80, 80, 80
+empty listener | 0, 0, 0, 0, 0
+outbox.dead_letters | 32, 32, 32, 32, 32
+outbox.partition.headroom | 72, 72, 72, 72, 72
+outbox.oldest_pending_age | 72, 72, 72, 72, 72

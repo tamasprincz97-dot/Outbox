@@ -1,0 +1,8 @@
+2026-12-18T19:20:04Z arm rabbit-match (trace): dotnet benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll --offered-rate 2000 --messages 140000 --warmup 2000 --consumers 8 --run-timeout-seconds 400 --drain-timeout-seconds 120 --broker rabbitmq --codec messagepack --bytes 4096 --output /home/tamas/wt/alloc-trace-followup-22891ae/rabbit-match.json
+counts-before 2026-12-18T19:20:39.179Z 69000 69000 69000 68981 68981
+2026-12-18T19:20:39Z window start pid 911694
+counts-at-30s 2026-12-18T19:21:09.324Z 129300 129300 129300 127297 127297
+2026-12-18T19:21:09Z trace end
+counts-after-trace 2026-12-18T19:21:09.528Z 129500 129500 129400 127479 127479
+exit 0
+2026-12-18T19:21:30Z harness end

@@ -1,0 +1,8 @@
+2026-12-18T19:11:42Z arm ef-pool (trace): dotnet benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll --offered-rate 2000 --messages 140000 --warmup 2000 --consumers 8 --run-timeout-seconds 400 --drain-timeout-seconds 120 --broker rabbitmq --inbox ef-pooled --output /home/tamas/wt/alloc-trace-followup-22891ae/ef-pool.json
+counts-before 2026-12-18T19:12:18.059Z 67200 67200 67200 67200 67200
+2026-12-18T19:12:18Z window start pid 886240
+counts-at-30s 2026-12-18T19:12:48.230Z 127600 127600 127500 127524 127524
+2026-12-18T19:12:48Z trace end
+counts-after-trace 2026-12-18T19:12:48.531Z 128200 128200 128100 128101 128101
+exit 0
+2026-12-18T19:13:00Z harness end

@@ -1,0 +1,8 @@
+2026-12-18T19:15:20Z arm kafka-par (trace): dotnet benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll --offered-rate 2000 --messages 140000 --warmup 2000 --consumers 8 --run-timeout-seconds 400 --drain-timeout-seconds 120 --broker kafka --output /home/tamas/wt/alloc-trace-followup-22891ae/kafka-par.json
+counts-before 2026-12-18T19:15:55.123Z 62400 62400 62400 37965 37965
+2026-12-18T19:15:55Z window start pid 898928
+counts-at-30s 2026-12-18T19:16:25.273Z 122700 122700 122700 105525 105525
+2026-12-18T19:16:25Z trace end
+counts-after-trace 2026-12-18T19:16:25.429Z 123100 123100 123000 105845 105845
+exit 0
+2026-12-18T19:16:44Z harness end

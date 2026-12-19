@@ -1,0 +1,8 @@
+2026-12-18T19:21:30Z arm amqp-small (trace): dotnet benchmarks/Outbox.EndToEnd/bin/Release/net10.0/Outbox.EndToEnd.dll --offered-rate 2000 --messages 140000 --warmup 2000 --consumers 8 --run-timeout-seconds 400 --drain-timeout-seconds 120 --broker rabbitmq-amqp10 --bytes 512 --output /home/tamas/wt/alloc-trace-followup-22891ae/amqp-small.json
+counts-before 2026-12-18T19:22:05.838Z 63400 63400 53900 20149 20149
+2026-12-18T19:22:05Z window start pid 915158
+2026-12-18T19:22:36Z trace end
+counts-at-30s 2026-12-18T19:22:35.980Z 123900 123900 123800 74091 74091
+counts-after-trace 2026-12-18T19:22:36.169Z 124200 124200 124200 74681 74681
+exit 0
+2026-12-18T19:22:59Z harness end

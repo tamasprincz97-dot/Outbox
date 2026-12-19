@@ -1,0 +1,246 @@
+arm,window_status,group,stage,count,ticks,weight,weighted_B,object_B_by_ticks
+amqp-small,usable,AttemptAsync,inbox,53942,3,319800,5.84,232x3
+amqp-small,usable,BeginProcessingAsync,inbox,53942,44,4690400,85.6,256x44
+amqp-small,usable,ST05-execute,dispatch,69900,3,319800,4.5,272x3
+amqp-small,usable,TryInsertAsync,inbox,53942,34,3624400,66.15,192x34
+amqp-small,usable,amqp-map,dispatch,69900,31,3304984,46.55,40x31
+amqp-small,usable,amqp-other,dispatch,69900,228,24304800,342.3,32x141 152x87
+amqp-small,usable,amqp-property,dispatch,69900,15,1599000,22.52,40x15
+amqp-small,usable,amqp-publisher,dispatch,69900,495,52760056,743.06,776x495
+amqp-small,usable,legacy-library-dispatch,dispatch,69900,397,42319664,596.02,24x12 40x28 48x41 88x105 96x53 104x56 136x100 200x1 312x1
+amqp-small,usable,legacy-library-inbox,inbox,53942,109,11619904,212.07,48x28 192x34 232x3 256x44
+amqp-small,usable,legacy-linked-dispatch,dispatch,69900,1649,175769072,2475.48,24x46 32x157 40x108 48x108 56x59 64x46 72x142 80x1 88x105 96x53 104x56 112x74 136x100 144x1 152x87 184x6 200x1 272x3 312x1 776x495
+amqp-small,usable,legacy-linked-write,write,60500,6,639600,10.41,80x1 128x2 152x1 232x1 272x1
+amqp-small,usable,legacy-validation,inbox,53942,513,54686192,998.03,32x17 40x22 56x24 912x450
+amqp-small,usable,three-boxes,inbox,53942,81,8634600,157.58,192x34 232x3 256x44
+amqp10,diagnostic,AttemptAsync,inbox,70662,4,427296,5.61,232x4
+amqp10,diagnostic,BeginProcessingAsync,inbox,70662,57,6085736,79.91,256x57
+amqp10,diagnostic,ST05-execute,dispatch,95500,4,424736,4.13,184x2 272x2
+amqp10,diagnostic,TryInsertAsync,inbox,70662,26,2783760,36.55,192x26
+amqp10,diagnostic,amqp-map,dispatch,95500,1096,117647456,1143.07,40x1096
+amqp10,diagnostic,amqp-other,dispatch,95500,44,4785888,46.5,32x4 152x40
+amqp10,diagnostic,amqp-property,dispatch,95500,375,40614392,394.61,40x375
+amqp10,diagnostic,amqp-publisher,dispatch,95500,7204,780186848,7580.31,8456x7204
+amqp10,diagnostic,legacy-library-dispatch,dispatch,95500,180,19492040,189.39,24x11 40x8 48x16 80x1 88x29 96x26 104x39 136x45 152x1 200x2 312x2
+amqp10,diagnostic,legacy-library-inbox,inbox,70662,110,11756448,154.38,48x23 192x26 232x4 256x57
+amqp10,diagnostic,legacy-linked-dispatch,dispatch,95500,9468,1024431200,9953.4,24x36 32x20 40x1497 48x61 56x35 64x23 72x64 80x2 88x29 96x26 104x39 112x253 128x2 136x45 144x46 152x42 184x35 200x2 232x3 272x2 312x2 8456x7204
+amqp10,diagnostic,legacy-linked-write,write,95600,16,1703168,16.53,80x3 128x3 152x2 184x2 232x1 272x5
+amqp10,diagnostic,legacy-validation,inbox,70662,12386,1364204400,17913.71,32x9 40x1776 56x7 16272x10594
+amqp10,diagnostic,resize,write,95600,5,2224832,21.59,65560x1 131104x1 262176x1 524320x1 1048608x1
+amqp10,diagnostic,resize-3rd-party<-harness,write,95600,5,2224832,21.59,65560x1 131104x1 262176x1 524320x1 1048608x1
+amqp10,diagnostic,resize-in-add,write,95600,5,2224832,21.59,65560x1 131104x1 262176x1 524320x1 1048608x1
+amqp10,diagnostic,three-boxes,inbox,70662,87,9296792,122.08,192x26 232x4 256x57
+amqp10-rerun,usable,AttemptAsync,inbox,106724,7,744640,6.43,232x7
+amqp10-rerun,usable,BeginProcessingAsync,inbox,106724,82,8747096,75.52,256x82
+amqp10-rerun,usable,ST05-execute,dispatch,120200,7,742104,5.69,184x4 272x3
+amqp10-rerun,usable,TryInsertAsync,inbox,106724,53,5651592,48.8,192x53
+amqp10-rerun,usable,amqp-map,dispatch,120200,1588,170118520,1304.14,40x1588
+amqp10-rerun,usable,amqp-other,dispatch,120200,28,3038944,23.3,32x3 152x25
+amqp10-rerun,usable,amqp-property,dispatch,120200,545,58960144,451.99,40x545
+amqp10-rerun,usable,amqp-publisher,dispatch,120200,9048,977820264,7496.02,8456x9048
+amqp10-rerun,usable,legacy-library-dispatch,dispatch,120200,195,21087352,161.66,24x6 40x12 48x28 88x26 96x19 104x29 128x3 136x66 152x1 192x1 200x1 312x1 432x2
+amqp10-rerun,usable,legacy-library-inbox,inbox,106724,184,19621936,169.42,48x42 192x53 232x7 256x82
+amqp10-rerun,usable,legacy-linked-dispatch,dispatch,120200,12013,1296923456,9942.28,24x25 32x13 40x2156 48x78 56x34 64x22 72x67 80x1 88x26 96x19 104x29 112x259 128x4 136x66 144x69 152x29 184x58 192x1 200x1 232x1 272x4 312x1 432x2 8456x9048
+amqp10-rerun,usable,legacy-linked-write,write,120300,18,1919824,14.71,40x1 48x1 80x4 152x4 184x1 232x3 272x4
+amqp10-rerun,usable,legacy-validation,inbox,106724,18716,2062168232,17804.84,32x8 40x2636 56x13 16272x16059
+amqp10-rerun,usable,resize,write,120300,13,5087672,38.97,32792x1 65560x1 131104x3 262176x3 524320x3 1048608x2
+amqp10-rerun,usable,resize-3rd-party<-harness,write,120300,13,5087672,38.97,32792x1 65560x1 131104x3 262176x3 524320x3 1048608x2
+amqp10-rerun,usable,resize-in-add,write,120300,13,5087672,38.97,32792x1 65560x1 131104x3 262176x3 524320x3 1048608x2
+amqp10-rerun,usable,three-boxes,inbox,106724,142,15143328,130.75,192x53 232x7 256x82
+dekaf,usable,AttemptAsync,inbox,108233,414,44130888,403.31,232x414
+dekaf,usable,BeginProcessingAsync,inbox,108233,234,24941480,227.94,256x234
+dekaf,usable,ST05-execute,dispatch,119600,10,1066000,8.82,184x3 272x7
+dekaf,usable,TryInsertAsync,inbox,108233,124,13218400,120.8,192x124
+dekaf,usable,legacy-library-dispatch,dispatch,119600,11,1172600,9.7,80x1 96x1 128x2 144x2 152x1 200x2 312x1 5144x1
+dekaf,usable,legacy-library-inbox,inbox,108233,827,88153432,805.64,48x55 192x124 232x414 256x234
+dekaf,usable,legacy-linked-dispatch,dispatch,119600,174,18548736,153.41,24x2 48x1 80x1 96x1 128x4 144x75 152x5 184x61 200x2 232x10 272x10 312x1 5144x1
+dekaf,usable,legacy-linked-write,write,119700,20,2755208,22.77,48x1 80x6 128x1 184x1 232x2 272x5 65560x1 131104x1 262176x1 524320x1
+dekaf,usable,legacy-validation,inbox,108233,8281,882712096,8067.13,40x25 8088x8256
+dekaf,usable,resize,write,119700,4,1049192,8.67,65560x1 131104x1 262176x1 524320x1
+dekaf,usable,resize-3rd-party<-library,write,119700,4,1049192,8.67,65560x1 131104x1 262176x1 524320x1
+dekaf,usable,resize-in-add,write,119700,4,1049192,8.67,65560x1 131104x1 262176x1 524320x1
+dekaf,usable,three-boxes,inbox,108233,772,82290768,752.06,192x124 232x414 256x234
+ef-plain,usable,BeginProcessingAsync,inbox,43822,5,532872,11.5,192x5
+ef-plain,usable,EF-commit,inbox,43822,4558,485172600,10469.55,24x148 32x704 40x383 48x314 56x456 64x164 72x125 80x295 88x47 96x111 104x137 112x61 120x27 128x243 144x260 152x133 168x148 176x121 184x62 192x243 232x61 240x122 272x61 384x132
+ef-plain,usable,EF-commit-originally-write,inbox,43822,4412,469629680,10134.15,24x148 32x704 40x383 48x314 56x456 64x164 72x125 80x295 88x47 96x111 104x137 112x61 120x27 128x200 144x260 152x93 168x85 176x121 184x62 192x243 232x61 240x122 272x61 384x132
+ef-plain,usable,EF-execute,inbox,43822,15481,1648733248,35578.06,24x662 32x1539 40x1024 48x623 56x1259 64x577 72x109 80x175 88x757 96x322 104x52 112x14 120x63 136x99 144x32 152x10 160x83 168x44 176x46 192x60 200x50 216x71 264x28 280x144 304x89 384x445 704x319 816x1497 1504x518 3584x1400 7904x3370
+ef-plain,usable,ST05-execute,dispatch,70700,1,106472,1.42,272x1
+ef-plain,usable,TryInsertAsync,inbox,43822,8,852032,18.39,192x8
+ef-plain,usable,legacy-library-dispatch,dispatch,70700,67,7128576,95.35,80x3 96x60 120x1 144x1 152x1 200x1
+ef-plain,usable,legacy-library-inbox,inbox,43822,76,8091216,174.6,40x35 48x23 128x5 192x13
+ef-plain,usable,legacy-linked-dispatch,dispatch,70700,153,16279320,217.74,32x13 48x1 80x4 96x60 120x1 128x1 144x41 152x2 184x25 200x1 232x2 272x2
+ef-plain,usable,legacy-linked-write,write,66500,4425,471013176,6697.85,24x148 32x704 40x383 48x314 56x456 64x164 72x125 80x296 88x47 96x111 104x137 112x61 120x27 128x201 144x260 152x97 168x85 176x121 184x65 192x243 232x64 240x122 272x62 384x132
+ef-plain,usable,legacy-validation,inbox,43822,8044,882193584,19036.88,32x5 40x1368 56x11 456x1 16272x6659
+ef-plain,usable,resize,write,66500,12,3088480,43.92,65560x3 131104x3 262176x3 524320x3
+ef-plain,usable,resize-3rd-party<-harness,write,66500,12,3088480,43.92,65560x3 131104x3 262176x3 524320x3
+ef-plain,usable,resize-in-add,write,66500,12,3088480,43.92,65560x3 131104x3 262176x3 524320x3
+ef-plain,usable,three-boxes,inbox,43822,13,1384904,29.88,192x13
+ef-pool,usable,AttemptAsync,inbox,60324,3,318264,5.04,232x3
+ef-pool,usable,BeginProcessingAsync,inbox,60324,25,2662824,42.21,192x25
+ef-pool,usable,EF-commit,inbox,60324,5487,583906256,9255.01,24x149 32x779 40x522 48x368 56x509 64x128 72x138 80x269 88x61 96x68 104x106 112x120 120x78 128x275 144x300 152x186 168x196 176x218 184x84 192x356 232x120 240x120 272x145 384x192
+ef-pool,usable,EF-commit-originally-write,inbox,60324,5237,557295192,8833.22,24x149 32x779 40x522 48x368 56x509 64x128 72x138 80x269 88x61 96x68 104x106 112x120 120x78 128x200 144x300 152x97 168x110 176x218 184x84 192x356 232x120 240x120 272x145 384x192
+ef-pool,usable,EF-execute,inbox,60324,7,745048,11.81,24x7
+ef-pool,usable,ST05-execute,dispatch,60300,10,1066000,16.9,184x2 272x8
+ef-pool,usable,TryInsertAsync,inbox,60324,23,2451272,38.85,192x23
+ef-pool,usable,legacy-library-dispatch,dispatch,60300,50,5310896,84.21,96x43 152x1 160x1 192x1 312x1 432x3
+ef-pool,usable,legacy-library-inbox,inbox,60324,126,13412288,212.59,24x7 40x23 48x25 128x20 192x48 232x3
+ef-pool,usable,legacy-linked-dispatch,dispatch,60300,151,16065784,254.75,32x12 96x43 112x1 128x1 144x41 152x2 160x1 184x33 192x1 232x4 272x8 312x1 432x3
+ef-pool,usable,legacy-linked-write,write,60400,5243,557934792,8832.23,24x149 32x779 40x522 48x368 56x509 64x128 72x138 80x269 88x61 96x68 104x106 112x120 120x78 128x201 144x300 152x99 168x110 176x218 184x84 192x356 232x121 240x120 272x147 384x192
+ef-pool,usable,legacy-validation,inbox,60324,10114,1111871984,17623.35,32x5 40x1195 56x9 16272x8905
+ef-pool,usable,resize,write,60400,14,5224720,82.71,32792x1 65560x2 131104x3 262176x3 524320x3 1048608x2
+ef-pool,usable,resize-3rd-party<-harness,write,60400,14,5224720,82.71,32792x1 65560x2 131104x3 262176x3 524320x3 1048608x2
+ef-pool,usable,resize-in-add,write,60400,14,5224720,82.71,32792x1 65560x2 131104x3 262176x3 524320x3 1048608x2
+ef-pool,usable,three-boxes,inbox,60324,51,5432360,86.1,192x48 232x3
+jetstream,invalid,AttemptAsync,inbox,40219,28,2975864,,232x28
+jetstream,invalid,BeginProcessingAsync,inbox,40219,31,3301176,,256x31
+jetstream,invalid,ST05-execute,dispatch,67300,5,531304,,272x5
+jetstream,invalid,TryInsertAsync,inbox,40219,23,2448488,,192x23
+jetstream,invalid,legacy-library-dispatch,dispatch,67300,59,6276264,,96x58 128x1
+jetstream,invalid,legacy-library-inbox,inbox,40219,93,9892936,,48x11 192x23 232x28 256x31
+jetstream,invalid,legacy-linked-dispatch,dispatch,67300,997,106001944,,24x13 40x16 48x29 64x24 88x17 96x160 104x75 128x3 144x42 152x20 168x27 184x110 208x79 232x1 272x6 576x375
+jetstream,invalid,legacy-linked-write,write,67400,5,531416,,128x1 184x3 232x1
+jetstream,invalid,legacy-validation,inbox,40219,7100,779429784,,32x3 40x1067 56x7 16272x6023
+jetstream,invalid,resize,write,67400,5,3014776,,131104x1 262176x1 524320x1 1048608x2
+jetstream,invalid,resize-3rd-party<-harness,write,67400,5,3014776,,131104x1 262176x1 524320x1 1048608x2
+jetstream,invalid,resize-in-add,write,67400,5,3014776,,131104x1 262176x1 524320x1 1048608x2
+jetstream,invalid,three-boxes,inbox,40219,82,8725528,,192x23 232x28 256x31
+kafka,usable,AttemptAsync,inbox,90472,313,33365800,364.59,232x313
+kafka,usable,BeginProcessingAsync,inbox,90472,197,21000496,229.47,256x197
+kafka,usable,ST05-execute,dispatch,117800,14,1492400,12.52,184x4 272x10
+kafka,usable,TryInsertAsync,inbox,90472,123,13111800,143.27,192x123
+kafka,usable,legacy-library-dispatch,dispatch,117800,20,2129120,17.87,80x2 96x7 128x2 152x1 168x1 200x4 312x1 432x2
+kafka,usable,legacy-library-inbox,inbox,90472,682,72704824,794.44,48x49 192x123 232x313 256x197
+kafka,usable,legacy-linked-dispatch,dispatch,117800,382,40718264,341.71,32x27 40x120 48x70 80x3 96x7 112x2 128x5 144x67 152x4 168x1 184x46 200x4 232x9 272x14 312x1 432x2
+kafka,usable,legacy-linked-write,write,117800,35,5398784,45.31,40x1 80x6 128x5 152x2 184x3 232x4 272x5 32792x1 65560x1 131104x2 262176x2 524320x3
+kafka,usable,legacy-validation,inbox,90472,6998,745962528,8151.12,40x23 8088x6975
+kafka,usable,resize,write,117800,9,2630024,22.07,32792x1 65560x1 131104x2 262176x2 524320x3
+kafka,usable,resize-3rd-party<-library,write,117800,9,2630024,22.07,32792x1 65560x1 131104x2 262176x2 524320x3
+kafka,usable,resize-in-add,write,117800,9,2630024,22.07,32792x1 65560x1 131104x2 262176x2 524320x3
+kafka,usable,three-boxes,inbox,90472,633,67478096,737.33,192x123 232x313 256x197
+kafka-ord,diagnostic,BeginProcessingAsync,inbox,11034,2,213200,19.12,256x2
+kafka-ord,diagnostic,ST05-execute,dispatch,60500,6,639600,10.46,184x3 272x3
+kafka-ord,diagnostic,TryInsertAsync,inbox,11034,1,106600,9.56,192x1
+kafka-ord,diagnostic,legacy-library-dispatch,dispatch,60500,6,639600,10.46,80x1 128x1 152x2 200x1 312x1
+kafka-ord,diagnostic,legacy-library-inbox,inbox,11034,5,533000,47.79,48x2 192x1 256x2
+kafka-ord,diagnostic,legacy-linked-dispatch,dispatch,60500,185,19720776,322.49,24x1 32x18 40x44 48x33 80x1 112x1 128x2 144x37 152x2 184x30 200x1 232x8 272x6 312x1
+kafka-ord,diagnostic,legacy-linked-write,write,60500,15,1599000,26.15,48x1 80x2 152x3 184x4 232x4 272x1
+kafka-ord,diagnostic,legacy-validation,inbox,11034,836,89117552,7990.46,40x1 8088x835
+kafka-ord,diagnostic,three-boxes,inbox,11034,3,319800,28.67,192x1 256x2
+kafka-par,usable,AttemptAsync,inbox,67560,242,25797200,377.61,232x242
+kafka-par,usable,BeginProcessingAsync,inbox,67560,144,15350400,224.69,256x144
+kafka-par,usable,TryInsertAsync,inbox,67560,92,9807200,143.55,192x92
+kafka-par,usable,legacy-library-dispatch,dispatch,60300,3,319800,5.24,80x1 96x1 312x1
+kafka-par,usable,legacy-library-inbox,inbox,67560,513,54690056,800.54,48x35 192x92 232x242 256x144
+kafka-par,usable,legacy-linked-dispatch,dispatch,60300,187,19930008,326.85,32x16 40x65 48x33 80x1 96x1 112x2 128x1 144x36 184x21 232x10 312x1
+kafka-par,usable,legacy-linked-write,write,60300,7,1163912,19.09,128x1 152x1 184x2 272x2 524320x1
+kafka-par,usable,legacy-validation,inbox,67560,5090,542547888,7941.64,40x24 8088x5066
+kafka-par,usable,three-boxes,inbox,67560,478,50954800,745.86,192x92 232x242 256x144
+low-ord,usable,ST05-execute,dispatch,9100,1,106600,11.63,184x1
+low-ord,usable,legacy-library-dispatch,dispatch,9100,1,106600,11.63,168x1
+low-ord,usable,legacy-library-inbox,inbox,12331,9,959400,77.21,48x9
+low-ord,usable,legacy-linked-dispatch,dispatch,9100,27,2881536,314.24,32x2 40x5 48x1 112x1 128x1 144x8 168x1 184x6 232x1 1464x1
+low-ord,usable,legacy-linked-write,write,9100,5,1270544,138.56,184x1 65560x1 131104x1 262176x1 524344x1
+low-ord,usable,legacy-validation,inbox,12331,940,100183776,8062.75,40x2 8088x938
+low-ord,usable,resize,write,9100,4,1163944,126.93,65560x1 131104x1 262176x1 524344x1
+low-ord,usable,resize-3rd-party<-library,write,9100,4,1163944,126.93,65560x1 131104x1 262176x1 524344x1
+low-ord,usable,resize-in-add,write,9100,4,1163944,126.93,65560x1 131104x1 262176x1 524344x1
+low-par,usable,AttemptAsync,inbox,9000,30,3198000,349.77,232x30
+low-par,usable,BeginProcessingAsync,inbox,9000,26,2771600,303.13,256x26
+low-par,usable,ST05-execute,dispatch,9000,1,106600,11.66,184x1
+low-par,usable,TryInsertAsync,inbox,9000,9,959400,104.93,192x9
+low-par,usable,legacy-library-dispatch,dispatch,9000,3,319800,34.98,96x1 192x1 432x1
+low-par,usable,legacy-library-inbox,inbox,9000,73,7781800,851.1,48x8 192x9 232x30 256x26
+low-par,usable,legacy-linked-dispatch,dispatch,9000,33,3518984,384.87,32x2 40x14 48x5 96x1 144x5 184x3 192x1 232x1 432x1
+low-par,usable,legacy-linked-write,write,9000,4,426400,46.64,80x2 128x1 232x1
+low-par,usable,legacy-validation,inbox,9000,683,72793184,7961.47,40x3 8088x680
+low-par,usable,three-boxes,inbox,9000,65,6929000,757.83,192x9 232x30 256x26
+rabbit,diagnostic,AttemptAsync,inbox,95761,5,530184,5.21,232x5
+rabbit,diagnostic,BeginProcessingAsync,inbox,95761,56,5948760,58.45,256x56
+rabbit,diagnostic,ST05-execute,dispatch,117500,6,637552,5.11,184x4 272x2
+rabbit,diagnostic,TryInsertAsync,inbox,95761,47,4986688,49.0,192x47
+rabbit,diagnostic,legacy-library-dispatch,dispatch,117500,82,8701968,69.68,80x3 96x71 128x1 152x3 168x1 192x1 200x1 312x1
+rabbit,diagnostic,legacy-library-inbox,inbox,95761,134,14227248,139.79,48x26 192x47 232x5 256x56
+rabbit,diagnostic,legacy-linked-dispatch,dispatch,117500,258,27407136,219.46,24x2 32x23 48x2 80x3 96x71 128x2 144x68 152x3 168x1 184x70 192x1 200x1 232x6 272x3 312x1 16408x1
+rabbit,diagnostic,legacy-linked-write,write,117600,21,2235144,17.88,48x1 80x7 128x1 152x5 184x1 232x3 272x3
+rabbit,diagnostic,legacy-validation,inbox,95761,16243,1783660080,17525.13,32x8 40x1990 56x11 16272x14234
+rabbit,diagnostic,resize,write,117600,6,3252480,26.02,65560x1 131104x1 262176x1 524320x1 1048608x2
+rabbit,diagnostic,resize-3rd-party<-harness,write,117600,6,3252480,26.02,65560x1 131104x1 262176x1 524320x1 1048608x2
+rabbit,diagnostic,resize-in-add,write,117600,6,3252480,26.02,65560x1 131104x1 262176x1 524320x1 1048608x2
+rabbit,diagnostic,three-boxes,inbox,95761,108,11465632,112.65,192x47 232x5 256x56
+rabbit-b512,usable,AttemptAsync,inbox,120230,14,1492400,12.19,232x14
+rabbit-b512,usable,BeginProcessingAsync,inbox,120230,96,10236096,83.61,256x96
+rabbit-b512,usable,ST05-execute,dispatch,120300,7,746200,6.09,184x3 272x4
+rabbit-b512,usable,TryInsertAsync,inbox,120230,50,5330000,43.54,192x50
+rabbit-b512,usable,legacy-library-dispatch,dispatch,120300,123,13120440,107.11,80x2 96x114 128x1 144x1 152x1 200x1 312x2 432x1
+rabbit-b512,usable,legacy-library-inbox,inbox,120230,209,22281896,182.0,48x49 192x50 232x14 256x96
+rabbit-b512,usable,legacy-linked-dispatch,dispatch,120300,210,22395144,182.82,32x44 48x1 80x3 96x114 112x1 128x3 144x1 152x3 184x15 200x1 232x12 272x9 312x2 432x1
+rabbit-b512,usable,legacy-linked-write,write,120300,11,1174296,9.59,80x2 128x2 152x1 184x4 232x2
+rabbit-b512,usable,legacy-validation,inbox,120230,1164,124079504,1013.48,32x36 40x43 56x58 912x1027
+rabbit-b512,usable,resize,write,120300,2,247272,2.02,65560x2
+rabbit-b512,usable,resize-3rd-party<-harness,write,120300,2,247272,2.02,65560x2
+rabbit-b512,usable,resize-in-add,write,120300,2,247272,2.02,65560x2
+rabbit-b512,usable,three-boxes,inbox,120230,160,17058496,139.33,192x50 232x14 256x96
+rabbit-check,usable,AttemptAsync,inbox,114518,10,1061264,8.75,232x10
+rabbit-check,usable,BeginProcessingAsync,inbox,114518,84,8925416,73.55,256x84
+rabbit-check,usable,ST05-execute,dispatch,120700,9,952816,7.45,184x6 272x3
+rabbit-check,usable,TryInsertAsync,inbox,114518,67,7123080,58.7,192x67
+rabbit-check,usable,legacy-library-dispatch,dispatch,120700,103,10932824,85.48,96x94 120x1 128x2 152x2 168x1 312x1 432x2
+rabbit-check,usable,legacy-library-inbox,inbox,114518,210,22317640,183.91,48x49 192x67 232x10 256x84
+rabbit-check,usable,legacy-linked-dispatch,dispatch,120700,302,32110704,251.06,32x22 96x94 120x1 128x3 144x92 152x3 168x1 184x74 232x6 272x3 312x1 432x2
+rabbit-check,usable,legacy-linked-write,write,120800,23,2450648,19.14,40x1 48x1 56x1 80x4 128x5 184x2 232x4 272x5
+rabbit-check,usable,legacy-validation,inbox,114518,19012,2090365800,17225.99,32x6 40x2066 56x10 16272x16930
+rabbit-check,usable,resize,write,120800,14,6260264,48.91,65560x2 131104x3 262176x3 524320x3 1048608x3
+rabbit-check,usable,resize-3rd-party<-harness,write,120800,14,6260264,48.91,65560x2 131104x3 262176x3 524320x3 1048608x3
+rabbit-check,usable,resize-in-add,write,120800,14,6260264,48.91,65560x2 131104x3 262176x3 524320x3 1048608x3
+rabbit-check,usable,three-boxes,inbox,114518,161,17109760,141.0,192x67 232x10 256x84
+rabbit-copy,usable,AttemptAsync,inbox,44154,1,106088,2.25,232x1
+rabbit-copy,usable,BeginProcessingAsync,inbox,44154,23,2437336,51.58,256x23
+rabbit-copy,usable,ST05-execute,dispatch,63600,2,212048,3.12,272x2
+rabbit-copy,usable,TryInsertAsync,inbox,44154,8,851792,18.03,192x8
+rabbit-copy,usable,legacy-library-dispatch,dispatch,63600,44,4665312,68.55,80x2 96x42
+rabbit-copy,usable,legacy-library-inbox,inbox,44154,42,4455456,94.3,48x10 192x8 232x1 256x23
+rabbit-copy,usable,legacy-linked-dispatch,dispatch,63600,113,11980648,176.03,32x11 80x2 96x42 128x1 144x28 152x1 184x21 232x3 272x4
+rabbit-copy,usable,legacy-linked-write,write,67700,13,1378376,19.03,128x1 168x2 184x1 192x4 200x1 208x4
+rabbit-copy,usable,legacy-validation,inbox,44154,7725,845407304,17892.52,32x4 40x1176 56x9 16272x6536
+rabbit-copy,usable,resize,write,67700,8,2082400,28.74,65560x2 131104x2 262176x2 524320x2
+rabbit-copy,usable,resize-3rd-party<-harness,write,67700,8,2082400,28.74,65560x2 131104x2 262176x2 524320x2
+rabbit-copy,usable,resize-in-add,write,67700,8,2082400,28.74,65560x2 131104x2 262176x2 524320x2
+rabbit-copy,usable,three-boxes,inbox,44154,32,3395216,71.86,192x8 232x1 256x23
+rabbit-ef,usable,BeginProcessingAsync,inbox,53150,11,1171960,20.84,192x11
+rabbit-ef,usable,EF-commit,inbox,53150,5562,591973672,10524.42,24x198 32x649 40x715 48x475 56x555 64x226 72x153 80x270 88x39 96x79 104x146 112x84 120x37 128x320 144x300 152x173 168x168 176x144 184x94 192x285 232x78 240x115 272x102 384x157
+rabbit-ef,usable,EF-commit-originally-write,inbox,53150,5373,571859320,10166.81,24x198 32x649 40x715 48x475 56x555 64x226 72x153 80x270 88x39 96x79 104x146 112x84 120x37 128x251 144x300 152x124 168x97 176x144 184x94 192x285 232x78 240x115 272x102 384x157
+rabbit-ef,usable,EF-execute,inbox,53150,18935,2016520456,35850.75,24x912 32x1783 40x1244 48x804 56x1520 64x642 72x142 80x185 88x883 96x428 104x81 112x23 120x67 136x126 144x54 152x18 160x110 168x54 176x52 192x87 200x69 216x86 264x28 280x194 304x106 384x567 704x357 816x1861 1504x629 3584x1704 7904x4119
+rabbit-ef,usable,ST05-execute,dispatch,73900,8,852032,10.89,184x3 272x5
+rabbit-ef,usable,TryInsertAsync,inbox,53150,6,639088,11.36,192x6
+rabbit-ef,usable,legacy-library-dispatch,dispatch,73900,63,6698736,85.65,96x63
+rabbit-ef,usable,legacy-library-inbox,inbox,53150,109,11606776,206.35,24x2 40x27 48x47 128x16 192x17
+rabbit-ef,usable,legacy-linked-dispatch,dispatch,73900,150,15961640,204.09,32x12 96x63 128x2 144x31 152x2 184x30 232x4 272x6
+rabbit-ef,usable,legacy-linked-write,write,74800,5391,573777944,7248.38,24x198 32x649 40x715 48x475 56x555 64x226 72x153 80x276 88x39 96x79 104x146 112x84 120x37 128x252 144x300 152x125 168x97 176x144 184x97 192x285 232x81 240x115 272x106 384x157
+rabbit-ef,usable,legacy-validation,inbox,53150,9779,1072383152,19065.39,32x7 40x1714 56x27 16272x8031
+rabbit-ef,usable,resize,write,74800,16,5107120,64.52,65560x3 131104x4 262176x4 524320x4 1048608x1
+rabbit-ef,usable,resize-3rd-party<-harness,write,74800,16,5107120,64.52,65560x3 131104x4 262176x4 524320x4 1048608x1
+rabbit-ef,usable,resize-in-add,write,74800,16,5107120,64.52,65560x3 131104x4 262176x4 524320x4 1048608x1
+rabbit-ef,usable,three-boxes,inbox,53150,17,1811048,32.2,192x17
+rabbit-match,usable,AttemptAsync,inbox,58316,1,106600,1.65,232x1
+rabbit-match,usable,BeginProcessingAsync,inbox,58316,33,3517800,54.59,256x33
+rabbit-match,usable,ST05-execute,dispatch,60300,3,319800,4.8,184x1 272x2
+rabbit-match,usable,TryInsertAsync,inbox,58316,32,3411584,52.94,192x32
+rabbit-match,usable,legacy-library-dispatch,dispatch,60300,172,18335640,275.18,80x2 96x167 152x1 160x1 312x1
+rabbit-match,usable,legacy-library-inbox,inbox,58316,174,18548784,287.85,48x108 192x32 232x1 256x33
+rabbit-match,usable,legacy-linked-dispatch,dispatch,60300,263,28035648,420.76,32x12 80x3 96x167 128x1 144x52 152x3 160x1 184x20 232x1 272x2 312x1
+rabbit-match,usable,legacy-linked-write,write,60300,10,1066000,16.0,40x1 80x5 128x1 152x2 184x1
+rabbit-match,usable,legacy-validation,inbox,58316,2779,296247040,4597.35,40x245 8088x2534
+rabbit-match,usable,three-boxes,inbox,58316,66,7035984,109.19,192x32 232x1 256x33
+rabbit-msgpack,usable,AttemptAsync,inbox,64084,3,318600,4.64,232x3
+rabbit-msgpack,usable,BeginProcessingAsync,inbox,64084,51,5420568,79.01,256x51
+rabbit-msgpack,usable,ST05-execute,dispatch,82600,4,424360,4.8,184x2 272x2
+rabbit-msgpack,usable,TryInsertAsync,inbox,64084,23,2440880,35.58,192x23
+rabbit-msgpack,usable,legacy-library-dispatch,dispatch,82600,52,5516960,62.39,96x45 120x1 128x2 144x1 152x1 200x1 312x1
+rabbit-msgpack,usable,legacy-library-inbox,inbox,64084,102,10834752,157.93,48x25 192x23 232x3 256x51
+rabbit-msgpack,usable,legacy-linked-dispatch,dispatch,82600,157,16665080,188.46,32x16 48x1 96x45 112x2 120x1 128x4 144x46 152x1 184x34 200x1 232x2 272x3 312x1
+rabbit-msgpack,usable,legacy-linked-write,write,83500,33,6602288,73.86,80x5 128x1 152x1 184x4 232x1 272x2 32792x1 65560x3 131104x5 262176x5 524320x5
+rabbit-msgpack,usable,legacy-validation,inbox,64084,11107,1217545512,17746.68,40x1570 16280x9537
+rabbit-msgpack,usable,resize,write,83500,19,5115408,57.22,32792x1 65560x3 131104x5 262176x5 524320x5
+rabbit-msgpack,usable,resize-3rd-party<-library,write,83500,19,5115408,57.22,32792x1 65560x3 131104x5 262176x5 524320x5
+rabbit-msgpack,usable,resize-in-add,write,83500,19,5115408,57.22,32792x1 65560x3 131104x5 262176x5 524320x5
+rabbit-msgpack,usable,three-boxes,inbox,64084,77,8180048,119.23,192x23 232x3 256x51
