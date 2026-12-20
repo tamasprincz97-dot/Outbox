@@ -27,6 +27,33 @@ internal static partial class Program
             Verify(order, workload, calls);
         }
 
+        // One warmup message and three offers, one of them dropped. Only measured checks up to the last admitted settlement count,
+        // and nothing is published before it or without an admitted count (a canceled run announces none).
+        foreach (var announceFirst in new[] { true, false })
+        {
+            var mixed = Settings.Parse(["--messages", "3", "--warmup", "1", "--producer-batch", "1"]);
+            var workload = new Workload(serializer, text, null, mixed);
+            if (announceFirst) workload.ExpectMeasuredAcks(2);
+            foreach (var row in new[] { workload.Warmup[0], workload.Warmup[0], workload.Measured[0], workload.Measured[0] })
+                Deliver(row);
+            if (workload.ValidationThroughLastAck is not null)
+                throw new InvalidOperationException("Counters were published before the last settlement.");
+            Deliver(workload.Measured[1]);
+            if (!announceFirst && workload.ValidationThroughLastAck is not null)
+                throw new InvalidOperationException("Counters were published without an admitted count.");
+            Deliver(workload.Measured[1]);
+            if (!announceFirst) workload.ExpectMeasuredAcks(2);
+            if (workload.ValidationThroughLastAck is not { Calls: 3, Repeats: 1 } seen || seen.DecodedBodyBytes != 3 * mixed.Bytes
+                || workload.DuplicateDeliveriesObservedThroughLastAck != 1)
+                throw new InvalidOperationException($"mixed: {workload.ValidationThroughLastAck}, expected 3 calls and 1 repeat.");
+
+            void Deliver(Observation row)
+            {
+                workload.Validate(row.Message.OutboxMessageId, workload.ContentType, serializer.Serialize(row.Message).Content);
+                workload.Acknowledged(row);
+            }
+        }
+
         // Overlapping deliveries: how many calls the last settlement covers is open, but they must be whole calls.
         for (var round = 0; round < 2000; round++)
         {
