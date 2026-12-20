@@ -1027,6 +1027,30 @@ public sealed class OutboxPartitioningTests(TestDbInDockerFixture fixture) : Tes
             await store.CheckSchemaAsync(true, logger, default);
     }
 
+    // Constraint names are unique per table only, so an application's own constraint may carry the linking key's name.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SchemaCheck_IgnoresUnrelatedConstraintsWithTheLinkingForeignKeysName(bool partitioned)
+    {
+        const string Name = "\"FK_outbox_message_state_outbox_message_records_id\"";
+        var db = await CreateDatabaseAsync(OutboxStorageLayout.Split, partitioned);
+        var logger = new ListLogger();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        await ExecuteAsync(db.Source, $"CREATE TABLE public.unrelated_parent (id uuid PRIMARY KEY, CONSTRAINT {Name} CHECK (id IS NOT NULL))");
+        await ExecuteAsync(db.Source, $"CREATE TABLE public.unrelated_child (id uuid, CONSTRAINT {Name} FOREIGN KEY (id) REFERENCES public.unrelated_parent (id))");
+        using (var store = Store(db, clock))
+            await store.CheckSchemaAsync(true, logger, default);
+
+        // The real one is still found among them.
+        await ExecuteAsync(db.Source, $"ALTER TABLE outbox.outbox_message_state ADD CONSTRAINT {Name} FOREIGN KEY (id) REFERENCES outbox.outbox_message_records (id)");
+        using (var store = Store(db, clock))
+        {
+            Assert.Contains("FK_outbox_message_state_outbox_message_records_id is present", (await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.CheckSchemaAsync(true, logger, default))).Message);
+        }
+    }
+
     [Fact]
     public async Task SchemaCheck_RunsAtHostStartup_AndFailsItOnAMarkerOverPlainTables()
     {

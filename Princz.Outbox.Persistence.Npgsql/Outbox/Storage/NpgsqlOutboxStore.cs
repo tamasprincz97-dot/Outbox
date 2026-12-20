@@ -414,12 +414,15 @@ public abstract class NpgsqlOutboxStore : IOutboxStore, IOutboxRetention, IDispo
     /// <summary>
     /// Split needs <see cref="OutboxSchema.PostCreateSql"/>: without it the fresh claim walks the state primary key through all
     /// history (no fresh index), and EF's linking foreign key stays. Both fail startup instead of degrading silently.
+    /// The key is matched by its two tables as well: constraint names are unique per table only.
     /// </summary>
     private static async ValueTask CheckSplitSchemaAsync(NpgsqlConnection connection, CancellationToken ct)
     {
         await using var command = new NpgsqlCommand("""
             SELECT to_regclass('outbox."IX_outbox_message_state_fresh"') IS NULL,
-                   EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'FK_outbox_message_state_outbox_message_records_id')
+                   EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'FK_outbox_message_state_outbox_message_records_id'
+                       AND contype = 'f' AND conrelid = to_regclass('outbox.outbox_message_state')
+                       AND confrelid = to_regclass('outbox.outbox_message_records'))
             """, connection);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);

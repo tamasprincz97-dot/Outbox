@@ -2,6 +2,9 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`
+  failed the startup. The check now looks for the foreign key from `outbox_message_state` to `outbox_message_records`.
+  Tests: `OutboxPartitioningTests`.
 - Fixed (NATS): a message that failed before its send counted as an outage while the connection was not open yet. When
   `SubjectForType` or the serializer's content type threw, or the subject was empty or had whitespace, the batch stopped
   without charging the row. If such rows filled the first window or claim, nothing opened the connection and the rows behind
