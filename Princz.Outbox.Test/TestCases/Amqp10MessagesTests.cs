@@ -49,6 +49,24 @@ public sealed class Amqp10MessagesTests
         Assert.Single(plainAfter.MessageAnnotations.Map);
     }
 
+    /// <summary>The first 48 bits of an id can name a time past the last DateTime; such a row goes out without a creation time.</summary>
+    [Theory]
+    [InlineData(253_402_300_799_999, true)] // 9999-12-31T23:59:59.999Z
+    [InlineData(253_402_300_800_000, false)]
+    [InlineData(0xFFFF_FFFF_FFFF, false)]
+    public void Create_SetsTheCreationTime_UpToTheLastMillisecondADateTimeHolds(long unixMilliseconds, bool expected)
+    {
+        var hex = unixMilliseconds.ToString("x12", System.Globalization.CultureInfo.InvariantCulture);
+        var id = new Guid($"{hex[..8]}-{hex[8..]}-7000-8000-000000000001");
+
+        var properties = Amqp10Messages.Create(new OutboxStoredMessage(id, 9304, new byte[] { 1 }, 0, OutboxContentFormat.Json, OutboxContentEncoding.None),
+            fixedContentType: null, serializer: null, "9304", RabbitMqAmqp10IdFormat.Text, deliverAtUnixMilliseconds: null).NativeMessage.Properties;
+
+        Assert.Equal(unixMilliseconds, OutboxMessageIds.GetUnixMilliseconds(id));
+        // The client reads a creation time that was never set as DateTime.MinValue.
+        Assert.Equal(expected ? DateTimeOffset.FromUnixTimeMilliseconds(unixMilliseconds).UtcDateTime : DateTime.MinValue, properties.CreationTime);
+    }
+
     /// <summary>Pins the switches on the stored format and encoding to <see cref="OutboxContentTypes"/>, for every value and one that is not stored.</summary>
     [Fact]
     public void ContentTypeAndEncoding_ForEveryStoredValue_AreWhatOutboxContentTypesNames()

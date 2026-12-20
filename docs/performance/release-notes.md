@@ -2,6 +2,8 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (AMQP 1.0): a row whose id carries the first millisecond after year 9999 threw instead of going out without a
+  creation time, because the limit was computed as a double and rounded up. Tests: `Amqp10MessagesTests`.
 - Fixed (Split startup check): any constraint in the database named `FK_outbox_message_state_outbox_message_records_id`
   failed the startup. The check now looks for the foreign key from `outbox_message_state` to `outbox_message_records`.
   Tests: `OutboxPartitioningTests`.
