@@ -2,7 +2,8 @@
 
 > **Superseded in part on 2026-12-19.** A review corrected several figures below, among them the JetStream client cost (withdrawn)
 > and the AMQP 1.0 symbol cost (80 B). Use `allocation-trace-2026-12-18.md` for current figures and
-> `allocation-trace-2026-12-18-review.md` for the reasons.
+> `allocation-trace-2026-12-18-review.md` for the reasons. The RabbitMQ and AMQP 1.0 rows of section 5.1, and the conclusions
+> that use them, come from the two runs that ended with exit code 134. They are diagnostic only.
 
 **The trace is finished.** The report is `docs/performance/allocation-trace-2026-12-18.md`. All sixteen areas were traced
 and reviewed, the missing end-to-end arms (rabbit-ef, rabbit-copy, rabbit-msgpack, rabbit-b512 and an AMQP 1.0 rerun) ran,
