@@ -314,8 +314,9 @@ dispose that transaction/context themselves. Unrelated connections and external 
 require their own idempotency. `AddInboxServices()` (no type argument) shares the scope's
 `OutboxDbContext` with the handler, and a failed attempt clears its change tracker; use
 `AddInboxServices<TContext>()` for a dedicated context. That context comes from `IDbContextFactory<TContext>`;
-registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that allocates less per delivery but reuses context
-instances, see [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context).
+registering it with `AddPooledDbContextFactory<TContext>` is an opt-in that reuses context instances. It reduced whole-process
+allocation per admitted message in one measured workload. [Pooled EF inbox context](performance/options.md#pooled-ef-inbox-context)
+has the measurement, the conditions, and which handlers join the dedicated context's transaction.
 
 The dedup key is the message's outbox id (uuid) plus the consumer's `ConsumerId`, a stable
 32-bit hash of its full type name. Renaming or moving a consumer class changes the id, so

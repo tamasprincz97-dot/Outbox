@@ -14,6 +14,11 @@ end-to-end traces are sampled estimates (one was 16 times too high and another t
 of 1.1 to 1.3 KB is withdrawn (the two symbols cost 80 B), the pooled EF inbox context is now measured (58.4% less
 allocation for the whole process), and the JetStream window is not valid for per-stage figures.
 
+**Corrected on 2026-12-20.** The first rabbit and amqp10 runs ended with exit 134 and are diagnostics, but their windows were
+still in some ranges, medians and ranks. They are now listed separately and used in none of them. The list of changed
+figures is at the end of section 6. The 78% share of the payload check is now stated as what it is, a model with one check
+per admitted message.
+
 ## 1. Scope and method
 
 ### 1.1 Code and paths covered
@@ -101,7 +106,7 @@ the window edge.
 
 The test consumer's payload decode is a fixed quantity per delivery. A direct probe of `Workload.Validate` measured it: 16,400
 B for 8,192 B of JSON, 1,040 B for 512 B of JSON, 8,128 B for 4,096 B of MessagePack and 16,320 B for 8,192 B of MessagePack
-(`review/calibration.txt`). The sampled estimates in the table are 7 to 16% above that on the 8 KB arms and within 3% on the
+(`review/calibration.txt`). The sampled estimates in the table are 9 to 16% above that on the usable 8 KB arms and within 3% on the
 others, and in a follow-up RabbitMQ run the same method was estimated at 4,597 B against the true 8,128 B. The decode column
 therefore does not validate the window counts, because its numerator is itself a biased sample.
 
@@ -112,7 +117,8 @@ The exit code 134 of the first rabbit and amqp10 runs came from the harness's fi
 a parallel verification query needed a 16 MB shared memory segment that did not fit in the 64 MB `/dev/shm`. The later arms
 ran with `max_parallel_workers_per_gather=0` and exited 0. The windows of the two failed runs are
 kept as diagnostic evidence only. A repeat of the RabbitMQ arm (rabbit-check) completed with 200,000 admitted messages and
-21,027.56 B per message, and amqp10-rerun matches the first amqp10 run within 1% on the dispatch path.
+21,027.56 B per message, and amqp10-rerun matches the first amqp10 run within 1% on the dispatch path. The two diagnostic
+windows are in no range, median or rank of this report; where a figure of theirs is shown, it is marked.
 
 ### 1.4 In-process measurements
 
@@ -143,11 +149,11 @@ None of the micro measurements gives per-call-site attribution.
   direct measurement, at about 130 B. Use the probe and BenchmarkDotNet values where they exist (`micro/`,
   `review/calibration.txt`), and treat every other per-item end-to-end value, including the "Library code only" column of
   section 2.1, as an indication of the order of magnitude at best.
-- **Scaling.** Sampled bytes exceed the counter bytes by 1 to 8.5% (rabbit 6.3%, amqp10-rerun 8.5%, jetstream 8.5%), and the
+- **Scaling.** Sampled bytes exceed the counter bytes by 1 to 8.5% (rabbit-copy 7.0%, amqp10-rerun 8.5%, jetstream 8.5%), and the
   count window (60.2 to 60.9 s, starting before `dotnet-trace` attached) differs from the counter window by up to about 1.5%
   in the first-session arms. These are errors on top of the attribution bias, not a bound on it.
-- **Single runs.** Each arm ran once, except two. The AMQP 1.0 runs agree within 1% on dispatch and differ by 6% on the inbox.
-  The RabbitMQ arm and its repeat were sampled at 219 and 251 B on dispatch, 14% apart. Because rate and consumer lag differ between arms, differences between arms below about 300 B per message, or
+- **Single runs.** Each arm ran once, except two, whose first window is diagnostic. The AMQP 1.0 runs agree within 1% on
+  dispatch and differ by 6% on the inbox. The RabbitMQ arm and its repeat were sampled at 219 and 251 B on dispatch, 14% apart. Because rate and consumer lag differ between arms, differences between arms below about 300 B per message, or
   30% of the library figure, are not established.
 - **Timing-dependent bytes.** Async state-machine boxes are allocated only when an operation does not complete
   synchronously or when a pooled box cache misses. Their count depends on timing, consumer lag and other load on the
@@ -169,9 +175,13 @@ None of the micro measurements gives per-call-site attribution.
 ### 2.1 Bytes per message by transport arm
 
 Most of what the end-to-end harness allocates is the harness, not the library. The test consumer decodes and checks every
-payload (`Outbox.EndToEnd.Program+Workload.Validate`). With the directly measured decode cost and the harness's own totals,
-that check is 78% of all bytes on the RabbitMQ arms at 8 KB, 52% on AMQP 1.0, 47% on JetStream, 44 to 45% on the two Kafka
-arms at 4 KB, 22% on rabbit-ef and 19% on rabbit-b512 (`review/process.csv`). The earlier figure of about 31,900 B per message
+payload (`Outbox.EndToEnd.Program+Workload.Validate`). A model puts that check at about 78% of the managed process allocation in
+the 8 KB RabbitMQ runs with the Npgsql inbox, 52% on AMQP 1.0, 47% on JetStream, 44 to 45% on the Kafka runs at 4 KB and 19% on
+rabbit-b512. With the EF inbox at 8 KB the share is 21.9% with the ordinary factory (ef-plain, and the same on rabbit-ef) and
+52.7% with the pooled one (ef-pool), because the rest of the process allocates more (`review/process.csv`). The model
+multiplies the probe's bytes per call by the admitted messages, so it assumes one warm check per admitted message. Repeated
+deliveries (92 on JetStream) and the dearer first calls are not in it. These runs predate the harness's own
+`payloadValidation` counter. The earlier figure of about 31,900 B per message
 for AMQP 1.0 (an earlier note, recorded in the status document and not measured in this session) and the totals below should
 not be read as library cost.
 
@@ -179,7 +189,7 @@ not be read as library cost.
 The values are sampled estimates (section 1.5). Async continuations of Npgsql work the library started appear without a caller
 and are missing from them. The unattributed "third-party, no caller" rows are 81 to 145 B per produced message on the
 Npgsql-inbox arms and about 0.5 KB on rabbit-ef (both shared with the harness's own business write). The RabbitMQ "no caller"
-share on the inbox path, 374 to 585 B per consumed message, is the test consumer's delivery path and is harness work. The
+share on the inbox path, 382 to 585 B per consumed message, is the test consumer's delivery path and is harness work. The
 three path columns have different divisors, so they are not added up. The earlier version of this table had a total and an
 upper bound; both were removed.
 
@@ -188,16 +198,21 @@ per produced message, dispatch per dispatched message and inbox per consumed mes
 
 | Arm | Write | Dispatch | Inbox |
 |---|---|---|---|
-| rabbit (diagnostic, exit 134) | 43.9 / 0.0 | 219 / 70 | 956 / 140 |
 | rabbit-copy | 47.8 / 0.0 | 176 / 69 | 808 / 94 |
 | rabbit-msgpack | 73.9 / 1.2 | 188 / 62 | 806 / 158 |
 | rabbit-b512 | 11.6 / 1.7 | 183 / 107 | 1,292 / 182 |
 | rabbit-ef | 88.8 / 0.0 | 204 / 86 | 52,135 / 206 |
-| amqp10 (diagnostic, exit 134) | 38.1 / 0.0 | 9,953 / 189 | 974 / 154 |
 | amqp10-rerun | 53.7 / 0.8 | 9,942 / 162 | 1,032 / 169 |
 | kafka | 45.3 / 3.6 | 342 / 18 | 1,732 / 794 |
 | dekaf | 22.8 / 0.9 | 153 / 10 | 1,756 / 806 |
 | jetstream (window invalid) | no value | no value | no value |
+
+Diagnostic windows (exit 134), not used for any statement below:
+
+| Arm | Write | Dispatch | Inbox |
+|---|---|---|---|
+| rabbit | 43.9 / 0.0 | 219 / 70 | 956 / 140 |
+| amqp10 | 38.1 / 0.0 | 9,953 / 189 | 974 / 154 |
 
 Kafka's dispatch figure excludes an estimated 359 B per message of Confluent's delivery reports on its poll thread, which have
 no library caller (section 3.10). jetstream has no per-stage figures, because its counts cover 69.8 s and its trace 58.8 s.
@@ -213,7 +228,7 @@ What these numbers say, within the limits of section 1.5:
    database reads complete asynchronously is an inference, not a measurement. The runs cannot attribute the spread between
    arms to payload size, the writer, the codec or timing: each arm ran once at its own rate and lag, and rabbit-b512 is both
    the only 512 B arm and the only arm whose consumer kept up.
-2. **The library's own code is a small part of that**, an estimated 160 to 345 B per message on every arm except the two Kafka
+2. **The library's own code is a small part of that**, an estimated 160 to 330 B per message on every arm except the two Kafka
    arms (about 810 B there, see finding 6). The rest is Npgsql or the broker client, called by the library. The estimate is
    unreliable for small objects: on AMQP 1.0 the library's message objects alone cost 432 B by direct measurement.
 3. **The EF Core inbox with a non-pooled context factory is the largest avoidable cost.** Two matched runs measured the whole
@@ -231,7 +246,7 @@ What these numbers say, within the limits of section 1.5:
 5. **JetStream: the NATS client makes one request and reply per publish.** The trace shows the objects involved (section 3.11),
    but the window does not support a figure per message. The whole process allocated 34,858 B per admitted message.
 6. **Kafka: the library's pooled async boxes miss their caches more often when the host starts deliveries together.** Three box
-   types (232, 256 and 192 B) explain about 95% of the difference from RabbitMQ in the sampled inbox figures. At 300 messages
+   types (232, 256 and 192 B) explain about 95 to 98% of the difference in library code from the RabbitMQ arms in the sampled inbox figures. At 300 messages
    per second, a parallel run had 65 samples of these boxes and a `--kafka-ordered 1` run had none; the whole process allocated
    18,666 and 17,931 B per message. At 2,000 per second the ordered run did not drain within 120 s. The miss rate itself was
    not measured. One new box of each type is 680 B, so the sampled 737 to 752 B per message cannot be an exact cost. The
@@ -254,7 +269,7 @@ configuration or call pattern decides whether they happen. The numbers are kept 
 | 4 | AMQPNetLite `WriteSymbol` (AM-22) | `RabbitMqAmqp10OutboxPublisher.cs:570` | per message, AMQP 1.0 | 80 for the two default symbols | yes (AMQP 1.0) | measured (probe) | Withdrawn as an opportunity: the earlier 1,143 to 1,304 B was a sampling artefact, and the 80 B are part of item 2 | none |
 | 5 | Npgsql insert boxes of the inbox claim (IN-20) | `Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:46` | per consumed message, Npgsql inbox at batch 1 | 368 to 627 | yes (Npgsql inbox) | sampled | Group inserts through `InboxBatchConsumer<T>` where the transport allows it, estimated at about 101 to 147 B per message in total for groups of 100 and 16; nothing at batch 1 | S (host configuration) |
 | 6 | Inbox pooled-box misses (IN-18, runtime boxes on library methods) | `Princz.Outbox/Inbox/InboxProcessor.cs:99` and the other pooled inbox methods | per consumed message, depends on timing and the host's consume pattern | up to 680 for one new box of each of the three types; sampled 72 to 139 on RabbitMQ and AMQP 1.0, 737 to 752 on Kafka and Dekaf | yes | sampled | First count box creations and pool misses in an instrumented build. Only then consider `SharedPoolValueTaskMethodBuilder` for the internal-only methods where its read-once contract holds. Do not change ordering or settlement to save bytes | M |
-| 7 | Npgsql read-buffer refill boxes on the claim (ST-01) | `Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxStore.cs:235` | per row, scales with refills that wait for the socket | 73 to 110 at 8 KB, about 1 at 512 B, full batches of 100 | yes | sampled | Try a larger `ReadBufferSize` for the dispatch connections and measure it. 64 KB holds a batch of 512 B rows but not one of 8 KB rows, sequential reads can bypass the buffer, and every connection keeps the memory | S |
+| 7 | Npgsql read-buffer refill boxes on the claim (ST-01) | `Princz.Outbox.Persistence.Npgsql/Outbox/Storage/NpgsqlOutboxStore.cs:235` | per row, scales with refills that wait for the socket | 73 to 97 at 8 KB, about 1 at 512 B, full batches of 100 | yes | sampled | Try a larger `ReadBufferSize` for the dispatch connections and measure it. 64 KB holds a batch of 512 B rows but not one of 8 KB rows, sequential reads can bypass the buffer, and every connection keeps the memory | S |
 | 8 | Traceparent parse and link node with a recording listener (DB-06, DB-07) | `Princz.Outbox/Telemetry/TraceParentUtf8.cs:35`, `Princz.Outbox/Outbox/BackgroundService/OutboxDispatcher.cs:356` | per traced row | about 208 per row plus 856 per batch | no: a listener on the outbox source | measured (micro) | Cache the last parsed traceparent. The links must stay in the creation call, because samplers inspect them | M |
 | 9 | Payload writer growth beyond the shared pool (WN-16, section 3.2) | `Princz.Outbox.Persistence.Npgsql/Outbox/UnitOfWork/Npgsql/Pooling/NpgsqlArrayWriteBuffer.cs:16` | per save, large groups | 2 to 65 per produced message, 2 to 19 samples per arm | yes (array and COPY writers, JSON and MessagePack) | sampled | First record requested and returned capacities, concurrent rents and pool misses. Choose a pool size or a segmented writer only from those | M |
 | 10 | Inbox lock-wait commands (IN-26, IN-27) | `Princz.Outbox.Persistence.Npgsql/Inbox/Repository/Npgsql/NpgsqlInboxInsert.cs:75` and `:97` | per claim | about 2.9 to 3.5 KB per claim | no: only with a lock-wait timeout configured | estimate | Pool and prepare the read and set commands, or read and set in one statement with `set_config`, two round trips instead of three | M |
@@ -333,7 +348,7 @@ the trace cannot rank the writers; the BenchmarkDotNet writer comparisons should
 The payload writer grows with JSON as well as with MessagePack. The earlier version reported growth only for MessagePack and
 called the difference unexplained. It came from the classifier: for JSON, the harness's generated
 `BenchmarkEventSerializeHandler` sits between the writer and the library on the stack, so those stacks were counted as
-harness work. With the full stack, the growth appears in 6 samples on rabbit, 14 on its repeat, 8 on rabbit-copy and 13 on
+harness work. With the full stack, the growth appears in 6 samples on rabbit (diagnostic), 14 on its repeat, 8 on rabbit-copy and 13 on
 amqp10-rerun, with arrays up to 1 MiB, against 19 on rabbit-msgpack. The stacks show that new arrays are allocated while the
 writer grows. They do not show why the shared pool had none to give. The larger static items (WN-12, WN-R02, WN-11) apply only to units over 1,024 or 4,096 messages
 or to a unit of work built without `NpgsqlOutbox`, which no arm exercised. Binding a batch to cached insert commands
@@ -440,7 +455,7 @@ used by stores that copy rows, costs 72 B per copy for 10 or 100 rows.
 
 | Id | File:line | What | Type | Bytes (static) | Frequency | Condition | Owner | Pinned by | Measured |
 |---|---|---|---|---|---|---|---|---|---|
-| ST-01 | NpgsqlOutboxStore.cs:235 | Npgsql allocates three async boxes (ColumnStream ReadLong, ReadAsyncLong, ReadWithTimeoutAsync) each time a payload read at ReadExactlyAsync has to wait for the socket ... | AsyncStateMachineBox<int, NpgsqlReadBuffer.ColumnStream.<ReadAsync>g__ReadLong> ... | about 120-200 B per box, about 3 boxes per buffer refill; measured about 85-100 B per message in the e2e runs | per-row | only refills that suspend; scales with bytes read ... | third-party | none (OutboxDatabase benchmarks with MemoryDiagnoser measure ReadMessagesAsync but assert nothing) | e2e 1-110 B/msg |
+| ST-01 | NpgsqlOutboxStore.cs:235 | Npgsql allocates three async boxes (ColumnStream ReadLong, ReadAsyncLong, ReadWithTimeoutAsync) each time a payload read at ReadExactlyAsync has to wait for the socket ... | AsyncStateMachineBox<int, NpgsqlReadBuffer.ColumnStream.<ReadAsync>g__ReadLong> ... | about 120-200 B per box, about 3 boxes per buffer refill; measured about 85-100 B per message in the e2e runs | per-row | only refills that suspend; scales with bytes read ... | third-party | none (OutboxDatabase benchmarks with MemoryDiagnoser measure ReadMessagesAsync but assert nothing) | e2e 1-103 B/msg |
 | ST-06 | NpgsqlOutboxStore.cs:233 | Under SequentialAccess the synchronous GetStream ... | ManualResetEventSlim + SocketAsyncContext receive operation (+ lazily a Monitor lock object) | about 48 B + about 100 B | per-row | only rows whose column header (or a fixed-size column after the content) straddles a read-buffer boundary; a fraction of buffer refills | third-party | none | e2e 1 B/msg |
 | ST-10 | NpgsqlOutboxReadBatch.cs:74 | The save batch's ExecuteNonQueryAsync allocates Npgsql's ExecuteNonQuery box, its inner ExecuteReader box ... | AsyncStateMachineBox<int, NpgsqlCommand.<ExecuteNonQuery>d__110> ... | about 150 + 250 + 150 B | per-batch | every non-chained save, all layouts and completion modes; partitioned tables and DeleteInline marks add one statement each | third-party | none | e2e 1-10 B/msg |
 | ST-13 | NpgsqlOutboxStore.cs:162 | The store's PoolingAsyncValueTaskMethodBuilder methods ... | StateMachineBox<IOutboxReadBatch, <ReadBatchAsync>d__48> ... | about 150-300 B each, roughly 100-300 B per batch in total by the kafka and dekaf samples | per-batch | a miss whenever the box is rented on a thread or core whose one-slot cache is empty ... | runtime | none | e2e 4-7 B/msg |
@@ -448,17 +463,17 @@ used by stores that copy rows, costs 72 B per copy for 10 or 100 rows.
 | ST-11 | NpgsqlOutboxReadBatch.cs:74 | Npgsql's array converter allocates a WriteState while sizing an array parameter ... | Npgsql.Internal.Converters.PgArrayConverter+WriteState | about 40-56 B (plus a pooled ArrayPool rent of per-element sizes) | per-batch | every save with outcomes; sample rate is consistent with about one per save ... | third-party | none | e2e 1 B/msg |
 | ST-05 | NpgsqlOutboxStore.cs:180 | Npgsql's NextResult and ReadMessageLong suspend and allocate boxes while ExecuteReader starts the read. All 67 samples in the ten arms have ExecuteReader on the stack; disposing the reader is a possible further source without a sample. | AsyncStateMachineBox<bool, NpgsqlDataReader.<NextResult>d__52> ... | about 150 B each | per-poll | when the first response has not arrived yet | third-party | none | e2e 3-12 B/msg |
 | ST-08 | NpgsqlOutboxReadBatch.cs:249 | Ending an uncommitted transaction sends ROLLBACK ... | AsyncStateMachineBox<VoidTaskResult ... | about 150 B per box, object[] about 32 B, boxed Int32 24 B; about 500-550 B in total | per-poll | empty reads (both stores) and uncommitted batches; a committed save disposes the transaction synchronously | third-party | none | e2e 1-6 B/msg |
-| ST-02 | NpgsqlOutboxStore.cs:41 | Every pooled-store read, empty or not, gets a new NpgsqlConnection object from the data source ... | Npgsql.NpgsqlConnection | about 150-200 B (unknown exactly; DbConnection/Component base plus about 15 reference fields) | per-poll | NpgsqlPooledOutboxStore (the default OutboxDispatchConnections.Pooled) and the EF Core registration ... | third-party | none | e2e 1-7 B/msg |
+| ST-02 | NpgsqlOutboxStore.cs:41 | Every pooled-store read, empty or not, gets a new NpgsqlConnection object from the data source ... | Npgsql.NpgsqlConnection | about 150-200 B (unknown exactly; DbConnection/Component base plus about 15 reference fields) | per-poll | NpgsqlPooledOutboxStore (the default OutboxDispatchConnections.Pooled) and the EF Core registration ... | third-party | none | e2e 2-7 B/msg |
 | ST-04 | NpgsqlOutboxStore.cs:180 | The claim's ExecuteReaderAsync always waits for the server, so Npgsql's ExecuteReader allocates its state-machine box, which is also the returned Task. | AsyncStateMachineBox<NpgsqlDataReader, NpgsqlCommand.<ExecuteReader>d__122> | about 200-300 B (large state machine) | per-poll | always, empty reads included | third-party | none | e2e 1-8 B/msg |
 | ST-09 | NpgsqlOutboxReadBatch.cs:263 | The pooled store ends every empty read in an un-awaited async Task method, which suspends on the rollback and allocates its state-machine box. | AsyncStateMachineBox<VoidTaskResult, NpgsqlOutboxReadBatch.<EndInBackgroundAsync>d__40> | about 140 B | per-poll | NpgsqlPooledOutboxStore only (EndsEmptyReadsInBackground), empty reads only; called at NpgsqlOutboxStore.cs:207 | library-code | none | e2e 1-2 B/msg |
-| ST-03 | NpgsqlOutboxStore.cs:174 | NpgsqlConnection.BeginTransaction allocates a compiler closure on every call, although it completes synchronously and reuses the connector's NpgsqlTransaction. | Npgsql.NpgsqlConnection+<>c__DisplayClass167_0 | unknown, about 24-40 B | per-poll | always, both stores; also every chained claim reuses the transaction object and does not call it | third-party | none | e2e 1-2 B/msg |
+| ST-03 | NpgsqlOutboxStore.cs:174 | NpgsqlConnection.BeginTransaction allocates a compiler closure on every call, although it completes synchronously and reuses the connector's NpgsqlTransaction. | Npgsql.NpgsqlConnection+<>c__DisplayClass167_0 | unknown, about 24-40 B | per-poll | always, both stores; also every chained claim reuses the transaction object and does not call it | third-party | none | e2e 1 B/msg |
 | ST-R03 | NpgsqlLaneOutboxStore.cs:53 | When no idle lane exists the store builds a new Lane with its own NpgsqlOutboxReadCommand and NpgsqlOutboxSaveCommand ... | NpgsqlLaneOutboxStore+Lane + NpgsqlOutboxReadCommand ... | unknown, about 2-4 KB plus the prepare round trips | per-connection | lane store only: first use of each lane, after a broken connection drops all idle lanes ... | library-code | none | no |
 | ST-R04 | NpgsqlOutboxStore.cs:445 | Each retention run opens a connection and builds three new NpgsqlCommand objects with two to four new NpgsqlParameter<T> each ... | NpgsqlConnection + NpgsqlCommand x3 + NpgsqlParameterCollection x3 ... | unknown, about 3-5 KB per run plus about 400-600 B per delete round trip | per-period | OutboxCleanupService, every CleanupInterval (default 5 minutes, OutboxOptions.cs:18) ... | library-code | none | no |
 
 11 more hot-path entries of this area are in `inventory.json`.
 
 The store costs under 5 B per message from library-owned objects (ST-07, 80 B per batch, and pooled-box misses). Its
-measured cost is Npgsql: the read-buffer refill boxes on the claim (ST-01) at 73 to 110 B per message at 8 KB rows, 89 to
+measured cost is Npgsql: the read-buffer refill boxes on the claim (ST-01) at 73 to 97 B per message at 8 KB rows, 89 to
 103 B at 4 KB, and about 1 B at 512 B, because only refills that have to wait for the socket allocate. The per-batch and
 per-poll Npgsql items (ST-02 to ST-13) were sampled at 1 to 12 B per message each at batch 100. These figures hold only for
 full batches of 100 that all succeed: a save also binds a mark array and four retry arrays when there are such outcomes, and
@@ -516,7 +531,7 @@ writing at 256 B and 4 KB allocated 0 B (I01).
 
 The library's own per-message cost is the 36-character message id string (RQ-01, 96 B by code), which the client API
 requires as a string; the fast-path tests pin it under 100 x 96 + 1,024 B per window batch of 100. The measurement put it at
-54 to 98 B per message, below 96 B in four of five arms. The code allocates it unconditionally, and a shortfall of up to
+54 to 98 B per message, below 96 B in three of four usable arms. The code allocates it unconditionally, and a shortfall of up to
 44% over about 60 samples per arm shows the bias of the sampled figures (section 1.5). The only arm near 96 B is rabbit-b512, whose payload is 512 B. The client adds its `PublisherConfirmationInfo` (RQ-03, 16 to
 37 B measured) and one `BasicAckEventArgs` per ack frame (RQ-04, 23 to 30 B measured). RQ-01 is the allocation that the traces
 show under `RabbitMqConfirmedChannel+ConfirmWaiter.Arm`; it is not an additional cost. The waiter array, channel slot and capped
@@ -531,18 +546,18 @@ the traces.
 | AM-22 | RabbitMqAmqp10OutboxPublisher.cs:570 | Each Symbol encoded calls Encoding.UTF8.GetBytes(value) into a new array: the x-basic-type annotation key ... | byte[] per symbol encode | 80 B default; +48 B per extra symbol | per-message | Always (two symbols at minimum). | third-party | none | probe: 80 B for both default symbols (2 x 40 B) |
 | AM-08 | Amqp10Messages.cs:86 | Own MessageAnnotations map with boxed long delivery time; the '+64 B of encode buffer' part is wrong. | MessageAnnotations + Map internals + boxed long + KeyCollection + symbol byte[] | about 352 B (280 B map graph incl. boxed long + 24 B KeyCollection at encode + 48 B symbol bytes); no extra encode buffer | per-message | Only for types with DeliveryDelayForType configured (DeliverAt non-null) ... | library-code | Amqp10MessagesTests.Create_WithADeliveryTime_GivesTheMessageItsOwnAnnotations... | no |
 | AM-24 | RabbitMqAmqp10OutboxPublisher.cs:419 | Per disposition frame: frame ByteBuffer + byte[], Dispose, Accepted, List<Delivery> ... | ByteBuffer + byte[] + Dispose + Accepted + List + object[] + Task<int> | about 350 B per frame as listed, plus AM-R01 | per-message | Per frame. One frame can settle a range of deliveries ... | third-party | none | no |
-| AM-19 | RabbitMqAmqp10OutboxPublisher.cs:570 | new Delivery { Message, Buffer, OnOutcome, UserToken, Settled, Tag, ... } per send, and a 4-byte delivery tag array from GetDeliveryTag. | Amqp.Delivery + byte[4] | about 144 B (112 + 32) | per-message | Always. | third-party | none | e2e 215-268 B/msg |
-| AM-20 | RabbitMqAmqp10OutboxPublisher.cs:570 | Each transfer frame creates new Transfer(), a command buffer ... | Amqp.Framing.Transfer + ByteBuffer + byte[128] + WrappedByteBuffer | about 328 B per frame (72 + 200 + 56) | per-message | Once per message when it fits in one frame (normal case). Messages larger than the max frame size pay this per frame. | third-party | none | e2e 58-87 B/msg |
-| AM-23 | RabbitMqAmqp10OutboxPublisher.cs:570 | When the transport writer is idle, a send starts a write burst: new List<ByteBuffer>() 32 ... | List + arrays + SocketTaskCompletionSource<int> + Task<int> | about 240 B per write burst | per-message | Per burst. Worst case once per message at low concurrency; amortized over many messages under load ... | third-party | none | e2e 51-86 B/msg |
+| AM-19 | RabbitMqAmqp10OutboxPublisher.cs:570 | new Delivery { Message, Buffer, OnOutcome, UserToken, Settled, Tag, ... } per send, and a 4-byte delivery tag array from GetDeliveryTag. | Amqp.Delivery + byte[4] | about 144 B (112 + 32) | per-message | Always. | third-party | none | e2e 215 B/msg |
+| AM-20 | RabbitMqAmqp10OutboxPublisher.cs:570 | Each transfer frame creates new Transfer(), a command buffer ... | Amqp.Framing.Transfer + ByteBuffer + byte[128] + WrappedByteBuffer | about 328 B per frame (72 + 200 + 56) | per-message | Once per message when it fits in one frame (normal case). Messages larger than the max frame size pay this per frame. | third-party | none | e2e 58 B/msg |
+| AM-23 | RabbitMqAmqp10OutboxPublisher.cs:570 | When the transport writer is idle, a send starts a write burst: new List<ByteBuffer>() 32 ... | List + arrays + SocketTaskCompletionSource<int> + Task<int> | about 240 B per write burst | per-message | Per burst. Worst case once per message at low concurrency; amortized over many messages under load ... | third-party | none | e2e 51 B/msg |
 | AM-03 | Amqp10Messages.cs:59 | new Properties { ContentType, Subject, CreationTime, ContentEncoding, MessageId... } for every message ... | Amqp.Framing.Properties | 136 B | per-message | Always. | library-code | Amqp10MessagesTests.Create_ForMessagesOfOneType_SharesTheHeaderTheAnnotationsAndTheContentType asserts NotSame(Properties). Amqp10MessageBenchmark.Build reports 920 B text / 792 B uuid ... | probe: 432 B for the whole message construction, untraced, text id; micro, with traceparent and correlation id: 920 / 792 B per message for the whole Amqp10Messages.Create set |
-| AM-15 | RabbitMqAmqp10OutboxPublisher.cs:570 | The local function OutcomeCallback captures this, message, stopwatch and publishResultTcs ... | closure display class + delegate | about 112 B (48 + 64) | per-message | Always. | third-party | none | e2e 36-43 B/msg |
-| AM-01 | RabbitMqAmqp10OutboxPublisher.cs:419 | pending.WaitAsync(ct) creates a Task.CancellationPromise<PublishResult> for every send ... | CancellationPromise<PublishResult> ... | 104 B | per-message | Every send that reaches the await. WaitAsync returns the same task without allocating only when the token cannot be canceled or the task has already completed ... | runtime | No byte-level pin ... | e2e 24-41 B/msg |
-| AM-09 | Amqp10Messages.cs:139 | new Data { Buffer = new ByteBuffer(segment.Array, offset, count, count) } wraps the row's bytes without copying them. | Amqp.Framing.Data + Amqp.ByteBuffer | 88 B (40 + 48) | per-message | Always (array-backed content, the normal case). | library-code | Amqp10MessageBenchmark.Build | e2e 25-33 B/msg |
-| AM-07 | Amqp10Messages.cs:79 | new Message { Header = DurableHeader (shared), Properties, MessageAnnotations, BodySection } per row. | Amqp.Message | 88 B | per-message | Always. | library-code | Amqp10MessagesTests (shared Header and annotations asserted Same) | e2e 22-30 B/msg |
-| AM-16 | RabbitMqAmqp10OutboxPublisher.cs:570 | Each publish creates a TaskCompletionSource<PublishResult> (RunContinuationsAsynchronously) and its Task. | TaskCompletionSource<PublishResult> + Task<PublishResult> | 96 B (24 + 72) | per-message | Always. | third-party | none | e2e 26-30 B/msg |
-| AM-04 | Amqp10Messages.cs:76 | properties.MessageId = message.Id.ToString("D") creates a 36-char string per message. | string (36 chars) | 96 B | per-message | IdFormat = Text, or any row with a registered wire format (line 69 forces text ids when wire is not null). | library-code | Amqp10MessageBenchmark (Text vs Uuid: Build 920 B vs 792 B) | e2e 16-25 B/msg |
-| AM-21 | RabbitMqAmqp10OutboxPublisher.cs:570 | An unguarded Trace.WriteLine(TraceLevel.Frame, "SEND (ch={0}) {1} payload {2}", channel, transfer, payloadSize) boxes the ushort channel and the int payload size at the call site ... | boxed ushort + boxed int (params object[] avoided by fixed-arity overload, if present) | 48 B (2 x 24), more if a params array is used | per-message | Every transfer frame. | third-party | none | e2e 12-18 B/msg |
-| AM-14 | Amqp10Messages.cs:109 | new AmqpMessage(native) wraps the native message for the RabbitMQ.AMQP.Client IPublisher API. | RabbitMQ.AMQP.Client.Impl.AmqpMessage | 24 B | per-message | Always. | library-code | Amqp10MessageBenchmark.Build | e2e 5-12 B/msg |
+| AM-15 | RabbitMqAmqp10OutboxPublisher.cs:570 | The local function OutcomeCallback captures this, message, stopwatch and publishResultTcs ... | closure display class + delegate | about 112 B (48 + 64) | per-message | Always. | third-party | none | e2e 37 B/msg |
+| AM-01 | RabbitMqAmqp10OutboxPublisher.cs:419 | pending.WaitAsync(ct) creates a Task.CancellationPromise<PublishResult> for every send ... | CancellationPromise<PublishResult> ... | 104 B | per-message | Every send that reaches the await. WaitAsync returns the same task without allocating only when the token cannot be canceled or the task has already completed ... | runtime | No byte-level pin ... | e2e 24 B/msg |
+| AM-09 | Amqp10Messages.cs:139 | new Data { Buffer = new ByteBuffer(segment.Array, offset, count, count) } wraps the row's bytes without copying them. | Amqp.Framing.Data + Amqp.ByteBuffer | 88 B (40 + 48) | per-message | Always (array-backed content, the normal case). | library-code | Amqp10MessageBenchmark.Build | e2e 33 B/msg |
+| AM-07 | Amqp10Messages.cs:79 | new Message { Header = DurableHeader (shared), Properties, MessageAnnotations, BodySection } per row. | Amqp.Message | 88 B | per-message | Always. | library-code | Amqp10MessagesTests (shared Header and annotations asserted Same) | e2e 22 B/msg |
+| AM-16 | RabbitMqAmqp10OutboxPublisher.cs:570 | Each publish creates a TaskCompletionSource<PublishResult> (RunContinuationsAsynchronously) and its Task. | TaskCompletionSource<PublishResult> + Task<PublishResult> | 96 B (24 + 72) | per-message | Always. | third-party | none | e2e 26 B/msg |
+| AM-04 | Amqp10Messages.cs:76 | properties.MessageId = message.Id.ToString("D") creates a 36-char string per message. | string (36 chars) | 96 B | per-message | IdFormat = Text, or any row with a registered wire format (line 69 forces text ids when wire is not null). | library-code | Amqp10MessageBenchmark (Text vs Uuid: Build 920 B vs 792 B) | e2e 16 B/msg |
+| AM-21 | RabbitMqAmqp10OutboxPublisher.cs:570 | An unguarded Trace.WriteLine(TraceLevel.Frame, "SEND (ch={0}) {1} payload {2}", channel, transfer, payloadSize) boxes the ushort channel and the int payload size at the call site ... | boxed ushort + boxed int (params object[] avoided by fixed-arity overload, if present) | 48 B (2 x 24), more if a params array is used | per-message | Every transfer frame. | third-party | none | e2e 12 B/msg |
+| AM-14 | Amqp10Messages.cs:109 | new AmqpMessage(native) wraps the native message for the RabbitMQ.AMQP.Client IPublisher API. | RabbitMQ.AMQP.Client.Impl.AmqpMessage | 24 B | per-message | Always. | library-code | Amqp10MessageBenchmark.Build | e2e 5 B/msg |
 
 13 more hot-path entries of this area are in `inventory.json`.
 
@@ -561,7 +576,7 @@ including both symbols. The trace had put 1.1 to 1.3 KB under `Encoder.WriteSymb
 `Properties.WriteField`. Every sampled object there is 40 B, so those figures came from the weight of the ticks and not from
 the objects, and the earlier statement of 1.4 to 2.4 KB of fixed client overhead is withdrawn. The probe does not cover link
 delivery state (AM-19), callbacks, cancellation, frames or acknowledgements, and the 512 B arm (7,893 B per message for the
-whole process) cannot isolate them by subtraction. The analysis files also list `Amqp.Session.OnDispose` at 80 to 105 B per
+whole process) cannot isolate them by subtraction. The analysis files also list `Amqp.Session.OnDispose` at about 80 B per
 message as third-party with no caller; that it is publisher-side outcome handling is an inference from the frame names and
 was not verified.
 
@@ -712,7 +727,7 @@ insert's Npgsql boxes (IN-20, 368 to 627 B), the commit boxes (IN-21, 164 to 271
 Npgsql work there is counted in the EF groups (IN-32, IN-33 and IN-38). The session and the connection object are kept per delivery on purpose, because pooling an object the caller
 holds turns a use after dispose into a write on another delivery's transaction. The Kafka excess is the pooled boxes of
 `AttemptAsync` (232 B), `BeginProcessingAsync` (256 B) and `TryInsertAsync` (192 B) missing their caches (IN-18): 737 B against
-113 B on rabbit, which is about 95% of the difference in library code. One new box of each type is 680 B, so the sampled value
+72 to 139 B on the RabbitMQ arms, which is about 95 to 98% of the difference in library code. One new box of each type is 680 B, so the sampled value
 cannot be an exact cost per delivery. The harness starts the deliveries of a Kafka poll together with `Task.WhenAll`
 (`Broker.Kafka.cs:211`), and more attempts are then in flight than the one-slot caches hold. Follow-up runs support this. With
 the same 4 KB MessagePack payload at 2,000 messages per second the three types were sampled at 746 B on Kafka and 109 B on
@@ -852,8 +867,8 @@ allocated by the packages the library calls, not by library code:
 | EF Core | per-delivery DbContext (IN-38; IN-R01 at line 25 shares the cause) | 43,762 per message less for the whole process with a pooled factory; the commit's SaveChanges (IN-33) is sampled at about 10,500 with the harness's business row tracked | the context registration (pooled factory) |
 | AMQPNetLite and RabbitMQ.AMQP.Client | encode buffer (AM-18), `WriteSymbol` (AM-22), `Properties.WriteField`, `Delivery` (AM-19), frames | 8,584 per encode at 8 KB (probe), of which 8,456 is the payload-sized array and 80 the two symbols; delivery state and frames not measured directly | none without an upstream buffer manager |
 | NATS.Client.Core | `RequestAsync` (TO-11), reply task (TO-12, TO-13), `WaitAsync` timer (TO-14), write state machine (TO-17), reply parsing | no valid figure (section 3.11) | none found; the timeout cannot be dropped without losing the ack-timeout classification |
-| Npgsql, inbox | insert boxes (IN-20), commit boxes (IN-21), connection (IN-19), `BeginTransaction` closure (M-01) | 368 to 627, 164 to 271, 75 to 178, 20 to 55 per consumed message (nine Npgsql-inbox arms) | none at batch 1; group inserts amortise it |
-| Npgsql, store | read-buffer refill boxes (ST-01), per-batch and per-poll boxes | 73 to 110 at 8 KB rows; 1 to 12 each for the rest | a larger read buffer (ST-01) |
+| Npgsql, inbox | insert boxes (IN-20), commit boxes (IN-21), connection (IN-19), `BeginTransaction` closure (M-01) | 368 to 627, 164 to 271, 75 to 178, 20 to 55 per consumed message (six usable Npgsql-inbox arms) | none at batch 1; group inserts amortise it |
+| Npgsql, store | read-buffer refill boxes (ST-01), per-batch and per-poll boxes | 73 to 97 at 8 KB rows; 1 to 12 each for the rest | a larger read buffer (ST-01) |
 | Confluent.Kafka | header keys (KF-03) and handler shim (KF-04); on the poll thread with no library caller, the delivery report (KF-02) and the boxed native message (KF-05) | 130 and 62; 271 and 87; about 700 per message on the dispatch path in total | none; the Dekaf publisher avoids the report |
 | RabbitMQ.Client | `PublisherConfirmationInfo` (RQ-03), `BasicAckEventArgs` (RQ-04) | 16 to 37 and 23 to 30 | none |
 | System.Text.Json | `WriteStackFrame[]` for nested types (SE-01, WN-15) | 312 per call, probe | recommend source-generated contexts |
@@ -874,9 +889,8 @@ allocated by the packages the library calls, not by library code:
 - the inbox `ProcessingSession` (IN-15, 48 B) and the per-delivery `NpgsqlConnection` (IN-19), kept per delivery for
   use-after-dispose safety.
 
-**Harness allocations.** The payload decode in `Workload.Validate` (44 to 78% of all bytes at 4 to 8 KB payloads with the Npgsql
-inbox), the test
-consumers' receive paths (RabbitMQ 374 to 585 B per consumed message, JetStream's `NatsRawSerializer` copy of the 8,192 B body,
+**Harness allocations.** The payload decode in `Workload.Validate` (a modelled 44 to 78% of all bytes at 4 to 8 KB payloads with
+the Npgsql inbox, section 2.1), the test consumers' receive paths (RabbitMQ 382 to 585 B per consumed message, JetStream's `NatsRawSerializer` copy of the 8,192 B body,
 Kafka's `Consumer.Consume` body copy about 4.1 KB), the business writes and the producer loop are not library cost. The path
 rules also put 23 to 50 B per produced message of harness producer work (`WriteProducerBusinessAsync` and Npgsql under it)
 on the dispatch path, because a nearer frame matched a dispatch marker. The all-owner dispatch figures of the end-to-end
@@ -934,7 +948,7 @@ Between the static trace and the measurements:
 
 | Item | Static claim | Measured | Settled |
 |---|---|---|---|
-| ST-01, Npgsql read-buffer boxes | about 55 B per KB of payload (440 B at 8 KB) in the store totals | 73 to 110 B at 8 KB, 89 to 103 B at 4 KB, about 1 B at 512 B | Measurement. Only refills that wait for the socket allocate; this agrees with the area's corrected per-message figure of 85 to 100 B. |
+| ST-01, Npgsql read-buffer boxes | about 55 B per KB of payload (440 B at 8 KB) in the store totals | 73 to 97 B at 8 KB, 89 to 103 B at 4 KB, about 1 B at 512 B | Measurement. Only refills that wait for the socket allocate; this agrees with the area's corrected per-message figure of 85 to 100 B. |
 | IN-18, inbox pooled-box misses | 12.7 B (RabbitMQ) and 19.2 B (JetStream) per message | sampled 72 to 139 B on RabbitMQ and AMQP 1.0, 737 to 752 B on Kafka and Dekaf | Open. The misses rise with concurrent starts, which the follow-up runs confirm, but a tick weight cannot give a miss rate. Box creations have to be counted directly. |
 | IN-38, EF context per delivery | "KBs" | 43,762 B per message less for the whole process with a pooled factory | Measurement; the cause was right and the size an order of magnitude low. IN-R01 (line 25) is the shared-context registration and was not exercised. |
 | IN-33, EF SaveChanges in the commit | small with nothing tracked, tens of KB with tracked entities | sampled at 10,524 B per consumed message | Both partly: the static owner was right. The end-to-end report booked most of the bytes as write path, divided by produced messages. The figure includes the save of the harness's business row, so it is not a library cost (section 2.1). |
@@ -948,8 +962,8 @@ Between earlier statements in the measurement reports and the corrected results:
 | Earlier statement | Correction |
 |---|---|
 | AMQP 1.0 costs about 31,900 B per message end to end (earlier note) | Most of it is the harness's payload decode; the decode is 16,400 B, and building and encoding the message is 9,016 B, of which 8,456 B is the client's payload-sized encode array. |
-| The library figure barely depends on payload size (512 B arm 1,483 B against 1,194 B at 8 KB) | Both totals are withdrawn, because the paths have different divisors. The inbox part was sampled 35% higher on the 512 B arm (1,292 against 956 B). The difference is Npgsql `NextResult` and `ExecuteReader` boxes under `TryInsertAsync` (271 and 227 B in rabbit-b512, 125 to 194 B in the other arms), which depend on timing. The runs cannot attribute the difference to payload size or timing, because the 512 B arm is also the only arm whose consumer kept up. |
-| The COPY writer and MessagePack make no difference (1,003 and 1,067 against 1,194 B) | The totals are withdrawn, and the runs neither establish nor exclude an effect of the writer or the codec. The write column gives 44, 48 and 74 B from 27, 21 and 33 samples, too few to rank the writers (section 3.2). |
+| The library figure barely depends on payload size (512 B arm 1,483 B against 1,194 B at 8 KB) | Both totals are withdrawn, because the paths have different divisors. The inbox part was sampled higher on the 512 B arm (1,292 B) than on the usable 8 KB arms with the Npgsql inbox (806 to 1,032 B). The difference is Npgsql `NextResult` and `ExecuteReader` boxes under `TryInsertAsync` (271 and 227 B in rabbit-b512, 125 to 192 B in the other usable arms), which depend on timing. The runs cannot attribute the difference to payload size or timing, because the 512 B arm is also the only arm whose consumer kept up. |
+| The COPY writer and MessagePack make no difference (1,003 and 1,067 against 1,194 B) | The totals are withdrawn, and the runs neither establish nor exclude an effect of the writer or the codec. The write column gives 48 B for COPY and 74 B for MessagePack from 21 and 33 samples, against 44 B from 27 samples in the diagnostic rabbit window, too few to rank the writers (section 3.2). |
 | AMQP 1.0's client allocates about 9.9 KB per message, with a fixed part of 1.4 to 2.4 KB | Encoding costs the body plus 392 B by direct probe. The rest of the sampled figure is not confirmed. |
 | JetStream's NATS calls cost about 1.45 KB, later 1.7 to 2.4 KB, per message | Withdrawn; the window is not valid for per-stage figures (section 3.11). |
 | The Kafka inbox costs about 800 B per message in library code | These are runtime pooled boxes missing their caches under this harness's consume pattern, at most 680 B for one new box of each type. A parallel and an ordered run at 300 per second support the cause; the miss rate is not measured (section 3.12). |
@@ -958,6 +972,22 @@ Between earlier statements in the measurement reports and the corrected results:
 | I02 property setup costs 96 KB | Per 1,024 messages; 96 B per message. |
 | N23 Wolverine wait costs 192 B | 104 B per pending send on top of an 88 B benchmark floor. |
 | Notifier signal costs 93 to 1,456 B | Per 1,024 x Threads signals; under 0.1 B per signal. |
+
+Figures changed on 2026-12-20, because they used the two diagnostic windows (rabbit and amqp10, exit 134):
+
+| Figure | Before | Now |
+|---|---|---|
+| AM-19, `Amqp.Delivery`, value used for the ranking | 241.60 B (median with 268.24 B) | 214.96 B, below IN-21 |
+| IN-20, IN-21, IN-18, medians used for the ranking | 446, 221 and 122 B | 466, 239 and 131 B; IN-18 moves above KF-03 |
+| IN-19, median used for the ranking | 112 B | 91 B, below RQ-01 (96 B by code) |
+| ST-01, upper end at 8 KB rows | 109.85 B | 97.14 B; the 103.15 B of Dekaf are at 4 KB rows |
+| The other sampled AMQP 1.0 items (section 3.9) | ranges over two windows | the one usable window, amqp10-rerun |
+| Library code on the arms without Kafka | 160 to 345 B | 160 to 330 B |
+| RabbitMQ dispatch, library-attributable, at 8 KB | 176 to 219 B | 176 to 204 B |
+| Test consumer's receive path on RabbitMQ | 374 to 585 B | 382 to 585 B |
+| Inventory prediction for the EF inbox arm | 1,278 B, taken from the Npgsql inbox model | not modelled |
+
+The probe values, the process totals and the order of the opportunities in section 2.2 do not depend on these windows.
 
 Several BenchmarkDotNet classes in `Micro.*` do not call library code. They model a design choice with private stand-in
 types inside the benchmark, so their numbers are sizes of the model, not of the library. They are kept apart here and not
@@ -1023,9 +1053,13 @@ scratch folder of the original run and must be adjusted.
 3. **Analysis.** Build `e2e/scripts/analyzer` and run it on each `.nettrace` to get `stacks/<label>.stacks.tsv`, then
    `python3 e2e/scripts/analyze.py <tsv> <produced> <dispatched> <consumed>` with the window counts from `runs/<label>.cmd`
    to get `<label>.analysis.md`.
-4. **Reconciliation.** Run `reconcile-scripts/merge.py`, `sites.py`, `match.py` and `reconcile.py` in that order with the
-   data folder as the argument; this rebuilds `inventory.json` and the tables of `reconcile.md`. `test_ledger.py` in the same
-   folder checks the stage and owner rules. `review/audit.py` replays the original rules and the follow-up runs.
+4. **Reconciliation.** Run `reconcile-scripts/merge.py`, `sites.py`, `match.py` and `reconcile.py` in that order, from any
+   folder, with the data folder as the first argument. This rebuilds `inventory.json` and the tables of `reconcile.md`:
+   `reconcile.py` writes all tables to `tables.md` and then copies each one between its `<!-- table NAME -->` and
+   `<!-- end NAME -->` comments in `reconcile.md`. The text around them is written by hand and has to be checked when a table
+   changes. The intermediate files, `tables.md` among them, land beside the scripts or in the folder given as the second
+   argument, and are not committed. `test_ledger.py` in the same folder checks the stage and owner rules, the file order and
+   the diagnostic windows, and that a rebuild gives the committed `inventory.json` and `reconcile.md`. `review/audit.py` replays the original rules and the follow-up runs.
 5. **Micro.** `micro/scripts/tests.sh` runs the allocation tests, `micro/scripts/probe.sh` and `probe2.sh` run the probe (for
    the Zstd items add the `ZstdSharp.Port` package reference of section 1.4 to `Probe.csproj` first), and `micro/scripts/bdn.sh` and `bdn2.sh` run the
    BenchmarkDotNet classes with `--job Short --memory`.
