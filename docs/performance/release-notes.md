@@ -2,6 +2,12 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (NATS): a message that failed before its send counted as an outage while the connection was not open yet. When
+  `SubjectForType` or the serializer's content type threw, or the subject was empty or had whitespace, the batch stopped
+  without charging the row. If such rows filled the first window or claim, nothing opened the connection and the rows behind
+  them were never sent. These errors are now `Failed` for their own message, also before the first connect, and an unusable subject is
+  not cached. Behaviour change: `ToSubject` in a wire format throws `ArgumentException` for a subject with whitespace
+  inside it, as the publisher's own `Subject` already did. Tests: `NatsOutboxPublisherPreparationTests`, `NatsDispatchTests`.
 - Fixed (EF Core interceptor): a swallowed nested save whose message had no usable row could lose the outer save's outbox
   rows. When the nested save's message had an unregistered type, a throwing `CorrelationId` getter or an id that the context
   already tracks, or failed only its second serialization, the nested save failed after it had ended the outer attempt, and

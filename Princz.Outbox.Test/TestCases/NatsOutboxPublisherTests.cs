@@ -602,6 +602,127 @@ public sealed class NatsOutboxPublisherInFlightTests
     }
 }
 
+/// <summary>
+/// What a publish does before it sends (the subject, the content type, the headers) is this message's own: an error there is
+/// its failure, also on a connection that is not open yet. Read as an outage, it would hold every row behind it.
+/// </summary>
+public sealed class NatsOutboxPublisherPreparationTests
+{
+    private static ValueTask<NatsMsg<PubAckResponse>> Stored() =>
+        new(new NatsMsg<PubAckResponse>("orders", null, 0, null, new PubAckResponse { Stream = "s", Seq = 1 }, null));
+
+    [Theory]
+    [InlineData(NatsConnectionState.Closed, "throws")]
+    [InlineData(NatsConnectionState.Closed, "")]
+    [InlineData(NatsConnectionState.Closed, " ")]
+    [InlineData(NatsConnectionState.Closed, "has space")]
+    [InlineData(NatsConnectionState.Closed, "line\nbreak")]
+    [InlineData(NatsConnectionState.Connecting, "throws")]
+    [InlineData(NatsConnectionState.Open, "throws")]
+    [InlineData(NatsConnectionState.Open, "")]
+    [InlineData(NatsConnectionState.Open, "has space")]
+    public async Task UnusableSubjectForType_IsFailed_AndIsAskedForAgain(NatsConnectionState state, string subject)
+    {
+        var sent = 0;
+        var usable = false;
+        var connection = ScriptedNatsConnection.Create();
+        connection.State = state;
+        connection.Reply = _ => { sent++; return Stored(); };
+        await using var publisher = new NatsOutboxPublisher(connection.Connection, new NatsOutboxPublisherOptions
+        {
+            Subject = "orders",
+            SubjectForType = _ => usable ? "orders.usable" : subject == "throws" ? throw new InvalidOperationException("no subject") : subject,
+        });
+        var results = NatsTestServer.Unset(2);
+
+        Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+        await publisher.PublishBatchAsync([NatsTestServer.Message(), NatsTestServer.Message()], results, maxInFlight: 1);
+
+        Assert.All(results, result => Assert.Equal(OutboxPublishStatus.Failed, result.Status));
+        Assert.Equal(0, sent);
+        // Nothing unusable was cached.
+        usable = true;
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+    }
+
+    [Theory]
+    [InlineData(NatsConnectionState.Closed)]
+    [InlineData(NatsConnectionState.Open)]
+    public async Task ThrowingContentTypeSerializer_IsFailed(NatsConnectionState state)
+    {
+        var connection = ScriptedNatsConnection.Create();
+        connection.State = state;
+        connection.Reply = _ => Stored();
+        await using var publisher = new NatsOutboxPublisher(connection.Connection,
+            new NatsOutboxPublisherOptions { Subject = "orders", Serializer = new ThrowingContentType() });
+        var custom = new OutboxStoredMessage(OutboxMessageIds.New(), 1, new byte[] { 1 }, 0, (OutboxContentFormat)1000, OutboxContentEncoding.None);
+
+        Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(custom)).Status);
+        Assert.Equal(OutboxPublishStatus.Published, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+    }
+
+    /// <summary>The connection's state comes first: while it reconnects nothing is prepared, so a bad selector is not charged.</summary>
+    [Theory]
+    [InlineData(NatsConnectionState.Reconnecting)]
+    [InlineData(NatsConnectionState.Failed)]
+    public async Task ReconnectingOrFailedConnection_IsAnOutage_BeforeTheSelectorIsAsked(NatsConnectionState state)
+    {
+        var connection = ScriptedNatsConnection.Create();
+        connection.State = state;
+        await using var publisher = new NatsOutboxPublisher(connection.Connection, new NatsOutboxPublisherOptions
+        {
+            Subject = "orders", SubjectForType = _ => throw new InvalidOperationException("no subject"),
+        });
+
+        Assert.Equal(OutboxPublishStatus.Outage, (await publisher.PublishAsync(NatsTestServer.Message())).Status);
+    }
+
+    [Fact]
+    public async Task SelectorThatObservesTheCallersCanceledToken_Throws_AndAnotherCancellationIsFailed()
+    {
+        var connection = ScriptedNatsConnection.Create();
+        using var deadline = new CancellationTokenSource();
+        Action cancel = static () => throw new OperationCanceledException();
+        await using var publisher = new NatsOutboxPublisher(connection.Connection, new NatsOutboxPublisherOptions
+        {
+            Subject = "orders", SubjectForType = _ => { cancel(); return null; },
+        });
+
+        Assert.Equal(OutboxPublishStatus.Failed, (await publisher.PublishAsync(NatsTestServer.Message(), deadline.Token)).Status);
+        cancel = () => { deadline.Cancel(); deadline.Token.ThrowIfCancellationRequested(); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await publisher.PublishAsync(NatsTestServer.Message(), deadline.Token));
+    }
+
+    [Fact]
+    public async Task UnreachableServer_IsAnOutageOnBothPaths()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        await using var connection = new NatsConnection(new NatsOpts { Url = $"nats://127.0.0.1:{port}" });
+        await using var publisher = new NatsOutboxPublisher(connection, new NatsOutboxPublisherOptions { Subject = "never.sent", SubjectForType = _ => null });
+        var results = NatsTestServer.Unset(2);
+
+        var single = await publisher.PublishAsync(NatsTestServer.Message());
+        await publisher.PublishBatchAsync([NatsTestServer.Message(), NatsTestServer.Message()], results, maxInFlight: 1);
+
+        Assert.Equal(OutboxPublishStatus.Outage, single.Status);
+        Assert.Equal([OutboxPublishStatus.Outage, OutboxPublishStatus.NotSent], results.Select(result => result.Status));
+    }
+
+    private sealed class ThrowingContentType : IOutboxSerializer
+    {
+        public OutboxContentFormat Format => (OutboxContentFormat)1000;
+        public string GetContentType(OutboxContentFormat format) => throw new InvalidOperationException("no content type");
+        public OutboxSerializedContent Serialize<T>(T outboxMessagePayload) => throw new NotSupportedException();
+        public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, System.Buffers.IBufferWriter<byte> bufferWriter) => throw new NotSupportedException();
+        public OutboxSerializedContent Serialize(object message, Type type) => throw new NotSupportedException();
+        public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
+            throw new NotSupportedException();
+    }
+}
+
 /// <summary>A connection with a state the test sets and a PubAck reply the test scripts; it sends nothing.</summary>
 public class ScriptedNatsConnection : DispatchProxy
 {
@@ -810,7 +931,46 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
         Assert.Null(row.ProcessedOnUtc);
     }
 
-    private async Task SeedAsync(int count)
+    /// <summary>
+    /// The bad rows come first and fill the first window (batch path) or the first claim (single path) of a connection that
+    /// no publish has opened yet. They are charged, and the row behind them is published.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 16)]
+    [InlineData(false, 100)]
+    public async Task RowsWithAThrowingSubjectSelector_OnAColdConnection_AreCharged_AndDoNotBlockTheRowBehindThem(bool batchPublish, int bad)
+    {
+        const int BadType = 1, GoodType = 2;
+        await using var server = NatsTestServer.Create();
+        await server.StartAsync();
+        await using var setup = await NatsTestServer.ConnectAsync(server.GetConnectionString());
+        var (stream, subject) = await NatsTestServer.CreateStreamAsync(setup);
+        await using var connection = new NatsConnection(new NatsOpts { Url = server.GetConnectionString() });
+        await using var publisher = new NatsOutboxPublisher(connection, new NatsOutboxPublisherOptions
+        {
+            Subject = subject, SubjectForType = typeId => typeId == BadType ? throw new InvalidOperationException("no subject") : null,
+        });
+        await using var source = NpgsqlDataSource.Create(TestDbContextFactory.ConnectionString);
+        using var store = new NpgsqlPooledOutboxStore(source) { Layout = TestLayout.Current, Completion = OutboxCompletion.MarkProcessed };
+        await SeedAsync(bad + 1, i => i < bad ? BadType : GoodType);
+        var dispatcher = Dispatcher(store, publisher, batchPublish);
+
+        // The single path claims 100 rows at a time, so its good row is in the second claim.
+        for (var pass = 0; pass < 2; pass++)
+            Assert.False((await dispatcher.DispatchAsync()).PublisherUnavailable);
+
+        await using var db = TestDbContextFactory.CreateDbContext();
+        var rows = await db.OutboxMessages.ToListAsync();
+        Assert.All(rows.Where(row => row.TypeId == BadType), row =>
+        {
+            Assert.InRange(row.RetryCount, 1, 2);
+            Assert.Null(row.ProcessedOnUtc);
+        });
+        Assert.NotNull(Assert.Single(rows, row => row.TypeId == GoodType).ProcessedOnUtc);
+        Assert.Equal(1, await NatsTestServer.CountAsync(stream));
+    }
+
+    private async Task SeedAsync(int count, Func<int, int>? typeId = null)
     {
         await using var db = TestDbContextFactory.CreateDbContext();
         await db.Database.ExecuteSqlRawAsync(TestLayout.Tables.Truncate);
@@ -818,7 +978,7 @@ public sealed class NatsDispatchTests(TestDbInDockerFixture fixture) : TestDbTes
         {
             db.OutboxMessages.Add(new OutboxMessageEntity
             {
-                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMilliseconds(i)), TypeId = 1, ContentFormat = OutboxContentFormat.Json,
+                Id = OutboxMessageIds.New(DateTimeOffset.UtcNow.AddMilliseconds(i)), TypeId = typeId?.Invoke(i) ?? 1, ContentFormat = OutboxContentFormat.Json,
                 ContentEncoding = OutboxContentEncoding.None, Content = JsonSerializer.SerializeToUtf8Bytes(new { Id = i })
             });
         }

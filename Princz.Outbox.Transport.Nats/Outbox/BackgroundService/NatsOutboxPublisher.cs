@@ -30,7 +30,9 @@ namespace Princz.Outbox.Transport.Nats;
 /// duplicate id still being stored (10158: an earlier send of the row is in flight), an ack timeout and a blocked writer
 /// are <see cref="OutboxPublishStatus.Unavailable"/>, which
 /// the dispatcher charges only when another message of the batch was published. Other PubAck errors, an unreadable reply
-/// and a reply from a responder that is not JetStream are <see cref="OutboxPublishStatus.Failed"/>.
+/// and a reply from a responder that is not JetStream are <see cref="OutboxPublishStatus.Failed"/>. So is an error before the
+/// send, when <see cref="NatsOutboxPublisherOptions.SubjectForType"/> or the serializer's content type throws or the subject is
+/// not usable: it belongs to that message, also on a connection that has not connected yet.
 /// </para>
 /// <para>
 /// A PubAck error belongs to its own message and nothing a message does closes the connection, so this publisher never
@@ -52,6 +54,9 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         StorageResourcesExceeded = 10047, MemoryResourcesExceeded = 10028, InsufficientResources = 10023,
         ClusterNotAvailable = 10008, NotEnabled = 10076, NotEnabledForAccount = 10039;
     private const int ServiceUnavailable = 503;
+    // What the client (NATS.Client.Core 3.3.2, SubjectValidator) refuses in a subject, besides an empty one. Check it again
+    // when the package is updated.
+    private const string SubjectWhitespace = " \t\r\n";
     // The longest wait Task.WaitAsync accepts, which the client's reply timeout uses.
     private static readonly TimeSpan MaxAckTimeout = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
 
@@ -83,7 +88,7 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
         ArgumentNullException.ThrowIfNull(options);
         ArgumentException.ThrowIfNullOrWhiteSpace(options.Subject);
         // The client rejects such a subject on every publish, which would charge every message.
-        if (options.Subject.AsSpan().IndexOfAny(" \t\r\n") >= 0)
+        if (options.Subject.AsSpan().IndexOfAny(SubjectWhitespace) >= 0)
             ThrowHelper.ThrowArgumentException(nameof(options), "A NATS subject cannot contain whitespace.");
         if (options.ContentType is not null) ArgumentException.ThrowIfNullOrWhiteSpace(options.ContentType);
         if (options.AckTimeout is { } ackTimeout)
@@ -205,9 +210,20 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
             var headers = _headers.TryDequeue(out var reused) ? reused : new NatsHeaders();
             try
             {
-                FillHeaders(headers, message, ContentTypeOf(message), wire);
+                string subject;
+                try
+                {
+                    FillHeaders(headers, message, ContentTypeOf(message), wire);
+                    subject = wire?.Subject ?? SubjectFor(message.TypeId);
+                }
+                // Nothing here uses the connection, so the error is this message's own. Read as an outage on a connection that
+                // has not connected yet, it would stop the batch before the message that connects it.
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    return OutboxPublishResult.Failed(OutboxErrorText.Describe(ex));
+                }
                 // The client copies payload and headers before this completes, also when it first waits for a reconnect.
-                var reply = await _connection.RequestAsync(wire?.Subject ?? SubjectFor(message.TypeId), message.Content, headers,
+                var reply = await _connection.RequestAsync(subject, message.Content, headers,
                     NatsRawSerializer<ReadOnlyMemory<byte>>.Default, NatsPubAckReader.Default, requestOpts: null,
                     _replyOpts, ct);
                 return Classify(reply);
@@ -307,8 +323,12 @@ public sealed class NatsOutboxPublisher : IOutboxBatchPublisher, IAsyncDisposabl
 
     // ! The lambda runs only when _subjectForType is set; the first branch takes null.
     private string SubjectFor(int typeId) => _subjectForType is null ? _subject
-        : _subjects.GetOrAdd(typeId, static (id, self) => self._subjectForType!(id) ?? self._subject, this);
+        : _subjects.GetOrAdd(typeId, static (id, self) => self._subjectForType!(id) is { } subject ? Usable(subject, id) : self._subject, this);
 
+    /// <summary>Throws for a subject the client would refuse. Runs inside the factory above, so an unusable one is never cached.</summary>
+    private static string Usable(string subject, int typeId) => subject.Length > 0 && subject.AsSpan().IndexOfAny(SubjectWhitespace) < 0 ? subject
+        : ThrowHelper.ThrowInvalidOperationException<string>(
+            $"{nameof(NatsOutboxPublisherOptions.SubjectForType)} returned '{subject}' for type id {typeId}; a NATS subject is not empty and has no whitespace.");
 
     /// <summary>Counts one publish, or one batch, as in flight. False once the publisher is disposed.</summary>
     private bool TryEnter()

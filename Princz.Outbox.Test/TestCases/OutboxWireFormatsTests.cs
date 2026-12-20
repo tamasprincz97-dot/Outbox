@@ -380,6 +380,8 @@ namespace Princz.Outbox.Test.TestCases
             Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Urns("urn:message:a;b")));
             Assert.Throws<ArgumentException>(() => new OutboxWireFormats().MassTransit<OrderPlaced>(m => m.Urns(" urn:message:a")));
             Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.TypeName("")));
+            // The NATS client refuses a subject with whitespace anywhere in it, on every publish.
+            Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.ToSubject("orders placed")));
             Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.SendToQueue("a").ToExchange("b")));
             Assert.Throws<ArgumentException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RawJson().MassTransitInterop()));
             Assert.Throws<ArgumentOutOfRangeException>(() => new OutboxWireFormats().Wolverine<OrderPlaced>(w => w.RetryMissingDestinationAfter(TimeSpan.Zero)));
