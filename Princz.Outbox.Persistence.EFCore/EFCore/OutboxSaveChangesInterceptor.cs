@@ -212,8 +212,9 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // instead. A message without a usable row then fails this save before the outer attempt is undone, and the outer save
         // still writes its rows (R-4). The attempt below is built from these rows, so no serializer, type lookup or correlation
         // getter runs once the outer attempt is gone.
-        // ponytail: a ChangeTracker.Tracking or Tracked handler of the application still runs when the rows are added, and one
-        // that throws there loses the outer rows; restore the outer attempt if that shows up.
+        // ponytail: the application's ChangeTracker handlers still run once the outer attempt is ended: StateChanged when its
+        // rows are detached, Tracking and Tracked when the new rows are added. One that throws there loses the outer rows;
+        // restore the outer attempt if that shows up.
         SaveAttempt? unwritten;
         List<PendingEntry>? bound = null;
         lock (state)
