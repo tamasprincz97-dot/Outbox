@@ -33,6 +33,10 @@ internal static partial class Program
             return 0;
         }
 
+        if (args is ["--check-counters"])
+            return CheckCounters(SystemTextJsonOutboxSerializer.CreateSourceGenerated(new JsonSerializerOptions(JsonSerializerDefaults.Web),
+                BenchmarkJsonContext.Default));
+
         var settings = Settings.Parse(args);
         IOutboxSerializer serializer = settings.Codec == "json"
             ? SystemTextJsonOutboxSerializer.CreateSourceGenerated(new JsonSerializerOptions(JsonSerializerDefaults.Web),
@@ -522,7 +526,7 @@ internal static partial class Program
 
     /// <summary>The harness's own payload check of the measured deliveries: its calls, decoded body bytes, calls for a message
     /// already validated, and the bytes it allocated on the threads that ran it.</summary>
-    private sealed record PayloadValidation(long Calls, long DecodedBodyBytes, long Repeats, long AllocatedBytes)
+    private readonly record struct PayloadValidation(long Calls, long DecodedBodyBytes, long Repeats, long AllocatedBytes)
     {
         public double? AllocatedBytesPerCall => Calls == 0 ? null : (double)AllocatedBytes / Calls;
     }
@@ -534,9 +538,10 @@ internal static partial class Program
         private readonly Lock _ackLock = new();
         private int _warmupAcks;
         private int _measuredAcks;
-        private int _measuredDeliveries;
-        private long _repeatValidations;
-        private long _validationAllocatedBytes;
+        // Both only change under _ackLock. A call is added whole and a settlement copies the sum, so a copy never holds part
+        // of a call, nor a call that finished after the settlement.
+        private PayloadValidation _validated;
+        private PayloadValidation _validatedAtLatestAck;
         private int _expectedMeasuredAcks = -1;
         private Observation? _brokerReplayRow;
         private int _brokerReplayHandlerAttempts;
@@ -577,20 +582,26 @@ internal static partial class Program
             if (Serializer.DeserializeMemory(body, typeof(BenchmarkEvent), Serializer.Format, OutboxContentEncoding.None)
                 is not BenchmarkEvent message || message != row.Message)
                 throw new InvalidDataException($"Delivered payload does not match the event {transportId}.");
-            if (row.Measured)
-                Interlocked.Increment(ref _measuredDeliveries);
-            if (Interlocked.CompareExchange(ref row.BrokerReceivedAt, received, 0) == 0)
-                row.DecodeFinishedAt = Stopwatch.GetTimestamp();
-            else
+            var allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+            var decoded = Stopwatch.GetTimestamp();
+            bool repeat;
+            // The decoding stays outside: consumers only wait here for the few assignments, which is the cost of observing them.
+            lock (_ackLock)
             {
+                repeat = row.BrokerReceivedAt != 0;
+                if (!repeat)
+                {
+                    row.BrokerReceivedAt = received;
+                    row.DecodeFinishedAt = decoded;
+                }
+
                 if (row.Measured)
-                    Interlocked.Increment(ref _repeatValidations);
-                if (ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
-                    Interlocked.Increment(ref _brokerReplayObserved);
+                    _validated = new PayloadValidation(_validated.Calls + 1, _validated.DecodedBodyBytes + body.Length,
+                        _validated.Repeats + (repeat ? 1 : 0), _validated.AllocatedBytes + allocated);
             }
 
-            if (row.Measured)
-                Interlocked.Add(ref _validationAllocatedBytes, GC.GetAllocatedBytesForCurrentThread() - allocatedBefore);
+            if (repeat && ReferenceEquals(row, Volatile.Read(ref _brokerReplayRow)))
+                Interlocked.Increment(ref _brokerReplayObserved);
             return row;
         }
 
@@ -700,6 +711,7 @@ internal static partial class Program
                 if (row.Measured)
                 {
                     _measuredAcks++;
+                    _validatedAtLatestAck = _validated;
                     FinishMeasuredIfReady();
                 }
                 else if (++_warmupAcks == Warmup.Length)
@@ -711,11 +723,9 @@ internal static partial class Program
         {
             if (_measuredAcks != _expectedMeasuredAcks)
                 return;
-            var validations = Volatile.Read(ref _measuredDeliveries);
-            DuplicateDeliveriesObservedThroughLastAck = validations - _measuredAcks;
-            // Validate rejects any other body length, so the decoded bytes follow from the calls.
-            ValidationThroughLastAck = new PayloadValidation(validations, (long)validations * Bytes,
-                Volatile.Read(ref _repeatValidations), Volatile.Read(ref _validationAllocatedBytes));
+            // A paced producer can announce the admitted count after the last settlement. The copy still ends at that settlement.
+            DuplicateDeliveriesObservedThroughLastAck = (int)_validatedAtLatestAck.Calls - _measuredAcks;
+            ValidationThroughLastAck = _validatedAtLatestAck;
             MeasuredDone.TrySetResult();
         }
     }
