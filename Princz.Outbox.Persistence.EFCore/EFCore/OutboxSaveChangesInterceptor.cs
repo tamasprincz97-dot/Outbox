@@ -208,10 +208,12 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         // A save that an earlier interceptor answered never gets here: SavingChanges counts it instead (NoteSuppressedSave).
         // ponytail: with acceptAllChangesOnSuccess false (entities stay Added after a real save) a nested save still ends the
         // outer attempt as failed; EF then inserts every Added row again and fails with 23505 (a known limit).
-        // A save that is about to end an open attempt as not written first checks every message it would take instead. A bad
-        // one then fails this save before the outer attempt is undone, and the outer save still writes its rows (R-4).
-        // ponytail: on this path only, each message is checked and serialized twice (here and when the attempt is built);
-        // keep the payloads if nested saves turn out to be common.
+        // A save that is about to end an open attempt as not written first prepares the row of every message it would take
+        // instead. A message without a usable row then fails this save before the outer attempt is undone, and the outer save
+        // still writes its rows (R-4). The attempt below is built from these rows, so no serializer, type lookup or correlation
+        // getter runs once the outer attempt is gone.
+        // ponytail: a ChangeTracker.Tracking or Tracked handler of the application still runs when the rows are added, and one
+        // that throws there loses the outer rows; restore the outer attempt if that shows up.
         SaveAttempt? unwritten;
         List<PendingEntry>? bound = null;
         lock (state)
@@ -221,13 +223,15 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             if (unwritten is not null) bound = [.. state.Pending];
         }
         // ! Set together with unwritten.
-        if (unwritten is not null) EnsureWritable(bound!, ambientHead, unwritten);
+        var prepared = unwritten is null ? null : PrepareRows(dbContext, bound!, ambientHead, unwritten);
 
         var healedSaved = 0;
         var enclosingSaves = 0;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
+            // The attempt these rows replace ended or was written in the meantime, and may have taken their messages with it.
+            if (!ReferenceEquals(state.Attempt, unwritten) || IsWritten(state)) prepared = null;
             if (state.Attempt is { } open)
             {
                 var written = IsWritten(state);
@@ -239,6 +243,7 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         SignalOrDefer(dbContext, healedSaved);
 
         SaveAttempt attempt;
+        List<OutboxMessageEntity>? rows = null;
         lock (state)
         {
             state.ResetForLease(dbContext.ContextId);
@@ -251,13 +256,35 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
             attempt = new SaveAttempt(capacity);
             // The bound entries are copied, not referenced: an add during the save may grow the list. They are claimed by
             // their count, which stays a prefix because only this attempt's end or a new lease removes entries.
-            attempt.Messages.AddRange(state.Pending);
-            attempt.BoundCount = state.Pending.Count;
+            if (prepared is null)
+            {
+                attempt.Messages.AddRange(state.Pending);
+                attempt.BoundCount = state.Pending.Count;
 
-            // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
-            for (var node = ambientHead; node is not null; node = node.Previous)
-                attempt.Claim(node);
-            attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
+                // The chain runs newest first; the claimed part is reversed so the rows keep their add order.
+                for (var node = ambientHead; node is not null; node = node.Previous)
+                    attempt.Claim(node);
+                attempt.Messages.Reverse(attempt.BoundCount, attempt.Messages.Count - attempt.BoundCount);
+            }
+            else
+            {
+                // Only prepared messages are claimed. One added, or released by another save, since then waits for the next
+                // save; an ambient one that another save has claimed since then is that save's.
+                rows = new List<OutboxMessageEntity>(prepared.Count);
+                foreach (var (message, node, row) in prepared)
+                {
+                    if (node is null)
+                    {
+                        attempt.Messages.Add(message);
+                        attempt.BoundCount++;
+                    }
+                    else if (!attempt.Claim(node))
+                    {
+                        continue;
+                    }
+                    rows.Add(row);
+                }
+            }
             if (attempt.Messages.Count == 0)
                 return;
             state.Attempt = attempt;
@@ -270,25 +297,16 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
 
         try
         {
-            var now = _timeProvider.GetUtcNow();
-            // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
-            foreach (var item in attempt.Messages)
-                OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
-            foreach (var item in attempt.Messages)
+            if (rows is null)
             {
-                var serializer = _serializer.For(item.MessageType);
-                var (content, encoding) = serializer.Serialize(item.Message, item.MessageType);
-                var entity = new OutboxMessageEntity
-                {
-                    Id = item.Id,
-                    TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
-                    Content = content,
-                    ContentFormat = serializer.Format,
-                    ContentEncoding = encoding,
-                    // Captured when the message was added, which is its enqueue: the save may run under another Activity.
-                    TraceParent = item.TraceParent,
-                    CorrelationId = OutboxEventId.CorrelationOf(item.Message),
-                };
+                var now = _timeProvider.GetUtcNow();
+                // The time check needs the clock, so it runs here, at save; the add overloads check only for an empty id.
+                foreach (var item in attempt.Messages)
+                    OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
+            }
+            for (var i = 0; i < attempt.Messages.Count; i++)
+            {
+                var entity = rows is null ? CreateRow(attempt.Messages[i]) : rows[i];
                 // Register before tracking so a tracking error also releases every created entity.
                 attempt.AddedMessages.Add(entity);
                 var entry = outboxContext.OutboxMessages.Add(entity);
@@ -302,27 +320,62 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         }
     }
 
+    private OutboxMessageEntity CreateRow(in PendingEntry item)
+    {
+        var serializer = _serializer.For(item.MessageType);
+        var (content, encoding) = serializer.Serialize(item.Message, item.MessageType);
+        return new OutboxMessageEntity
+        {
+            Id = item.Id,
+            TypeId = MessageTypeHelper.GetIdFromType(item.MessageType),
+            Content = content,
+            ContentFormat = serializer.Format,
+            ContentEncoding = encoding,
+            // Captured when the message was added, which is its enqueue: the save may run under another Activity.
+            TraceParent = item.TraceParent,
+            CorrelationId = OutboxEventId.CorrelationOf(item.Message),
+        };
+    }
+
     /// <summary>
-    /// Throws what building an attempt would throw for one of these messages: the bound entries, and the ambient messages
-    /// that are free or claimed by <paramref name="released"/>, which ending it releases. Claims nothing.
+    /// The rows of the messages a save that ends <paramref name="replaced"/> can take, in add order: the bound entries, then
+    /// the ambient messages that are free or claimed by <paramref name="replaced"/>, which ending it releases. Throws what
+    /// building the attempt would throw, an id that the context could not track included. Claims and tracks nothing.
     /// </summary>
-    private void EnsureWritable(List<PendingEntry> bound, PendingMessage? ambientHead, SaveAttempt released)
+    private List<PreparedRow> PrepareRows(DbContext dbContext, List<PendingEntry> bound, PendingMessage? ambientHead, SaveAttempt replaced)
     {
         var now = _timeProvider.GetUtcNow();
+        var prepared = new List<PreparedRow>(bound.Count);
+        var ids = new HashSet<Guid>(bound.Count);
         foreach (var item in bound)
-            EnsureWritable(item.MessageType, item.Message, item.Id, now);
+            Prepare(item, null);
         for (var node = ambientHead; node is not null; node = node.Previous)
         {
-            if (node.IsAvailableTo(released) && node.Message is { } message)
-                EnsureWritable(node.MessageType, message, node.Id, now);
+            if (node.IsAvailableTo(replaced) && node.Message is { } message)
+                Prepare(new PendingEntry(node.MessageType, message, node.Id, node.TraceParent), node);
+        }
+        // The chain runs newest first.
+        prepared.Reverse(bound.Count, prepared.Count - bound.Count);
+
+        // The replaced attempt's own rows are detached before these are added, and EF lets a row take the id of one it deletes.
+        var detached = new HashSet<OutboxMessageEntity>(replaced.AddedMessages, ReferenceEqualityComparer.Instance);
+        foreach (var entry in dbContext.ChangeTracker.Entries<OutboxMessageEntity>())
+        {
+            if (entry.State != EntityState.Deleted && ids.Contains(entry.Entity.Id) && !detached.Contains(entry.Entity))
+                ThrowDuplicateId(entry.Entity.Id);
+        }
+        return prepared;
+
+        void Prepare(in PendingEntry item, PendingMessage? node)
+        {
+            OutboxMessageIds.EnsureTimeOrdered(item.Id, now, _maxIdClockSkew, _maxIdAge);
+            if (!ids.Add(item.Id)) ThrowDuplicateId(item.Id);
+            prepared.Add(new PreparedRow(item, node, CreateRow(item)));
         }
     }
 
-    private void EnsureWritable(Type messageType, object message, Guid id, DateTimeOffset now)
-    {
-        OutboxMessageIds.EnsureTimeOrdered(id, now, _maxIdClockSkew, _maxIdAge);
-        _ = _serializer.For(messageType).Serialize(message, messageType);
-    }
+    private static void ThrowDuplicateId(Guid id) => ThrowHelper.ThrowInvalidOperationException(
+        $"The context already has an outbox message with id {id}. Give every event its own id, for example Guid.CreateVersion7().");
 
     /// <summary>True when EF wrote and accepted the attempt's rows. One save writes all of them or none, so the first decides.</summary>
     private static bool IsWritten(ContextPendingMessages state) => state.AttemptEntry is { State: EntityState.Unchanged };
@@ -488,18 +541,22 @@ public sealed class OutboxSaveChangesInterceptor(IOutboxSerializer serializer, T
         /// <summary>The DbContext.SaveChangesFailed handler, kept to unsubscribe it.</summary>
         public EventHandler<SaveChangesFailedEventArgs>? OnFailed { get; set; }
 
-        public void Claim(PendingMessage node)
+        public bool Claim(PendingMessage node)
         {
             if (!node.TryClaim(this))
-                return;
+                return false;
             Ambient.Add(node);
             // ! A node this attempt claimed keeps its payload until the attempt completes it.
             Messages.Add(new PendingEntry(node.MessageType, node.Message!, node.Id, node.TraceParent));
+            return true;
         }
     }
 
     /// <summary>A buffered message. TraceParent is the traceparent of the Activity recorded when it was added.</summary>
     private readonly record struct PendingEntry(Type MessageType, object Message, Guid Id, string? TraceParent);
+
+    /// <summary>A message's row, built before the attempt it replaces is ended. Node is null for a context-bound message.</summary>
+    private readonly record struct PreparedRow(PendingEntry Message, PendingMessage? Node, OutboxMessageEntity Row);
 
     /// <summary>
     /// An ambient message: a link of the flow's chain (<see cref="Previous"/>) that any context's save may claim, so it carries

@@ -880,7 +880,7 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Exception? nestedError = null;
         nested.Run = async _ =>
         {
-            OutboxSaveChangesInterceptor.AddPendingMessage(context, serializerRefuses ? Message(RefusingSerializer.Refused) : MessageWithAnIdTooOld("bad"));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, serializerRefuses ? Message(Refused) : MessageWithAnIdTooOld("bad"));
             try { await context.SaveChangesAsync(); }
             catch (Exception ex) { nestedError = ex; }
         };
@@ -925,10 +925,187 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
         Assert.Equal(new[] { "ambient", "outer" }, ReadNamesAsync().GetAwaiter().GetResult());
     }
 
+    // Building the nested save's rows needs more than the id check and the serializer: the type id, the correlation getter
+    // and an id that nothing else tracks. Each of them must also fail the nested save before it ends the outer attempt.
+    [Theory]
+    [InlineData("unregistered type", false)]
+    [InlineData("unregistered type", true)]
+    [InlineData("throwing correlation", false)]
+    [InlineData("throwing correlation", true)]
+    [InlineData("id of the outer message", false)]
+    [InlineData("id of the outer message", true)]
+    [InlineData("id of an ambient message", false)]
+    [InlineData("id of a tracked row", false)]
+    [InlineData("id of a tracked row", true)]
+    public async Task NestedSaveWhoseRowCannotBeBuilt_IsSwallowed_TheOuterSaveStillWritesItsOutboxRows(string defect, bool sync)
+    {
+        await ResetAsync();
+        MessageTypeHelper.Add(200_111, typeof(ThrowingCorrelation));
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContextWithSerializer(AnyTypeSerializer, nested);
+        var outer = Message("outer");
+        var ambient = Message("ambient");
+        var tracked = OutboxMessageIds.New();
+        Exception? nestedError = null;
+        nested.Run = async _ =>
+        {
+            switch (defect)
+            {
+                case "unregistered type":
+                    OutboxSaveChangesInterceptor.AddPendingMessage(context, new UnregisteredEvent(OutboxMessageIds.New()));
+                    break;
+                case "throwing correlation":
+                    OutboxSaveChangesInterceptor.AddPendingMessage(context, new ThrowingCorrelation(OutboxMessageIds.New()));
+                    break;
+                case "id of the outer message":
+                    OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bad") with { OutboxMessageId = outer.OutboxMessageId });
+                    break;
+                case "id of an ambient message":
+                    OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bad") with { OutboxMessageId = ambient.OutboxMessageId });
+                    break;
+                default:
+                    context.OutboxMessages.Add(Row(tracked, "tracked"));
+                    OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("bad") with { OutboxMessageId = tracked });
+                    break;
+            }
+            try { await SaveAsync(context, sync); }
+            catch (Exception ex) { nestedError = ex; }
+        };
+        context.Products.Add(new Product { Id = 98, Name = "committed" });
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, outer);
+        OutboxSaveChangesInterceptor.AddPendingMessage(ambient);
+
+        await SaveAsync(context, sync);
+
+        Assert.IsType<InvalidOperationException>(nestedError);
+        using (var check = TestDbContextFactory.CreateDbContext())
+            Assert.True(await check.Products.AnyAsync(product => product.Id == 98));
+        Assert.Equal(defect == "id of a tracked row" ? new[] { "ambient", "outer", "tracked" } : new[] { "ambient", "outer" }, await ReadNamesAsync());
+    }
+
+    // EF lets a new row take the id of one it is about to delete, so that id is not a duplicate.
+    [Fact]
+    public async Task NestedSaveWithTheIdOfARowItDeletes_ReplacesTheRow()
+    {
+        await ResetAsync();
+        var id = OutboxMessageIds.New();
+        using (var seed = TestDbContextFactory.CreateDbContext())
+        {
+            seed.OutboxMessages.Add(Row(id, "deleted"));
+            await seed.SaveChangesAsync();
+        }
+        var nested = new SaveInSavingChanges();
+        using var context = CreateContext(nested);
+        nested.Run = async _ =>
+        {
+            context.OutboxMessages.Remove(await context.OutboxMessages.SingleAsync(row => row.Id == id));
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("replacement") with { OutboxMessageId = id });
+            await context.SaveChangesAsync();
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await context.SaveChangesAsync();
+
+        Assert.Equal(new[] { "outer", "replacement" }, await ReadNamesAsync());
+    }
+
+    // The rows prepared before the outer attempt ended are the rows the nested save writes: a second serialization that
+    // failed there would lose the outer rows.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NestedSave_SerializesItsOwnMessageOnce(bool sync)
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        var serialized = 0;
+        using var context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is ProductAddedEvent { Name: "nested" } && ++serialized > 1)
+                throw new InvalidOperationException("Serialized twice.");
+        }), nested);
+        nested.Run = _ =>
+        {
+            OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("nested"));
+            return SaveAsync(context, sync);
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        await SaveAsync(context, sync);
+
+        Assert.Equal(1, serialized);
+        Assert.Equal(new[] { "nested", "outer" }, await ReadNamesAsync());
+    }
+
+    // While the nested save prepares its rows, another context writes the ambient messages it has prepared and a message is
+    // added to its own context. It must write neither: the first are taken, and the second was never prepared.
+    [Fact]
+    public async Task MessagesTakenOrAddedWhileTheNestedSavePreparesItsRows_AreWrittenOnce()
+    {
+        await ResetAsync();
+        var nested = new SaveInSavingChanges();
+        using var other = CreateContext();
+        FirstMicroserviceDbContext? context = null;
+        var interrupted = false;
+        using var created = context = CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (interrupted || message is not ProductAddedEvent { Name: "ambient 1" }) return;
+            interrupted = true;
+            other.SaveChanges();
+            OutboxSaveChangesInterceptor.AddPendingMessage(context!, Message("added"));
+        }), nested);
+        nested.Run = _ =>
+        {
+            // The newest ambient message is prepared first, so both are prepared or free when the other context saves.
+            OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient 1"));
+            OutboxSaveChangesInterceptor.AddPendingMessage(Message("ambient 2"));
+            context.SaveChanges();
+            return Task.CompletedTask;
+        };
+        OutboxSaveChangesInterceptor.AddPendingMessage(context, Message("outer"));
+
+        context.SaveChanges();
+
+        Assert.True(interrupted);
+        Assert.Equal(new[] { "ambient 1", "ambient 2", "outer" }, await ReadNamesAsync());
+        context.SaveChanges();
+        Assert.Equal(new[] { "added", "ambient 1", "ambient 2", "outer" }, await ReadNamesAsync());
+    }
+
+    private sealed record UnregisteredEvent(Guid OutboxMessageId) : IOutboxEvent;
+
+    private sealed record ThrowingCorrelation(Guid OutboxMessageId) : IOutboxEvent, IOutboxCorrelated
+    {
+        Guid? IOutboxCorrelated.CorrelationId => throw new InvalidOperationException("The correlation getter throws.");
+    }
+
+    /// <summary>Serializes a type without a registration too, so only the type lookup can refuse it.</summary>
+    private static SystemTextJsonOutboxSerializer AnyTypeSerializer => new(new System.Text.Json.JsonSerializerOptions
+    {
+        PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase,
+        TypeInfoResolver = new System.Text.Json.Serialization.Metadata.DefaultJsonTypeInfoResolver(),
+    });
+
+    private static OutboxMessageEntity Row(Guid id, string name)
+    {
+        var (content, encoding) = TestDataFactory.JsonOutboxSerializer.Serialize(Message(name) with { OutboxMessageId = id }, typeof(ProductAddedEvent));
+        return new OutboxMessageEntity
+        {
+            Id = id, TypeId = TestDataFactory.ProductAddedEventTypeId, Content = content,
+            ContentFormat = TestDataFactory.JsonOutboxSerializer.Format, ContentEncoding = encoding,
+        };
+    }
+
     private FirstMicroserviceDbContext CreateContextWithRefusingSerializer(params IInterceptor[] additionalInterceptors) =>
+        CreateContextWithSerializer(new ObservedSerializer(TestDataFactory.JsonOutboxSerializer, message =>
+        {
+            if (message is ProductAddedEvent { Name: Refused }) throw new InvalidOperationException("The serializer refuses this message.");
+        }), additionalInterceptors);
+
+    private FirstMicroserviceDbContext CreateContextWithSerializer(IOutboxSerializer serializer, params IInterceptor[] additionalInterceptors) =>
         new(new DbContextOptionsBuilder<FirstMicroserviceDbContext>()
             .UseNpgsql(TestDbContextFactory.ConnectionString)
-            .AddInterceptors(new OutboxSaveChangesInterceptor(new RefusingSerializer(TestDataFactory.JsonOutboxSerializer), TimeProvider.System))
+            .AddInterceptors(new OutboxSaveChangesInterceptor(serializer, TimeProvider.System))
             .AddInterceptors(additionalInterceptors)
             .Options);
 
@@ -936,17 +1113,21 @@ public sealed class OutboxInterceptorLifecycleTests(TestDbInDockerFixture fixtur
     private static ProductAddedEvent MessageWithAnIdTooOld(string name) =>
         Message(name) with { OutboxMessageId = new Guid("00000000-0000-7000-8000-000000000001") };
 
-    /// <summary>The JSON serializer, except that it refuses a message named <see cref="Refused"/>.</summary>
-    private sealed class RefusingSerializer(IOutboxSerializer inner) : IOutboxSerializer
+    /// <summary>The name of the message that <see cref="CreateContextWithRefusingSerializer"/>'s serializer refuses.</summary>
+    private const string Refused = "unserializable";
+
+    /// <summary>A serializer that shows each message to <paramref name="serializing"/> first, which may throw.</summary>
+    private sealed class ObservedSerializer(IOutboxSerializer inner, Action<object> serializing) : IOutboxSerializer
     {
-        internal const string Refused = "unserializable";
         public OutboxContentFormat Format => inner.Format;
         public OutboxSerializedContent Serialize<T>(T outboxMessagePayload) => Serialize(outboxMessagePayload!, typeof(T));
         public OutboxContentEncoding Serialize<T>(T outboxMessagePayload, System.Buffers.IBufferWriter<byte> bufferWriter) =>
             ((IOutboxSerializer)this).Serialize(outboxMessagePayload!, typeof(T), bufferWriter);
-        public OutboxSerializedContent Serialize(object message, Type type) => message is ProductAddedEvent { Name: Refused }
-            ? throw new InvalidOperationException("The serializer refuses this message.")
-            : inner.Serialize(message, type);
+        public OutboxSerializedContent Serialize(object message, Type type)
+        {
+            serializing(message);
+            return inner.Serialize(message, type);
+        }
         public object? Deserialize(ReadOnlySpan<byte> data, Type type, OutboxContentFormat format, OutboxContentEncoding encoding) =>
             inner.Deserialize(data, type, format, encoding);
     }

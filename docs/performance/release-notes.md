@@ -2,6 +2,13 @@
 
 Changes after the `v0.1.1` tag (`aadb59a`).
 
+- Fixed (EF Core interceptor): a swallowed nested save whose message had no usable row could lose the outer save's outbox
+  rows. When the nested save's message had an unregistered type, a throwing `CorrelationId` getter or an id that the context
+  already tracks, or failed only its second serialization, the nested save failed after it had ended the outer attempt, and
+  the outer save committed its business rows without their outbox rows, or failed. The nested save now prepares every row,
+  and checks the ids, before it ends the outer attempt, and writes the prepared rows. A message that another flow adds in
+  between waits for the next save. A save that takes over no open attempt does what it did. Tests:
+  `OutboxInterceptorLifecycleTests`.
 - Fixed (EF Core interceptor): lost outbox messages after nested saves on one context. When a save's `SavingChanges`
   started a second save, whose `SavingChanges` started a third, and the inner two failed on the database and were
   swallowed, the outer save committed its business rows without its outbox rows. Context-bound messages stayed pending
